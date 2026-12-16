@@ -1,0 +1,152 @@
+package svnproto
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server"
+	"github.com/otuschhoff/go-svn/server/authz"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func newServer(t *testing.T) *Server {
+	t.Helper()
+	root := t.TempDir()
+	if _, err := repos.Create(t.Context(), filepath.Join(root, "repo"), repos.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return &Server{Locator: server.Locator{Root: root}}
+}
+
+func TestClientShutdown(t *testing.T) {
+	s := newServer(t)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(l) }()
+	defer s.Shutdown(ctx)
+	url := "svn://" + l.Addr().String() + "/repo"
+	session, _, err := ra.Open(ctx, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err = session.Reparent(ctx, url+"/trunk"); err != nil {
+		t.Fatal(err)
+	}
+	if rev, err := session.LatestRevision(ctx); err != nil || rev != 0 {
+		t.Fatalf("latest %d: %v", rev, err)
+	}
+	if err := s.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != ErrServerClosed {
+		t.Fatal(err)
+	}
+	if _, err := session.LatestRevision(ctx); err == nil {
+		t.Fatal("connection still active")
+	}
+}
+
+func TestPipe(t *testing.T) {
+	s := newServer(t)
+	client, peer := net.Pipe()
+	defer client.Close()
+	client.SetDeadline(time.Now().Add(5 * time.Second))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- s.ServeConn(ctx, peer, "alice") }()
+	r := rasvn.NewReader(client)
+	read := func(word string) rasvn.Item {
+		t.Helper()
+		v, err := r.Decode()
+		if err != nil || len(v.List) != 2 || v.List[0].Word != word {
+			t.Fatalf("%s: %v %v", word, v, err)
+		}
+		return v.List[1]
+	}
+	send := func(input string) {
+		t.Helper()
+		if _, err := io.WriteString(client, input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read("success")
+	send("( 2 ( edit-pipeline ) 12:svn://h/repo ) ")
+	if got := read("success").List[0].List; len(got) != 2 || got[1].Word != "EXTERNAL" {
+		t.Fatal(got)
+	}
+	send("( EXTERNAL ( ) ) ")
+	read("failure")
+	send("( ANONYMOUS ( ) ) ")
+	read("success")
+	read("success")
+	send("( bogus ( ) ) ")
+	if got := read("failure").List[0].List[0].Number; got != 210001 {
+		t.Fatal(got)
+	}
+	send("( get-latest-rev ( ) ) ")
+	read("success")
+	read("success")
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestFailure(t *testing.T) {
+	var buf bytes.Buffer
+	c := connection{writer: rasvn.NewWriter(&buf)}
+	if err := c.failure(svn.Wrap(svn.ErrRAIllegalURL, "bad", svn.NewError(svn.ErrRANotAuthorized, "no"))); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); got != "( failure ( ( 170000 3:bad 0: 0 ) ( 170001 2:no 0: 0 ) ) ) " {
+		t.Fatal(got)
+	}
+}
+
+type panicStream struct{ closed bool }
+
+func (*panicStream) Read([]byte) (int, error)    { panic("secret") }
+func (*panicStream) Write(p []byte) (int, error) { return len(p), nil }
+func (p *panicStream) Close() error              { p.closed = true; return nil }
+func TestPanic(t *testing.T) {
+	var buf bytes.Buffer
+	s := Server{Logger: slog.New(slog.NewTextHandler(&buf, nil))}
+	p := new(panicStream)
+	if err := s.ServeConn(t.Context(), p, ""); err == nil || !p.closed || !strings.Contains(buf.String(), "panic") || strings.Contains(buf.String(), "secret") {
+		t.Fatalf("%v %v %s", err, p, buf.String())
+	}
+}
+
+func TestPermissions(t *testing.T) {
+	db, err := authz.Parse(strings.NewReader("[repo:/]\n* = rw\n[repo:/private]\n* =\n"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := permissions(&server.RepoConfig{AnonAccess: server.ReadAccess, Authz: db}, "repo", "")
+	for _, tc := range []struct {
+		path                   string
+		write, recursive, want bool
+	}{{"/", false, false, true}, {"/", true, false, false}, {"/private", false, false, false}, {"/", false, true, false}} {
+		if ok, err := check(t.Context(), tc.path, tc.write, tc.recursive); err != nil || ok != tc.want {
+			t.Fatalf("%+v: %t %v", tc, ok, err)
+		}
+	}
+}

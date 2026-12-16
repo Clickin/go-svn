@@ -15,6 +15,21 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestDecodeLimited(t *testing.T) {
+	const wire = "( 2:ab ( 2:cd ) ) "
+	for _, limits := range [][2]int{{3, 4}, {4, 3}} {
+		if _, err := NewReader(strings.NewReader(wire)).DecodeLimited(limits[0], limits[1]); err == nil {
+			t.Fatalf("accepted over-budget list with limits %v", limits)
+		}
+	}
+	r := NewReader(strings.NewReader(wire + wire))
+	for range 2 {
+		if _, err := r.DecodeLimited(4, 4); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestDecodeReferenceGreeting(t *testing.T) {
 	wire := "( success ( 2 2 ( ) ( edit-pipeline svndiff1 accepts-svndiff2 ) ) ) "
 	item, err := NewReader(strings.NewReader(wire)).Decode()

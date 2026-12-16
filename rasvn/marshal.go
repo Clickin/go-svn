@@ -44,7 +44,8 @@ func String(value []byte) Item {
 func List(values ...Item) Item { return Item{Kind: ListKind, List: values} }
 
 type Decoder struct {
-	reader *bufio.Reader
+	reader               *bufio.Reader
+	itemsLeft, bytesLeft int
 }
 
 type Reader = Decoder
@@ -56,6 +57,13 @@ func NewDecoder(reader io.Reader) *Decoder {
 }
 
 func (decoder *Decoder) Decode() (Item, error) {
+	return decoder.DecodeLimited(-1, -1)
+}
+
+// DecodeLimited bounds the total item count (including lists) and aggregate
+// string payload of one Decode. Negative limits disable the respective budget.
+func (decoder *Decoder) DecodeLimited(items, stringBytes int) (Item, error) {
+	decoder.itemsLeft, decoder.bytesLeft = items, stringBytes
 	first, err := decoder.readNonWhitespace()
 	if err != nil {
 		return Item{}, err
@@ -64,6 +72,12 @@ func (decoder *Decoder) Decode() (Item, error) {
 }
 
 func (decoder *Decoder) decode(first byte, depth int) (Item, error) {
+	if decoder.itemsLeft == 0 {
+		return Item{}, malformed("too many items")
+	}
+	if decoder.itemsLeft > 0 {
+		decoder.itemsLeft--
+	}
 	if depth >= MaxNestingDepth {
 		return Item{}, malformed("items are nested too deeply")
 	}
@@ -100,6 +114,12 @@ func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
 		if value == ':' {
 			if number > MaxStringLength {
 				return Item{}, malformed("string length %d exceeds limit %d", number, MaxStringLength)
+			}
+			if decoder.bytesLeft >= 0 {
+				if int(number) > decoder.bytesLeft {
+					return Item{}, malformed("string payload exceeds limit")
+				}
+				decoder.bytesLeft -= int(number)
 			}
 			data := make([]byte, int(number))
 			if _, err := io.ReadFull(decoder.reader, data); err != nil {

@@ -1,0 +1,292 @@
+package svnproto
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/ra/ralocal"
+	"github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/server"
+	"github.com/otuschhoff/go-svn/server/authz"
+	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+type connection struct {
+	reader     *rasvn.Reader
+	writer     *rasvn.Writer
+	tunnelUser string
+	session    *ralocal.Session
+	root       string
+}
+
+func (c *connection) read(pattern string, values ...any) error {
+	// In addition to rasvn's 64 levels, 31-byte words and 64 MiB strings,
+	// cap aggregate allocations for these small control messages.
+	item, err := c.reader.DecodeLimited(4096, 64<<10)
+	if err != nil {
+		return err
+	}
+	if item.Kind != rasvn.ListKind {
+		return svn.ErrRASvnMalformedData
+	}
+	return rasvn.ParseTuple(item.List, pattern, values...)
+}
+
+func (c *connection) reply(pattern string, values ...any) error {
+	if err := c.writer.WriteTuple(pattern, values...); err != nil {
+		return err
+	}
+	return c.writer.Flush()
+}
+
+// libsvn_ra_svn/marshal.c: svn_ra_svn__write_cmd_failure. Release builds
+// send an empty source file and line zero. Only explicit SVN errors carry text.
+func (c *connection) failure(err error) error {
+	var chain []rasvn.Item
+	for err != nil {
+		code, ok := svn.ErrorCode(err)
+		if !ok {
+			code = svn.ErrFSGeneral
+		}
+		msg := code.DefaultMessage()
+		if e, ok := err.(*svn.Error); ok {
+			msg = e.Error()
+			err = e.Child
+		} else {
+			err = nil
+		}
+		chain = append(chain, rasvn.List(rasvn.Number(uint64(code)), rasvn.String([]byte(msg)), rasvn.String(nil), rasvn.Number(0)))
+	}
+	return c.reply("wl", "failure", chain)
+}
+
+func (c *connection) reject(err error) error {
+	if writeErr := c.failure(err); writeErr != nil {
+		return writeErr
+	}
+	return err
+}
+
+// serve.c (1.15.0): construct_server_baton, default compression enabled.
+var capabilities = []rasvn.Item{
+	rasvn.Word("edit-pipeline"), rasvn.Word("svndiff1"), rasvn.Word("accepts-svndiff2"),
+	rasvn.Word("absent-entries"), rasvn.Word("commit-revprops"), rasvn.Word("depth"),
+	rasvn.Word("log-revprops"), rasvn.Word("atomic-revprops"), rasvn.Word("partial-replay"),
+	rasvn.Word("inherited-props"), rasvn.Word("ephemeral-txnprops"), rasvn.Word("file-revs-reverse"), rasvn.Word("list"),
+}
+
+func (c *connection) handshake(ctx context.Context, s *Server) error {
+	if err := c.reply("w(nn()l)", "success", uint64(2), uint64(2), capabilities); err != nil {
+		return err
+	}
+	var version uint64
+	var caps []rasvn.Item
+	var url, raClient, client string
+	if err := c.read("nlc?c(?c)", &version, &caps, &url, &raClient, &client); err != nil {
+		return err
+	}
+	if version != 2 {
+		return svn.NewError(svn.ErrRASvnBadVersion, fmt.Sprintf("Unsupported ra_svn protocol version %d (supported versions: [2])", version))
+	}
+	url = svnpath.URICanonicalize(url)
+	if !svnpath.URIIsCanonical(url) {
+		return svn.ErrBadURL
+	}
+	var pipeline bool
+	var hooks []string
+	for _, cap := range caps {
+		if cap.Kind != rasvn.WordKind {
+			return svn.ErrRASvnMalformedData
+		}
+		switch cap.Word {
+		case "edit-pipeline":
+			pipeline = true
+		case "mergeinfo":
+			hooks = append(hooks, cap.Word)
+		}
+	}
+	// svndiff1 is negotiated, not required.
+	if !pipeline {
+		return svn.NewError(svn.ErrRASvnBadVersion, "Missing edit-pipeline capability")
+	}
+	loc, err := s.Locator.Locate(ctx, url)
+	if err != nil {
+		if errors.Is(err, svn.ErrRASvnReposNotFound) {
+			err = svn.NewError(svn.ErrRASvnReposNotFound, fmt.Sprintf("No repository found in '%s'", url))
+		}
+		return c.reject(err)
+	}
+	cfg, err := server.LoadRepoConfig(ctx, loc, s.ConfigFile)
+	if err != nil {
+		// handle_config_error: never expose operator diagnostics or passwords.
+		code, ok := svn.ErrorCode(err)
+		if !ok {
+			code = svn.ErrBadConfigValue
+		}
+		return c.reject(code)
+	}
+	if err = c.authenticate(cfg); err != nil {
+		return err
+	}
+	c.root = loc.ReposURL
+	session, err := ralocal.NewSession(loc.Repository.WithClientCapabilities(hooks), c.root, url)
+	if err != nil {
+		return c.reject(err)
+	}
+	session.SetUser("")
+	session.SetAuthz(permissions(cfg, loc.AuthzReposName, ""))
+	c.session = session
+	uuid, err := session.UUID(ctx)
+	if err != nil {
+		return err
+	}
+	mergeinfo, err := session.HasCapability(ctx, ra.CapabilityMergeinfo)
+	if err != nil {
+		return err
+	}
+	var repoCaps []rasvn.Item
+	if mergeinfo {
+		repoCaps = append(repoCaps, rasvn.Word("mergeinfo"))
+	}
+	return c.reply("w(ccl)", "success", uuid, c.root, repoCaps)
+}
+
+// serve.c: send_mechs, internal_auth_request and auth. EXTERNAL and CRAM-MD5
+// are advertised in Apache order but cannot establish an identity yet.
+func (c *connection) authenticate(cfg *server.RepoConfig) error {
+	var mechs []rasvn.Item
+	if cfg.AnonAccess >= server.ReadAccess {
+		mechs = append(mechs, rasvn.Word("ANONYMOUS"))
+	}
+	if cfg.AuthAccess >= server.ReadAccess {
+		if c.tunnelUser != "" {
+			mechs = append(mechs, rasvn.Word("EXTERNAL"))
+		}
+		if cfg.Users != nil {
+			mechs = append(mechs, rasvn.Word("CRAM-MD5"))
+		}
+	}
+	if len(mechs) == 0 {
+		return c.reject(svn.NewError(svn.ErrRANotAuthorized, "No access allowed to this repository"))
+	}
+	if err := c.reply("w(lc)", "success", mechs, cfg.Realm); err != nil {
+		return err
+	}
+	for {
+		var mech, token string
+		if err := c.read("w(?c)", &mech, &token); err != nil {
+			return err
+		}
+		if mech == "ANONYMOUS" && cfg.AnonAccess >= server.ReadAccess {
+			return c.reply("w()", "success")
+		}
+		if err := c.reply("w(c)", "failure", "Must authenticate with listed mechanism"); err != nil {
+			return err
+		}
+	}
+}
+
+// serve.c: current_access, lookup_access and authz_check_access. ralocal
+// enforces must_have_access without re-auth (ErrRANotAuthorized). These
+// first two commands use only trivial_auth_request, not a root ACL check.
+func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
+	access := cfg.AnonAccess
+	if user != "" {
+		access = cfg.AuthAccess
+		switch cfg.ForceUsernameCase {
+		case "upper":
+			user = strings.ToUpper(user)
+		case "lower":
+			user = strings.ToLower(user)
+		}
+	}
+	return func(ctx context.Context, path string, write, recursive bool) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		need, level := authz.Read, server.ReadAccess
+		if write {
+			need, level = authz.Write, server.WriteAccess
+		}
+		if recursive {
+			// Authz.Check consumes an empty segment at / and can miss
+			// descendant denials. Don't authorize a whole tree on that basis.
+			if path == "/" && cfg.Authz != nil {
+				return false, nil
+			}
+			need |= authz.Recursive
+		}
+		return access >= level && (cfg.Authz == nil || cfg.Authz.Check(repo, path, user, need)), nil
+	}
+}
+
+// serve.c: main_commands; libsvn_ra_svn/marshal.c: handle_command.
+var commands = map[string]func(*connection, context.Context, []rasvn.Item) error{
+	"reparent":       (*connection).reparent,
+	"get-latest-rev": (*connection).latest,
+}
+
+func (c *connection) commands(ctx context.Context) error {
+	for ctx.Err() == nil {
+		var name string
+		var params []rasvn.Item
+		err := c.read("wl", &name, &params)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if handle := commands[name]; handle != nil {
+			err = handle(c, ctx, params)
+		} else {
+			err = c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name)))
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// serve.c: get_latest_rev.
+func (c *connection) latest(ctx context.Context, _ []rasvn.Item) error {
+	if err := c.reply("w(()c)", "success", ""); err != nil {
+		return err
+	}
+	rev, err := c.session.LatestRevision(ctx)
+	if err != nil {
+		return c.failure(err)
+	}
+	return c.reply("w(r)", "success", rev)
+}
+
+// serve.c: reparent, get_fs_path. Keep ralocal's component boundary and
+// traversal checks rather than allowing a string prefix to escape the root.
+func (c *connection) reparent(ctx context.Context, params []rasvn.Item) error {
+	var url string
+	if err := rasvn.ParseTuple(params, "c", &url); err != nil {
+		return err
+	}
+	url = svnpath.URICanonicalize(url)
+	if !svnpath.URIIsCanonical(url) {
+		return svn.ErrBadURL
+	}
+	if err := c.reply("w(()c)", "success", ""); err != nil {
+		return err
+	}
+	if err := c.session.Reparent(ctx, url); err != nil {
+		if !errors.Is(err, svn.ErrRAIllegalURL) {
+			return err
+		}
+		target, _ := svnpath.URIDecode(url)
+		root, _ := svnpath.URIDecode(c.root)
+		return c.failure(svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("'%s' is not the same repository as '%s'", target, root)))
+	}
+	return c.reply("w()", "success")
+}
