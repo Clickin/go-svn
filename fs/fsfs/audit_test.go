@@ -111,6 +111,7 @@ func TestLogicalIndexesForEveryFixtureRevision(t *testing.T) {
 				if err != nil {
 					t.Fatalf("r%d: %v", revision, err)
 				}
+				file.reader.Close()
 				if len(file.locations[revision]) == 0 {
 					t.Fatalf("r%d has no logical items", revision)
 				}
@@ -165,7 +166,7 @@ func TestReadLocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeTestLock(t, repository, svn.Lock{Path: "/trunk/README.txt", Token: "opaquelocktoken:test", Owner: "alice", Comment: "editing", IsDAVComment: true, CreationDate: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)})
+	writeTestLock(t, filesystem, svn.Lock{Path: "/trunk/README.txt", Token: "opaquelocktoken:test", Owner: "alice", Comment: "editing", IsDAVComment: true, CreationDate: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)})
 	lock, err := filesystem.GetLock(context.Background(), "trunk/README.txt")
 	if err != nil || lock == nil || lock.Owner != "alice" || !lock.IsDAVComment {
 		t.Fatalf("lock = %+v, error = %v", lock, err)
@@ -176,11 +177,11 @@ func TestReadLocks(t *testing.T) {
 	}
 }
 
-func writeTestLock(t *testing.T, repository string, lock svn.Lock) {
+func writeTestLock(t *testing.T, filesystem *FS, lock svn.Lock) {
 	t.Helper()
 	digest := md5.Sum([]byte(lock.Path))
 	name := hex.EncodeToString(digest[:])
-	directory := filepath.Join(repository, "db", "locks", name[:3])
+	directory := filepath.Join(filesystem.path, "db", "locks", name[:3])
 	if err := os.MkdirAll(directory, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +195,9 @@ func writeTestLock(t *testing.T, repository string, lock svn.Lock) {
 	}
 	var data bytes.Buffer
 	if err := hashfile.Write(&data, properties); err != nil {
+		t.Fatal(err)
+	}
+	if err := filesystem.updateLockParents(lock.Path, name, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(directory, name), data.Bytes(), 0o644); err != nil {

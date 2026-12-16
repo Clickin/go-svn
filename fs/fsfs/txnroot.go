@@ -18,6 +18,7 @@ import (
 type TxnRoot struct {
 	transaction *Transaction
 	node        *txnNode
+	deletions   map[string]fsapi.PathChange
 }
 
 type txnNode struct {
@@ -464,16 +465,36 @@ func (root *TxnRoot) markDirty(nodes []*txnNode) {
 
 func (root *TxnRoot) recordChange(nodePath string, kind fsapi.ChangeKind, nodeKind svn.NodeKind, text, properties bool, copyPath string, copyRevision svn.Revnum) {
 	change := fsapi.PathChange{Path: nodePath, Kind: kind, NodeKind: nodeKind, TextModified: text, PropsModified: properties, CopyFromPath: copyPath, CopyFromRev: copyRevision}
-	if previous, found := root.transaction.changes[nodePath]; found {
-		if previous.Kind == fsapi.ChangeDelete && kind == fsapi.ChangeAdd {
-			change.Kind = fsapi.ChangeReplace
-		} else if previous.Kind == fsapi.ChangeAdd || previous.Kind == fsapi.ChangeReplace {
-			change.Kind = previous.Kind
-			change.TextModified = change.TextModified || previous.TextModified
-			change.PropsModified = change.PropsModified || previous.PropsModified
-			if change.CopyFromPath == "" {
-				change.CopyFromPath, change.CopyFromRev = previous.CopyFromPath, previous.CopyFromRev
+	changes := root.transaction.changes
+	if kind == fsapi.ChangeDelete && nodeKind == svn.NodeDir {
+		for p := range changes {
+			if strings.HasPrefix(p, nodePath+"/") {
+				delete(changes, p)
+				delete(root.deletions, p)
 			}
+		}
+	}
+	if previous, found := changes[nodePath]; found {
+		switch kind {
+		case fsapi.ChangeModify:
+			change = previous
+			change.TextModified = previous.TextModified || text
+			change.PropsModified = previous.PropsModified || properties
+		case fsapi.ChangeDelete:
+			if previous.Kind == fsapi.ChangeAdd {
+				delete(changes, nodePath)
+				return
+			}
+			if previous.Kind == fsapi.ChangeReplace {
+				change = root.deletions[nodePath]
+				delete(root.deletions, nodePath)
+			}
+		case fsapi.ChangeAdd:
+			if root.deletions == nil {
+				root.deletions = make(map[string]fsapi.PathChange)
+			}
+			root.deletions[nodePath] = previous
+			change.Kind = fsapi.ChangeReplace
 		}
 	}
 	root.transaction.changes[nodePath] = change

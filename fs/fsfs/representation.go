@@ -98,16 +98,15 @@ func (filesystem *FS) readRepresentation(representation *Representation) (repres
 	if err != nil {
 		return representationHeader{}, err
 	}
+	reader := file.reader
 	offset, err := file.itemOffset(representation.Revision, representation.Item)
 	if err != nil {
+		reader.Close()
 		return representationHeader{}, err
 	}
 	if offset < 0 || offset >= file.size {
+		reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation offset is outside revision file", svn.ErrFSCorrupt)
-	}
-	reader, err := os.Open(file.path)
-	if err != nil {
-		return representationHeader{}, err
 	}
 	if _, err := reader.Seek(offset, io.SeekStart); err != nil {
 		reader.Close()

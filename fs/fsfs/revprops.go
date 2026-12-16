@@ -45,34 +45,27 @@ func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnu
 		if err := hashfile.Write(&encoded, properties); err != nil {
 			return err
 		}
-		packedPath, packed, err := filesystem.revpropWritePath(revision)
+		filename, manifest, err := filesystem.revpropPath(revision)
 		if err != nil {
 			return err
 		}
-		if !packed {
-			return writeFileAtomic(packedPath, encoded.Bytes(), 0o444)
+		if manifest == nil {
+			return writeFileAtomic(filename, encoded.Bytes(), 0o444)
 		}
-		containerData, err := os.ReadFile(packedPath)
+		start, values, err := readRevpropPack(filename, revision)
 		if err != nil {
 			return err
 		}
-		container, err := decodePackedString(containerData)
-		if err != nil {
-			return err
-		}
-		container, err = replacePackedRevprop(container, revision, encoded.Bytes())
-		if err != nil {
-			return err
-		}
-		packedData := append(encodePackedUint(uint64(len(container))), container...)
-		return writeFileAtomic(packedPath, packedData, 0o444)
+		index := int(int64(revision) - start)
+		values[index] = encoded.Bytes()
+		return filesystem.writeRevpropPack(filename, manifest, start, values, index)
 	})
 }
 
-func (filesystem *FS) revpropWritePath(revision svn.Revnum) (string, bool, error) {
+func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error) {
 	base := filepath.Join(filesystem.path, "db", "revprops")
 	if filesystem.format.Layout == LayoutLinear {
-		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), false, nil
+		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), nil, nil
 	}
 	shard := int64(revision) / filesystem.format.ShardSize
 	minimum := int64(0)
@@ -80,16 +73,16 @@ func (filesystem *FS) revpropWritePath(revision svn.Revnum) (string, bool, error
 		var err error
 		minimum, err = readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
 		if err != nil {
-			return "", false, err
+			return "", nil, err
 		}
 	}
 	if revision == 0 || int64(revision) >= minimum {
-		return filepath.Join(base, strconv.FormatInt(shard, 10), strconv.FormatInt(int64(revision), 10)), false, nil
+		return filepath.Join(base, strconv.FormatInt(shard, 10), strconv.FormatInt(int64(revision), 10)), nil, nil
 	}
 	packDirectory := filepath.Join(base, strconv.FormatInt(shard, 10)+".pack")
 	manifest, err := os.ReadFile(filepath.Join(packDirectory, "manifest"))
 	if err != nil {
-		return "", false, err
+		return "", nil, fmt.Errorf("%w: %v", svn.ErrFSCorruptRevpropManifest, err)
 	}
 	files := strings.Fields(string(manifest))
 	firstPacked := shard * filesystem.format.ShardSize
@@ -98,50 +91,117 @@ func (filesystem *FS) revpropWritePath(revision svn.Revnum) (string, bool, error
 	}
 	index := int64(revision) - firstPacked
 	if index < 0 || index >= int64(len(files)) {
-		return "", false, fmt.Errorf("%w: revision %d is missing", svn.ErrFSCorruptRevpropManifest, revision)
+		return "", nil, fmt.Errorf("%w: revision %d is missing", svn.ErrFSCorruptRevpropManifest, revision)
 	}
-	return filepath.Join(packDirectory, files[index]), true, nil
+	for _, file := range files {
+		first, tag, _ := strings.Cut(file, ".")
+		if _, err := strconv.ParseUint(first, 10, 63); err != nil {
+			return "", nil, svn.ErrFSCorruptRevpropManifest
+		}
+		if _, err := strconv.ParseUint(tag, 10, 63); err != nil {
+			return "", nil, svn.ErrFSCorruptRevpropManifest
+		}
+	}
+	return filepath.Join(packDirectory, files[index]), files, nil
 }
 
-func replacePackedRevprop(container []byte, revision svn.Revnum, replacement []byte) ([]byte, error) {
-	reader := bufio.NewReader(bytes.NewReader(container))
-	start, err := readContainerNumber(reader)
+func readRevpropPack(name string, revision svn.Revnum) (int64, [][]byte, error) {
+	packed, err := os.ReadFile(name)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
-	count, err := readContainerNumber(reader)
-	if err != nil || count <= 0 || revision < svn.Revnum(start) || revision >= svn.Revnum(start+count) {
-		return nil, fmt.Errorf("%w: invalid packed revprop revision range", svn.ErrFSPackedRevpropReadFailure)
+	data, err := decodePackedString(packed)
+	if err != nil {
+		return 0, nil, err
 	}
-	sizes := make([]int64, count)
-	for index := range sizes {
-		sizes[index], err = readContainerNumber(reader)
-		if err != nil || sizes[index] < 0 {
-			return nil, fmt.Errorf("%w: invalid packed revprop size", svn.ErrFSPackedRevpropReadFailure)
+	return parseRevpropPack(data, revision)
+}
+
+// revprops.c:write_packed_revprop balances two packs, isolating an oversized edit.
+func packEnds(values [][]byte, changed int, limit int64) []int {
+	const overhead = 21 // SVN_INT64_BUFFER_SIZE
+	total := int64((len(values) + 2) * overhead)
+	for _, v := range values {
+		total += int64(len(v))
+	}
+	if total < limit || len(values) == 1 {
+		return []int{len(values)}
+	}
+	left, right := int64(2*overhead), int64(2*overhead)
+	i, j := 0, len(values)-1
+	for i <= j {
+		if left+int64(len(values[i])) < right+int64(len(values[j])) {
+			left += int64(len(values[i])) + overhead
+			i++
+		} else {
+			right += int64(len(values[j])) + overhead
+			j--
 		}
 	}
-	separator, err := reader.ReadByte()
-	if err != nil || separator != '\n' {
-		return nil, fmt.Errorf("%w: missing packed revprop header separator", svn.ErrFSPackedRevpropReadFailure)
+	if left > limit || right > limit {
+		return []int{changed, changed + 1, len(values)}
 	}
-	values := make([][]byte, count)
-	for index, size := range sizes {
-		values[index] = make([]byte, size)
-		if _, err := io.ReadFull(reader, values[index]); err != nil {
-			return nil, fmt.Errorf("%w: truncated packed revprops", svn.ErrFSPackedRevpropReadFailure)
+	return []int{i, len(values)}
+}
+
+func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int64, values [][]byte, changed int) error {
+	ends := packEnds(values, changed, filesystem.config.RevPropPackSize)
+	if len(ends) == 1 {
+		return writeFileAtomic(name, encodeRevpropPack(start, values), 0444)
+	}
+	dir, old := filepath.Dir(name), filepath.Base(name)
+	_, suffix, _ := strings.Cut(old, ".")
+	tag, err := strconv.ParseUint(suffix, 10, 63)
+	if err != nil || tag == 1<<63-1 {
+		return svn.ErrFSCorruptRevpropManifest
+	}
+	shard := filesystem.format.ShardSize
+	offset := int(start - max(1, start/shard*shard))
+	if offset < 0 || offset+len(values) > len(manifest) {
+		return svn.ErrFSCorruptRevpropManifest
+	}
+	for i, file := range manifest {
+		if (file == old) != (i >= offset && i < offset+len(values)) {
+			return svn.ErrFSCorruptRevpropManifest
 		}
 	}
-	values[int64(revision)-start] = replacement
+	from := 0
+	for _, end := range ends {
+		if from == end {
+			continue
+		}
+		first := start + int64(from)
+		file := fmt.Sprintf("%d.%d", first, tag+1)
+		for _, current := range manifest {
+			if current == file {
+				return svn.ErrFSCorruptRevpropManifest
+			}
+		}
+		if err := writeFileAtomic(filepath.Join(dir, file), encodeRevpropPack(first, values[from:end]), 0444); err != nil {
+			return err
+		}
+		for i := from; i < end; i++ {
+			manifest[offset+i] = file
+		}
+		from = end
+	}
+	if err := writeFileAtomic(filepath.Join(dir, "manifest"), []byte(strings.Join(manifest, "\n")+"\n"), 0444); err != nil {
+		return err
+	}
+	return removeIfExists(name)
+}
+
+func encodeRevpropPack(start int64, values [][]byte) []byte {
 	var result bytes.Buffer
-	fmt.Fprintf(&result, "%d\n%d\n", start, count)
-	for _, value := range values {
-		fmt.Fprintf(&result, "%d\n", len(value))
+	fmt.Fprintf(&result, "%d\n%d\n", start, len(values))
+	for _, v := range values {
+		fmt.Fprintf(&result, "%d\n", len(v))
 	}
 	result.WriteByte('\n')
-	for _, value := range values {
-		result.Write(value)
+	for _, v := range values {
+		result.Write(v)
 	}
-	return result.Bytes(), nil
+	return append(encodePackedUint(uint64(result.Len())), result.Bytes()...)
 }
 
 func encodePackedUint(value uint64) []byte {
@@ -179,54 +239,31 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 }
 
 func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
-	base := filepath.Join(filesystem.path, "db", "revprops")
-	if filesystem.format.Layout == LayoutLinear {
-		return readRevpropFile(filepath.Join(base, strconv.FormatInt(int64(revision), 10)))
-	}
-	shard := int64(revision) / filesystem.format.ShardSize
-	minimum := int64(0)
-	if filesystem.format.Number >= 6 {
-		var err error
-		minimum, err = readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
+	// A concurrent split may unlink the file selected by the previous manifest.
+	for attempt := 0; ; attempt++ {
+		name, manifest, err := filesystem.revpropPath(revision)
 		if err != nil {
-			return nil, fmt.Errorf("%w: read revprop packing threshold: %v", svn.ErrFSCorrupt, err)
+			return nil, err
 		}
+		if manifest == nil {
+			data, err := os.ReadFile(name)
+			if os.IsNotExist(err) && attempt == 0 {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", svn.ErrFSNoSuchRevision, err)
+			}
+			return data, nil
+		}
+		start, values, err := readRevpropPack(name, revision)
+		if os.IsNotExist(err) && attempt < 9 {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", svn.ErrFSPackedRevpropReadFailure, err)
+		}
+		return values[int64(revision)-start], nil
 	}
-	if revision == 0 || int64(revision) >= minimum {
-		path := filepath.Join(base, strconv.FormatInt(shard, 10), strconv.FormatInt(int64(revision), 10))
-		return readRevpropFile(path)
-	}
-	packDirectory := filepath.Join(base, strconv.FormatInt(shard, 10)+".pack")
-	manifest, err := os.ReadFile(filepath.Join(packDirectory, "manifest"))
-	if err != nil {
-		return nil, fmt.Errorf("%w: read packed revprop manifest: %v", svn.ErrFSCorruptRevpropManifest, err)
-	}
-	files := strings.Fields(string(manifest))
-	firstPacked := shard * filesystem.format.ShardSize
-	if firstPacked == 0 {
-		firstPacked = 1
-	}
-	index := int64(revision) - firstPacked
-	if index < 0 || index >= int64(len(files)) {
-		return nil, fmt.Errorf("%w: revision %d is missing", svn.ErrFSCorruptRevpropManifest, revision)
-	}
-	packed, err := os.ReadFile(filepath.Join(packDirectory, files[index]))
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrFSPackedRevpropReadFailure, err)
-	}
-	container, err := decodePackedString(packed)
-	if err != nil {
-		return nil, err
-	}
-	return revpropFromContainer(container, revision)
-}
-
-func readRevpropFile(path string) ([]byte, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrFSNoSuchRevision, err)
-	}
-	return data, nil
 }
 
 func decodePackedString(data []byte) ([]byte, error) {
@@ -266,45 +303,43 @@ func readPackedUint(reader *bytes.Reader) (uint64, error) {
 	return 0, fmt.Errorf("packed integer overflow")
 }
 
-func revpropFromContainer(data []byte, revision svn.Revnum) ([]byte, error) {
-	reader := bufio.NewReader(bytes.NewReader(data))
+func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error) {
+	raw := bytes.NewReader(data)
+	reader := bufio.NewReader(raw)
 	start, err := readContainerNumber(reader)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	count, err := readContainerNumber(reader)
-	if err != nil || count <= 0 || revision < svn.Revnum(start) || revision >= svn.Revnum(start+count) {
-		return nil, fmt.Errorf("%w: invalid packed revprop revision range", svn.ErrFSPackedRevpropReadFailure)
+	if err != nil || start < 1 || count <= 0 || revision < svn.Revnum(start) || revision >= svn.Revnum(start+count) {
+		return 0, nil, fmt.Errorf("%w: invalid packed revprop revision range", svn.ErrFSPackedRevpropReadFailure)
 	}
 	if count > int64(len(data)) {
-		return nil, fmt.Errorf("%w: invalid packed revprop count", svn.ErrFSPackedRevpropReadFailure)
+		return 0, nil, fmt.Errorf("%w: invalid packed revprop count", svn.ErrFSPackedRevpropReadFailure)
 	}
 	sizes := make([]int64, count)
 	var total int64
 	for index := range sizes {
 		sizes[index], err = readContainerNumber(reader)
 		if err != nil || sizes[index] < 0 || total > int64(len(data))-sizes[index] {
-			return nil, fmt.Errorf("%w: invalid packed revprop size", svn.ErrFSPackedRevpropReadFailure)
+			return 0, nil, fmt.Errorf("%w: invalid packed revprop size", svn.ErrFSPackedRevpropReadFailure)
 		}
 		total += sizes[index]
 	}
 	separator, err := reader.ReadByte()
 	if err != nil || separator != '\n' {
-		return nil, fmt.Errorf("%w: missing packed revprop header separator", svn.ErrFSPackedRevpropReadFailure)
+		return 0, nil, fmt.Errorf("%w: missing packed revprop header separator", svn.ErrFSPackedRevpropReadFailure)
 	}
-	for current, size := range sizes {
-		if int64(current)+start == int64(revision) {
-			result := make([]byte, size)
-			if _, err := io.ReadFull(reader, result); err != nil {
-				return nil, fmt.Errorf("%w: truncated packed revprops", svn.ErrFSPackedRevpropReadFailure)
-			}
-			return result, nil
-		}
-		if _, err := io.CopyN(io.Discard, reader, size); err != nil {
-			return nil, fmt.Errorf("%w: truncated packed revprops", svn.ErrFSPackedRevpropReadFailure)
-		}
+	offset := len(data) - raw.Len() - reader.Buffered()
+	if int64(len(data)-offset) != total {
+		return 0, nil, svn.ErrFSPackedRevpropReadFailure
 	}
-	return nil, fmt.Errorf("%w: revision %d is missing", svn.ErrFSPackedRevpropReadFailure, revision)
+	values := make([][]byte, count)
+	for i, n := range sizes {
+		values[i] = data[offset : offset+int(n)]
+		offset += int(n)
+	}
+	return start, values, nil
 }
 
 func readContainerNumber(reader *bufio.Reader) (int64, error) {

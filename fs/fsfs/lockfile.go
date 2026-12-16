@@ -7,13 +7,26 @@ import (
 	"sync"
 )
 
-// POSIX record locks are process-wide. Keep non-reentrant gates for the
-// process lifetime; acquire txn-current before pack before write.
-var lockGates sync.Map // string -> chan struct{}
+// POSIX record locks are process-wide. Count holders and waiters alike.
+type lockGate struct {
+	busy chan struct{}
+	refs int
+}
+
+var gatesMu sync.Mutex
+var lockGates = make(map[string]*lockGate)
 
 func (filesystem *FS) withDBLock(ctx context.Context, base string, action func() error) error {
-	// Match libsvn_fs_fs/fs.c:fs_serialized_init; old formats without instance IDs may over-serialize.
-	key := filesystem.uuid + ":" + filesystem.instanceID + ":" + base
+	// UUID changes must not split the gate for an open repository.
+	key := filesystem.instanceID
+	if key == "" {
+		var err error
+		key, err = filepath.EvalSymlinks(filesystem.path)
+		if err != nil {
+			return err
+		}
+	}
+	key += ":" + base
 	return withKeyedLock(ctx, key, filepath.Join(filesystem.path, "db", base), action)
 }
 
@@ -29,11 +42,25 @@ func withKeyedLock(ctx context.Context, key, name string, action func() error) e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	value, _ := lockGates.LoadOrStore(key, make(chan struct{}, 1))
-	gate := value.(chan struct{})
+	gatesMu.Lock()
+	gate := lockGates[key]
+	if gate == nil {
+		gate = &lockGate{busy: make(chan struct{}, 1)}
+		lockGates[key] = gate
+	}
+	gate.refs++
+	gatesMu.Unlock()
+	defer func() {
+		gatesMu.Lock()
+		gate.refs--
+		if gate.refs == 0 {
+			delete(lockGates, key)
+		}
+		gatesMu.Unlock()
+	}()
 	select {
-	case gate <- struct{}{}:
-		defer func() { <-gate }()
+	case gate.busy <- struct{}{}:
+		defer func() { <-gate.busy }()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
