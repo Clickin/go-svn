@@ -221,11 +221,13 @@ func (root *Root) NodeOrigin(ctx context.Context, nodePath string) (svn.Revnum, 
 	return node.ID.Revision, nil
 }
 
+// Ported from subversion/libsvn_fs_fs/tree.c (1.15.0): fs_closest_copy, find_youngest_copyroot.
 func (root *Root) ClosestCopy(ctx context.Context, nodePath string) (string, svn.Revnum, error) {
 	cleaned, err := cleanPath(nodePath)
 	if err != nil {
 		return "", svn.InvalidRevnum, err
 	}
+	var nodeID string
 	closestPath := ""
 	closestRevision := svn.InvalidRevnum
 	for current := cleaned; ; current = path.Dir(current) {
@@ -233,15 +235,30 @@ func (root *Root) ClosestCopy(ctx context.Context, nodePath string) (string, svn
 		if nodeErr != nil {
 			return "", svn.InvalidRevnum, nodeErr
 		}
+		if current == cleaned {
+			nodeID = node.ID.Node
+		}
 		if node.CopyRootRev > closestRevision && node.CopyRootRev > 0 {
 			closestPath, closestRevision = node.CopyRootPath, node.CopyRootRev
-		}
-		if node.CopyFromRev >= 0 && node.ID.Revision > closestRevision {
-			closestPath, closestRevision = current, node.ID.Revision
 		}
 		if current == "/" {
 			break
 		}
+	}
+	if !closestRevision.IsValid() {
+		return "", svn.InvalidRevnum, nil
+	}
+	dst, err := root.filesystem.RevisionRoot(ctx, closestRevision)
+	if err != nil {
+		return "", svn.InvalidRevnum, err
+	}
+	node, found, err := dst.(*Root).findNode(ctx, cleaned)
+	if err != nil {
+		return "", svn.InvalidRevnum, err
+	}
+	// Exclude later additions, replacements and children created alongside the copy.
+	if !found || node.ID.Node != nodeID || (node.ID.Revision == closestRevision && node.Predecessor == nil) {
+		return "", svn.InvalidRevnum, nil
 	}
 	return closestPath, closestRevision, nil
 }
