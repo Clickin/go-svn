@@ -16,6 +16,14 @@ type report struct {
 }
 
 func (session *Session) DoUpdate(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, sendCopyfrom bool, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
+	// svnserve/serve.c (1.15.0): only update calls must_have_access before accept_report.
+	allowed, err := session.canRead(ctx, "/"+session.join(target))
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, svn.ErrRANotAuthorized
+	}
 	return session.newReporter(ctx, revision, target, "", depth, true, sendCopyfrom, ignoreAncestry, editor)
 }
 
@@ -48,7 +56,8 @@ func (session *Session) newReporter(ctx context.Context, revision svn.Revnum, ta
 			return nil, err
 		}
 	}
-	r, err := session.repository.BeginReport(ctx, revision, session.base, target, switchPath, editor, textDeltas, depth, ignoreAncestry, sendCopyfrom, nil)
+	// svnserve/serve.c (1.15.0): update, switch_cmd, status and diff share accept_report.
+	r, err := session.repository.BeginReport(ctx, revision, session.base, target, switchPath, editor, textDeltas, depth, ignoreAncestry, sendCopyfrom, session.authzRead())
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +82,8 @@ func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.R
 	if err != nil {
 		return err
 	}
-	return session.repository.Replay(ctx, current, session.base, lowWaterMark, sendDeltas, editor, nil)
+	// svnserve/serve.c (1.15.0): replay and replay_range share replay_one_revision.
+	return session.repository.Replay(ctx, current, session.base, lowWaterMark, sendDeltas, editor, session.authzRead())
 }
 
 // Ported from subversion/libsvn_ra/ra_loader.c (1.15.0): replay_range_from_replays
@@ -82,11 +92,13 @@ func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Rev
 	if !start.IsValid() || end < start || !low.IsValid() || begin == nil || finish == nil {
 		return fmt.Errorf("%w: invalid replay range arguments", svn.ErrIncorrectParams)
 	}
+	history := session.history()
 	for revision := start; revision <= end; revision++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		props, err := session.repository.RevisionProps(ctx, revision)
+		// svnserve/serve.c (1.15.0): replay_range calls svn_repos_fs_revision_proplist.
+		props, err := history.RevisionProps(ctx, revision)
 		if err != nil {
 			return err
 		}
