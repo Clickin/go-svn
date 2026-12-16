@@ -81,12 +81,14 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 	}
 	if repository.user != nil {
 		options.Properties = maps.Clone(options.Properties)
-		if options.Properties == nil {
-			options.Properties = make(svn.Props)
-		}
-		options.Properties["svn:author"] = []byte(*repository.user)
 		if *repository.user == "" {
+			delete(options.Properties, "svn:author")
 			options.LockTokens = nil
+		} else {
+			if options.Properties == nil {
+				options.Properties = make(svn.Props)
+			}
+			options.Properties["svn:author"] = []byte(*repository.user)
 		}
 	}
 	for name, value := range options.Properties {
