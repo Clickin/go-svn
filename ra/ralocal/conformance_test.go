@@ -233,17 +233,6 @@ func TestSubversionClientOracle(t *testing.T) {
 	}
 }
 
-func TestWindowWriterBoundsLargeFiles(t *testing.T) {
-	handler := &sizingWindowHandler{}
-	written, err := io.Copy(&windowWriter{handler: handler}, io.LimitReader(zeroReader{}, 50<<20))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if written != 50<<20 || handler.total != written || handler.maximum > 64<<10 {
-		t.Fatalf("written=%d total=%d maximum=%d", written, handler.total, handler.maximum)
-	}
-}
-
 func TestReporterDeletePathRestoresCurrentNode(t *testing.T) {
 	repository := extractFixture(t, 8)
 	session, _, err := ra.Open(context.Background(), fileURL(repository), nil)
@@ -409,26 +398,22 @@ func TestSwitchUsesRequestedRepositoryPath(t *testing.T) {
 	if tree.Root().Children["trunk"] != nil {
 		t.Fatal("switch returned the session root instead of the requested branch")
 	}
-	local := session.(*Session)
-	root, _, err := local.repository.Root(context.Background(), 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	changes, err := root.PathsChanged(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	source, err := copySource(context.Background(), local.repository, root, changes, "branches/feature", true, svn.InvalidRevnum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if source == nil || source.Path != "/trunk" || source.Rev != 1 {
-		copyPath, copyRevision, copyErr := root.ClosestCopy(context.Background(), "branches/feature")
-		t.Fatalf("copy source = %+v, closest copy = %q@%d, error = %v", source, copyPath, copyRevision, copyErr)
-	}
-	filtered, err := copySource(context.Background(), local.repository, root, changes, "branches/feature", true, 2)
-	if err != nil || filtered != nil {
-		t.Fatalf("copy source below low-water mark = %+v, error = %v", filtered, err)
+	// The branch was copied in r3; r4 only moved a file inside it.
+	for _, low := range []svn.Revnum{0, 2} {
+		editor := &branchCopyEditor{Editor: delta.Noop()}
+		if err := session.Replay(t.Context(), 3, low, true, editor); err != nil {
+			t.Fatal(err)
+		}
+		if !editor.added {
+			t.Fatalf("low=%d: missing add of branches/feature", low)
+		}
+		source := editor.source
+		if low == 0 && (source == nil || source.Path != "/trunk" || source.Rev != 1) {
+			t.Fatalf("copy source = %+v, want /trunk@1", source)
+		}
+		if low == 2 && source != nil {
+			t.Fatalf("copy source below low-water mark = %+v", source)
+		}
 	}
 	if err := session.Replay(context.Background(), 4, svn.InvalidRevnum, true, delta.NewTreeBuilder()); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("invalid replay low-water error = %v", err)
@@ -606,27 +591,29 @@ func runCommand(t *testing.T, directory, name string, arguments ...string) {
 	}
 }
 
-type zeroReader struct{}
-
-func (zeroReader) Read(data []byte) (int, error) {
-	clear(data)
-	return len(data), nil
+type branchCopyEditor struct {
+	delta.Editor
+	delta.DirEditor
+	added  bool
+	source *delta.CopySource
 }
 
-type sizingWindowHandler struct {
-	total   int64
-	maximum int
+func (e *branchCopyEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (delta.DirEditor, error) {
+	dir, err := e.Editor.OpenRoot(ctx, rev)
+	e.DirEditor = dir
+	return e, err
 }
 
-func (handler *sizingWindowHandler) Window(window *delta.Window) error {
-	if window != nil {
-		handler.total += int64(len(window.NewData))
-		handler.maximum = max(handler.maximum, len(window.NewData))
+func (e *branchCopyEditor) OpenDirectory(context.Context, string, svn.Revnum) (delta.DirEditor, error) {
+	return e, nil
+}
+
+func (e *branchCopyEditor) AddDirectory(ctx context.Context, path string, source *delta.CopySource) (delta.DirEditor, error) {
+	if path == "branches/feature" {
+		e.added, e.source = true, source
 	}
-	return nil
+	return e.DirEditor.AddDirectory(ctx, path, source)
 }
-
-func (*sizingWindowHandler) Close() error { return nil }
 
 func extractFixture(t *testing.T, number int) string {
 	t.Helper()

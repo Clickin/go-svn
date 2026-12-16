@@ -3,12 +3,28 @@ package delta
 import (
 	"context"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
+
+// Ported from subversion/libsvn_subr/path.c (1.15.0): svn_path_compare_paths.
+// Keep a subtree together even when a sibling like "a-b" sorts before "a/b".
+func comparePaths(a, b string) int {
+	for {
+		x, restA, moreA := strings.Cut(a, "/")
+		y, restB, moreB := strings.Cut(b, "/")
+		if x != y {
+			return strings.Compare(x, y)
+		}
+		if !moreA || !moreB {
+			return strings.Compare(a, b)
+		}
+		a, b = restA, restB
+	}
+}
 
 type PathDriverFunc func(context.Context, DirEditor, string) (DirEditor, error)
 
@@ -24,7 +40,7 @@ func PathDriverRevisions(ctx context.Context, root DirEditor, paths []string, re
 			return fmt.Errorf("path driver target is empty")
 		}
 	}
-	sort.Strings(canonical)
+	slices.SortFunc(canonical, comparePaths)
 	type frame struct {
 		path   string
 		editor DirEditor
