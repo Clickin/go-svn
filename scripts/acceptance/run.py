@@ -11,11 +11,32 @@ from pathlib import Path
 
 from report import report, results
 
+modes = {'--dav-v2': ('apache', 'dav-v2'), '--dav-v1': ('apache', 'dav-v1'),
+         '--go-dav': ('dav-v2', 'go-dav')}
+servers = ('apache', 'go')
+if len(sys.argv) > 1 and sys.argv[1] in modes:
+    servers = modes[sys.argv.pop(1)]
+    version = subprocess.check_output(['apache2', '-v'], text=True)
+    httpd_version = re.search(r'Apache/([\d.]+)', version)[1]
+
 suites = sys.argv[1:] or ('basic checkout update switch stat log blame cat info diff export prop '
                           'copy commit revert lock authz svnsync mergeinfo merge').split()
 
 if len(set(suites)) != len(suites) or not all(re.fullmatch(r'\w+', s) for s in suites):
     sys.exit('Expected unique suite names, e.g. basic checkout')
+
+
+def dav_command(server, addr, home):
+    users = home / 'users'
+    for name in ('jrandom', 'jconstant', 'JRANDOM', 'JCONSTANT', '__dumpster__'):
+        password = '__loadster__' if name == '__dumpster__' else 'rayjandom'
+        subprocess.run(['htpasswd', '-bs' if users.exists() else '-bcs', users, name, password],
+                       check=True, stderr=subprocess.PIPE)
+    if server == 'go-dav':
+        work = home / 'cmdline/svn-test-work'
+        return ['/out/go-dav', '--listen', addr, '--parent-path', work / 'repositories',
+                '--authz-file', work / 'authz', '--password-file', users]
+    return ['sh', '/scripts/httpd.sh', addr, 'on' if server == 'dav-v2' else 'off']
 
 
 def run(job):
@@ -28,18 +49,23 @@ def run(job):
         shutil.copytree('/src/subversion/tests/cmdline', root)
         subprocess.run(['chmod', '-R', 'u+w', root], check=True)
         # Bootstrap both pristine trees locally: otherwise missing commit aborts
-        # the entire file before test 1. Test operations still use svn://.
+        # the entire file before test 1. Test operations still use the selected transport.
         actions = root / 'svntest/actions.py'
         source = actions.read_text()
         assert source.count('dump_dir, repos_url)') == 1
         actions.write_text(source.replace('dump_dir, repos_url)',
                           "dump_dir, 'file://' + os.path.abspath(repos_dir))"))
-        binary = '/bin-svn/svnserve' if server == 'apache' else '/out/gosvnserve'
-        cmd = [binary, '-d', '--foreground', '-r', root,
-               '--listen-host', '127.0.0.1', '--listen-port', str(port)]
+        args = ['python3', script, '--bin=/bin-svn', '--tools-bin=/bin-svn']
+        if server in ('apache', 'go'):
+            binary = '/bin-svn/svnserve' if server == 'apache' else '/out/gosvnserve'
+            cmd = [binary, '-d', '--foreground', '-r', root,
+                   '--listen-host', '127.0.0.1', '--listen-port', str(port)]
+            args.append('--url=svn://' + addr)
+        else:
+            cmd = dav_command(server, addr, Path(tmp))
+            args.extend(['--url=http://' + addr, '--httpd-version=' + httpd_version])
         env = dict(os.environ, HOME=tmp, LC_ALL='C')
         log_path = Path(f'/out/{server}-{suite}.log')
-        args = ['python3', script, '--bin=/bin-svn', '--tools-bin=/bin-svn', '--url=svn://' + addr]
         listing = subprocess.check_output(args + ['--list'], cwd=root, env=env, text=True)
         expected = [int(n) for n in re.findall(r'^ *(\d+) +', listing, re.M)]
         with log_path.open('wb') as log, subprocess.Popen(
@@ -67,6 +93,6 @@ def run(job):
 
 
 with ThreadPoolExecutor(4) as pool:
-    jobs = ((server, suite) for suite in suites for server in ('apache', 'go'))
+    jobs = ((server, suite) for suite in suites for server in servers)
     data = dict(pool.map(run, enumerate(jobs)))
-report(Path('/out'), suites, data)
+sys.exit(report(Path('/out'), suites, data, servers))

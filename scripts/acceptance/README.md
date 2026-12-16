@@ -1,15 +1,50 @@
-# AT-01: Apache cmdline acceptance tests
+# Apache cmdline acceptance tests
 
 From the repository root, with Docker, Go and a clean Apache Subversion 1.15.0 source tree:
 
 ```sh
-./scripts/acceptance/run.sh
+export SVN_SRC=/path/to/subversion-1.15.0
+./scripts/acceptance/run.sh             # Apache svnserve vs gosvnserve
+./scripts/acceptance/run.sh --dav-v2    # Apache svnserve vs Apache DAV, HTTPv2
+./scripts/acceptance/run.sh --dav-v1    # Apache svnserve vs Apache DAV, HTTPv1
+GO_DAV_CMD=/path/to/linux-binary ./scripts/acceptance/run.sh --go-dav  # Apache DAV v2 vs supplied server
 ```
 
-Set `SVN_SRC` to the source tree (required). To run a subset, pass suite stems, e.g. `./scripts/acceptance/run.sh basic update`. This lives alongside `scripts/fixtures` because it builds and drives external tools, not because the Apache sources are Go test data.
+All modes default to the same 20 files. Append suite stems for a subset, e.g. `--dav-v2 basic authz`. The optional first argument `--gosvnsync` substitutes the Go sync client in both lanes.
 
-The script prints its fresh `$TMPDIR/gosvn-accept.*` directory. It contains `apache.tsv`, `go.tsv`, `results.diff`, a grouped `comparison.tsv`, the Linux gosvnserve executable and full `apache-*.log` and `go-*.log` command traces. The logs contain the suite's dummy credentials. A completed comparison exits zero even with gaps. Server startup failures, aborted suites and missing results (checked against `--list`) are harness failures.
+The script prints its fresh `$TMPDIR/gosvn-accept.*` directory. `apache.tsv` is Apache **svnserve**; other lanes use `go.tsv`, `dav-v2.tsv`, `dav-v1.tsv` or `go-dav.tsv`. Each row contains test ID, status and title. `results.diff` compares the tables, `comparison.tsv` groups results, and `<lane>-<suite>.log` contains command traces including dummy credentials. **Any status difference exits 1**, even SKIP vs XFAIL or a change to PASS. Expected RA differences are not filtered. Startup failures, aborted suites and missing results (checked against `--list`) are harness errors, not completed comparisons. Test the comparator with `python3 -B scripts/acceptance/test_report.py`.
 
-The Docker build copies the read-only source and builds the CLI, svnserve and C helpers together. The host cross-compiles cmd/gosvnserve with CGO disabled. Both servers and all clients run inside the same network-isolated container, using loopback, nondefault ports and a fresh writable cmdline copy per server and suite. Four jobs can run concurrently; tests within each file run serially. No repository is mounted.
+The Docker build copies the read-only source and builds the CLI (including ra_serf), svnserve, Apache modules and C helpers together. The host cross-compiles gosvnserve with CGO disabled for the default mode. All tests run inside a network-isolated container on loopback, with a fresh writable cmdline copy per server and suite. Four jobs run concurrently; tests within each file run serially. No repository is mounted.
 
-**Setup exception:** Apache normally imports the pristine Greek and Trojan trees over the selected transport before test 1. Without `commit`, this aborts every file. The runner changes only that fixture import destination in both disposable copies to `file://`. It does not redirect any test commits. As in upstream, some tests only exercise the client or use local admin tools. A pass is not necessarily evidence that a particular server operation ran.
+`httpd.sh` uses the 1.15.0 `davautocheck.sh` location generator with Debian httpd 2.4. HTTPv2 and HTTPv1 refer to Subversion's DAV protocols (`SVNAdvertiseV2Protocol on/off`), not HTTP/2. Basic auth uses `htpasswd -s` (`{SHA}` plus base64 SHA-1), readable with Go's standard library. These unsalted hashes are **only for the suite's public test credentials**, not for deployment.
+
+## 1.15.0 baseline
+
+All 20 suites (1,060 tests) on Linux with httpd 2.4.72 and serf 1.3.10:
+
+| Server | PASS | SKIP | XFAIL | FAIL / XPASS |
+| --- | ---: | ---: | ---: | ---: |
+| Apache svnserve and gosvnserve | 1,025 | 9 | 26 | 0 |
+| Apache DAV HTTPv2 and HTTPv1 | 1,027 | 7 | 26 | 0 |
+
+Both DAV modes exit 1 with these same nine changes from svnserve. These are observations, not an allowlist.
+
+| svnserve → DAV | Test IDs (suite #number) |
+| --- | --- |
+| SKIP → PASS | basic #54, lock #54, lock #57, authz #28 |
+| XFAIL → PASS | prop #42 |
+| PASS → XFAIL | lock #63, authz #35 |
+| XFAIL → SKIP | authz #13 |
+| PASS → SKIP | authz #26 |
+
+## Go DAV plug-in contract
+
+`GO_DAV_CMD` must name an executable file for the Linux image's architecture (a wrapper is fine). It is copied into the results directory and launched in the private cmdline directory as:
+
+```text
+/out/go-dav --listen 127.0.0.1:PORT --parent-path /.../svn-test-work/repositories --authz-file /.../svn-test-work/authz --password-file /.../users
+```
+
+Serve `/svn-test-work/repositories/<repo>` from the parent path. The suite creates repositories and rewrites authz **after** startup. The password file is ready at launch. Stay in the foreground, accept TCP connections within five seconds (no stdout handshake), and exit on SIGTERM. Additional fixture URLs, including pristine and authz variants, are defined in `subversion/tests/cmdline/davautocheck.sh`.
+
+**Setup exception:** Apache normally imports the pristine Greek and Trojan trees over the selected transport before test 1. Without `commit`, this aborts every file. The runner changes only that fixture import destination in both disposable copies to `file://`. It does not redirect any test commits. Some tests only exercise the client or use local admin tools. A pass is not necessarily evidence that a particular server operation ran.

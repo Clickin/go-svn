@@ -27,7 +27,10 @@ def diagnose(block):
     error = re.search(r'^I: (\w+: E\d+: .+)$', cmd, re.M) or re.search(r'^[WE]: (.+)$', block, re.M)
     client = ' '.join(cmd.removeprefix('/bin-svn/').split()[:2])
     if client == 'svn -m':
-        client = 'svn ' + shlex.split(cmd.splitlines()[0])[3]
+        try:
+            client = 'svn ' + shlex.split(cmd.splitlines()[0])[3]
+        except (ValueError, IndexError):
+            client = 'svn'  # A multi-line log message can split the command.
     elif client.startswith('svnmucc '):
         client = 'svnmucc'
     if missing:
@@ -39,31 +42,34 @@ def diagnose(block):
     return category, wire, client, error[1] if error else 'see log'
 
 
-def report(out, suites, data):
-    tables = {'apache': [], 'go': []}
+def report(out, suites, data, servers=('apache', 'go')):
+    tables = {server: [] for server in servers}
     comparison = []
     gaps = 0
     for suite in suites:
         for server, table in tables.items():
             for num, (status, title, _) in data[server, suite].items():
                 table.append(f'{suite}_tests.py#{num}\t{status}\t{title}\n')
-        apache, go = data['apache', suite], data['go', suite]
-        if apache.keys() != go.keys():
+        reference, target = (data[server, suite] for server in servers)
+        if reference.keys() != target.keys():
             raise ValueError(f'Incomplete pair: {suite}')
-        for num, (status, title, block) in go.items():
-            baseline = apache[num][0]
-            if baseline == 'PASS' and status != 'PASS':
-                detail = diagnose(block)
+        for num, (status, title, block) in target.items():
+            baseline = reference[num][0]
+            if baseline != status:
+                print(f'{suite}_tests.py#{num}: {baseline} -> {status} ({title})')
+                detail = diagnose(block) if status == 'FAIL' else ('status change', '-', '-', '-')
                 gaps += 1
             else:
                 detail = ('pass' if baseline == 'PASS' else 'excluded', '-', '-', '-')
             comparison.append((*detail, suite, num, baseline, status, title))
     for server, table in tables.items():
         (out / f'{server}.tsv').write_text(''.join(table))
-    diff = difflib.unified_diff(*tables.values(), 'apache.tsv', 'go.tsv')
+    diff = difflib.unified_diff(*tables.values(), *(f'{server}.tsv' for server in servers))
     (out / 'results.diff').write_text(''.join(diff))
     with (out / 'comparison.tsv').open('w') as f:
-        print('classification\twire\tclient\tfirst error\ttest\tApache\tGo\ttitle', file=f)
+        labels = ('Apache', 'Go') if servers == ('apache', 'go') else servers
+        print('classification', 'wire', 'client', 'first error', 'test', *labels, 'title', sep='\t', file=f)
         for kind, wire, client, error, suite, num, baseline, status, title in sorted(comparison):
             print(kind, wire, client, error, f'{suite}_tests.py#{num}', baseline, status, title, sep='\t', file=f)
-    print(f'{len(comparison)} tests; {gaps} Apache PASS / Go non-PASS')
+    print(f'{len(comparison)} tests; {gaps} status differences ({servers[0]} -> {servers[1]})')
+    return int(gaps != 0)
