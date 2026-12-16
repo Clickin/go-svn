@@ -48,6 +48,8 @@ type HTTPDOptions struct {
 	Realm          string
 	Auth           HTTPAuth
 	TLS            bool
+	DisableV2      bool
+	AuthzFile      string
 	BulkUpdates    BulkUpdates
 	StartupTimeout time.Duration
 }
@@ -73,7 +75,7 @@ func StartHTTPD(t testing.TB, repositoriesRoot string, options HTTPDOptions) *HT
 	}
 	repositoriesRoot = absoluteDirectory(t, repositoriesRoot)
 
-	modules, reason := discoverHTTPDModules(options.Path, options.ModuleDir, options.Auth, options.TLS)
+	modules, reason := discoverHTTPDModules(options)
 	if reason != "" {
 		t.Skip(reason)
 	}
@@ -176,14 +178,15 @@ type apacheModule struct {
 	filenames  []string
 }
 
-func discoverHTTPDModules(httpdPath, overrideDir string, auth HTTPAuth, tlsEnabled bool) ([]string, string) {
+func discoverHTTPDModules(options HTTPDOptions) ([]string, string) {
+	httpdPath := options.Path
 	staticOutput, _ := inspectHTTPD(httpdPath, "-l")
 	static := string(staticOutput)
 	versionOutput, err := inspectHTTPD(httpdPath, "-V")
 	if err != nil {
 		return nil, fmt.Sprintf("inspect httpd: %v: %s", err, versionOutput)
 	}
-	directories := apacheModuleDirectories(httpdPath, overrideDir, string(versionOutput))
+	directories := apacheModuleDirectories(httpdPath, options.ModuleDir, string(versionOutput))
 
 	required := []apacheModule{
 		{identifier: "authn_core_module", filenames: []string{"mod_authn_core.so"}},
@@ -193,12 +196,15 @@ func discoverHTTPDModules(httpdPath, overrideDir string, auth HTTPAuth, tlsEnabl
 		{identifier: "dav_module", filenames: []string{"mod_dav.so"}},
 		{identifier: "dav_svn_module", filenames: []string{"mod_dav_svn.so"}},
 	}
-	if auth == HTTPAuthDigest {
+	if options.Auth == HTTPAuthDigest {
 		required = append(required, apacheModule{identifier: "auth_digest_module", filenames: []string{"mod_auth_digest.so"}})
 	} else {
 		required = append(required, apacheModule{identifier: "auth_basic_module", filenames: []string{"mod_auth_basic.so"}})
 	}
-	if tlsEnabled {
+	if options.AuthzFile != "" {
+		required = append(required, apacheModule{identifier: "authz_svn_module", filenames: []string{"mod_authz_svn.so"}})
+	}
+	if options.TLS {
 		required = append(required, apacheModule{identifier: "ssl_module", filenames: []string{"mod_ssl.so"}})
 	}
 
@@ -334,6 +340,7 @@ func renderHTTPDConfig(serverRoot, repositoriesRoot, address, passwordPath, cert
 	}
 	config.WriteString("<Location /svn>\n")
 	config.WriteString("  DAV svn\n")
+	config.WriteString(davDirectives(options.DisableV2, options.AuthzFile))
 	fmt.Fprintf(&config, "  SVNParentPath %s\n", directiveQuote(repositoriesRoot))
 	config.WriteString("  SVNListParentPath On\n")
 	fmt.Fprintf(&config, "  SVNAllowBulkUpdates %s\n", options.BulkUpdates)
@@ -343,6 +350,17 @@ func renderHTTPDConfig(serverRoot, repositoriesRoot, address, passwordPath, cert
 	config.WriteString("  Require valid-user\n")
 	config.WriteString("</Location>\n")
 	return config.String()
+}
+
+func davDirectives(disableV2 bool, authzFile string) string {
+	var directives string
+	if disableV2 {
+		directives += "  SVNAdvertiseV2Protocol Off\n"
+	}
+	if authzFile != "" {
+		directives += "  AuthzSVNAccessFile " + directiveQuote(authzFile) + "\n"
+	}
+	return directives
 }
 
 func writeHTTPPasswordFile(t testing.TB, path string, options HTTPDOptions) {

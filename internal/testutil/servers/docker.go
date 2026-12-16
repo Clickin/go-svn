@@ -18,6 +18,9 @@ import (
 )
 
 type DockerOptions struct {
+	TLS            bool
+	DisableV2      bool
+	AuthzFile      string
 	Username       string
 	Password       string
 	StartupTimeout time.Duration
@@ -59,11 +62,37 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 	if err != nil {
 		t.Fatalf("reserve Docker httpd port: %v", err)
 	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, data []byte) {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scheme := "http"
+	if options.TLS {
+		scheme = "https"
+		writeTestCertificate(t, dir, "127.0.0.1")
+		write("tls.conf", []byte("SSLEngine On\nSSLCertificateFile /run/go-svn/options/server-cert.pem\nSSLCertificateKeyFile /run/go-svn/options/server-key.pem\n"))
+	}
+	var authzFile string
+	if options.AuthzFile != "" {
+		data, err := os.ReadFile(options.AuthzFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write("authz", data)
+		authzFile = "/run/go-svn/options/authz"
+	}
+	write("dav.conf", []byte(davDirectives(options.DisableV2, authzFile)))
 	project := "gosvn-" + strconv.Itoa(os.Getpid()) + "-" + svnPort
 	environment := append(os.Environ(),
 		"GOSVN_REPOS_ROOT="+repositoriesRoot,
 		"GOSVN_SVNSERVE_PORT="+svnPort,
 		"GOSVN_HTTPD_PORT="+httpPort,
+		"GOSVN_HTTPD_OPTIONS="+dir,
 		"GOSVN_USERNAME="+options.Username,
 		"GOSVN_PASSWORD="+options.Password,
 	)
@@ -90,7 +119,7 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 	}
 	servers := &DockerServers{
 		SvnURL:   "svn://127.0.0.1:" + svnPort + "/",
-		HTTPURL:  "http://127.0.0.1:" + httpPort + "/svn/",
+		HTTPURL:  scheme + "://127.0.0.1:" + httpPort + "/svn/",
 		Username: options.Username,
 		Password: options.Password,
 		close:    closeServers,

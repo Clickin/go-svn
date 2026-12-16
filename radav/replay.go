@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
@@ -11,36 +12,21 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Ported from libsvn_ra_serf/replay.c (1.15.0): svn_ra_serf__replay.
 func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor) error {
 	if !revision.IsValid() || !lowWaterMark.IsValid() || editor == nil {
 		return fmt.Errorf("%w: invalid replay arguments", svn.ErrIncorrectParams)
 	}
-	var body strings.Builder
-	body.WriteString(`<S:replay-report xmlns:S="svn:">`)
-	xmlText(&body, "S:revision", strconv.FormatInt(int64(revision), 10))
-	xmlText(&body, "S:low-water-mark", strconv.FormatInt(int64(lowWaterMark), 10))
-	if sendDeltas {
-		xmlText(&body, "S:send-deltas", "1")
-	} else {
-		xmlText(&body, "S:send-deltas", "0")
-	}
-	body.WriteString(`</S:replay-report>`)
-	err := session.report(ctx, session.url, []byte(body.String()), func(decoder *xml.Decoder) error {
-		return session.driveEditor(ctx, decoder, editor)
-	})
-	if err != nil {
-		if abortErr := editor.AbortEdit(ctx); abortErr != nil {
-			return fmt.Errorf("%w; abort edit: %v", err, abortErr)
-		}
-	}
-	return err
+	return session.replay(ctx, revision, lowWaterMark, sendDeltas, editor, nil)
 }
 
+// svn_ra_serf__replay_range: keep PROPFIND/REPORT pairs sequential rather
+// than pipelined. Begin only once the server opens a valid editor report.
 func (session *Session) ReplayRange(ctx context.Context, start, end, lowWaterMark svn.Revnum, sendDeltas bool, startRevision func(svn.Revnum, svn.Props) (delta.Editor, error), finishRevision func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	if !start.IsValid() || end < start || !lowWaterMark.IsValid() || startRevision == nil || finishRevision == nil {
 		return fmt.Errorf("%w: invalid replay range", svn.ErrIncorrectParams)
 	}
-	for revision := start; revision <= end; revision++ {
+	for revision := start; ; revision++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -48,19 +34,141 @@ func (session *Session) ReplayRange(ctx context.Context, start, end, lowWaterMar
 		if err != nil {
 			return err
 		}
-		editor, err := startRevision(revision, props)
-		if err != nil {
-			return err
+		var editor delta.Editor
+		begin := func() (delta.Editor, error) {
+			var err error
+			editor, err = startRevision(revision, props.Clone())
+			return editor, err
 		}
-		if editor == nil {
-			return fmt.Errorf("%w: nil replay editor", svn.ErrIncorrectParams)
-		}
-		if err := session.Replay(ctx, revision, lowWaterMark, sendDeltas, editor); err != nil {
+		if err := session.replay(ctx, revision, lowWaterMark, sendDeltas, nil, begin); err != nil {
 			return err
 		}
 		if err := finishRevision(revision, props, editor); err != nil {
 			return err
 		}
+		if revision == end {
+			return nil
+		}
+	}
+}
+
+// create_replay_body, replay_opened and replay_closed. The caller owns
+// close_edit; finishing a REPORT only closes the nodes it opened.
+func (session *Session) replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor, begin func() (delta.Editor, error)) error {
+	target := session.url
+	var body strings.Builder
+	body.WriteString(`<S:replay-report xmlns:S="svn:">`)
+	if begin != nil && session.info.Capabilities["replay-rev-resource"] && session.info.RevStub != "" {
+		var err error
+		target, err = session.revisionPropURL(ctx, revision)
+		if err != nil {
+			return err
+		}
+		xmlText(&body, "S:include-path", session.sessionAnchor())
+	} else {
+		xmlText(&body, "S:revision", strconv.FormatInt(int64(revision), 10))
+	}
+	xmlText(&body, "S:low-water-mark", strconv.FormatInt(int64(lowWaterMark), 10))
+	if sendDeltas {
+		xmlText(&body, "S:send-deltas", "1")
+	} else {
+		xmlText(&body, "S:send-deltas", "0")
+	}
+	body.WriteString(`</S:replay-report>`)
+	err := session.report(ctx, target, []byte(body.String()), func(decoder *xml.Decoder) error {
+		token, err := replayTag(decoder)
+		if err != nil {
+			return err
+		}
+		root, ok := token.(xml.StartElement)
+		if !ok || root.Name != (xml.Name{Space: nsSVN, Local: "editor-report"}) {
+			return malformed("expected editor-report")
+		}
+		if begin != nil {
+			opened, err := begin()
+			if err != nil {
+				return err
+			}
+			if opened == nil {
+				return fmt.Errorf("%w: nil replay editor", svn.ErrIncorrectParams)
+			}
+			editor = opened
+		}
+		return session.driveEditor(ctx, decoder, editor, true)
+	})
+	if err != nil && editor != nil {
+		if abortErr := editor.AbortEdit(ctx); abortErr != nil {
+			return fmt.Errorf("%w; abort edit: %v", err, abortErr)
+		}
+	}
+	return err
+}
+
+func replayTag(decoder *xml.Decoder) (xml.Token, error) {
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return nil, malformed("missing replay tag")
+		}
+		if err != nil {
+			return nil, err
+		}
+		switch v := token.(type) {
+		case xml.StartElement, xml.EndElement:
+			return token, nil
+		case xml.CharData:
+			if strings.TrimSpace(string(v)) != "" {
+				return nil, malformed("unexpected replay text")
+			}
+		}
+	}
+}
+
+// libsvn_ra_serf/replay.c: replay_ttable and replay_closed. Unlike update,
+// replay commands are siblings, with required attributes and explicit closes.
+func validateReplayCommand(decoder *xml.Decoder, cmd xml.StartElement, stack []editorNode) error {
+	op := cmd.Name.Local
+	name := attribute(cmd, "name")
+	switch op {
+	case "open-root", "target-revision", "open-directory", "open-file", "delete-entry":
+		if _, err := strconv.ParseInt(attribute(cmd, "rev"), 10, 64); err != nil {
+			return malformed("%s without valid rev", op)
+		}
+	case "add-directory", "add-file":
+		if attribute(cmd, "copyfrom-path") != "" || attribute(cmd, "copyfrom-rev") != "" {
+			if attribute(cmd, "copyfrom-path") == "" || !revisionAttribute(cmd, "copyfrom-rev").IsValid() {
+				return malformed("invalid %s copy source", op)
+			}
+		}
+	case "change-dir-prop", "change-file-prop":
+		// send-deltas=0 uses name="" as a property-change marker.
+		if len(stack) == 0 || (stack[len(stack)-1].file != nil) != (op == "change-file-prop") {
+			return malformed("invalid %s", op)
+		}
+		for _, a := range cmd.Attr {
+			if a.Name == (xml.Name{Local: "name"}) {
+				return nil
+			}
+		}
+		return malformed("%s without name", op)
+	case "apply-textdelta":
+		return nil
+	case "close-directory", "close-file":
+	default:
+		return malformed("unexpected replay operation %s", op)
+	}
+	switch op {
+	case "open-directory", "open-file", "add-directory", "add-file", "delete-entry":
+		if name == "" || validateRelpath(name) != nil {
+			return malformed("%s without valid name", op)
+		}
+	}
+	token, err := replayTag(decoder)
+	if err != nil {
+		return err
+	}
+	if _, ok := token.(xml.EndElement); !ok {
+		return malformed("expected empty %s", op)
 	}
 	return nil
 }

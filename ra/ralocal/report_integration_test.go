@@ -143,30 +143,7 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string, pris
 	bases := reportBases(t, apache, head)
 	// A switched delta may use a WC base no longer readable under the ACL.
 	maps.Copy(bases, pristine)
-	check := func(t *testing.T, args string, drive func(ra.Session, *reportTrace) error) {
-		run := func(s ra.Session) []string {
-			e := &reportTrace{bases: bases}
-			if err := drive(s, e); err != nil {
-				if code, ok := svn.ErrorCode(err); ok {
-					e.log("error %d", code)
-				} else {
-					t.Errorf("%s %s: %v", args, s.URL(), err)
-					e.log("error %v", err)
-				}
-			}
-			return e.calls
-		}
-		want, got := run(apache), run(local)
-		if slices.Equal(want, got) {
-			return
-		}
-		i := 0
-		for i < min(len(want), len(got)) && want[i] == got[i] {
-			i++
-		}
-		excerpt := func(calls []string) []string { return calls[i:min(len(calls), i+4)] }
-		t.Errorf("%s %s call=%d Apache=%q Go=%q", filepath.Base(fixture), args, i+1, excerpt(want), excerpt(got))
-	}
+	check := reportChecker(fixture, apache, local, bases)
 	branch := "/branches"
 	if fixture == "history" || fixture == "tree" {
 		branch = "/branch"
@@ -274,6 +251,42 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string, pris
 			}
 		})
 	}
+	compareReplay(t, head, check)
+	return bases
+}
+
+type reportCheck func(*testing.T, string, func(ra.Session, *reportTrace) error)
+
+func reportChecker(fixture string, apache, local ra.Session, bases map[string][]byte) reportCheck {
+	return func(t *testing.T, args string, drive func(ra.Session, *reportTrace) error) {
+		run := func(s ra.Session) []string {
+			e := &reportTrace{bases: bases}
+			if err := drive(s, e); err != nil {
+				if code, ok := svn.ErrorCode(err); ok {
+					e.log("error %d", code)
+				} else {
+					t.Errorf("%s %s: %v", args, s.URL(), err)
+					e.log("error %v", err)
+				}
+			}
+			return e.calls
+		}
+		want, got := run(apache), run(local)
+		if slices.Equal(want, got) {
+			return
+		}
+		i := 0
+		for i < min(len(want), len(got)) && want[i] == got[i] {
+			i++
+		}
+		excerpt := func(calls []string) []string { return calls[i:min(len(calls), i+4)] }
+		t.Errorf("%s %s call=%d want=%q got=%q", filepath.Base(fixture), args, i+1, excerpt(want), excerpt(got))
+	}
+}
+
+func compareReplay(t *testing.T, head svn.Revnum, check reportCheck) {
+	ctx := t.Context()
+	flags := []bool{false, true}
 	t.Run("Replay", func(t *testing.T) {
 		for _, send := range flags {
 			for r := svn.Revnum(1); r <= head; r++ {
@@ -293,7 +306,6 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string, pris
 			}
 		}
 	})
-	return bases
 }
 
 type reportTrace struct {

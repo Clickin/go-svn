@@ -125,7 +125,7 @@ func (reporter *updateReporter) FinishReport(ctx context.Context) error {
 		return err
 	}
 	err = reporter.session.report(ctx, reportURL, body, func(decoder *xml.Decoder) error {
-		return reporter.session.driveEditor(ctx, decoder, reporter.editor)
+		return reporter.session.driveEditor(ctx, decoder, reporter.editor, false)
 	})
 	if err != nil {
 		if abortErr := reporter.editor.AbortEdit(ctx); abortErr != nil {
@@ -210,9 +210,9 @@ func (reporter *updateReporter) requestBody() []byte {
 	return []byte(body.String())
 }
 
-func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor) error {
+func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor, explicitClose bool) error {
 	var stack []editorNode
-	explicitClose := false
+	rootOpened, reportEnded := false, false
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
@@ -222,7 +222,25 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 			return err
 		}
 		switch value := token.(type) {
+		case xml.CharData:
+			if explicitClose && strings.TrimSpace(string(value)) != "" {
+				return malformed("unexpected replay text")
+			}
 		case xml.StartElement:
+			if explicitClose {
+				if reportEnded {
+					return malformed("multiple replay reports")
+				}
+				if value.Name.Space != nsSVN {
+					if err := decoder.Skip(); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := validateReplayCommand(decoder, value, stack); err != nil {
+					return err
+				}
+			}
 			if value.Name.Space == nsDAV && value.Name.Local == "href" {
 				if len(stack) > 0 && stack[len(stack)-1].file != nil {
 					var href string
@@ -243,13 +261,15 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 			}
 			revision := revisionAttribute(value, "rev")
 			switch value.Name.Local {
-			case "editor-report":
-				explicitClose = true
 			case "target-revision":
 				if err := editor.SetTargetRevision(ctx, revision); err != nil {
 					return err
 				}
 			case "open-root":
+				if rootOpened {
+					return malformed("multiple editor roots")
+				}
+				rootOpened = true
 				directory, err := editor.OpenRoot(ctx, revision)
 				if err != nil {
 					return err
@@ -405,6 +425,9 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 				continue
 			}
 			if explicitClose {
+				if value.Name.Local == "editor-report" {
+					reportEnded = true
+				}
 				continue
 			}
 			switch value.Name.Local {
@@ -430,6 +453,9 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 	}
 	if len(stack) != 0 {
 		return malformed("unclosed editor nodes")
+	}
+	if explicitClose {
+		return nil
 	}
 	return editor.CloseEdit(ctx)
 }

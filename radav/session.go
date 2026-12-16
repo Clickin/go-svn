@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"path"
 	"strings"
@@ -104,11 +105,27 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	return session.info.Youngest, nil
 }
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
-	resource, err := session.revisionPropURL(ctx, revision)
+	// libsvn_ra_serf/serf.c: serf__rev_proplist. A labelled VCC
+	// PROPFIND returns the baseline's properties, not a checked-in href.
+	var resource string
+	var headers http.Header
+	var err error
+	if session.info.RevStub == "" {
+		if !revision.IsValid() {
+			revision, err = session.LatestRevision(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		resource, err = session.legacyVCC(ctx)
+		headers = http.Header{"Label": {fmt.Sprint(revision)}}
+	} else {
+		resource, err = session.revisionPropURL(ctx, revision)
+	}
 	if err != nil {
 		return nil, err
 	}
-	responses, err := session.propfind(ctx, resource, "0")
+	responses, err := session.propfindHeaders(ctx, resource, "0", headers)
 	if err != nil {
 		return nil, err
 	}
