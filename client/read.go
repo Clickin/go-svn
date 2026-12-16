@@ -186,7 +186,8 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 			Paths: []string{target.path}, Start: start, End: end, DiscoverChangedPaths: options.DiscoverChangedPaths,
 			StrictNodeHistory: options.StopOnCopy, IncludeMerged: options.IncludeMerged, RevProps: options.RevisionProperties,
 		}, func(entry *svn.LogEntry) error {
-			if !matchesLogSearch(entry, options.Search) {
+			// shortcut: drops merged-history nesting markers the RA layer now sends (svn_types.h:949-951); expose them when the client API gains nesting.
+			if !entry.Revision.IsValid() || !matchesLogSearch(entry, options.Search) {
 				return nil
 			}
 			if options.Limit > 0 && delivered >= options.Limit {

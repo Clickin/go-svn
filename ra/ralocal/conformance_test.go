@@ -349,7 +349,8 @@ func TestLogIncludesMergedRevisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []svn.Revnum{4, 2, 3, 1}
+	// svn_types.h:949-951 terminates each group of merged children with SVN_INVALID_REVNUM.
+	want := []svn.Revnum{4, 2, -1, 3, 1}
 	got := make([]svn.Revnum, len(entries))
 	for index, entry := range entries {
 		got[index] = entry.Revision
