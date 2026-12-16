@@ -19,6 +19,7 @@ type connection struct {
 	reader     *rasvn.Reader
 	writer     *rasvn.Writer
 	tunnelUser string
+	svndiff    int
 	session    *ralocal.Session
 	root       string
 	cfg        *server.RepoConfig
@@ -108,6 +109,10 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 		switch cap.Word {
 		case "edit-pipeline":
 			pipeline = true
+		case "svndiff1":
+			c.svndiff = max(c.svndiff, 1)
+		case "accepts-svndiff2":
+			c.svndiff = 2
 		case "mergeinfo":
 			hooks = append(hooks, cap.Word)
 		}
@@ -201,15 +206,25 @@ func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 
 // serve.c: main_commands; libsvn_ra_svn/marshal.c: handle_command.
 var commands = map[string]func(*connection, context.Context, []rasvn.Item) error{
-	"reparent":       (*connection).reparent,
-	"get-latest-rev": (*connection).latest,
-	"get-dated-rev":  (*connection).dated,
-	"rev-proplist":   (*connection).revProplist,
-	"rev-prop":       (*connection).revProp,
-	"check-path":     (*connection).checkPath,
-	"stat":           (*connection).stat,
-	"get-file":       (*connection).getFile,
-	"get-dir":        (*connection).getDir,
+	"reparent":              (*connection).reparent,
+	"get-latest-rev":        (*connection).latest,
+	"get-dated-rev":         (*connection).dated,
+	"rev-proplist":          (*connection).revProplist,
+	"rev-prop":              (*connection).revProp,
+	"check-path":            (*connection).checkPath,
+	"stat":                  (*connection).stat,
+	"get-file":              (*connection).getFile,
+	"get-dir":               (*connection).getDir,
+	"log":                   (*connection).log,
+	"get-locations":         (*connection).getLocations,
+	"get-location-segments": (*connection).getLocationSegments,
+	"get-file-revs":         (*connection).getFileRevs,
+	"get-mergeinfo":         (*connection).getMergeinfo,
+	"get-iprops":            (*connection).getInheritedProps,
+	"list":                  (*connection).list,
+	"get-deleted-rev":       (*connection).getDeletedRev,
+	"get-lock":              (*connection).getLock,
+	"get-locks":             (*connection).getLocks,
 }
 
 func (c *connection) commands(ctx context.Context) error {

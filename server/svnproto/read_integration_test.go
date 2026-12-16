@@ -46,15 +46,7 @@ func readFixture(t *testing.T) *Server {
 
 func TestApacheReads(t *testing.T) {
 	s := readFixture(t)
-	apache := servers.StartSvnserve(t, s.Locator.Root, servers.SvnserveOptions{})
-	defer apache.Close()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	go s.Serve(l)
-	defer s.Shutdown(t.Context())
-	a, b := apache.URL+"repo", "svn://"+l.Addr().String()+"/repo"
+	a, b := readServers(t, s)
 	t.Run("rasvn", func(t *testing.T) {
 		read := func(root string) []any {
 			ctx := t.Context()
@@ -97,31 +89,45 @@ func TestApacheReads(t *testing.T) {
 		{"info", ""}, {"cat", "/d/f"}, {"ls -v", "/d"}, {"proplist -v", "/d/f"}, {"propget --revprop -r 1 svn:log", ""}, {"info -r {2100-01-01}", ""},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
-			run := func(root string) (string, int, string) {
-				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-				defer cancel()
-				args := append(strings.Fields(tc.args), "--non-interactive", "--config-dir", t.TempDir(), root+tc.path)
-				cmd := exec.CommandContext(ctx, "svn", args...)
-				var stderr bytes.Buffer
-				cmd.Stderr = &stderr
-				out, err := cmd.Output()
-				if err != nil && cmd.ProcessState == nil {
-					t.Fatal(err)
-				}
-				return strings.ReplaceAll(string(out), root, "URL"), cmd.ProcessState.ExitCode(), stderr.String()
-			}
-			want, status, stderr := run(a)
-			got, code, msg := run(b)
-			if status != 0 {
-				t.Fatalf("Apache: %d %s", status, stderr)
-			}
-			if tc.args == "ls -v" && code == 1 && strings.Contains(msg, "E210001: Unknown editor command 'list'") {
-				t.Skip("list is deferred to 06-02")
-			}
-			if code != status || got != want {
-				t.Fatalf("Apache: %d %s\nGo: %d %s %s", status, want, code, got, msg)
-			}
+			compareCLI(t, a, b, tc.args+" ROOT"+tc.path)
 		})
+	}
+}
+
+func readServers(t *testing.T, s *Server) (string, string) {
+	apache := servers.StartSvnserve(t, s.Locator.Root, servers.SvnserveOptions{})
+	t.Cleanup(func() { apache.Close() })
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go s.Serve(l)
+	t.Cleanup(func() { s.Shutdown(context.Background()) })
+	return apache.URL + "repo", "svn://" + l.Addr().String() + "/repo"
+}
+
+func compareCLI(t *testing.T, a, b, command string) {
+	t.Helper()
+	run := func(root string) (string, int, string) {
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		args := append(strings.Fields(strings.ReplaceAll(command, "ROOT", root)), "--non-interactive", "--config-dir", t.TempDir())
+		cmd := exec.CommandContext(ctx, "svn", args...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil && cmd.ProcessState == nil {
+			t.Fatal(err)
+		}
+		return strings.ReplaceAll(string(out), root, "URL"), cmd.ProcessState.ExitCode(), stderr.String()
+	}
+	want, status, stderr := run(a)
+	got, code, msg := run(b)
+	if status != 0 {
+		t.Fatalf("Apache: %d %s", status, stderr)
+	}
+	if code != status || got != want {
+		t.Fatalf("Apache: %d %s\nGo: %d %s %s", status, want, code, got, msg)
 	}
 }
 
@@ -262,7 +268,12 @@ func orderReadMaps(command string, item rasvn.Item) {
 		slices.SortFunc(tuple[i].List, func(a, b rasvn.Item) int { return bytes.Compare(a.List[0].String, b.List[0].String) })
 	}
 	switch strings.Fields(command)[0] {
-	case "rev-proplist":
+	case "get-iprops":
+		for _, parent := range tuple[0].List {
+			tuple = parent.List
+			sortMap(1)
+		}
+	case "rev-proplist", "get-mergeinfo", "get-locks":
 		sortMap(0)
 	case "get-file":
 		sortMap(2)

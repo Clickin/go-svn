@@ -80,6 +80,10 @@ func propItems(props svn.Props) []rasvn.Item {
 }
 
 func (c *connection) readFailure(err error, rev svn.Revnum, full string) error {
+	return c.failure(readError(err, rev, full))
+}
+
+func readError(err error, rev svn.Revnum, full string) error {
 	switch {
 	case errors.Is(err, svn.ErrFSNoSuchRevision):
 		err = svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", rev))
@@ -88,7 +92,7 @@ func (c *connection) readFailure(err error, rev svn.Revnum, full string) error {
 	case errors.Is(err, svn.ErrFSNotFile):
 		err = svn.NewError(svn.ErrFSNotFile, "Attempted to get checksum of a *non*-file node")
 	}
-	return c.failure(err)
+	return err
 }
 
 type readRequest struct {
@@ -123,21 +127,37 @@ func parseRead(params []rasvn.Item, kind svn.NodeKind) (readRequest, error) {
 	if err != nil {
 		return r, err
 	}
-	for _, field := range fields {
-		if field.Kind != rasvn.WordKind {
-			return r, svn.ErrRASvnMalformedData
+	if r.fields == 0 {
+		r.fields, err = parseFields(fields)
+		if err != nil {
+			return r, err
 		}
-		r.fields |= direntFields[field.Word]
 	}
 	const committed = svn.DirentCreatedRev | svn.DirentTime | svn.DirentLastAuthor
 	if r.fields&committed != 0 {
 		r.fields |= committed
 	}
-	r.name = svnpath.RelpathCanonicalize(r.name)
-	if strings.ContainsRune(r.name, 0) || strings.Contains("/"+r.name+"/", "/../") {
-		return r, svn.ErrRASvnMalformedData
+	r.name, err = readName(r.name)
+	return r, err
+}
+
+func parseFields(fields []rasvn.Item) (svn.DirentFields, error) {
+	var result svn.DirentFields
+	for _, field := range fields {
+		if field.Kind != rasvn.WordKind {
+			return 0, svn.ErrRASvnMalformedData
+		}
+		result |= direntFields[field.Word]
 	}
-	return r, nil
+	return result, nil
+}
+
+func readName(name string) (string, error) {
+	name = svnpath.RelpathCanonicalize(name)
+	if strings.ContainsRune(name, 0) || strings.Contains("/"+name+"/", "/../") {
+		return "", svn.ErrRASvnMalformedData
+	}
+	return name, nil
 }
 
 func (c *connection) readPath(ctx context.Context, params []rasvn.Item, kind svn.NodeKind) (readRequest, error) {
@@ -145,12 +165,19 @@ func (c *connection) readPath(ctx context.Context, params []rasvn.Item, kind svn
 	if err != nil {
 		return r, err
 	}
+	r.full, err = c.fullPath(r.name)
+	if err != nil {
+		return r, err
+	}
+	return r, c.mustHaveAccess(ctx, r.full, false, false)
+}
+
+func (c *connection) fullPath(name string) (string, error) {
 	base, ok := svnpath.URISkipAncestor(c.root, c.session.URL())
 	if !ok {
-		return r, svn.ErrRAIllegalURL
+		return "", svn.ErrRAIllegalURL
 	}
-	r.full = path.Join("/", base, r.name)
-	return r, c.mustHaveAccess(ctx, r.full, false, false)
+	return path.Join("/", base, name), nil
 }
 
 // serve.c: check_path, stat_cmd.
@@ -288,11 +315,7 @@ func (c *connection) get(ctx context.Context, params []rasvn.Item, kind svn.Node
 		reply = append(reply, rasvn.List(children...))
 	}
 	if r.iprops {
-		var inherited []rasvn.Item
-		for _, parent := range parents {
-			inherited = append(inherited, rasvn.List(str(parent.Path), rasvn.List(propItems(parent.Props)...)))
-		}
-		reply = append(reply, rasvn.List(inherited...))
+		reply = append(reply, rasvn.List(inheritedItems(parents)...))
 	}
 	if err := c.reply("wl", "success", reply); err != nil || !file || !r.contents {
 		return err
