@@ -46,7 +46,7 @@ func TestAuthzSvnserve(t *testing.T) {
 	svnCmd("add", "--force", "trunk")
 	svnCmd("propset", "test:root", "root", ".")
 	svnCmd("propset", "test:file", "value", "trunk/visible")
-	svnCmd("propset", "svn:mergeinfo", "/trunk/hidden:1", "trunk")
+	svnCmd("propset", "svn:mergeinfo", "/trunk/hidden:1,2*", "trunk")
 	svnCmd("propset", "svn:mergeinfo", "/other:1", "trunk/hidden")
 	svnCmd("commit", "-m", "tree")
 	svnCmd("delete", "trunk/hidden/gone")
@@ -220,6 +220,12 @@ func compareAuthzReads(t *testing.T, local, remote ra.Session) {
 		}},
 		{"GetMergeinfoDescendants", dirs, func(s ra.Session, p string) (any, error) {
 			return s.GetMergeinfo(ctx, []string{p}, rev, mergeinfo.InheritanceExplicit, true)
+		}},
+		{"Inherited", []string{"", "visible", "hidden/open"}, func(s ra.Session, p string) (any, error) {
+			return s.GetMergeinfo(ctx, []string{p}, rev, mergeinfo.InheritanceInherited, true)
+		}},
+		{"NearestAncestor", []string{"", "visible", "hidden/open"}, func(s ra.Session, p string) (any, error) {
+			return s.GetMergeinfo(ctx, []string{p}, rev, mergeinfo.InheritanceNearestAncestor, true)
 		}},
 		{"GetLock", files, func(s ra.Session, p string) (any, error) { return s.GetLock(ctx, p) }},
 		{"GetLocks", dirs, func(s ra.Session, p string) (any, error) { return s.GetLocks(ctx, p, svn.DepthInfinity) }},
