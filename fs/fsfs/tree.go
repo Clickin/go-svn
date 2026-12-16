@@ -435,10 +435,16 @@ type cleanupWindowReader struct {
 func (reader *cleanupWindowReader) NextWindow() (*delta.Window, error) {
 	window, err := reader.WindowReader.NextWindow()
 	if err != nil {
-		closeTempFiles(reader.files)
-		reader.files = nil
+		reader.Close()
 	}
 	return window, err
+}
+
+// Close also releases the temporary files if an editor stops before EOF.
+func (reader *cleanupWindowReader) Close() error {
+	closeTempFiles(reader.files)
+	reader.files = nil
+	return nil
 }
 
 func closeTempFiles(files []*os.File) {
@@ -452,6 +458,12 @@ func closeTempFiles(files []*os.File) {
 type directoryEntry struct {
 	kind svn.NodeKind
 	id   ID
+}
+
+// NodeRevisionAt returns read-only metadata for comparing node-revision and
+// representation identities. NodeID alone identifies only the lineage.
+func (root *Root) NodeRevisionAt(ctx context.Context, nodePath string) (NodeRevision, error) {
+	return root.nodeAt(ctx, nodePath)
 }
 
 func (root *Root) nodeAt(ctx context.Context, nodePath string) (NodeRevision, error) {

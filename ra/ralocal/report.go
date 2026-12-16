@@ -16,144 +16,57 @@ import (
 )
 
 type report struct {
-	session        *Session
-	revision       svn.Revnum
-	target         string
-	source         string
-	editor         delta.Editor
-	baseRev        svn.Revnum
-	empty          bool
-	textDeltas     bool
-	sendCopyfrom   bool
-	ignoreAncestry bool
-	explicitSource bool
-	depth          svn.Depth
-	paths          map[string]reportPath
-	done           bool
+	*repos.Report
+	rootURL string
 }
 
-type reportPath struct {
-	revision svn.Revnum
-	source   string
-	depth    svn.Depth
-	empty    bool
-	deleted  bool
+func (session *Session) DoUpdate(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, sendCopyfrom bool, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
+	return session.newReporter(ctx, revision, target, "", depth, true, sendCopyfrom, ignoreAncestry, editor)
 }
 
-func (session *Session) DoUpdate(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, sendCopyfrom bool, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
-	return session.newReporter(revision, target, session.join(target), depth, true, sendCopyfrom, ignoreAncestry, false, editor)
-}
-
-func (session *Session) DoSwitch(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, sendCopyfrom bool, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
+func (session *Session) DoSwitch(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, sendCopyfrom bool, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.rootURL, switchURL)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, switchURL)
 	}
-	return session.newReporter(revision, target, source, depth, true, sendCopyfrom, ignoreAncestry, true, editor)
+	return session.newReporter(ctx, revision, target, "/"+source, depth, true, sendCopyfrom, ignoreAncestry, editor)
 }
 
-func (session *Session) DoStatus(_ context.Context, target string, revision svn.Revnum, depth svn.Depth, editor delta.Editor) (ra.Reporter, error) {
-	return session.newReporter(revision, target, session.join(target), depth, false, false, false, false, editor)
+func (session *Session) DoStatus(ctx context.Context, target string, revision svn.Revnum, depth svn.Depth, editor delta.Editor) (ra.Reporter, error) {
+	return session.newReporter(ctx, revision, target, "", depth, false, false, false, editor)
 }
 
-func (session *Session) DoDiff(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, ignoreAncestry bool, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
+func (session *Session) DoDiff(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, ignoreAncestry bool, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.rootURL, versusURL)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, versusURL)
 	}
-	return session.newReporter(revision, target, source, depth, textDeltas, false, ignoreAncestry, true, editor)
+	return session.newReporter(ctx, revision, target, "/"+source, depth, textDeltas, false, ignoreAncestry, editor)
 }
 
-func (session *Session) newReporter(revision svn.Revnum, target, source string, depth svn.Depth, textDeltas, sendCopyfrom, ignoreAncestry, explicitSource bool, editor delta.Editor) (ra.Reporter, error) {
-	if editor == nil {
-		return nil, fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
+// Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): make_reporter
+func (session *Session) newReporter(ctx context.Context, revision svn.Revnum, target, switchPath string, depth svn.Depth, textDeltas, sendCopyfrom, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
+	if !revision.IsValid() {
+		var err error
+		revision, err = session.repository.Youngest(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return &report{session: session, revision: revision, target: target, source: source, editor: editor, depth: depth, baseRev: svn.InvalidRevnum, textDeltas: textDeltas, sendCopyfrom: sendCopyfrom, ignoreAncestry: ignoreAncestry, explicitSource: explicitSource, paths: make(map[string]reportPath)}, nil
-}
-
-func (reporter *report) SetPath(_ context.Context, name string, revision svn.Revnum, depth svn.Depth, startEmpty bool, _ string) error {
-	name = clean(name)
-	reporter.paths[name] = reportPath{revision: revision, source: path.Join(reporter.session.join(reporter.target), name), depth: depth, empty: startEmpty}
-	if name == "" {
-		reporter.baseRev, reporter.empty = revision, startEmpty
+	r, err := session.repository.BeginReport(ctx, revision, session.base, target, switchPath, editor, textDeltas, depth, ignoreAncestry, sendCopyfrom, nil)
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	return &report{r, session.rootURL}, nil
 }
 
-func (reporter *report) LinkPath(ctx context.Context, name, rawURL string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
-	if _, ok := relativeURL(reporter.session.rootURL, rawURL); !ok {
+// Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): reporter_link_path
+func (r *report) LinkPath(ctx context.Context, name, rawURL string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
+	source, ok := relativeURL(r.rootURL, rawURL)
+	if !ok {
 		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
 	}
-	name = clean(name)
-	source, _ := relativeURL(reporter.session.rootURL, rawURL)
-	reporter.paths[name] = reportPath{revision: revision, source: source, depth: depth, empty: startEmpty}
-	return nil
-}
-
-func (reporter *report) DeletePath(_ context.Context, name string) error {
-	reporter.paths[clean(name)] = reportPath{deleted: true}
-	return nil
-}
-
-func (reporter *report) FinishReport(ctx context.Context) error {
-	if reporter.done {
-		return fmt.Errorf("%w: report is complete", svn.ErrIncorrectParams)
-	}
-	reporter.done = true
-	targetRoot, resolved, err := reporter.session.repository.Root(ctx, reporter.revision)
-	if err != nil {
-		return err
-	}
-	lookup := reporter.baseLookup()
-	editor := delta.DepthFilter(reporter.editor, reporter.depth, "")
-	rootPath := reporter.source
-	rootReport, hasRootReport := reporter.paths[""]
-	if hasRootReport && rootReport.source != "" && !reporter.explicitSource {
-		rootPath = rootReport.source
-	}
-	kind, err := targetRoot.CheckPath(ctx, reporter.source)
-	if err != nil {
-		return err
-	}
-	currentKind := kind
-	if kind == svn.NodeNone && reporter.baseRev.IsValid() {
-		baseRoot, _, rootErr := reporter.session.repository.Root(ctx, reporter.baseRev)
-		if rootErr != nil {
-			return rootErr
-		}
-		kind, err = baseRoot.CheckPath(ctx, reporter.source)
-		if err != nil {
-			return err
-		}
-	}
-	missingTarget := hasRootReport && rootReport.deleted && reporter.target != ""
-	deletedTarget := currentKind == svn.NodeNone && kind != svn.NodeNone && reporter.target != ""
-	if kind != svn.NodeDir || missingTarget || deletedTarget {
-		name := path.Base(reporter.target)
-		if reporter.target == "" {
-			name = path.Base(reporter.source)
-		}
-		rootPath = path.Dir(reporter.source)
-		editor = delta.DepthFilter(reporter.editor, reporter.depth, name)
-		if missingTarget {
-			previousRevision := reporter.revision - 1
-			previousRoot, _, previousErr := reporter.session.repository.Root(ctx, previousRevision)
-			lookup = func(_ context.Context, editorPath string) (fs.Root, string, svn.Revnum, error) {
-				if previousErr != nil {
-					return nil, "", svn.InvalidRevnum, previousErr
-				}
-				return previousRoot, path.Join(rootPath, editorPath), previousRevision, nil
-			}
-		} else {
-			lookup = reporter.fileTargetLookup(ctx, name, rootPath)
-		}
-	}
-	return driveRoots(ctx, editor, reporter.session.repository, lookup, reporter.excluded, targetRoot, rootPath, resolved, reporter.textDeltas, reporter.sendCopyfrom, reporter.ignoreAncestry, svn.InvalidRevnum)
-}
-
-func (reporter *report) AbortReport(context.Context) error {
-	reporter.done = true
-	return nil
+	return r.Report.LinkPath(ctx, name, "/"+source, revision, depth, startEmpty, lockToken)
 }
 
 func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor) error {
@@ -207,73 +120,6 @@ func fixedBaseLookup(root fs.Root, repositoryPath string, revision svn.Revnum) b
 	return func(_ context.Context, editorPath string) (fs.Root, string, svn.Revnum, error) {
 		return root, path.Join(repositoryPath, editorPath), revision, nil
 	}
-}
-
-func (reporter *report) baseLookup() baseLookup {
-	return func(ctx context.Context, editorPath string) (fs.Root, string, svn.Revnum, error) {
-		name := clean(editorPath)
-		var selected *reportPath
-		selectedName := ""
-		for candidate, state := range reporter.paths {
-			if candidate == name || candidate == "" || strings.HasPrefix(name, candidate+"/") {
-				if selected == nil || len(candidate) > len(selectedName) {
-					copy := state
-					selected, selectedName = &copy, candidate
-				}
-			}
-		}
-		if selected == nil {
-			selected = &reportPath{revision: reporter.baseRev, source: reporter.session.join(reporter.target), empty: reporter.empty}
-		}
-		if selected.deleted || selected.empty || !selected.revision.IsValid() {
-			return nil, "", selected.revision, nil
-		}
-		root, _, err := reporter.session.repository.Root(ctx, selected.revision)
-		if err != nil {
-			return nil, "", svn.InvalidRevnum, err
-		}
-		remainder := strings.TrimPrefix(strings.TrimPrefix(name, selectedName), "/")
-		basePath := path.Join(selected.source, remainder)
-		if remainder != "" {
-			level := strings.Count(remainder, "/") + 1
-			included := selected.depth == svn.DepthInfinity || selected.depth == svn.DepthUnknown || selected.depth == svn.DepthImmediates && level == 1
-			if selected.depth == svn.DepthFiles && level == 1 {
-				kind, err := root.CheckPath(ctx, basePath)
-				if err != nil {
-					return nil, "", svn.InvalidRevnum, err
-				}
-				included = kind == svn.NodeFile
-			}
-			if !included {
-				return nil, "", svn.InvalidRevnum, nil
-			}
-		}
-		return root, basePath, selected.revision, nil
-	}
-}
-
-func (reporter *report) fileTargetLookup(ctx context.Context, targetName, parentPath string) baseLookup {
-	targetLookup := reporter.baseLookup()
-	baseRoot, _, baseErr := reporter.session.repository.Root(ctx, reporter.baseRev)
-	return func(ctx context.Context, editorPath string) (fs.Root, string, svn.Revnum, error) {
-		if editorPath == targetName {
-			return targetLookup(ctx, "")
-		}
-		if baseErr != nil {
-			return nil, "", svn.InvalidRevnum, baseErr
-		}
-		return baseRoot, path.Join(parentPath, editorPath), reporter.baseRev, nil
-	}
-}
-
-func (reporter *report) excluded(editorPath string) bool {
-	name := clean(editorPath)
-	for candidate, state := range reporter.paths {
-		if state.depth == svn.DepthExclude && (candidate == name || strings.HasPrefix(name, candidate+"/")) {
-			return true
-		}
-	}
-	return false
 }
 
 func driveRoots(ctx context.Context, editor delta.Editor, repository *repos.Repository, lookup baseLookup, excluded func(string) bool, currentRoot fs.Root, rootPath string, revision svn.Revnum, textDeltas, sendCopyfrom, ignoreAncestry bool, copyFloor svn.Revnum) error {

@@ -175,7 +175,7 @@ func (editor *updateEditor) localPath(editorPath string) string {
 	return filepath.Join(editor.database.wcRoot, filepath.FromSlash(editor.relpath(editorPath)))
 }
 func (editor *updateEditor) repositoryPath(editorPath string) string {
-	if editor.repositoryTarget != "" {
+	if editor.options.SwitchURL != "" && editor.repositoryTarget != "" {
 		if editorPath == editor.repositoryTarget {
 			return editor.repositoryBase
 		}
@@ -616,6 +616,10 @@ func (directory *updateDirectory) AbsentFile(ctx context.Context, name string) e
 }
 
 func (directory *updateDirectory) Close(ctx context.Context) error {
+	// Matches libsvn_wc/update_editor.c: close_directory leaves a non-target anchor alone.
+	if directory.path == "" && directory.editor.repositoryTarget != "" {
+		return nil
+	}
 	if err := directory.writeNode(ctx, PresenceNormal); err != nil {
 		return err
 	}
@@ -1072,6 +1076,10 @@ func copyFile(source, destination string) error {
 }
 
 func changeUpdateProperty(properties svn.Props, name string, value []byte) {
+	// Matches libsvn_wc/update_editor.c: entry metadata isn't versioned property data.
+	if !svn.IsRegularProp(name) {
+		return
+	}
 	if value == nil {
 		delete(properties, name)
 	} else {
