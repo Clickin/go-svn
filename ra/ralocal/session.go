@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -369,12 +370,13 @@ func (session *Session) GetLocationSegments(ctx context.Context, name string, pe
 	return session.repository.GetLocationSegments(ctx, session.join(name), resolve(peg, latest), start, end, handler)
 }
 
+// Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_get_file_revs2.
 func (session *Session) GetFileRevs(ctx context.Context, name string, start, end svn.Revnum, includeMerged bool, handler ra.FileRevHandler) error {
 	latest, err := session.LatestRevision(ctx)
 	if err != nil {
 		return err
 	}
-	start, end = resolve(start, 0), resolve(end, latest)
+	start, end = resolve(start, latest), resolve(end, latest)
 	if includeMerged && start > end {
 		return fmt.Errorf("%w: reverse merged file revisions", svn.ErrUnsupportedFeature)
 	}
@@ -383,12 +385,12 @@ func (session *Session) GetFileRevs(ctx context.Context, name string, start, end
 		return err
 	}
 	if includeMerged {
-		points, err = session.addMergedFileRevisions(ctx, points, start, end)
+		points, err = session.addMergedFileRevisions(ctx, points, start)
 		if err != nil {
 			return err
 		}
 	}
-	return session.sendFileRevisions(ctx, points, handler)
+	return session.sendFileRevisions(ctx, points, includeMerged, handler)
 }
 
 type fileRevisionPoint struct {
@@ -397,6 +399,7 @@ type fileRevisionPoint struct {
 	merged   bool
 }
 
+// Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): find_interesting_revisions.
 func (session *Session) interestingFileRevisions(ctx context.Context, nodePath string, start, end svn.Revnum, merged bool) ([]fileRevisionPoint, error) {
 	high, low := max(start, end), min(start, end)
 	root, _, err := session.repository.Root(ctx, high)
@@ -408,6 +411,9 @@ func (session *Session) interestingFileRevisions(ctx context.Context, nodePath s
 		return nil, err
 	}
 	if kind != svn.NodeFile {
+		if merged {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
 	}
 	history, err := root.NodeHistory(ctx, nodePath, true)
@@ -415,36 +421,26 @@ func (session *Session) interestingFileRevisions(ctx context.Context, nodePath s
 		return nil, err
 	}
 	points := make([]fileRevisionPoint, 0, len(history))
-	baselineAdded := false
 	for _, item := range history {
-		if item.Revision > high {
-			continue
-		}
-		if item.Revision < low {
-			if baselineAdded {
-				break
-			}
-			baselineAdded = true
-		}
 		points = append(points, fileRevisionPoint{path: item.Path, revision: item.Revision, merged: merged})
 		if item.Revision <= low {
-			baselineAdded = true
+			break
 		}
 	}
-	sort.SliceStable(points, func(first, second int) bool {
-		if start > end {
-			return points[first].revision > points[second].revision
-		}
-		return points[first].revision < points[second].revision
-	})
+	if start <= end && !merged {
+		slices.Reverse(points)
+	}
 	return points, nil
 }
 
-func (session *Session) addMergedFileRevisions(ctx context.Context, mainline []fileRevisionPoint, start, end svn.Revnum) ([]fileRevisionPoint, error) {
-	result := append([]fileRevisionPoint(nil), mainline...)
-	seen := make(map[string]bool)
-	for _, point := range mainline {
-		seen[fmt.Sprintf("%s:%d", point.path, point.revision)] = true
+// Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): find_merged_revisions.
+func (session *Session) addMergedFileRevisions(ctx context.Context, mainline []fileRevisionPoint, start svn.Revnum) ([]fileRevisionPoint, error) {
+	// Walk newest first: encountering a known path-revision ends that history.
+	result := mainline
+	slices.Reverse(result)
+	seen := make(map[fs.HistoryEntry]bool)
+	for _, point := range result {
+		seen[fs.HistoryEntry{Path: point.path, Revision: point.revision}] = true
 	}
 	for offset := 0; offset < len(result); offset++ {
 		point := result[offset]
@@ -457,21 +453,17 @@ func (session *Session) addMergedFileRevisions(ctx context.Context, mainline []f
 				if item.End < start {
 					continue
 				}
-				from := max(start, item.Start)
-				to := min(end, item.End)
-				if to < from {
-					continue
-				}
-				merged, err := session.interestingFileRevisions(ctx, source, from, to, true)
+				merged, err := session.interestingFileRevisions(ctx, source, item.Start, item.End, true)
 				if err != nil {
 					return nil, err
 				}
 				for _, candidate := range merged {
-					key := fmt.Sprintf("%s:%d", candidate.path, candidate.revision)
-					if !seen[key] {
-						seen[key] = true
-						result = append(result, candidate)
+					key := fs.HistoryEntry{Path: candidate.path, Revision: candidate.revision}
+					if seen[key] {
+						break
 					}
+					seen[key] = true
+					result = append(result, candidate)
 				}
 			}
 		}
@@ -485,7 +477,9 @@ func (session *Session) addMergedFileRevisions(ctx context.Context, mainline []f
 	return result, nil
 }
 
-func (session *Session) sendFileRevisions(ctx context.Context, points []fileRevisionPoint, handler ra.FileRevHandler) error {
+// Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): send_path_revision.
+func (session *Session) sendFileRevisions(ctx context.Context, points []fileRevisionPoint, includeMerged bool, handler ra.FileRevHandler) error {
+	var previousPath string
 	var previousChecksum *svn.Checksum
 	previousProps := make(svn.Props)
 	var previousFile *os.File
@@ -503,7 +497,8 @@ func (session *Session) sendFileRevisions(ctx context.Context, points []fileRevi
 		if err != nil {
 			return err
 		}
-		textChanged := previousChecksum == nil || !previousChecksum.Equal(*checksum)
+		textChanged := previousChecksum == nil || !previousChecksum.Equal(*checksum) || includeMerged && previousPath != point.path
+		previousPath = point.path
 		var currentFile *os.File
 		var deltaReader delta.WindowReader
 		if textChanged {
