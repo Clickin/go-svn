@@ -132,22 +132,9 @@ func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.
 	if len(responses) != 1 {
 		return nil, malformed("revision PROPFIND returned %d responses", len(responses))
 	}
-	properties := successfulProperties(responses[0])
-	props, err := versionedProps(properties)
-	if err != nil {
-		return nil, err
-	}
-	for _, value := range properties {
-		switch {
-		case value.Name.Space == nsDAV && value.Name.Local == "creator-displayname":
-			props["svn:author"] = []byte(value.Text)
-		case value.Name.Space == nsDAV && value.Name.Local == "creationdate":
-			props["svn:date"] = []byte(value.Text)
-		case value.Name.Space == nsDAV && value.Name.Local == "comment":
-			props["svn:log"] = []byte(value.Text)
-		}
-	}
-	return props, nil
+	// ra_serf/property.c: svnname_from_wirename and keep_only_regular_props
+	// discard DAV live metadata, even when authz hides the actual revprops.
+	return versionedProps(successfulProperties(responses[0]))
 }
 func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name string) ([]byte, bool, error) {
 	props, err := session.RevProps(ctx, revision)
