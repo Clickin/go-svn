@@ -95,7 +95,7 @@ func reportBases(t *testing.T, s ra.Session, head svn.Revnum) map[string][]byte 
 				continue
 			}
 			var buf bytes.Buffer
-			if _, _, err := s.GetFile(t.Context(), name, r, &buf, false); err != nil {
+			if _, _, err := s.GetFile(t.Context(), name, r, &buf, true); err != nil {
 				t.Fatal(err)
 			}
 			bases[fmt.Sprintf("%x", md5.Sum(buf.Bytes()))] = buf.Bytes()
@@ -113,7 +113,11 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bases := reportBases(t, local, head)
+	// Warm svnserve's property cache before comparing exact callback order.
+	// libsvn_fs_fs/cached_data.c: svn_fs_fs__get_proplist uses apr_hash_make
+	// on a miss; temp_serializer.c: svn_fs_fs__deserialize_properties uses
+	// svn_hash__make (stable buckets) on a hit.
+	bases := reportBases(t, apache, head)
 	check := func(t *testing.T, args string, drive func(ra.Session, *reportTrace) error) {
 		run := func(s ra.Session) []string {
 			e := &reportTrace{bases: bases}
@@ -210,7 +214,6 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string) {
 		})
 	}
 	t.Run("Replay", func(t *testing.T) {
-		t.Skip("replay parity: 00P-16")
 		for _, send := range flags {
 			for r := svn.Revnum(1); r <= head; r++ {
 				for _, low := range []svn.Revnum{0, r} {
@@ -220,7 +223,6 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string) {
 		}
 	})
 	t.Run("ReplayRange", func(t *testing.T) {
-		t.Skip("replay parity: 00P-16")
 		for _, send := range flags {
 			for _, low := range []svn.Revnum{0, 2} {
 				start := max(1, low)

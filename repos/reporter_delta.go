@@ -88,6 +88,12 @@ func (b *Report) deltaProps(ctx context.Context, src fs.Root, from, to, token st
 			}
 		}
 	}
+	return sendPropDiffs(ctx, src, from, b.root, to, change)
+}
+
+// Ported from subversion/libsvn_subr/properties.c (1.15.0): svn_prop_diffs
+func sendPropDiffs(ctx context.Context, src fs.Root, from string, root fs.Root, to string, change func(context.Context, string, []byte) error) error {
+	var err error
 	var old svn.Props
 	if from != "" {
 		old, err = src.NodeProps(ctx, from)
@@ -95,7 +101,7 @@ func (b *Report) deltaProps(ctx context.Context, src fs.Root, from, to, token st
 			return err
 		}
 	}
-	props, err := b.root.NodeProps(ctx, to)
+	props, err := root.NodeProps(ctx, to)
 	if err != nil {
 		return err
 	}
@@ -152,13 +158,21 @@ func (b *Report) deltaFiles(ctx context.Context, file delta.FileEditor, src fs.R
 	} else {
 		src = nil
 	}
+	if err := sendTextDelta(ctx, file, base, src, from, b.root, to, b.text); err != nil {
+		return err
+	}
+	return file.Close(ctx, sum)
+}
+
+// Ported from subversion/libsvn_repos/reporter.c (1.15.0): delta_files
+func sendTextDelta(ctx context.Context, file delta.FileEditor, base *svn.Checksum, src fs.Root, from string, root fs.Root, to string, send bool) error {
 	handler, err := file.ApplyTextDelta(ctx, base)
 	if err != nil {
 		return err
 	}
 	if handler != nil {
-		if b.text {
-			stream, err := b.root.GetFileDelta(ctx, src, from, to)
+		if send {
+			stream, err := root.GetFileDelta(ctx, src, from, to)
 			if err != nil {
 				return err
 			}
@@ -185,7 +199,7 @@ func (b *Report) deltaFiles(ctx context.Context, file delta.FileEditor, src fs.R
 			return err
 		}
 	}
-	return file.Close(ctx, sum)
+	return nil
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): add_file_smartly
