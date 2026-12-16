@@ -1,0 +1,120 @@
+// Package server implements a Subversion server core shared by protocol front-ends.
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+// Locator finds repositories under Root like svnserve -r Root [--virtual-host].
+type Locator struct {
+	Root        string // Local directory; required.
+	VirtualHost bool   // Include the URL authority as the first path component.
+}
+
+// Location is the result of Locate.
+type Location struct {
+	Repository     *repos.Repository
+	ReposRoot      string // Local repository directory.
+	FSPath         string // Decoded path within the repository, starting with /.
+	ReposURL       string // Canonical client URL with the FSPath components removed.
+	AuthzReposName string // Name for [name:/path]; "" means only rules without a repository name apply.
+}
+
+// Locate opens the nearest repository enclosing the requested svn:// path.
+func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
+	url := svnpath.URICanonicalize(rawURL)
+	scheme, path, _ := strings.Cut(url, "://")
+	if !svnpath.IsURL(url) || (scheme != "svn" && !strings.HasPrefix(scheme, "svn+")) {
+		return nil, fmt.Errorf("%w: Non-svn URL passed to svn server: '%s'", svn.ErrBadURL, url)
+	}
+	if !l.VirtualHost {
+		_, path, _ = strings.Cut(path, "/")
+	}
+	path, err := svnpath.URIDecode(svnpath.RelpathCanonicalize(path))
+	if err != nil || !validPath(path) {
+		return nil, fmt.Errorf("%w: Couldn't determine repository path for '%s'", svn.ErrBadFilename, url)
+	}
+	if l.Root == "" {
+		return nil, fmt.Errorf("%w: server root is required for '%s'", svn.ErrBadFilename, url)
+	}
+	root, err := svnpath.DirentAbsolute(filepath.ToSlash(l.Root))
+	if err != nil {
+		return nil, err
+	}
+	// Like svnserve, follow symlinks placed under Root by the administrator.
+	full := svnpath.DirentJoin(root, path)
+	candidate := full
+	for !isRepository(candidate) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if svnpath.DirentIsRoot(candidate) {
+			return nil, fmt.Errorf("%w: No repository found in '%s'", svn.ErrRASvnReposNotFound, url)
+		}
+		candidate = svnpath.DirentDirname(candidate)
+	}
+	local := svnpath.DirentLocalStyle(candidate)
+	repo, err := repos.Open(ctx, local)
+	if err != nil {
+		return nil, err
+	}
+	name, _ := svnpath.DirentIsChild(root, candidate)
+	fsPath := svnpath.FspathCanonicalize(strings.TrimPrefix(full, candidate))
+	reposURL := url
+	// Like svn_path_remove_components, cut the canonical URL once per nonempty FS component.
+	for part := range strings.SplitSeq(fsPath, "/") {
+		if part != "" {
+			reposURL = reposURL[:max(0, strings.LastIndexByte(reposURL, '/'))]
+		}
+	}
+	return &Location{Repository: repo, ReposRoot: local, FSPath: fsPath, ReposURL: reposURL, AuthzReposName: name}, nil
+}
+
+func validPath(path string) bool {
+	if !utf8.ValidString(path) || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+		return false
+	}
+	path = filepath.ToSlash(path)
+	if filepath.VolumeName(path) != "" || strings.HasPrefix(path, "/") {
+		return false
+	}
+	for part := range strings.SplitSeq(path, "/") {
+		if part == ".." || (os.PathSeparator == '\\' && len(part) >= 2 && strings.Trim(part, ". ") == "") {
+			return false
+		}
+	}
+	return true
+}
+
+func isRepository(dir string) bool {
+	format, err := os.Lstat(filepath.Join(dir, "format"))
+	if err != nil {
+		return probeFailed(err)
+	}
+	if !format.Mode().IsRegular() && format.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	db, err := os.Stat(filepath.Join(dir, "db"))
+	if err != nil {
+		return probeFailed(err)
+	}
+	return db.IsDir()
+}
+
+// On unexpected probe errors, let repos.Open report the failure rather than
+// silently falling back to an enclosing repository (check_repos_path).
+func probeFailed(err error) bool {
+	return !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
+}
