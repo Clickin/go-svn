@@ -206,6 +206,10 @@ func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 
 // serve.c: main_commands; libsvn_ra_svn/marshal.c: handle_command.
 var commands = map[string]func(*connection, context.Context, []rasvn.Item) error{
+	"update":                reportCommand("update"),
+	"switch":                reportCommand("switch"),
+	"status":                reportCommand("status"),
+	"diff":                  reportCommand("diff"),
 	"reparent":              (*connection).reparent,
 	"get-latest-rev":        (*connection).latest,
 	"get-dated-rev":         (*connection).dated,
@@ -283,9 +287,7 @@ func (c *connection) reparent(ctx context.Context, params []rasvn.Item) error {
 		if !errors.Is(err, svn.ErrRAIllegalURL) {
 			return err
 		}
-		target, _ := svnpath.URIDecode(url)
-		root, _ := svnpath.URIDecode(c.root)
-		return c.failure(svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("'%s' is not the same repository as '%s'", target, root)))
+		return c.failure(c.illegalURL(url))
 	}
 	return c.reply("w()", "success")
 }
