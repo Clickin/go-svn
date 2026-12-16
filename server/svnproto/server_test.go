@@ -74,6 +74,16 @@ func TestClientShutdown(t *testing.T) {
 	}
 }
 
+func TestResponseLimit(t *testing.T) {
+	s := newServer(t)
+	s.MaxResponseSize = 32
+	var out bytes.Buffer
+	err := s.ServeConn(t.Context(), &out, "")
+	if !errors.Is(err, svn.ErrRASvnResponseSize) || out.Len() > 32 {
+		t.Fatalf("greeting wrote %d bytes: %v", out.Len(), err)
+	}
+}
+
 func TestPipe(t *testing.T) {
 	s := newServer(t)
 	client, peer := net.Pipe()

@@ -161,7 +161,7 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 		return err
 	}
 	// DriveEditor writes the close/abort status or the editor failure itself.
-	drive := &commitEditor{Editor: editor, session: c.session}
+	drive := &commitEditor{Editor: editor}
 	if err := rasvn.DriveEditor(ctx, c.reader, c.writer, drive, false); err != nil {
 		if drive.closeFailed {
 			// DriveEditor drains errors during the edit, but not a rejected
@@ -178,10 +178,15 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 		}
 		// Editor errors are already sent and drained. Transport or framing
 		// errors instead terminate the connection.
-		if _, ok := svn.ErrorCode(err); ok && !errors.Is(err, svn.ErrRASvnMalformedData) && !errors.Is(err, svn.ErrRASvnConnectionClosed) {
-			return nil
+		code, ok := svn.ErrorCode(err)
+		if !ok {
+			return err
 		}
-		return err
+		switch code {
+		case svn.ErrRASvnMalformedData, svn.ErrRASvnConnectionClosed, svn.ErrRASvnRequestSize, svn.ErrRASvnResponseSize:
+			return err
+		}
+		return nil
 	}
 	if info == nil {
 		return nil
@@ -208,19 +213,10 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 
 type commitEditor struct {
 	delta.Editor
-	session     ra.Session
 	closeFailed bool
 }
 
-// URL-only edits can omit the root base revision.
 func (e commitEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (delta.DirEditor, error) {
-	if !rev.IsValid() {
-		var err error
-		rev, err = e.session.LatestRevision(ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
 	d, err := e.Editor.OpenRoot(ctx, rev)
 	return commitDir{d}, err
 }

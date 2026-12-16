@@ -18,9 +18,13 @@ var ErrServerClosed = errors.New("svnproto: server closed")
 
 // Server must not be copied or reconfigured after first use.
 type Server struct {
-	Locator    server.Locator
-	ConfigFile string
-	Logger     *slog.Logger
+	Locator                         server.Locator
+	ConfigFile                      string
+	Logger                          *slog.Logger
+	ReadOnly                        bool  // Cap anonymous and authenticated access at read.
+	Compression                     *int  // nil uses the default, 0 disables svndiff compression.
+	MaxRequestSize, MaxResponseSize int64 // Bytes per command; zero disables the limit.
+	MaxConnections                  int   // Concurrent connections per listener; zero is unlimited.
 
 	mu        sync.Mutex
 	listeners map[net.Listener]struct{}
@@ -49,7 +53,14 @@ func (s *Server) Serve(l net.Listener) error {
 		s.mu.Unlock()
 		s.wg.Done()
 	}()
+	var slots chan struct{}
+	if s.MaxConnections > 0 {
+		slots = make(chan struct{}, s.MaxConnections)
+	}
 	for {
+		if slots != nil {
+			slots <- struct{}{}
+		}
 		rw, err := l.Accept()
 		if err != nil {
 			s.mu.Lock()
@@ -61,7 +72,12 @@ func (s *Server) Serve(l net.Listener) error {
 			return err
 		}
 		// Account for accepted sockets even before ServeConn registers them.
-		s.wg.Go(func() { _ = s.ServeConn(context.Background(), rw, "") })
+		s.wg.Go(func() {
+			_ = s.ServeConn(context.Background(), rw, "")
+			if slots != nil {
+				<-slots
+			}
+		})
 	}
 }
 
@@ -71,7 +87,15 @@ func (s *Server) Serve(l net.Listener) error {
 func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser string) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := &connection{reader: rasvn.NewReader(rw), writer: rasvn.NewWriter(rw), tunnelUser: tunnelUser}
+	c := &connection{reader: rasvn.NewLimitedReader(rw, s.MaxRequestSize), tunnelUser: tunnelUser,
+		logger: s.Logger, compression: 5, output: rw, maxResponse: s.MaxResponseSize}
+	if s.Compression != nil {
+		c.compression = *s.Compression
+	}
+	c.writer = rasvn.NewWriter(c)
+	if conn, ok := rw.(net.Conn); ok && c.logger != nil && conn.RemoteAddr() != nil {
+		c.host, _, _ = net.SplitHostPort(conn.RemoteAddr().String())
+	}
 	s.mu.Lock()
 	if s.done != nil {
 		s.mu.Unlock()
@@ -101,7 +125,7 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 		} else if err != nil && s.Logger != nil {
 			// Neither error text nor panic values are safe to log during authentication.
 			code, _ := svn.ErrorCode(err)
-			s.Logger.Debug("svnproto: connection failed", "apr_err", int(code))
+			c.logEvent(slog.LevelDebug, "svnproto: connection failed", int(code))
 		}
 	}()
 	if cl, ok := rw.(io.Closer); ok {

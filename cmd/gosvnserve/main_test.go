@@ -1,0 +1,84 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/svnproto"
+)
+
+func TestOptions(t *testing.T) {
+	for _, args := range [][]string{nil, {"-i", "-d"}, {"-i", "--tunnel-user", "alice"}, {"-t", "--tunnel-user="}, {"-i", "--config-file="}, {"-i", "--max-request-size", "-1"}, {"-i", "-T", "--single-thread"}, {"--service"}} {
+		if run(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard) == 0 {
+			t.Errorf("accepted %v", args)
+		}
+	}
+	for _, arg := range []string{"-h", "--version"} {
+		var out bytes.Buffer
+		if run(t.Context(), []string{arg}, nil, &out, io.Discard) != 0 || !strings.Contains(out.String(), "gosvnserve") {
+			t.Errorf("%s: %s", arg, &out)
+		}
+	}
+}
+
+func TestInetdReadOnly(t *testing.T) {
+	root := t.TempDir()
+	if _, err := repos.Create(t.Context(), filepath.Join(root, "repo"), repos.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, log := filepath.Join(root, "config"), filepath.Join(root, "log")
+	if err := os.WriteFile(cfg, []byte("[general]\nanon-access = write\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	input := "( 2 ( edit-pipeline svndiff1 ) 12:svn://h/repo ) ( ANONYMOUS ( ) ) ( get-latest-rev ( ) ) ( commit ( 3:msg ) ) "
+	var out, stderr bytes.Buffer
+	if run(t.Context(), []string{"--inetd", "-r", root, "--config-file", cfg, "--log-file", log, "-R", "-c", "0"}, strings.NewReader(input), &out, &stderr) != 0 {
+		t.Fatal(stderr.String())
+	}
+	if strings.Contains(out.String(), "svndiff") || !strings.Contains(out.String(), "( success ( 0 ) ) ( failure ( ( 170001 ") {
+		t.Fatal(out.String())
+	}
+	data, err := os.ReadFile(log)
+	if err != nil || !strings.Contains(string(data), "Z - - repo get-latest-rev\n") || !strings.Contains(string(data), "ERR - 0 170001 ") {
+		t.Fatalf("%s: %v", data, err)
+	}
+}
+
+func TestListenOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	l, err := listen(ctx, "[::1]", 0, false)
+	if err != nil {
+		t.Skipf("no IPv6 loopback: %v", err)
+	}
+	defer l.Close()
+	done := make(chan error, 1)
+	go func() { done <- serveConnections(ctx, &svnproto.Server{}, l, true, "", nil, nil) }()
+	conn, err := net.DialTimeout("tcp", l.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(time.Second))
+	var buf [10]byte
+	n, err := io.ReadFull(conn, buf[:])
+	if err != nil || !strings.HasPrefix(string(buf[:n]), "( success ") {
+		t.Fatalf("%q: %v", buf[:n], err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}

@@ -19,18 +19,25 @@ func NewEditor(w *Writer, svndiffVersion int, pending func() error) delta.Editor
 }
 
 func newEditor(w *Writer, svndiffVersion int, pending func() error) *wireEditor {
-	return &wireEditor{w: w, svndiffVersion: svndiffVersion, pending: pending}
+	return &wireEditor{w: w, svndiffVersion: svndiffVersion, pending: pending, compression: zlib.DefaultCompression}
+}
+
+// NewCompressedEditor is NewEditor with an explicit svndiff1 zlib level.
+func NewCompressedEditor(w *Writer, version, level int, pending func() error) delta.Editor {
+	editor := newEditor(w, version, pending)
+	editor.compression = level
+	return editor
 }
 
 type wireEditor struct {
-	w                 *Writer
-	svndiffVersion    int
-	pending           func() error
-	interruptOnCancel func(context.Context) (func(), error)
-	onEarlyAbort      func()
-	mu                sync.Mutex
-	nextToken         uint64
-	done              bool
+	w                           *Writer
+	svndiffVersion, compression int
+	pending                     func() error
+	interruptOnCancel           func(context.Context) (func(), error)
+	onEarlyAbort                func()
+	mu                          sync.Mutex
+	nextToken                   uint64
+	done                        bool
 }
 
 func (editor *wireEditor) CloseEdit(ctx context.Context) error {
@@ -175,7 +182,7 @@ func (file *wireFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (d
 	if err := file.editor.send(ctx, "apply-textdelta", String([]byte(file.token)), optionalChecksumItem(base)); err != nil {
 		return nil, err
 	}
-	handler := delta.NewSvndiffWriter(deltaChunkWriter{ctx: ctx, file: file}, file.editor.svndiffVersion, zlib.DefaultCompression)
+	handler := delta.NewSvndiffWriter(deltaChunkWriter{ctx: ctx, file: file}, file.editor.svndiffVersion, file.editor.compression)
 	return &wireDelta{file: file, handler: handler, ctx: ctx}, nil
 }
 

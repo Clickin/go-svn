@@ -1,0 +1,292 @@
+// Command gosvnserve serves Subversion repositories over TCP or stdio.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/server/svnproto"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr)
+	stop()
+	os.Exit(code)
+}
+
+func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if err := serve(ctx, args, stdin, stdout, stderr); err != nil {
+		fmt.Fprintln(stderr, "gosvnserve:", err)
+		return 1
+	}
+	return 0
+}
+
+// Subversion 1.15.0 svnserve.c: svnserve__options and sub_main.
+func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	var s svnproto.Server
+	f := flag.NewFlagSet("gosvnserve", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	var daemon, inetd, tunnel, once, quiet, help, ipv6, threads bool
+	for _, opt := range []struct {
+		v                 *bool
+		short, long, desc string
+	}{
+		{&daemon, "d", "daemon", "serve TCP in the foreground"},
+		{&inetd, "i", "inetd", "serve one connection on stdin/stdout"},
+		{&tunnel, "t", "tunnel", "serve an authenticated tunnel on stdin/stdout"},
+		{&once, "X", "listen-once", "accept one TCP connection"},
+		{&s.ReadOnly, "R", "read-only", "deny writes"},
+		{&ipv6, "6", "prefer-ipv6", "prefer IPv6 addresses"},
+		{&threads, "T", "threads", "serve connections concurrently (default)"},
+		{&quiet, "q", "quiet", "suppress progress"},
+		{&help, "h", "help", "show usage"},
+	} {
+		f.BoolVar(opt.v, opt.short, false, opt.desc)
+		f.BoolVar(opt.v, opt.long, false, opt.desc)
+	}
+	root := f.String("root", "/", "repository root")
+	f.StringVar(root, "r", "/", "repository root")
+	f.BoolVar(&s.Locator.VirtualHost, "virtual-host", false, "include URL authority under root")
+	f.StringVar(&s.ConfigFile, "config-file", "", "override svnserve.conf")
+	host := f.String("listen-host", "", "listen hostname or IP")
+	port := f.Int("listen-port", 3690, "TCP port")
+	identity := f.String("tunnel-user", "", "tunnel identity (default OS user)")
+	pid := f.String("pid-file", "", "write process ID after listening")
+	logFile := f.String("log-file", "", "append command and error log")
+	version := f.Bool("version", false, "print version")
+	single := f.Bool("single-thread", false, "serve one connection at a time")
+	f.IntVar(&s.MaxConnections, "max-threads", 256, "maximum concurrent clients")
+	f.Bool("foreground", true, "stay in foreground (always)")
+	compression := f.Int("compression", 5, "compression level (0-9)")
+	f.IntVar(compression, "c", 5, "compression level (0-9)")
+	req := f.Uint64("max-request-size", 16, "request limit in MiB (0 disables)")
+	resp := f.Uint64("max-response-size", 0, "response limit in MiB (0 disables)")
+	for _, name := range []string{"M", "memory-cache-size", "cache-txdeltas", "cache-fulltexts", "cache-revprops", "cache-nodeprops", "client-speed", "block-read", "min-threads"} {
+		f.String(name, "", "accepted for compatibility; ignored")
+	}
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if help {
+		fmt.Fprintln(stdout, "usage: gosvnserve [-d | -i | -t | -X] [options]")
+		f.SetOutput(stdout)
+		f.PrintDefaults()
+		return nil
+	}
+	if *version {
+		if !quiet {
+			fmt.Fprint(stdout, "gosvnserve, version ")
+		}
+		fmt.Fprintln(stdout, "0.1.0")
+		return nil
+	}
+	var optionErr error
+	f.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "tunnel-user":
+			if !tunnel || *identity == "" {
+				optionErr = errors.New("--tunnel-user requires -t and a nonempty username")
+			}
+		case "config-file", "pid-file", "log-file", "listen-host":
+			if fl.Value.String() == "" {
+				optionErr = fmt.Errorf("empty --%s", fl.Name)
+			}
+		}
+	})
+	if optionErr != nil {
+		return optionErr
+	}
+	modes := 0
+	for _, mode := range []bool{daemon, inetd, tunnel, once} {
+		if mode {
+			modes++
+		}
+	}
+	if modes != 1 || f.NArg() != 0 {
+		return errors.New("specify exactly one of -d, -i, -t or -X and no positional arguments")
+	}
+	if threads && *single {
+		return errors.New("-T and --single-thread are mutually exclusive")
+	}
+	s.MaxConnections = max(1, s.MaxConnections)
+	if *single {
+		s.MaxConnections = 1
+	}
+	if *req >= 1<<43 || *resp >= 1<<43 {
+		return errors.New("size limit out of range")
+	}
+	s.MaxRequestSize, s.MaxResponseSize = int64(*req<<20), int64(*resp<<20)
+	*compression = max(0, min(9, *compression))
+	s.Compression = compression
+	if *root == "" {
+		return errors.New("empty root")
+	}
+	var err error
+	s.Locator.Root, err = filepath.Abs(*root)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(s.Locator.Root)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("root is not a directory")
+	}
+	if s.ConfigFile != "" {
+		s.ConfigFile, err = filepath.Abs(s.ConfigFile)
+		if err != nil {
+			return err
+		}
+		file, err := os.Open(s.ConfigFile)
+		if err != nil {
+			return err
+		}
+		_, err = config.Parse(file)
+		file.Close()
+		if err != nil {
+			return errors.New("invalid config file")
+		}
+	}
+	if *logFile != "" {
+		file, err := os.OpenFile(*logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		s.Logger = slog.New(logHandler{out: file})
+	} else if once && !quiet {
+		s.Logger = slog.New(logHandler{out: stderr})
+	}
+	if tunnel && *identity == "" {
+		u, err := user.Current()
+		if err != nil {
+			return err
+		}
+		*identity = u.Username
+		if *identity == "" {
+			return errors.New("unknown tunnel user")
+		}
+	}
+	var l net.Listener
+	if daemon || once {
+		l, err = listen(ctx, *host, *port, ipv6)
+		if err != nil {
+			return err
+		}
+		defer l.Close()
+		if *pid != "" {
+			if err := writePID(*pid); err != nil {
+				return err
+			}
+		}
+	} else if stdin == os.Stdin && stdout == os.Stdout {
+		in, out := pollable(os.Stdin), pollable(os.Stdout)
+		defer in.Close()
+		defer out.Close()
+		stdin, stdout = in, out
+	}
+	return serveConnections(ctx, &s, l, once, *identity, stdin, stdout)
+}
+
+// Like svnserve.c:write_pid_file, replace rather than follow an old symlink.
+func writePID(path string) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".gosvnserve-pid-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, err = fmt.Fprintln(file, os.Getpid())
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
+func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, once bool, identity string, stdin io.Reader, stdout io.Writer) error {
+	done := make(chan error, 1)
+	go func() {
+		if l != nil && !once {
+			done <- s.Serve(l)
+			return
+		}
+		var rw io.ReadWriter = struct {
+			io.Reader
+			io.Writer
+		}{stdin, stdout}
+		if once {
+			conn, err := l.Accept()
+			if err != nil {
+				done <- err
+				return
+			}
+			l.Close()
+			rw = conn
+		}
+		done <- s.ServeConn(ctx, rw, identity)
+	}()
+	select {
+	case err := <-done:
+		if ctx.Err() == nil {
+			return err
+		}
+	case <-ctx.Done():
+	}
+	if once {
+		l.Close()
+	} else if l == nil {
+		for _, stream := range []any{stdin, stdout} {
+			if closer, ok := stream.(io.Closer); ok {
+				closer.Close()
+			}
+		}
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.Shutdown(shutdown)
+}
+
+func listen(ctx context.Context, host string, port int, ipv6 bool) (net.Listener, error) {
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") && strings.Contains(host, ":") {
+		host = host[1 : len(host)-1]
+	}
+	network := "tcp4"
+	if ipv6 {
+		network = "tcp6"
+	}
+	if host != "" {
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, errors.New("no listen address")
+		}
+		ip := ips[0]
+		for _, candidate := range ips {
+			if (candidate.IP.To4() == nil) == ipv6 {
+				ip = candidate
+				break
+			}
+		}
+		host = ip.String()
+		network = "tcp"
+	}
+	return net.Listen(network, net.JoinHostPort(host, strconv.Itoa(port)))
+}

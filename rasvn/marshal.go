@@ -45,6 +45,8 @@ func List(values ...Item) Item { return Item{Kind: ListKind, List: values} }
 
 type Decoder struct {
 	reader               *bufio.Reader
+	limited              *io.LimitedReader
+	limit                int64
 	itemsLeft, bytesLeft int
 }
 
@@ -56,6 +58,15 @@ func NewDecoder(reader io.Reader) *Decoder {
 	return &Decoder{reader: bufio.NewReader(reader)}
 }
 
+// NewLimitedReader bounds the wire bytes per item, including nested lists.
+func NewLimitedReader(r io.Reader, limit int64) *Reader {
+	if limit <= 0 {
+		return NewReader(r)
+	}
+	lr := &io.LimitedReader{R: r}
+	return &Decoder{reader: bufio.NewReader(lr), limited: lr, limit: limit}
+}
+
 func (decoder *Decoder) Decode() (Item, error) {
 	return decoder.DecodeLimited(-1, -1)
 }
@@ -63,6 +74,9 @@ func (decoder *Decoder) Decode() (Item, error) {
 // DecodeLimited bounds the total item count (including lists) and aggregate
 // string payload of one Decode. Negative limits disable the respective budget.
 func (decoder *Decoder) DecodeLimited(items, stringBytes int) (Item, error) {
+	if decoder.limited != nil {
+		decoder.limited.N = decoder.limit - int64(decoder.reader.Buffered())
+	}
 	decoder.itemsLeft, decoder.bytesLeft = items, stringBytes
 	first, err := decoder.readNonWhitespace()
 	if err != nil {
@@ -112,6 +126,9 @@ func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
 			return Item{}, malformed("number is larger than maximum")
 		}
 		if value == ':' {
+			if decoder.limited != nil && number > uint64(decoder.limited.N+int64(decoder.reader.Buffered())) {
+				return Item{}, svn.ErrRASvnRequestSize
+			}
 			if number > MaxStringLength {
 				return Item{}, malformed("string length %d exceeds limit %d", number, MaxStringLength)
 			}

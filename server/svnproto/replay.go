@@ -36,7 +36,7 @@ func replay(revs bool) func(*connection, context.Context, []rasvn.Item) error {
 				}
 			}
 			// serve.c: replay_one_revision. Only abort-edit gets an acknowledgement.
-			editor := rasvn.NewEditor(c.writer, c.svndiff, nil)
+			editor := rasvn.NewCompressedEditor(c.writer, c.svndiff, c.compression, nil)
 			if err = c.session.Replay(ctx, rev, low, send, editor); err != nil {
 				if e := editor.AbortEdit(ctx); e != nil {
 					return e

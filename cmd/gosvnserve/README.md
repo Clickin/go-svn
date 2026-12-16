@@ -1,0 +1,30 @@
+# gosvnserve
+
+```sh
+CGO_ENABLED=0 go build ./cmd/gosvnserve
+./gosvnserve -d --listen-host 127.0.0.1 -r /srv/svn
+svn checkout svn://127.0.0.1/myrepo
+```
+
+`-d` **always stays in the foreground**. Use a process supervisor rather than expecting a fork. Specify `-r` and a listen address explicitly: the defaults are `/` and all IPv4 interfaces. As with svnserve, only put trusted repositories and symlinks under the root. `svn://` is not encrypted. For SSH, install a trusted server-side wrapper that runs `gosvnserve -t -r /srv/svn`; never let an untrusted caller choose `--tunnel-user`.
+
+## Compatibility
+
+References below are to Apache Subversion 1.15.0 `subversion/svnserve/` unless noted. Option names and modes follow `svnserve.c:239–425, 787–1134` (`svnserve__options`, `sub_main`). Use separate short flags and separate option arguments, or `--name=value`.
+
+| Options | Behavior |
+| --- | --- |
+| `-d/--daemon`, `--foreground`, `-X/--listen-once` | Foreground TCP daemon or one accepted connection. No daemonization (`svnserve.c:1267`). |
+| `-i/--inetd`, `-t/--tunnel`, `--tunnel-user` | One stdin/stdout connection. Only `-t` supplies an EXTERNAL identity, defaulting to the current OS user. |
+| `-r/--root`, `--virtual-host`, `--config-file` | Repository locator, optional URL authority prefix, required override file if specified. Config is read per connection (`serve.c:3886–4018`). |
+| `-R/--read-only` | Downgrade both write levels to read before authentication. No-access stays denied; path authz still applies (`serve.c:541–567`). |
+| `--listen-host`, `--listen-port`, `-6/--prefer-ipv6` | Port 3690; prefer IPv4 unless `-6`. Accept IPv6 literals, including bracketed addresses. |
+| `--pid-file`, `--log-file` | Replace PID file at listener startup; leave it on exit. Append PID, UTC timestamp, host, user, repository and command or `ERR - 0 code message`. Log command names and safe diagnostics, not client arguments or raw errors (`svnserve.c:683`, `serve.c:155–181`, `logger.c:74–166`). |
+| `-c/--compression` | Clamp to 0–9, default 5. Zero omits compressed capabilities; svndiff1 uses zlib levels, svndiff2 uses LZ4 (`serve.c:2886, 4242`). |
+| `--max-request-size`, `--max-response-size` | MiB per incoming tuple or outgoing command, defaults 16/0; zero disables the respective wire limit. Over-limit streams terminate. Independent decoder safety limits remain, including 64 KiB of control-message strings and 64 MiB per string (`../libsvn_ra_svn/marshal.c:349–379, 1243, 1920`). |
+| `-T/--threads`, `--single-thread`, `--max-threads` | Goroutines by default; limit active clients to one or to the configured maximum (default 256, minimum 1). |
+| `--min-threads`, `-M/--memory-cache-size`, `--cache-txdeltas`, `--cache-fulltexts`, `--cache-revprops`, `--cache-nodeprops`, `--block-read`, `--client-speed` | Accepted and ignored. No APR worker pool, Apache FS cache or network tuning. Apache spells the thread options `--min-threads` and `--max-threads`. |
+| `-q/--quiet`, `--version`, `-h/--help` | Quiet version/one-shot output, Go program version and usage. |
+| `--service` | Unsupported. Windows runs as a console application, not an SCM service (`winservice.c:39–48`). |
+
+SIGINT and SIGTERM cancel connections and wait up to five seconds for shutdown. There is no special SIGHUP reload handler (`svnserve.c:1271–1283, 1361–1362`).

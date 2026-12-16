@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"path/filepath"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
@@ -16,15 +18,34 @@ import (
 )
 
 type connection struct {
-	reader     *rasvn.Reader
-	writer     *rasvn.Writer
-	tunnelUser string
-	svndiff    int
-	session    *ralocal.Session
-	root       string
-	cfg        *server.RepoConfig
-	repo, user string
-	allowed    ralocal.AuthzFunc
+	reader               *rasvn.Reader
+	writer               *rasvn.Writer
+	tunnelUser           string
+	svndiff, compression int
+	logger               *slog.Logger
+	host, logRepo        string
+	output               io.Writer
+	maxResponse, sent    int64
+	session              *ralocal.Session
+	root                 string
+	cfg                  *server.RepoConfig
+	repo, user           string
+	allowed              ralocal.AuthzFunc
+}
+
+func (c *connection) Write(p []byte) (int, error) {
+	if c.maxResponse > 0 && int64(len(p)) > c.maxResponse-c.sent {
+		return 0, svn.ErrRASvnResponseSize
+	}
+	n, err := c.output.Write(p)
+	c.sent += int64(n)
+	return n, err
+}
+
+func (c *connection) logEvent(level slog.Level, message string, code int) {
+	if c.logger != nil {
+		c.logger.Log(context.Background(), level, message, "host", c.host, "user", c.user, "repo", c.logRepo, "apr_err", code)
+	}
 }
 
 func (c *connection) read(pattern string, values ...any) error {
@@ -57,6 +78,7 @@ func (c *connection) failure(err error) error {
 			code = svn.ErrFSGeneral
 		}
 		msg := code.DefaultMessage()
+		c.logEvent(slog.LevelError, msg, int(code))
 		// Svndiff writers may wrap a peer's failure with local I/O context.
 		var e *svn.Error
 		if errors.As(err, &e) && e.Code == code {
@@ -86,7 +108,11 @@ var capabilities = []rasvn.Item{
 }
 
 func (c *connection) handshake(ctx context.Context, s *Server) error {
-	if err := c.reply("w(nn()l)", "success", uint64(2), uint64(2), capabilities); err != nil {
+	greeting := capabilities
+	if c.compression == 0 {
+		greeting = append([]rasvn.Item{capabilities[0]}, capabilities[3:]...)
+	}
+	if err := c.reply("w(nn()l)", "success", uint64(2), uint64(2), greeting); err != nil {
 		return err
 	}
 	var version uint64
@@ -119,6 +145,9 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 			hooks = append(hooks, cap.Word)
 		}
 	}
+	if c.compression == 0 {
+		c.svndiff = 0
+	}
 	// svndiff1 is negotiated, not required.
 	if !pipeline {
 		return svn.NewError(svn.ErrRASvnBadVersion, "Missing edit-pipeline capability")
@@ -143,7 +172,16 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 		}
 		return c.reject(code)
 	}
+	// serve.c: get_access/set_access downgrade write before advertising mechanisms.
+	if s.ReadOnly {
+		cfg.AnonAccess = min(cfg.AnonAccess, server.ReadAccess)
+		cfg.AuthAccess = min(cfg.AuthAccess, server.ReadAccess)
+	}
 	c.cfg, c.repo = cfg, loc.AuthzReposName
+	c.logRepo = c.repo
+	if c.logRepo == "" {
+		c.logRepo = filepath.Base(loc.ReposRoot)
+	}
 	c.root = loc.ReposURL
 	session, err := ralocal.NewSession(loc.Repository.WithClientCapabilities(hooks), c.root, url)
 	if err != nil {
@@ -165,6 +203,7 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	if mergeinfo {
 		repoCaps = append(repoCaps, rasvn.Word("mergeinfo"))
 	}
+	c.logEvent(slog.LevelInfo, "open", 0)
 	return c.reply("w(ccl)", "success", uuid, c.root, repoCaps)
 }
 
@@ -244,6 +283,7 @@ var commands = map[string]func(*connection, context.Context, []rasvn.Item) error
 
 func (c *connection) commands(ctx context.Context) error {
 	for ctx.Err() == nil {
+		c.sent = 0
 		var name string
 		var params []rasvn.Item
 		err := c.read("wl", &name, &params)
@@ -255,6 +295,7 @@ func (c *connection) commands(ctx context.Context) error {
 		}
 		if handle := commands[name]; handle != nil {
 			err = handle(c, ctx, params)
+			c.logEvent(slog.LevelInfo, name, 0)
 			if err == svn.ErrRANotAuthorized {
 				err = c.failure(err)
 			}

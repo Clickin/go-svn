@@ -92,7 +92,7 @@ func reportCommand(command string) func(*connection, context.Context, []rasvn.It
 		}
 
 		peer := &editPeer{c: c}
-		editor := rasvn.NewEditor(c.writer, c.svndiff, peer.pending)
+		editor := rasvn.NewCompressedEditor(c.writer, c.svndiff, c.compression, peer.pending)
 		var reporter ra.Reporter
 		switch command {
 		case "update":

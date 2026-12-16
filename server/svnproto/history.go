@@ -299,10 +299,7 @@ func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
 		return err
 	}
 	if rev.Delta != nil {
-		encoder, err := delta.NewEncoder(deltaChunks{c.writer}, c.svndiff)
-		if err != nil {
-			return err
-		}
+		encoder := delta.NewSvndiffWriter(deltaChunks{c.writer}, c.svndiff, c.compression)
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -318,7 +315,7 @@ func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
 				return err
 			}
 		}
-		if err = encoder.Close(); err != nil {
+		if err := encoder.Close(); err != nil {
 			return err
 		}
 	}

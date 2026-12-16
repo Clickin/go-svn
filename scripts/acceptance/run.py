@@ -34,10 +34,10 @@ def run(job):
         assert source.count('dump_dir, repos_url)') == 1
         actions.write_text(source.replace('dump_dir, repos_url)',
                           "dump_dir, 'file://' + os.path.abspath(repos_dir))"))
-        cmd = (['/bin-svn/svnserve', '-d', '--foreground', '-r', root,
-                '--listen-host', '127.0.0.1', '--listen-port', str(port)] if server == 'apache'
-               else ['/out/server', '-test.run=^TestAcceptanceServer$', '-test.timeout=0'])
-        env = dict(os.environ, HOME=tmp, LC_ALL='C', GOSVN_ACCEPT_ROOT=str(root), GOSVN_ACCEPT_ADDR=addr)
+        binary = '/bin-svn/svnserve' if server == 'apache' else '/out/gosvnserve'
+        cmd = [binary, '-d', '--foreground', '-r', root,
+               '--listen-host', '127.0.0.1', '--listen-port', str(port)]
+        env = dict(os.environ, HOME=tmp, LC_ALL='C')
         log_path = Path(f'/out/{server}-{suite}.log')
         args = ['python3', script, '--bin=/bin-svn', '--tools-bin=/bin-svn', '--url=svn://' + addr]
         listing = subprocess.check_output(args + ['--list'], cwd=root, env=env, text=True)

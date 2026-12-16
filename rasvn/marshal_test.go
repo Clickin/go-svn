@@ -15,6 +15,22 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestWireLimit(t *testing.T) {
+	const wire = "( 2:ab ( 2:cd ) ) "
+	r := NewLimitedReader(strings.NewReader("ok "+wire+wire), int64(len(wire)))
+	for range 3 {
+		if _, err := r.Decode(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := NewLimitedReader(strings.NewReader(wire), int64(len(wire)-1)).Decode(); err == nil {
+		t.Fatal("accepted oversized list")
+	}
+	if _, err := NewLimitedReader(strings.NewReader("50000000:"), 100).Decode(); !errors.Is(err, svn.ErrRASvnRequestSize) {
+		t.Fatal(err)
+	}
+}
+
 func TestDecodeLimited(t *testing.T) {
 	const wire = "( 2:ab ( 2:cd ) ) "
 	for _, limits := range [][2]int{{3, 4}, {4, 3}} {
