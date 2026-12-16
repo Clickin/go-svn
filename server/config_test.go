@@ -137,6 +137,16 @@ func TestRepoConfigSources(t *testing.T) {
 	}
 }
 
+func TestRepoConfigDriveRelative(t *testing.T) {
+	loc := configRepo(t)
+	path := filepath.Join(loc.ReposRoot, "conf", "svnserve.conf")
+	writeConfig(t, path, "[general]\nauthz-db = ^/C:x\n")
+	_, err := server.LoadRepoConfig(t.Context(), loc, "")
+	if !errors.Is(err, svn.ErrAuthzInvalidConfig) || errors.Is(err, svn.ErrBadFilename) != (runtime.GOOS == "windows") {
+		t.Fatalf("authz-db ^/C:x: %v", err)
+	}
+}
+
 func TestRepoConfigPasswordPermission(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("chmod 000 does not reliably deny reads on Windows or as root")

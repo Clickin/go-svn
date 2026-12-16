@@ -39,10 +39,18 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 	if !svnpath.IsURL(url) || (scheme != "svn" && !strings.HasPrefix(scheme, "svn+")) {
 		return nil, fmt.Errorf("%w: Non-svn URL passed to svn server: '%s'", svn.ErrBadURL, url)
 	}
+	host, rest, _ := strings.Cut(path, "/")
 	if !l.VirtualHost {
-		_, path, _ = strings.Cut(path, "/")
+		path = rest
 	}
 	path, err := svnpath.URIDecode(svnpath.RelpathCanonicalize(path))
+	// A vhost authority with a port cannot name a Windows directory.
+	// Never pass e.g. "a:1234" to DirentJoin as a drive-relative path.
+	unmappableHost := os.PathSeparator == '\\' && l.VirtualHost && strings.Contains(host, ":")
+	if unmappableHost {
+		// Validate the entire decoded path without interpreting the host as a volume.
+		path = "vhost/" + path
+	}
 	if err != nil || !validPath(path) {
 		return nil, fmt.Errorf("%w: Couldn't determine repository path for '%s'", svn.ErrBadFilename, url)
 	}
@@ -54,10 +62,13 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		return nil, err
 	}
 	// Like svnserve, follow symlinks placed under Root by the administrator.
-	full := svnpath.DirentJoin(root, path)
-	candidate, err := findRoot(ctx, full)
-	if err != nil {
-		return nil, err
+	var full, candidate string
+	if !unmappableHost {
+		full = svnpath.DirentJoin(root, path)
+		candidate, err = findRoot(ctx, full)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if candidate == "" {
 		return nil, fmt.Errorf("%w: No repository found in '%s'", svn.ErrRASvnReposNotFound, url)

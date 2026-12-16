@@ -3,12 +3,12 @@ package svnproto
 import (
 	"bytes"
 	"errors"
-	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -71,9 +71,7 @@ func TestCommitWire(t *testing.T) {
 func TestChangeRevPropWire(t *testing.T) {
 	s := newServer(t)
 	ctx := t.Context()
-	if err := os.WriteFile(filepath.Join(s.Locator.Root, "repo/hooks/pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	testutil.InstallAcceptingHook(t, filepath.Join(s.Locator.Root, "repo"), "pre-revprop-change")
 	var out bytes.Buffer
 	c := connection{reader: rasvn.NewReader(strings.NewReader(hello + "( EXTERNAL ( ) ) ")), writer: rasvn.NewWriter(&out), tunnelUser: "alice"}
 	if err := c.handshake(ctx, s); err != nil {

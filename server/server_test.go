@@ -90,6 +90,7 @@ func TestLocateErrors(t *testing.T) {
 		{"no_path", "svn://host", false, svn.ErrRASvnReposNotFound, "No repository found in"},
 		{"vhost_off", "svn://a/b/nested", false, svn.ErrRASvnReposNotFound, "No repository found in"},
 		{"vhost_port", "svn://a:1234/b/nested", true, svn.ErrRASvnReposNotFound, "No repository found in"},
+		{"vhost_port_parent", "svn://a:1234/../proj", true, svn.ErrBadFilename, "Couldn't determine repository path"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := server.Locator{Root: root, VirtualHost: tc.vhost}
