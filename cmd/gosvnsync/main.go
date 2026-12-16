@@ -47,7 +47,7 @@ func revisions(value string) (svn.Revnum, svn.Revnum, error) {
 			r.Number = svn.InvalidRevnum
 		case svn.RevisionNumber:
 		default:
-			return 0, 0, fmt.Errorf("Invalid revision range '%s'", value)
+			return 0, 0, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Invalid revision range '%s'", value))
 		}
 	}
 	return rr.Start.Number, rr.End.Number, nil
@@ -141,7 +141,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	case "copy-revprops":
 		if src != "" && !svnpath.IsURL(src) {
 			if rev != "" {
-				return errors.New("Multiple revision arguments encountered")
+				return svn.NewError(svn.ErrCLArgParsingError, "Multiple revision arguments encountered")
 			}
 			rev, src = src, ""
 		}
@@ -150,10 +150,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New(usage)
 		}
 	default:
+		//lint:ignore ST1005 Preserve CLI text; svnsync.c:2301-2306 exits without an SVN error.
 		return fmt.Errorf("Unknown command: '%s'", cmd)
 	}
 	if rev != "" && cmd != "copy-revprops" {
-		return fmt.Errorf("Subcommand '%s' doesn't accept option '-r'", cmd)
+		return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Subcommand '%s' doesn't accept option '-r'", cmd))
 	}
 	start, end, err := revisions(rev)
 	if err != nil {
@@ -161,7 +162,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if both != (credentials{}) {
 		if source != (credentials{}) || dest != (credentials{}) {
-			return errors.New("Cannot mix shared and source/sync credentials")
+			return svn.NewError(svn.ErrCLArgParsingError, "Cannot mix shared and source/sync credentials")
 		}
 		source, dest = both, both
 	}

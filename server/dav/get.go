@@ -134,9 +134,9 @@ func (q *request) get() error {
 			if !ok {
 				return svn.ErrFSNotFound
 			}
-			status := 302
+			status := http.StatusFound
 			if n != "" {
-				status = 301
+				status = http.StatusMovedPermanently
 			}
 			to := fmt.Sprintf("%s/%s?p=%d", q.root, uri(strings.TrimPrefix(loc, "/")), work)
 			if query.Get("kw") == "1" {
@@ -160,7 +160,7 @@ func (q *request) get() error {
 	h.Set("ETag", etag(d, q.name))
 	h.Set("Accept-Ranges", "bytes")
 	if q.r.Header.Get("If-None-Match") == h.Get("ETag") {
-		q.w.WriteHeader(304)
+		q.w.WriteHeader(http.StatusNotModified)
 		return nil
 	}
 	var b bytes.Buffer
@@ -169,7 +169,7 @@ func (q *request) get() error {
 			target := *q.r.URL
 			target.Path += "/"
 			target.RawPath = ""
-			http.Redirect(q.w, q.r, target.RequestURI(), 301)
+			http.Redirect(q.w, q.r, target.RequestURI(), http.StatusMovedPermanently)
 			return nil
 		}
 		title := fmt.Sprintf("%s - Revision %d: /%s", escape(q.repo), q.rev, escape(q.name))

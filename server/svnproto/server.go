@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/otuschhoff/go-svn/rasvn"
@@ -80,8 +81,14 @@ func (s *Server) Serve(l net.Listener) error {
 			if closed {
 				return ErrServerClosed
 			}
-			// Match net/http's backoff for temporary resource exhaustion.
-			if e, ok := err.(net.Error); ok && e.Temporary() {
+			// svnserve.c:575-577 retries only interrupted or dropped connections.
+			if errors.Is(err, acceptInterrupted) || errors.Is(err, acceptAborted) || errors.Is(err, acceptReset) {
+				continue
+			}
+			// Category (c) hardening beyond svnserve: survive resource exhaustion
+			// without spinning until descriptors or memory become available.
+			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
+				errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM) || winsockExhausted(err) {
 				delay = min(max(5*time.Millisecond, 2*delay), time.Second)
 				time.Sleep(delay)
 				continue

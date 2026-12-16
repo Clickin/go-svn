@@ -17,12 +17,13 @@ import (
 )
 
 const (
-	prefix   = "svn:sync-"
-	fromURL  = prefix + "from-url"
-	fromUUID = prefix + "from-uuid"
-	last     = prefix + "last-merged-rev"
-	copying  = prefix + "currently-copying"
-	lock     = prefix + "lock"
+	aprEINVAL svn.Code = 22 // APR_EINVAL (svnsync.c:491,809,818,853,1366,1486,1524,1654).
+	prefix             = "svn:sync-"
+	fromURL            = prefix + "from-url"
+	fromUUID           = prefix + "from-uuid"
+	last               = prefix + "last-merged-rev"
+	copying            = prefix + "currently-copying"
+	lock               = prefix + "lock"
 )
 
 // Mirror binds two distinct sessions. Only svnsync should write to Destination,
@@ -60,7 +61,7 @@ func Info(ctx context.Context, dst ra.Session) (Metadata, error) {
 		return Metadata{}, err
 	}
 	if len(p[fromURL]) == 0 || len(p[fromUUID]) == 0 || len(p[last]) == 0 {
-		return Metadata{}, fmt.Errorf("Repository '%s' is not initialized for synchronization", dst.URL())
+		return Metadata{}, svn.NewError(svn.ErrBadURL, fmt.Sprintf("Repository '%s' is not initialized for synchronization", dst.URL()))
 	}
 	rev, err := revision(p[last])
 	return Metadata{string(p[fromURL]), string(p[fromUUID]), rev}, err
@@ -115,7 +116,7 @@ func (m Mirror) acquire(ctx context.Context) ([]byte, error) {
 		}
 		return token, nil
 	}
-	return nil, errors.New("Couldn't get lock on destination repos after 10 attempts")
+	return nil, svn.NewError(aprEINVAL, "Couldn't get lock on destination repos after 10 attempts")
 }
 
 type operation struct {
@@ -133,7 +134,7 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 		return svn.ErrIncorrectParams
 	}
 	if m.DisableLocking && m.StealLock {
-		return errors.New("--disable-locking and --steal-lock are mutually exclusive")
+		return svn.NewError(svn.ErrCLArgParsingError, "--disable-locking and --steal-lock are mutually exclusive")
 	}
 	op := &operation{Mirror: m, ctx: ctx}
 	if _, err := op.normalize([]byte{}, &op.normalizedRev); err != nil {
@@ -145,14 +146,14 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 		return err
 	}
 	if root != dst.URL() {
-		return fmt.Errorf("Session is rooted at '%s' but the repos root is '%s'", dst.URL(), root)
+		return svn.NewError(aprEINVAL, fmt.Sprintf("Session is rooted at '%s' but the repos root is '%s'", dst.URL(), root))
 	}
 	atomic, err := dst.HasCapability(ctx, ra.CapabilityAtomicRevprops)
 	if err != nil {
 		return err
 	}
 	if !atomic {
-		return errors.New("Target server does not support atomic revision property edits")
+		return svn.NewError(svn.ErrUnsupportedFeature, "Target server does not support atomic revision property edits")
 	}
 	if !m.DisableLocking {
 		token, e := m.acquire(ctx)
@@ -170,7 +171,7 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 			return e
 		}
 		if string(current) != string(token) {
-			return fmt.Errorf("Lock was stolen by '%s'", current)
+			return svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("Lock was stolen by '%s'", current))
 		}
 	}
 	if err = fn(op); err == nil && (op.normalizedRev+op.normalizedNode) > 0 {
@@ -191,14 +192,14 @@ func (m Mirror) Init(ctx context.Context, allowNonEmpty bool) error {
 			return err
 		}
 		if head != 0 && !allowNonEmpty {
-			return errors.New("Destination repository already contains revision history; consider using --allow-non-empty if the repository's revisions are known to mirror their respective revisions in the source repository")
+			return svn.NewError(aprEINVAL, "Destination repository already contains revision history; consider using --allow-non-empty if the repository's revisions are known to mirror their respective revisions in the source repository")
 		}
 		old, found, err := m.Destination.RevProp(ctx, 0, fromURL)
 		if err != nil {
 			return err
 		}
 		if found && !allowNonEmpty {
-			return fmt.Errorf("Destination repository is already synchronizing from '%s'", old)
+			return svn.NewError(aprEINVAL, fmt.Sprintf("Destination repository is already synchronizing from '%s'", old))
 		}
 		root, err := m.Source.RepositoryRoot(ctx)
 		if err != nil {
@@ -219,7 +220,7 @@ func (m Mirror) Init(ctx context.Context, allowNonEmpty bool) error {
 				return err
 			}
 			if latest < head {
-				return errors.New("Destination repository has more revisions than source repository")
+				return svn.NewError(aprEINVAL, "Destination repository has more revisions than source repository")
 			}
 		}
 		uuid, err := m.Source.UUID(ctx)
@@ -250,7 +251,7 @@ func (o *operation) checkpoint() (svn.Revnum, error) {
 		return 0, err
 	}
 	if uuid != info.UUID {
-		return 0, fmt.Errorf("Repository UUID '%s' doesn't match expected UUID '%s'", uuid, info.UUID)
+		return 0, svn.NewError(svn.ErrRAUUIDMismatch, fmt.Sprintf("Repository UUID '%s' doesn't match expected UUID '%s'", uuid, info.UUID))
 	}
 	return info.LastMerged, nil
 }
@@ -271,7 +272,7 @@ func (m Mirror) CopyRevProps(ctx context.Context, start, end svn.Revnum) error {
 				return svn.ErrIncorrectParams
 			}
 			if *r > merged {
-				return fmt.Errorf("Cannot copy revprops for a revision (%d) that has not been synchronized yet", *r)
+				return svn.NewError(aprEINVAL, fmt.Sprintf("Cannot copy revprops for a revision (%d) that has not been synchronized yet", *r))
 			}
 		}
 		step := svn.Revnum(1)
@@ -320,7 +321,7 @@ func (o *operation) sync() error {
 			return err
 		}
 		if r < merged || r-merged > 1 || head != merged && head != r {
-			return fmt.Errorf("Revision being currently copied (%d), last merged revision (%d), and destination HEAD (%d) are inconsistent; have you committed to the destination without using svnsync?", r, merged, head)
+			return svn.NewError(aprEINVAL, fmt.Sprintf("Revision being currently copied (%d), last merged revision (%d), and destination HEAD (%d) are inconsistent; have you committed to the destination without using svnsync?", r, merged, head))
 		}
 		if r == head {
 			if r > merged {
@@ -334,7 +335,7 @@ func (o *operation) sync() error {
 			}
 		}
 	} else if head != merged {
-		return fmt.Errorf("Destination HEAD (%d) is not the last merged revision (%d); have you committed to the destination without using svnsync?", head, merged)
+		return svn.NewError(aprEINVAL, fmt.Sprintf("Destination HEAD (%d) is not the last merged revision (%d); have you committed to the destination without using svnsync?", head, merged))
 	}
 	latest, err := o.Source.LatestRevision(o.ctx)
 	if err != nil || latest <= merged {
@@ -403,7 +404,7 @@ func (p *replay) finish(r svn.Revnum, props svn.Props, ed delta.Editor) error {
 	}
 	p.active = nil
 	if p.committed != r {
-		return fmt.Errorf("Commit created r%d but should have created r%d", p.committed, r)
+		return svn.NewError(aprEINVAL, fmt.Sprintf("Commit created r%d but should have created r%d", p.committed, r))
 	}
 	if err := p.ctx.Err(); err != nil {
 		return err
