@@ -173,7 +173,7 @@ func (session *Session) UUID(ctx context.Context) (string, error) {
 
 func (*Session) HasCapability(_ context.Context, capability ra.Capability) (bool, error) {
 	switch capability {
-	case ra.CapabilityDepth, ra.CapabilityLogRevprops, ra.CapabilityMergeinfo, ra.CapabilityPartialReplay, ra.CapabilityInheritedProps:
+	case ra.CapabilityAtomicRevprops, ra.CapabilityCommitRevprops, ra.CapabilityDepth, ra.CapabilityLogRevprops, ra.CapabilityMergeinfo, ra.CapabilityPartialReplay, ra.CapabilityInheritedProps:
 		return true, nil
 	default:
 		return false, nil

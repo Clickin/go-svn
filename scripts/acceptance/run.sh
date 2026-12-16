@@ -7,5 +7,13 @@ image=gosvn-accept:1.15.0
 docker build --load -t "$image" -f scripts/acceptance/Dockerfile "${SVN_SRC:?set SVN_SRC to an Apache Subversion 1.15.0 source tree}"
 GOOS=linux GOARCH=$(docker image inspect -f '{{.Architecture}}' "$image") CGO_ENABLED=0 \
     go build -o "$out/gosvnserve" ./cmd/gosvnserve
-docker run --rm --network none --user "$(id -u):$(id -g)" \
+# --gosvnsync substitutes only svnsync; both server lanes still run.
+sync_mount=""
+if [ "${1:-}" = --gosvnsync ]; then
+    shift
+    GOOS=linux GOARCH=$(docker image inspect -f '{{.Architecture}}' "$image") CGO_ENABLED=0 \
+        go build -o "$out/svnsync" ./cmd/gosvnsync
+    sync_mount="$out/svnsync:/bin-svn/svnsync:ro"
+fi
+docker run --rm ${sync_mount:+-v "$sync_mount"} --network none --user "$(id -u):$(id -g)" \
     -v "$out:/out" -v "$PWD/scripts/acceptance:/scripts:ro" "$image" python3 /scripts/run.py "$@"
