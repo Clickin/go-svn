@@ -45,6 +45,7 @@ type txnNode struct {
 	copyFromPath    string
 	copyFromRev     svn.Revnum
 	temporaryID     string
+	mutableCopy     string
 	inheritFrom     *txnNode
 }
 
@@ -142,127 +143,127 @@ func (root *TxnRoot) addParent(ctx context.Context, cleaned, parentPath, name st
 }
 
 func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.NodeKind) error {
-	root.transaction.mu.Lock()
-	defer root.transaction.mu.Unlock()
-	cleaned, parentPath, name, err := splitTxnPath(nodePath)
-	if err != nil {
-		return err
-	}
-	parent, ancestors, err := root.addParent(ctx, cleaned, parentPath, name)
-	if err != nil {
-		return err
-	}
-	temporaryID := "_" + strconv.FormatInt(root.transaction.nextNode, 36)
-	root.transaction.nextNode++
-	child := &txnNode{kind: kind, createdPath: cleaned, basePath: cleaned, newNode: true, propsReady: true, properties: make(svn.Props), copyFromRev: svn.InvalidRevnum, temporaryID: temporaryID}
-	child.inheritFrom = parent.copyBranch()
-	if kind == svn.NodeDir {
-		child.childrenReady = true
-		child.children = make(map[string]*txnNode)
-	}
-	parent.children[name] = child
-	return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeAdd, true, false)
+	return root.transaction.withLock(ctx, func() error {
+		cleaned, parentPath, name, err := splitTxnPath(nodePath)
+		if err != nil {
+			return err
+		}
+		parent, ancestors, err := root.addParent(ctx, cleaned, parentPath, name)
+		if err != nil {
+			return err
+		}
+		temporaryID := "_" + strconv.FormatInt(root.transaction.nextNode, 36)
+		root.transaction.nextNode++
+		child := &txnNode{kind: kind, createdPath: cleaned, basePath: cleaned, newNode: true, propsReady: true, properties: make(svn.Props), copyFromRev: svn.InvalidRevnum, temporaryID: temporaryID}
+		child.inheritFrom = parent.copyBranch()
+		if kind == svn.NodeDir {
+			child.childrenReady = true
+			child.children = make(map[string]*txnNode)
+		}
+		parent.children[name] = child
+		return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeAdd, true, false)
+	})
 }
 
 func (root *TxnRoot) Delete(ctx context.Context, nodePath string) error {
-	root.transaction.mu.Lock()
-	defer root.transaction.mu.Unlock()
-	cleaned, parentPath, name, err := splitTxnPath(nodePath)
-	if err != nil {
-		return err
-	}
-	parent, ancestors, err := root.require(ctx, parentPath)
-	if err != nil {
-		return err
-	}
-	if parent.kind != svn.NodeDir {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, parentPath)
-	}
-	if err := parent.loadChildren(ctx); err != nil {
-		return err
-	}
-	child := parent.children[name]
-	if child == nil {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotFound, cleaned)
-	}
-	delete(parent.children, name)
-	return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeDelete, false, false)
+	return root.transaction.withLock(ctx, func() error {
+		cleaned, parentPath, name, err := splitTxnPath(nodePath)
+		if err != nil {
+			return err
+		}
+		parent, ancestors, err := root.require(ctx, parentPath)
+		if err != nil {
+			return err
+		}
+		if parent.kind != svn.NodeDir {
+			return fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, parentPath)
+		}
+		if err := parent.loadChildren(ctx); err != nil {
+			return err
+		}
+		child := parent.children[name]
+		if child == nil {
+			return fmt.Errorf("%w: %s", svn.ErrFSNotFound, cleaned)
+		}
+		delete(parent.children, name)
+		return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeDelete, false, false)
+	})
 }
 
 func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, sourcePath, destinationPath string) error {
-	root.transaction.mu.Lock()
-	defer root.transaction.mu.Unlock()
-	cleaned, parentPath, name, err := splitTxnPath(destinationPath)
-	if err != nil {
-		return err
-	}
-	parent, ancestors, err := root.addParent(ctx, cleaned, parentPath, name)
-	if err != nil {
-		return err
-	}
-	sourceValue, err := root.transaction.filesystem.RevisionRoot(ctx, sourceRevision)
-	if err != nil {
-		return err
-	}
-	sourceRoot := sourceValue.(*Root)
-	sourceNode, err := sourceRoot.nodeAt(ctx, sourcePath)
-	if err != nil {
-		return err
-	}
-	// libsvn_fs_fs/tree.c: copy_helper uses the requested path, not
-	// the last changed path of a descendant shared with an older tree.
-	sourcePath = path.Join("/", sourcePath)
-	copyNode := newTxnNode(sourceRoot, sourcePath, sourceNode)
-	copyNode.createdPath = cleaned
-	copyNode.copyFromPath = sourcePath
-	copyNode.copyFromRev = sourceRevision
-	copyNode.temporaryID = "_" + strconv.FormatInt(root.transaction.nextNode, 36)
-	root.transaction.nextNode++
-	copyNode.dirty = true
-	parent.children[name] = copyNode
-	return root.persist(ctx, append(ancestors, parent), copyNode, fsapi.ChangeAdd, false, false)
+	return root.transaction.withLock(ctx, func() error {
+		cleaned, parentPath, name, err := splitTxnPath(destinationPath)
+		if err != nil {
+			return err
+		}
+		parent, ancestors, err := root.addParent(ctx, cleaned, parentPath, name)
+		if err != nil {
+			return err
+		}
+		sourceValue, err := root.transaction.filesystem.RevisionRoot(ctx, sourceRevision)
+		if err != nil {
+			return err
+		}
+		sourceRoot := sourceValue.(*Root)
+		sourceNode, err := sourceRoot.nodeAt(ctx, sourcePath)
+		if err != nil {
+			return err
+		}
+		// libsvn_fs_fs/tree.c: copy_helper uses the requested path, not
+		// the last changed path of a descendant shared with an older tree.
+		sourcePath = path.Join("/", sourcePath)
+		copyNode := newTxnNode(sourceRoot, sourcePath, sourceNode)
+		copyNode.createdPath = cleaned
+		copyNode.copyFromPath = sourcePath
+		copyNode.copyFromRev = sourceRevision
+		copyNode.mutableCopy = "_" + strconv.FormatInt(root.transaction.nextCopy, 36)
+		root.transaction.nextCopy++
+		copyNode.dirty = true
+		parent.children[name] = copyNode
+		return root.persist(ctx, append(ancestors, parent), copyNode, fsapi.ChangeAdd, false, false)
+	})
 }
 
 func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
 	if name == "" {
 		return fmt.Errorf("%w: empty node property name", svn.ErrIncorrectParams)
 	}
-	root.transaction.mu.Lock()
-	defer root.transaction.mu.Unlock()
-	node, ancestors, err := root.require(ctx, nodePath)
-	if err != nil {
-		return err
-	}
-	if err := node.loadProperties(ctx); err != nil {
-		return err
-	}
-	if value == nil {
-		delete(node.properties, name)
-	} else {
-		node.properties[name] = append([]byte(nil), value...)
-	}
-	node.propsModified = true
-	return root.persist(ctx, ancestors, node, fsapi.ChangeModify, false, true)
+	return root.transaction.withLock(ctx, func() error {
+		node, ancestors, err := root.require(ctx, nodePath)
+		if err != nil {
+			return err
+		}
+		if err := node.loadProperties(ctx); err != nil {
+			return err
+		}
+		if value == nil {
+			delete(node.properties, name)
+		} else {
+			node.properties[name] = append([]byte(nil), value...)
+		}
+		node.propsModified = true
+		return root.persist(ctx, ancestors, node, fsapi.ChangeModify, false, true)
+	})
 }
 
 func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.Reader) error {
 	t := root.transaction
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	node, ancestors, err := root.require(ctx, nodePath)
-	if err != nil {
-		return err
-	}
-	if node.kind != svn.NodeFile {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
-	}
-	if err = t.appendText(ctx, node, reader); err != nil {
-		return err
-	}
-	return root.persist(ctx, ancestors, node, fsapi.ChangeModify, true, false)
+	return root.transaction.withLock(ctx, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		node, ancestors, err := root.require(ctx, nodePath)
+		if err != nil {
+			return err
+		}
+		if node.kind != svn.NodeFile {
+			return fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
+		}
+		if err = t.appendText(ctx, node, reader); err != nil {
+			return err
+		}
+		return root.persist(ctx, ancestors, node, fsapi.ChangeModify, true, false)
+	})
 }
 
 // Keep seekable source views and unfinished deltas in the txn directory.
@@ -374,6 +375,9 @@ func (h *txnWindowHandler) Close() error {
 }
 
 func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*txnNode, error) {
+	if err := root.transaction.checkFresh(); err != nil {
+		return nil, nil, err
+	}
 	cleaned, err := cleanPath(nodePath)
 	if err != nil {
 		return nil, nil, err
@@ -424,16 +428,20 @@ func (node *txnNode) loadChildren(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		childNode := newTxnNode(node.base, path.Join(node.basePath, name), child)
-		childNode.createdPath = path.Join(node.createdPath, name)
-		// Ordinary descendants inherit the branch when made mutable (tree.c: get_copy_inheritance).
-		if child.ID.Copy == "0" || child.CopyRootPath != child.CreatedPath {
-			childNode.inheritFrom = node.copyBranch()
-		}
-		node.children[name] = childNode
+		node.children[name] = node.immutableChild(name, child)
 	}
 	node.childrenReady = true
 	return nil
+}
+
+func (node *txnNode) immutableChild(name string, child NodeRevision) *txnNode {
+	n := newTxnNode(node.base, path.Join(node.basePath, name), child)
+	n.createdPath = path.Join(node.createdPath, name)
+	// Ordinary descendants inherit the branch when made mutable (tree.c:720-795).
+	if child.ID.Copy == "0" || child.CopyRootPath != child.CreatedPath {
+		n.inheritFrom = node.copyBranch()
+	}
+	return n
 }
 
 func (node *txnNode) copyBranch() *txnNode {
@@ -445,13 +453,14 @@ func (node *txnNode) copyBranch() *txnNode {
 
 func (node *txnNode) copyID(rev svn.Revnum) string {
 	branch := node.copyBranch()
-	if !branch.copyFromRev.IsValid() {
-		return branch.baseNode.ID.Copy
+	id := branch.mutableCopy
+	if id == "" {
+		id = branch.baseNode.ID.Copy
 	}
-	if !rev.IsValid() {
-		return branch.temporaryID
+	if rev.IsValid() && strings.HasPrefix(id, "_") {
+		return permanentIDPart(id, rev)
 	}
-	return permanentIDPart(branch.temporaryID, rev)
+	return id
 }
 
 // Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): svn_fs_fs__write_noderev.
@@ -463,6 +472,8 @@ func (node *txnNode) writeCopyHeaders(record *bytes.Buffer, rev svn.Revnum) {
 	rootRev, rootPath := branch.baseNode.CopyRootRev, branch.baseNode.CopyRootPath
 	if branch.copyFromRev.IsValid() {
 		rootRev, rootPath = rev, branch.createdPath
+	} else if !rootRev.IsValid() {
+		rootRev = rev
 	}
 	if rootRev != rev || rootPath != node.createdPath {
 		fmt.Fprintf(record, "copyroot: %d %s\n", rootRev, rootPath)

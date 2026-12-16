@@ -12,6 +12,10 @@ import (
 
 // Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): read_change.
 func parseChanges(data []byte) (map[string]fs.PathChange, error) {
+	return readChanges(data, nil)
+}
+
+func readChanges(data []byte, root *TxnRoot) (map[string]fs.PathChange, error) {
 	result := make(map[string]fs.PathChange)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 4096), 16*1024*1024)
@@ -64,7 +68,14 @@ func parseChanges(data []byte) (map[string]fs.PathChange, error) {
 			}
 			change.CopyFromRev, change.CopyFromPath = revision, path
 		}
-		result[change.Path] = change
+		if root == nil {
+			result[change.Path] = change
+		} else if change.Kind == fs.ChangeReset {
+			delete(root.transaction.changes, name)
+			delete(root.deletions, name)
+		} else {
+			root.recordChange(name, change.Kind, kind, change.TextModified, change.PropsModified, change.CopyFromPath, change.CopyFromRev)
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err

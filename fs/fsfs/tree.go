@@ -545,6 +545,10 @@ func parseDirectoryEntries(data []byte) (map[string]directoryEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return directoryValues(values, "")
+}
+
+func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, error) {
 	entries := make(map[string]directoryEntry, len(values))
 	for name, value := range values {
 		kindText, idText, ok := strings.Cut(string(value), " ")
@@ -555,7 +559,7 @@ func parseDirectoryEntries(data []byte) (map[string]directoryEntry, error) {
 		if err != nil || kind != svn.NodeFile && kind != svn.NodeDir {
 			return nil, fmt.Errorf("%w: invalid directory entry kind %q", svn.ErrFSCorrupt, kindText)
 		}
-		id, err := ParseID(idText)
+		id, err := parseNodeID(idText, txn)
 		if err != nil {
 			return nil, err
 		}

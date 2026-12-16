@@ -1,0 +1,255 @@
+package fsfs
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func txnOK(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func reopen(t *testing.T, repo, name string) fs.Txn {
+	t.Helper()
+	f, err := Open(t.Context(), repo)
+	txnOK(t, err)
+	var opener fs.TxnOpener = f
+	tx, err := opener.OpenTxn(t.Context(), name)
+	txnOK(t, err)
+	return tx
+}
+
+func txnTool(t *testing.T, cmd string, args ...string) string {
+	t.Helper()
+	if _, err := exec.LookPath(cmd); err != nil {
+		t.Skip(cmd + " unavailable")
+	}
+	out, err := exec.Command(cmd, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %v: %v: %s", cmd, args, err, out)
+	}
+	return string(out)
+}
+
+func TestOpenTxn(t *testing.T) {
+	ctx := t.Context()
+	var want string
+	var rev []byte
+	for _, again := range []bool{false, true} {
+		repo := filepath.Join(t.TempDir(), "repo")
+		txnTool(t, "svnadmin", "create", repo)
+		f, err := Open(ctx, repo)
+		txnOK(t, err)
+		tx, err := f.BeginTxn(ctx, 0)
+		txnOK(t, err)
+		r, err := tx.Root(ctx)
+		txnOK(t, err)
+		txnOK(t, tx.ChangeProperty(ctx, "svn:log", []byte("msg")))
+		txnOK(t, r.MakeDir(ctx, "/a"))
+		txnOK(t, r.MakeFile(ctx, "/a/f"))
+		txnOK(t, r.ApplyText(ctx, "/a/f", strings.NewReader("first")))
+		txnOK(t, r.ChangeNodeProp(ctx, "/a/f", "x", []byte("val")))
+		txnOK(t, r.MakeFile(ctx, "/a/g"))
+		txnOK(t, r.Delete(ctx, "/a/g"))
+		if again {
+			old := tx
+			tx = reopen(t, repo, tx.Name())
+			r, err = tx.Root(ctx)
+			txnOK(t, err)
+			if !maps.Equal(old.(*Transaction).changes, tx.(*Transaction).changes) {
+				t.Fatal("different changes")
+			}
+		}
+		p, err := tx.Properties(ctx)
+		txnOK(t, err)
+		if string(p["svn:log"]) != "msg" {
+			t.Fatal(p)
+		}
+		p, err = r.NodeProps(ctx, "/a/f")
+		txnOK(t, err)
+		if string(p["x"]) != "val" {
+			t.Fatal(p)
+		}
+		var b bytes.Buffer
+		txnOK(t, r.FileContents(ctx, "/a/f", &b))
+		if b.String() != "first" {
+			t.Fatal(b.String())
+		}
+		txnOK(t, r.MakeFile(ctx, "/a/h"))
+		txnOK(t, r.ApplyText(ctx, "/a/h", strings.NewReader("second")))
+		_, err = tx.Commit(ctx, nil, false)
+		txnOK(t, err)
+		txnTool(t, "svnadmin", "verify", repo)
+		if got := txnTool(t, "svnlook", "cat", repo, "a/h"); got != "second" {
+			t.Fatal(got)
+		}
+		raw, err := os.ReadFile(f.unpackedRevisionPath(1))
+		txnOK(t, err)
+		if again && !bytes.Equal(raw, rev) {
+			t.Fatal("revision bytes differ")
+		}
+		rev = raw
+		dump := regexp.MustCompile(`UUID: .*|[0-9-]{10}T[0-9:.]+Z`).ReplaceAllString(txnTool(t, "svnadmin", "dump", "-q", repo), "-")
+		if again && dump != want {
+			t.Fatalf("different dump: %s", dump)
+		}
+		want = dump
+	}
+}
+
+func TestOpenTxnWriters(t *testing.T) {
+	ctx := t.Context()
+	if repo := os.Getenv("GO_SVN_TEST_BUSY_REPO"); repo != "" {
+		f, err := Open(ctx, repo)
+		txnOK(t, err)
+		if _, err = f.OpenTxn(ctx, os.Getenv("GO_SVN_TEST_BUSY_NAME")); !errors.Is(err, svn.ErrFSRepBeingWritten) {
+			t.Fatalf("cross-process lock: %v", err)
+		}
+		return
+	}
+	repo := filepath.Join(t.TempDir(), "repo")
+	f, err := Create(ctx, repo, CreateOptions{})
+	txnOK(t, err)
+	tx, err := f.BeginTxn(ctx, 0)
+	txnOK(t, err)
+	tx = reopen(t, repo, tx.Name())
+	r, err := tx.Root(ctx)
+	txnOK(t, err)
+	txnOK(t, r.MakeFile(ctx, "/a"))
+	other := reopen(t, repo, tx.Name())
+	s, err := other.Root(ctx)
+	txnOK(t, err)
+	rd, wr := io.Pipe()
+	done := make(chan error, 1)
+	go func() { err := r.ApplyText(ctx, "/a", rd); rd.CloseWithError(err); done <- err }()
+	_, err = wr.Write([]byte("ok"))
+	txnOK(t, err)
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOpenTxnWriters$")
+	cmd.Env = append(os.Environ(), "GO_SVN_TEST_BUSY_REPO="+repo, "GO_SVN_TEST_BUSY_NAME="+tx.Name())
+	out, subErr := cmd.CombinedOutput()
+	err = s.MakeDir(ctx, "/lost")
+	wr.Close()
+	txnOK(t, <-done)
+	if subErr != nil {
+		t.Fatalf("subprocess: %v: %s", subErr, out)
+	}
+	if !errors.Is(err, svn.ErrFSRepBeingWritten) {
+		t.Fatalf("concurrent: %v", err)
+	}
+	if _, err = s.CheckPath(ctx, "/a"); !errors.Is(err, svn.ErrFSTxnOutOfDate) {
+		t.Fatal("stale read")
+	}
+	if _, err = other.Commit(ctx, nil, false); !errors.Is(err, svn.ErrFSTxnOutOfDate) {
+		t.Fatal("stale commit")
+	}
+	fresh := reopen(t, repo, tx.Name())
+	freshRoot, err := fresh.Root(ctx)
+	txnOK(t, err)
+	var got bytes.Buffer
+	txnOK(t, freshRoot.FileContents(ctx, "/a", &got))
+	if got.String() != "ok" {
+		t.Fatal(got.String())
+	}
+	txnOK(t, fresh.Abort(ctx))
+	if _, err := f.OpenTxn(ctx, tx.Name()); !errors.Is(err, svn.ErrFSNoSuchTransaction) {
+		t.Fatal(err)
+	}
+	t.Run("lstxns", func(t *testing.T) {
+		if out := txnTool(t, "svnadmin", "lstxns", repo); out != "" {
+			t.Fatal(out)
+		}
+	})
+}
+
+func TestOpenTxnInterruptedProto(t *testing.T) {
+	ctx := t.Context()
+	f := concurrentRepo(t)
+	tx, err := f.BeginTxn(ctx, 0)
+	txnOK(t, err)
+	r, err := tx.Root(ctx)
+	txnOK(t, err)
+	txnOK(t, r.MakeFile(ctx, "/a"))
+	txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("first")))
+	file := tx.(*Transaction).protorevPath()
+	txnOK(t, appendFile(file, []byte("partial delta")))
+	tx = reopen(t, f.Path(), tx.Name())
+	r, err = tx.Root(ctx)
+	txnOK(t, err)
+	txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("second")))
+	tx = reopen(t, f.Path(), tx.Name())
+	txnOK(t, os.Truncate(file, 1))
+	if _, err = f.OpenTxn(ctx, tx.Name()); !errors.Is(err, svn.ErrFSIndexInconsistent) {
+		t.Fatalf("short protorev: %v", err)
+	}
+	txnOK(t, tx.Abort(ctx))
+}
+
+func TestOpenTxnPhysical(t *testing.T) {
+	ctx := t.Context()
+	repo := filepath.Join(t.TempDir(), "repo")
+	f, err := Create(ctx, repo, CreateOptions{Format: 6})
+	txnOK(t, err)
+	tx, err := f.BeginTxn(ctx, 0)
+	txnOK(t, err)
+	r, err := tx.Root(ctx)
+	txnOK(t, err)
+	txnOK(t, r.MakeFile(ctx, "/a"))
+	txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("old")))
+	txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("new")))
+	tx = reopen(t, repo, tx.Name())
+	_, err = tx.Commit(ctx, nil, false)
+	txnOK(t, err)
+	root, err := f.RevisionRoot(ctx, 1)
+	txnOK(t, err)
+	var got bytes.Buffer
+	txnOK(t, root.FileContents(ctx, "/a", &got))
+	if got.String() != "new" {
+		t.Fatal(got.String())
+	}
+}
+
+func TestOpenTxnApache(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	repo := filepath.Join(dir, "repo")
+	txnTool(t, "svnadmin", "create", repo)
+	src := filepath.Join(dir, "src")
+	txnOK(t, os.WriteFile(src, []byte("old"), 0600))
+	txnTool(t, "svnmucc", "-m", "base", "-U", "file://"+repo, "mkdir", "a", "put", src, "a/b")
+	// Snapshot while pre-commit still owns the transaction, before RA aborts it.
+	txnOK(t, os.WriteFile(filepath.Join(repo, "hooks", "pre-commit"), []byte("#!/bin/sh\ncp -R \"$1\" \"$1.snap\"\nexit 1\n"), 0755))
+	txnOK(t, os.WriteFile(src, []byte("new"), 0600))
+	if out, err := exec.Command("svnmucc", "-m", "edit", "-U", "file://"+repo, "cp", "1", "a", "c", "put", src, "c/b", "put", src, "c/new", "mkdir", "m", "propset", "x", "y", "m", "put", src, "m/g").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("E165001")) {
+		t.Fatalf("hook: %v %s", err, out)
+	}
+	repo += ".snap"
+	tx := reopen(t, repo, strings.TrimSpace(txnTool(t, "svnadmin", "lstxns", repo)))
+	r, err := tx.Root(ctx)
+	txnOK(t, err)
+	txnOK(t, r.MakeFile(ctx, "/m/h"))
+	txnOK(t, r.ApplyText(ctx, "/m/h", strings.NewReader("more")))
+	txnOK(t, r.Copy(ctx, 1, "/a", "/d"))
+	tx = reopen(t, repo, tx.Name())
+	_, err = tx.Commit(ctx, nil, false)
+	txnOK(t, err)
+	txnTool(t, "svnadmin", "verify", repo)
+	for path, want := range map[string]string{"c/b": "new", "c/new": "new", "d/b": "old", "m/g": "new", "m/h": "more"} {
+		if got := txnTool(t, "svnlook", "cat", repo, path); got != want {
+			t.Fatal(path, got)
+		}
+	}
+}

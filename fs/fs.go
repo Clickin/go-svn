@@ -92,6 +92,11 @@ type FS interface {
 	GetLocks(context.Context, string, svn.Depth) (map[string]*svn.Lock, error)
 }
 
+// TxnOpener is implemented by filesystems that can resume a named transaction.
+type TxnOpener interface {
+	OpenTxn(context.Context, string) (Txn, error)
+}
+
 type Txn interface {
 	Name() string
 	BaseRevision() svn.Revnum
