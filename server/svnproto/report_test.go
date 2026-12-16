@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -68,7 +70,7 @@ func TestReportFailureAtEnd(t *testing.T) {
 		input := "( delete-path ( 1:a ) ) ( delete-path ( 1:b ) ) ( set-path ( 0: 1 false ) ) ( " + end + " ( ) ) ( next ( ) ) "
 		c := connection{reader: rasvn.NewReader(strings.NewReader(input)), writer: rasvn.NewWriter(&out)}
 		r := &failedReporter{}
-		if err := c.acceptReport(t.Context(), r, nil, ""); err != nil {
+		if err := c.acceptReport(t.Context(), r, nil); err != nil {
 			t.Fatal(err)
 		}
 		var next string
@@ -85,65 +87,124 @@ func TestReportFailureAtEnd(t *testing.T) {
 	}
 }
 
-type countReporter struct{ failedReporter }
+func startUpdate(t *testing.T) (net.Conn, <-chan error, func(string), func() rasvn.Item, func(string)) {
+	t.Helper()
+	s := newServer(t)
+	s.MaxRequestSize = 4096
+	client, peer := net.Pipe()
+	t.Cleanup(func() { client.Close() })
+	client.SetDeadline(time.Now().Add(2 * time.Minute))
+	done := make(chan error, 1)
+	go func() { done <- s.ServeConn(t.Context(), peer, "") }()
+	r := rasvn.NewReader(client)
+	read := func() rasvn.Item {
+		t.Helper()
+		item, err := r.Decode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return item
+	}
+	send := func(cmd string) {
+		t.Helper()
+		if _, err := io.WriteString(client, cmd); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expect := func(word string) {
+		t.Helper()
+		if v := read(); v.List[0].Word != word {
+			t.Fatalf("expected %s, got %v", word, v)
+		}
+	}
+	expect("success")
+	send(hello)
+	expect("success")
+	send("( ANONYMOUS ( ) ) ")
+	expect("success")
+	expect("success")
+	send("( update ( ( ) 0: true ) ) ")
+	expect("success")
 
-func (r *countReporter) SetPath(context.Context, string, svn.Revnum, svn.Depth, bool, string) error {
-	r.calls++
-	return nil
+	return client, done, send, read, expect
 }
 
-func TestReportBudget(t *testing.T) {
-	const n = 65536
-	entry := "( set-path ( 65536:" + strings.Repeat("x", n) + " 0 false ) ) "
-	var inputs []io.Reader
-	for range 1025 {
-		inputs = append(inputs, strings.NewReader(entry))
-	}
-	c := connection{reader: rasvn.NewReader(io.MultiReader(inputs...))}
-	r := new(countReporter)
-	if err := c.acceptReport(t.Context(), r, nil, ""); err != svn.ErrRASvnRequestSize || !r.aborted || r.calls > 1024 {
-		t.Fatalf("%v: %+v", err, r)
+func TestLargeReport(t *testing.T) {
+	for _, end := range []string{"finish", "disconnect", "abort", "malformed"} {
+		t.Run(end, func(t *testing.T) {
+			client, done, send, read, expect := startUpdate(t)
+			dir := t.TempDir()
+			for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+				t.Setenv(key, dir)
+			}
+			files := func(want int) {
+				t.Helper()
+				entries, err := os.ReadDir(dir)
+				if err != nil || len(entries) != want {
+					t.Fatalf("spill files: %v, %v; want %d", entries, err, want)
+				}
+			}
+			heap := func() uint64 {
+				runtime.GC()
+				var m runtime.MemStats
+				runtime.ReadMemStats(&m)
+				return m.HeapAlloc
+			}
+			before := heap()
+			send("( set-path ( 0: 0 false ) ) ")
+			n := 100_000
+			if end == "finish" {
+				n = 1_000_000
+			}
+			var batch strings.Builder
+			for i := 1; i < n; i++ {
+				fmt.Fprintf(&batch, "( set-path ( 6:%06d 0 false ( ) exclude ) ) ", i)
+				if i%1000 == 0 {
+					send(batch.String())
+					batch.Reset()
+				}
+			}
+			send(batch.String())
+			files(1)
+			after := heap()
+			t.Logf("heap before: %d, after %d set-paths: %d", before, n, after)
+			if after > before+(32<<20) {
+				t.Fatalf("heap grew from %d to %d", before, after)
+			}
+			switch end {
+			case "finish":
+				send("( finish-report ( ) ) ")
+				expect("success")
+				expect("target-rev")
+				expect("open-root")
+				for item := read(); item.List[0].Word != "close-edit"; item = read() {
+					if item.List[0].Word == "abort-edit" {
+						t.Fatal(item)
+					}
+				}
+				send("( success ( ) ) ")
+				expect("success")
+			case "abort":
+				send("( abort-report ( ) ) ")
+				expect("success")
+			case "malformed":
+				send("( set-path ( ) ) ")
+			}
+			client.Close()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("server blocked")
+			}
+			files(0)
+		})
 	}
 }
 
 func TestReportClientAbort(t *testing.T) {
 	for _, response := range []string{"abort-edit", "failure", "disconnect"} {
 		t.Run(response, func(t *testing.T) {
-			s := newServer(t)
-			client, peer := net.Pipe()
-			defer client.Close()
-			client.SetDeadline(time.Now().Add(5 * time.Second))
-			done := make(chan error, 1)
-			go func() { done <- s.ServeConn(t.Context(), peer, "") }()
-			r := rasvn.NewReader(client)
-			read := func() rasvn.Item {
-				t.Helper()
-				item, err := r.Decode()
-				if err != nil {
-					t.Fatal(err)
-				}
-				return item
-			}
-			send := func(cmd string) {
-				t.Helper()
-				if _, err := io.WriteString(client, cmd); err != nil {
-					t.Fatal(err)
-				}
-			}
-			expect := func(word string) {
-				t.Helper()
-				if v := read(); v.List[0].Word != word {
-					t.Fatalf("expected %s, got %v", word, v)
-				}
-			}
-			expect("success")
-			send(hello)
-			expect("success")
-			send("( ANONYMOUS ( ) ) ")
-			expect("success")
-			expect("success")
-			send("( update ( ( ) 0: true ) ) ")
-			expect("success")
+			client, done, send, read, expect := startUpdate(t)
 			send("( set-path ( 0: 0 true ) ) ( finish-report ( ) ) ")
 			expect("success")
 			expect("target-rev")

@@ -110,15 +110,18 @@ func reportCommand(command string) func(*connection, context.Context, []rasvn.It
 		if err != nil {
 			return c.failure(err)
 		}
-		return c.acceptReport(ctx, reporter, peer, r.target)
+		return c.acceptReport(ctx, reporter, peer)
 	}
 }
 
 // serve.c: accept_report, report_commands. Parse the entire pipeline even
 // after a reporter failure, but never apply another entry after that failure.
-func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, peer *editPeer, target string) error {
-	// Unlike Apache's spill buffer, repos.Report retains each record and joined path.
-	budget := 64 << 20
+func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, peer *editPeer) error {
+	defer func() {
+		if reporter != nil {
+			_ = reporter.AbortReport(ctx)
+		}
+	}()
 	var first error
 	for {
 		var name string
@@ -128,16 +131,15 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 		}
 		switch name {
 		case "abort-report":
-			_ = reporter.AbortReport(ctx)
 		case "finish-report":
 			if err := c.trivialAuthRequest(); err != nil {
 				return err
 			}
 			if first == nil {
 				first = reporter.FinishReport(ctx)
+				reporter = nil
 				return peer.finish(ctx, first)
 			}
-			_ = reporter.AbortReport(ctx)
 		default:
 			entry, err := parseReportEntry(name, params)
 			if err == svn.ErrRASvnUnknownCmd {
@@ -150,11 +152,6 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 				return err
 			}
 			if first == nil {
-				budget -= 128 + len(target) + len(entry.path) + len(entry.url) + len(entry.token)
-				if budget < 0 {
-					_ = reporter.AbortReport(ctx)
-					return svn.ErrRASvnRequestSize
-				}
 				switch name {
 				case "set-path":
 					first = reporter.SetPath(ctx, entry.path, entry.rev, entry.depth, entry.empty, entry.token)
@@ -169,6 +166,10 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 			}
 			continue
 		}
+		if err := reporter.AbortReport(ctx); first == nil {
+			first = err
+		}
+		reporter = nil
 		if first != nil {
 			return c.failure(first)
 		}

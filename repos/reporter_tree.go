@@ -144,15 +144,16 @@ func (b *Report) updateEntry(ctx context.Context, dir delta.DirEditor, src fs.Ro
 		from = ""
 	}
 	if tk == svn.NodeNone {
-		b.skipPathInfo(name)
-		return nil
+		return b.skipPathInfo(name)
 	}
 	allowed, err := b.checkAuth(ctx, to)
 	if err != nil {
 		return err
 	}
 	if !allowed {
-		b.skipPathInfo(name)
+		if err := b.skipPathInfo(name); err != nil {
+			return err
+		}
 		if tk == svn.NodeDir {
 			return dir.AbsentDirectory(ctx, name)
 		}
@@ -242,8 +243,7 @@ func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root
 		return err
 	}
 	if requested == svn.DepthEmpty {
-		b.skipPathInfo(name)
-		return nil
+		return b.skipPathInfo(name)
 	}
 	old, err := reportEntries(ctx, src, base)
 	if err != nil {
@@ -256,7 +256,10 @@ func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root
 	// Consume explicit reports (and intermediate directories) before
 	// reconciling unreported children at their inherited revision.
 	for b.relevant(name) {
-		child, info := b.fetchPathInfo(name)
+		child, info, err := b.fetchPathInfo(name)
+		if err != nil {
+			return err
+		}
 		if child == "" {
 			return svn.ErrReposBadRevisionReport
 		}
@@ -267,9 +270,8 @@ func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root
 		out := path.Join(name, child)
 		sk, tk := old[child], entries[child]
 		excluded := info != nil && info.depth == svn.DepthExclude
-		if excluded || requested == svn.DepthFiles && (sk == svn.NodeDir || tk == svn.NodeDir) {
-			b.skipPathInfo(out)
-		} else {
+		skipDir := requested == svn.DepthFiles && (sk == svn.NodeDir || tk == svn.NodeDir)
+		if !excluded && !skipDir {
 			source := ""
 			if from != "" {
 				source = path.Join(from, child)
@@ -281,7 +283,9 @@ func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root
 			if err = b.updateEntry(ctx, dir, src, source, sk, path.Join(to, child), tk, out, info, depth, below(requested)); err != nil {
 				return err
 			}
-			b.skipPathInfo(out)
+		}
+		if err = b.skipPathInfo(out); err != nil {
+			return err
 		}
 		delete(entries, child)
 		if !excluded || tk != svn.NodeNone {
