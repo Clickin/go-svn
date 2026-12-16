@@ -654,28 +654,33 @@ func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end
 }
 
 func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
-	if err := session.getUsername(ctx); err != nil {
+	if err := session.requireWrite(ctx, len(lockTokens) > 0); err != nil {
 		return nil, err
 	}
 	tokens := make(map[string]string, len(lockTokens))
 	for name, token := range lockTokens {
-		tokens["/"+session.join(name)] = token
+		target := "/" + session.join(name)
+		if !session.lookupWrite(ctx, target) {
+			return nil, svn.ErrRANotAuthorized
+		}
+		tokens[target] = token
 	}
-	return session.repository.GetCommitEditor(ctx, repos.CommitOptions{BasePath: session.base, RepositoryURL: session.rootURL, Properties: properties, LockTokens: tokens, KeepLocks: keepLocks, Callback: callback})
+	return session.repository.GetCommitEditor(ctx, repos.CommitOptions{
+		BasePath: session.base, RepositoryURL: session.rootURL, Properties: properties,
+		LockTokens: tokens, KeepLocks: keepLocks, Callback: callback, Authz: session.authz,
+	})
 }
 
 func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
-	if err := session.getUsername(ctx); err != nil {
-		return err
-	}
-	return session.repository.LockMany(ctx, session.base, pathRevisions, "local", comment, steal, callback)
+	return changeLocks(ctx, session, pathRevisions, true, callback, func(targets map[string]svn.Revnum, report ra.LockCallback) error {
+		return session.repository.LockMany(ctx, session.base, targets, "local", comment, steal, report)
+	})
 }
 
 func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
-	if err := session.getUsername(ctx); err != nil {
-		return err
-	}
-	return session.repository.UnlockMany(ctx, session.base, pathTokens, breakLock, callback)
+	return changeLocks(ctx, session, pathTokens, !breakLock, callback, func(targets map[string]string, report ra.LockCallback) error {
+		return session.repository.UnlockMany(ctx, session.base, targets, breakLock, report)
+	})
 }
 
 func (*Session) Close() error { return nil }

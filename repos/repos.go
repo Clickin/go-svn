@@ -43,7 +43,8 @@ func (repository Repository) WithClientCapabilities(capabilities []string) *Repo
 	return &repository
 }
 
-func (repository *Repository) username() string {
+// Username returns the identity set by WithUser, or "" for anonymous or unset.
+func (repository *Repository) Username() string {
 	if repository.user != nil {
 		return *repository.user
 	}
@@ -130,7 +131,7 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 	} else if oldValue == nil {
 		action = "A"
 	}
-	arguments := []string{repository.path, fmt.Sprint(revision), repository.username(), name, action}
+	arguments := []string{repository.path, fmt.Sprint(revision), repository.Username(), name, action}
 	if _, err := repository.RunHook(ctx, "pre-revprop-change", arguments, value); err != nil {
 		return err
 	}

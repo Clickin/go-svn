@@ -99,6 +99,13 @@ func (repository *Repository) changeLocks(ctx context.Context, targets []lockTar
 		}
 		ready = append(ready, target)
 	}
+	// FSFS checks the username even for breaks, after pre-unlock hooks.
+	if unlock && len(ready) > 0 && repository.user != nil && user == "" {
+		if callbackErr != nil {
+			return errors.Join(svn.ErrFSNoUser, callbackErr)
+		}
+		return svn.ErrFSNoUser
+	}
 	var paths strings.Builder
 	for _, target := range ready {
 		var lock *svn.Lock
