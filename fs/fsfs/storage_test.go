@@ -222,7 +222,9 @@ func TestStorageScale(t *testing.T) {
 				if err = root.MakeFile(ctx, name); err != nil {
 					t.Fatal(err)
 				}
-				if err = root.ApplyText(ctx, name, io.LimitReader(zeros, int64(tc.size))); err != nil {
+				// Keep each payload distinct so rep sharing cannot hide a short write.
+				data := io.MultiReader(bytes.NewBufferString(name), io.LimitReader(zeros, int64(tc.size-len(name))))
+				if err = root.ApplyText(ctx, name, data); err != nil {
 					t.Fatal(err)
 				}
 				if i%100 == 0 {

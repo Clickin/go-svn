@@ -3,6 +3,7 @@ package fsfs
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -27,6 +28,9 @@ type Transaction struct {
 	nextNode   int64
 	protoSize  int64
 	entries    []p2lEntry
+	cache      *sql.DB
+	textReps   map[string]repCandidate
+	nextRep    int64
 }
 
 func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn, error) {
@@ -120,6 +124,7 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 func (transaction *Transaction) Abort(ctx context.Context) error {
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
+	transaction.closeRepCache()
 	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}

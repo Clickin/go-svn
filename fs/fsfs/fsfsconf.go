@@ -43,7 +43,7 @@ func defaultConfig(format int) Config {
 		compression = CompressionLZ4
 	}
 	return Config{
-		EnableRepSharing:         true,
+		EnableRepSharing:         format >= 4,
 		EnableDirDeltification:   format >= 4,
 		EnablePropsDeltification: format >= 4,
 		MaxDeltificationWalk:     1023,
@@ -77,10 +77,10 @@ func readConfig(path string, format int) (Config, error) {
 	if result.FailStop, err = configBool(document, "caches", "fail-stop", result.FailStop); err != nil {
 		return Config{}, err
 	}
-	if result.EnableRepSharing, err = configBool(document, "rep-sharing", "enable-rep-sharing", result.EnableRepSharing); err != nil {
-		return Config{}, err
-	}
 	if format >= 4 {
+		if result.EnableRepSharing, err = configBool(document, "rep-sharing", "enable-rep-sharing", result.EnableRepSharing); err != nil {
+			return Config{}, err
+		}
 		if result.EnableDirDeltification, err = configBool(document, "deltification", "enable-dir-deltification", result.EnableDirDeltification); err != nil {
 			return Config{}, err
 		}

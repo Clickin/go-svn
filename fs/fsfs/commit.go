@@ -47,6 +47,8 @@ type commitBuilder struct {
 	items       []*revisionItem
 	offset      int64
 	physical    bool
+	props       map[string]repCandidate
+	reps        []*Representation
 }
 
 func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[string]string, keepLocks bool) (svn.Revnum, error) {
@@ -55,6 +57,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 	}
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
+	defer transaction.closeRepCache()
 	if transaction.root == nil {
 		rootValue, err := transaction.filesystem.RevisionRoot(ctx, transaction.base)
 		if err != nil {
@@ -65,6 +68,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		transaction.changes = make(map[string]fsapi.PathChange)
 	}
 	var committed svn.Revnum
+	var reps []*Representation
 	err := transaction.filesystem.withDBLock(ctx, "write-lock", func() error {
 		youngest, err := transaction.filesystem.YoungestRevision(ctx)
 		if err != nil {
@@ -86,9 +90,13 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		}
 		committed = youngest + 1
 		builder := &commitBuilder{transaction: transaction, revision: committed, nextItem: 3 + int64(len(transaction.entries)), nodes: make(map[*txnNode]*commitNode), offset: transaction.protoSize, physical: transaction.filesystem.format.Addressing == AddressingPhysical}
+		if transaction.filesystem.config.EnableRepSharing {
+			builder.props = make(map[string]repCandidate)
+		}
 		if err := builder.buildNode(ctx, transaction.root.node); err != nil {
 			return err
 		}
+		reps = builder.reps
 		changes, err := builder.buildChanges(ctx)
 		if err != nil {
 			return err
@@ -142,6 +150,9 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 	})
 	if err == nil {
 		err = removeIfExists(transaction.protorevPath() + "-lock")
+	}
+	if err == nil && transaction.filesystem.config.EnableRepSharing {
+		err = transaction.cacheReps(context.WithoutCancel(ctx), reps)
 	}
 	return committed, err
 }
@@ -231,7 +242,9 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 		}
 	} else if node.text != nil {
 		rep := *node.text
-		rep.Revision = builder.revision
+		if !rep.Revision.IsValid() {
+			rep.Revision = builder.revision
+		}
 		info.text = &rep
 	}
 	if node.propsModified {
@@ -248,6 +261,13 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 			info.properties, err = builder.container(ctx, node, kind, properties.Bytes())
 			if err != nil {
 				return err
+			}
+		}
+	}
+	if builder.props != nil {
+		for _, r := range []*Representation{info.text, info.properties} {
+			if r != nil && r.SHA1 != "" && r.Revision == builder.revision {
+				builder.reps = append(builder.reps, r)
 			}
 		}
 	}
@@ -277,7 +297,11 @@ func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte
 		fmt.Fprintf(&record, "text: %s\n", formatRepresentation(info.text))
 	}
 	if info.properties != nil {
-		fmt.Fprintf(&record, "props: %s\n", formatRepresentation(info.properties))
+		props := *info.properties
+		if builder.transaction.filesystem.format.Number >= 8 {
+			props.SHA1 = ""
+		}
+		fmt.Fprintf(&record, "props: %s\n", formatRepresentation(&props))
 	}
 	fmt.Fprintf(&record, "cpath: %s\n", node.createdPath)
 	node.writeCopyHeaders(&record, info.id.Revision)

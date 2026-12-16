@@ -26,16 +26,24 @@ type baseStream struct {
 }
 
 func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, error) {
+	if rep == nil {
+		return nil, nil
+	}
+	h, err := fs.readRepresentation(rep)
+	if err != nil {
+		return nil, err
+	}
+	return fs.openStream(ctx, h)
+}
+
+func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStream, error) {
 	var top, last *baseStream
-	for depth := 0; rep != nil; depth++ {
+	var err error
+	for depth := 0; ; depth++ {
 		if depth >= maxRepresentationDepth {
+			h.close()
 			top.close()
 			return nil, fmt.Errorf("%w: excessive delta depth", svn.ErrFSCorrupt)
-		}
-		h, err := fs.readRepresentation(rep)
-		if err != nil {
-			top.close()
-			return nil, err
 		}
 		r := &baseStream{ctx: ctx, header: h}
 		if last == nil {
@@ -51,7 +59,14 @@ func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, e
 				return nil, err
 			}
 		}
-		rep = h.base
+		if h.base == nil {
+			break
+		}
+		h, err = fs.readRepresentation(h.base)
+		if err != nil {
+			top.close()
+			return nil, err
+		}
 	}
 	return top, nil
 }
