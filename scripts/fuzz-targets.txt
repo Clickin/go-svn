@@ -10,6 +10,7 @@
 ./rasvn FuzzReader
 ./server/authz FuzzParse
 ./server/authz FuzzCheck
+./server/userdb FuzzVerifyCRAM
 ./svn/hashfile FuzzRead
 ./svn/path FuzzURICanonicalize
 ./svn/skel FuzzParse
