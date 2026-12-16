@@ -33,6 +33,20 @@ type Session struct {
 
 func init() { ra.Register("file", open) }
 
+// NewSession returns a session over an already opened repository. rootURL is the URL clients use for the
+// repository root and sessionURL must equal rootURL or be below it. The session does not take ownership of
+// repository; Close does not close it.
+func NewSession(repository *repos.Repository, rootURL, sessionURL string) (*Session, error) {
+	if repository == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	session := &Session{repository: repository, rootURL: strings.TrimSuffix(rootURL, "/")}
+	if err := session.Reparent(context.Background(), sessionURL); err != nil {
+		return nil, err
+	}
+	return session, nil
+}
+
 func open(ctx context.Context, parsed *url.URL, _ *ra.Callbacks) (ra.Session, string, error) {
 	if parsed.Host != "" && (!strings.EqualFold(parsed.Hostname(), "localhost") || parsed.Port() != "") {
 		return nil, "", fmt.Errorf("%w: file URL host %q", svn.ErrRAIllegalURL, parsed.Host)
@@ -51,11 +65,16 @@ func open(ctx context.Context, parsed *url.URL, _ *ra.Callbacks) (ra.Session, st
 		return nil, "", err
 	}
 	rootURL := fileURL(repositoryPath)
-	sessionURL := rootURL
-	if base != "" {
-		sessionURL += "/" + strings.Join(strings.Split(base, string(filepath.Separator)), "/")
+	base = filepath.ToSlash(base)
+	session, err := NewSession(repository, rootURL, rootURL+"/"+svnpath.URIEncode(base))
+	if err != nil {
+		return nil, "", err
 	}
-	return &Session{repository: repository, rootURL: rootURL, url: sessionURL, base: filepath.ToSlash(base)}, sessionURL, nil
+	// Historically file sessions expose the decoded child path in their URL.
+	if base != "" {
+		session.url = rootURL + "/" + base
+	}
+	return session, session.URL(), nil
 }
 
 func localFilePath(decodedPath, goos string) string {

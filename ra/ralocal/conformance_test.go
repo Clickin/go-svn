@@ -23,6 +23,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/conformance"
 	_ "github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -32,7 +33,7 @@ func TestConformanceAcrossFSFSFormats(t *testing.T) {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
 			repository := extractFixture(t, number)
 			rootURL := fileURL(repository)
-			conformance.Run(t, conformance.Fixture{
+			fixture := conformance.Fixture{
 				Open: func(t *testing.T) ra.Session {
 					t.Helper()
 					session, _, err := ra.Open(context.Background(), rootURL, nil)
@@ -51,9 +52,42 @@ func TestConformanceAcrossFSFSFormats(t *testing.T) {
 				LatestTime: time.Date(2020, 1, 5, 0, 0, 0, 0, time.UTC),
 				RevProp:    "svn:log",
 				RevValue:   "delete executable",
-			})
+			}
+			conformance.Run(t, fixture)
+			if number == 8 {
+				t.Run("NewSession", func(t *testing.T) {
+					repo, err := repos.Open(t.Context(), repository)
+					if err != nil {
+						t.Fatal(err)
+					}
+					fixture.RootURL = clientRoot
+					fixture.Open = clientOpener(repo)
+					conformance.Run(t, fixture)
+				})
+			}
 		})
 	}
+}
+
+const clientRoot = "svn://example.invalid/repo"
+
+func clientOpener(repo *repos.Repository) func(*testing.T) ra.Session {
+	return func(t *testing.T) ra.Session {
+		t.Helper()
+		session, err := NewSession(repo, clientRoot, clientRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return session
+	}
+}
+
+func TestNewSessionWrites(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conformance.RunWrites(t, conformance.WriteFixture{Open: clientOpener(repo), RootURL: clientRoot})
 }
 
 func TestWriteConformance(t *testing.T) {

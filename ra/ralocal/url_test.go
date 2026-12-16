@@ -2,6 +2,7 @@ package ralocal
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,65 @@ import (
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestNewSession(t *testing.T) {
+	repo, err := repos.Open(t.Context(), extractFixture(t, 8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		repo      *repos.Repository
+		url, base string
+		wantErr   error
+	}{
+		{"nil repository", nil, clientRoot, "", svn.ErrIncorrectParams},
+		{"outside root", repo, clientRoot + "-other", "", svn.ErrRAIllegalURL},
+		{"escape", repo, clientRoot + "/%2E%2E/outside", "", svn.ErrRAIllegalURL},
+		{"escaped child", repo, clientRoot + "/missing%20dir/", "missing dir", nil},
+		{"equal root", repo, clientRoot, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session, err := NewSession(tc.repo, clientRoot+"/", tc.url)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("NewSession error = %v, want %v", err, tc.wantErr)
+			}
+			if err == nil && (session.rootURL != clientRoot || session.URL() != strings.TrimSuffix(tc.url, "/") || session.base != tc.base) {
+				t.Fatalf("unexpected session: %+v", session)
+			}
+		})
+	}
+}
+
+func TestNewSessionReparentAndSwitch(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Open(ctx, extractFixture(t, 8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := NewSession(repo, clientRoot, clientRoot+"/trunk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kind, err := session.CheckPath(ctx, "README.txt", 4); err != nil || kind != svn.NodeFile {
+		t.Fatalf("child session CheckPath = %v, %v", kind, err)
+	}
+	for _, tc := range []struct {
+		url     string
+		wantErr error
+	}{
+		{clientRoot + "/branches", nil},
+		{"svn://other.invalid/repo/trunk", svn.ErrRAIllegalURL},
+	} {
+		if err := session.Reparent(ctx, tc.url); !errors.Is(err, tc.wantErr) {
+			t.Errorf("Reparent(%q) = %v, want %v", tc.url, err, tc.wantErr)
+		}
+		_, err := session.DoSwitch(ctx, 4, "", svn.DepthInfinity, tc.url, true, false, delta.NewTreeBuilder())
+		if !errors.Is(err, tc.wantErr) {
+			t.Errorf("DoSwitch(%q) = %v, want %v", tc.url, err, tc.wantErr)
+		}
+	}
+}
 
 func TestRelativeURL(t *testing.T) {
 	const root = "file:///repo"
@@ -71,6 +131,12 @@ func TestEscapedURLReparentAndSwitch(t *testing.T) {
 	session, _, err := ra.Open(ctx, repo.URL(), nil)
 	check(err)
 	defer session.Close()
+	child, actual, err := ra.Open(ctx, repo.URL()+"/%2520", nil)
+	check(err)
+	defer child.Close()
+	if actual != repo.URL()+"/%20" || child.URL() != actual || child.(*Session).base != "%20" {
+		t.Fatalf("file URL decoded twice: %q, %+v", actual, child)
+	}
 	branch := repo.URL() + "/b%20one"
 	check(session.Reparent(ctx, branch))
 	var buf strings.Builder
