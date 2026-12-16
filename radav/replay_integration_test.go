@@ -5,6 +5,9 @@ package radav_test
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
+	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -83,7 +86,8 @@ func compareReplayDump(t *testing.T, root string, server *servers.HTTPD, rules s
 		t.Fatal(err)
 	}
 	defer remote.Close()
-	dump := run(nil, rdump, "dump", "-q", "--incremental", "-r1:HEAD", "--non-interactive", "--no-auth-cache", "--config-dir", t.TempDir(), "--trust-server-cert-failures=unknown-ca,cn-mismatch", "--username", user, "--password", password, remote.URL())
+	args := []string{"--non-interactive", "--no-auth-cache", "--config-dir", t.TempDir(), "--trust-server-cert-failures=unknown-ca,cn-mismatch", "--username", user, "--password", password, remote.URL()}
+	dump := run(nil, rdump, append([]string{"dump", "-q", "--incremental", "-r1:HEAD"}, args...)...)
 	if bytes.Contains(dump, []byte("Node-path: tags\n")) != (rules == "") {
 		t.Fatal("unexpected visibility of tags in svnrdump")
 	}
@@ -117,5 +121,32 @@ func compareReplayDump(t *testing.T, root string, server *servers.HTTPD, rules s
 	canonical := func(dir string) []byte { return run(nil, admin, "dump", "-q", "--incremental", "-r1:4", dir) }
 	if want, got := canonical(oracle), canonical(mirror); !bytes.Equal(want, got) {
 		t.Fatalf("svnrdump mirror:\n%s\nradav mirror:\n%s", want, got)
+	}
+	if rules == "" {
+		return
+	}
+	// libsvn_repos/fs-wrap.c: svn_repos_fs_revision_proplist. Only tags
+	// is hidden in r1; every change is hidden in the new r5.
+	client := testutil.RequireTool(t, "svn", "GOSVN_SVN")
+	run(nil, client, "mkdir", (&url.URL{Scheme: "file", Path: source + "/tags/private"}).String(), "-m", "hidden")
+	for r, count := range map[svn.Revnum]int{1: 2, 5: 0} {
+		data := run(nil, client, append([]string{"proplist", "--revprop", "--xml", "-v", fmt.Sprintf("-r%d", r)}, args...)...)
+		var list struct {
+			Props []struct {
+				Name  string `xml:"name,attr"`
+				Value string `xml:",chardata"`
+			} `xml:"revprops>property"`
+		}
+		if err := xml.Unmarshal(data, &list); err != nil || len(list.Props) != count {
+			t.Fatalf("ra_serf r%d: %s (%v)", r, data, err)
+		}
+		want := svn.Props{}
+		for _, p := range list.Props {
+			want[p.Name] = []byte(p.Value)
+		}
+		got, err := remote.RevProps(ctx, r)
+		if err != nil || !maps.EqualFunc(got, want, bytes.Equal) {
+			t.Fatalf("r%d: radav %q (%v), ra_serf %q", r, got, err, want)
+		}
 	}
 }
