@@ -15,6 +15,24 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestAnonymousCommitOmitsAuthor(t *testing.T) {
+	repository, err := Create(t.Context(), filepath.Join(t.TempDir(), "repository"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// commitHookFile supplies an author that the anonymous view must remove.
+	if err := commitHookFile(repository.WithUser(""), nil); err != nil {
+		t.Fatal(err)
+	}
+	props, err := repository.RevisionProps(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if author, ok := props["svn:author"]; ok {
+		t.Fatalf("anonymous commit stored svn:author = %q", author)
+	}
+}
+
 func TestCommitHooks(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX hook fixture is not executable on Windows")
