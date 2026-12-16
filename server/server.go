@@ -55,15 +55,12 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 	}
 	// Like svnserve, follow symlinks placed under Root by the administrator.
 	full := svnpath.DirentJoin(root, path)
-	candidate := full
-	for !isRepository(candidate) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if svnpath.DirentIsRoot(candidate) {
-			return nil, fmt.Errorf("%w: No repository found in '%s'", svn.ErrRASvnReposNotFound, url)
-		}
-		candidate = svnpath.DirentDirname(candidate)
+	candidate, err := findRoot(ctx, full)
+	if err != nil {
+		return nil, err
+	}
+	if candidate == "" {
+		return nil, fmt.Errorf("%w: No repository found in '%s'", svn.ErrRASvnReposNotFound, url)
 	}
 	local := svnpath.DirentLocalStyle(candidate)
 	repo, err := repos.Open(ctx, local)
@@ -96,6 +93,19 @@ func validPath(path string) bool {
 		}
 	}
 	return true
+}
+
+func findRoot(ctx context.Context, candidate string) (string, error) {
+	for !isRepository(candidate) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if svnpath.DirentIsRoot(candidate) {
+			return "", nil
+		}
+		candidate = svnpath.DirentDirname(candidate)
+	}
+	return candidate, nil
 }
 
 func isRepository(dir string) bool {
