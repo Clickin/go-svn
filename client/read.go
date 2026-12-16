@@ -238,6 +238,15 @@ type PropertyOptions struct {
 	Base  bool
 }
 
+func regularProps(properties svn.Props) svn.Props {
+	for key := range properties {
+		if !svn.IsRegularProp(key) {
+			delete(properties, key)
+		}
+	}
+	return properties
+}
+
 func (client *Client) PropList(ctx context.Context, targetValue string, options PropertyOptions) (svn.Props, error) {
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
@@ -257,11 +266,11 @@ func (client *Client) PropList(ctx context.Context, targetValue string, options 
 	}
 	if kind == svn.NodeFile {
 		_, properties, err := target.session.GetFile(ctx, target.path, target.revision, nil, true)
-		return properties, err
+		return regularProps(properties), err
 	}
 	if kind == svn.NodeDir {
 		_, _, properties, err := target.session.GetDir(ctx, target.path, target.revision, 0)
-		return properties, err
+		return regularProps(properties), err
 	}
 	return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, targetValue)
 }

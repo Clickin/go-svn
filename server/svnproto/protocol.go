@@ -203,6 +203,13 @@ func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 var commands = map[string]func(*connection, context.Context, []rasvn.Item) error{
 	"reparent":       (*connection).reparent,
 	"get-latest-rev": (*connection).latest,
+	"get-dated-rev":  (*connection).dated,
+	"rev-proplist":   (*connection).revProplist,
+	"rev-prop":       (*connection).revProp,
+	"check-path":     (*connection).checkPath,
+	"stat":           (*connection).stat,
+	"get-file":       (*connection).getFile,
+	"get-dir":        (*connection).getDir,
 }
 
 func (c *connection) commands(ctx context.Context) error {

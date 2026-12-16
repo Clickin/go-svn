@@ -142,7 +142,7 @@ func (client *Client) diffSnapshot(ctx context.Context, value DiffTarget, depth 
 			displayPath = target.workingInfo.Path
 			repositoryPath = target.workingInfo.RepositoryPath
 		}
-		nodes[path.Base(target.url)] = diffNode{kind: kind, content: content.Bytes(), properties: properties, displayPath: displayPath, repositoryPath: repositoryPath}
+		nodes[path.Base(target.url)] = diffNode{kind: kind, content: content.Bytes(), properties: regularProps(properties), displayPath: displayPath, repositoryPath: repositoryPath}
 		return nodes, target.revision, nil
 	}
 	_, _, rootProperties, err := target.session.GetDir(ctx, target.path, target.revision, 0)
@@ -157,7 +157,7 @@ func (client *Client) diffSnapshot(ctx context.Context, value DiffTarget, depth 
 	if target.workingInfo != nil {
 		rootRepositoryPath = target.workingInfo.RepositoryPath
 	}
-	nodes["."] = diffNode{kind: svn.NodeDir, properties: rootProperties, displayPath: displayPath, repositoryPath: rootRepositoryPath}
+	nodes["."] = diffNode{kind: svn.NodeDir, properties: regularProps(rootProperties), displayPath: displayPath, repositoryPath: rootRepositoryPath}
 	err = target.listChildren(ctx, nil, depth, svn.DirentKind, func(name string, entry *svn.Dirent) error {
 		nodeDisplayPath := name
 		if target.workingInfo != nil {
@@ -174,13 +174,13 @@ func (client *Client) diffSnapshot(ctx context.Context, value DiffTarget, depth 
 			if err != nil {
 				return err
 			}
-			node.content, node.properties = content.Bytes(), properties
+			node.content, node.properties = content.Bytes(), regularProps(properties)
 		} else {
 			_, _, properties, err := target.session.GetDir(ctx, path.Join(target.path, name), target.revision, 0)
 			if err != nil {
 				return err
 			}
-			node.properties = properties
+			node.properties = regularProps(properties)
 		}
 		nodes[name] = node
 		return nil

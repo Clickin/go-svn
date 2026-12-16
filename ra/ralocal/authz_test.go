@@ -91,6 +91,8 @@ func TestAuthzReads(t *testing.T) {
 			var buf bytes.Buffer
 			_, _, err = s.GetFile(ctx, target, 2, &buf, true)
 			check("GetFile", err)
+			_, err = s.FileChecksum(ctx, target, 2, svn.ChecksumMD5)
+			check("FileChecksum", err)
 			if (test.allow && buf.String() != "trunk/a") || (!test.allow && buf.Len() != 0) {
 				t.Errorf("contents %q", buf.String())
 			}

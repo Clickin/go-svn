@@ -1,0 +1,79 @@
+package ralocal
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+
+	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+// FileChecksum returns the stored checksum of a readable file.
+func (session *Session) FileChecksum(ctx context.Context, name string, revision svn.Revnum, kind svn.ChecksumKind) (*svn.Checksum, error) {
+	full := session.join(name)
+	root, rev, err := session.readRoot(ctx, full, revision)
+	if err != nil {
+		return nil, err
+	}
+	sum, err := root.FileChecksum(ctx, full, kind)
+	if errors.Is(err, svn.ErrFSNotDirectory) {
+		return nil, session.notDirectory(ctx, root, full, rev)
+	}
+	return sum, err
+}
+
+// FSFS tree.c: distinguish a file target from a non-directory ancestor.
+func (session *Session) notDirectory(ctx context.Context, root fs.Root, full string, rev svn.Revnum) error {
+	for i := range full {
+		if full[i] != '/' || !session.lookupRead(ctx, full[:i]) {
+			continue
+		}
+		parent := full[:i]
+		kind, err := root.CheckPath(ctx, parent)
+		if err != nil {
+			break
+		}
+		if kind != svn.NodeFile {
+			continue
+		}
+		uuid, err := session.UUID(ctx)
+		if err != nil {
+			return err
+		}
+		child := svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("'/%s' is not a directory in filesystem '%s'", parent, uuid))
+		return svn.Wrap(svn.ErrFSNotDirectory, fmt.Sprintf("Failure opening '/%s' in revision %d", parent, rev), child)
+	}
+	return svn.NewError(svn.ErrFSNotDirectory, "Can't get entries of non-directory")
+}
+
+// serve.c: get_props. Committed info belongs to the authorized node, not
+// the history-filtered revision property list.
+func (session *Session) entryProps(ctx context.Context, root fs.Root, full string) (svn.Props, error) {
+	props, err := root.NodeProps(ctx, full)
+	if err != nil {
+		return nil, err
+	}
+	created, err := root.NodeCreatedRevision(ctx, full)
+	if err != nil {
+		return nil, err
+	}
+	info, err := session.repository.RevisionProps(ctx, created)
+	if err != nil {
+		return nil, err
+	}
+	uuid, err := session.UUID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	props["svn:entry:uuid"] = []byte(uuid)
+	props["svn:entry:committed-rev"] = []byte(strconv.FormatInt(int64(created), 10))
+	if date, ok := info["svn:date"]; ok {
+		props["svn:entry:committed-date"] = date
+	}
+	if author, ok := info["svn:author"]; ok {
+		props["svn:entry:last-author"] = author
+	}
+	return props, nil
+}

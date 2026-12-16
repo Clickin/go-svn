@@ -282,7 +282,7 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 	}
 	var props svn.Props
 	if wantProps {
-		props, err = root.NodeProps(ctx, fullPath)
+		props, err = session.entryProps(ctx, root, fullPath)
 	}
 	return resolved, props, err
 }
@@ -294,14 +294,10 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	if err != nil {
 		return nil, svn.InvalidRevnum, nil, err
 	}
-	kind, err := root.CheckPath(ctx, fullPath)
-	if err != nil || kind != svn.NodeDir {
-		if err == nil {
-			err = svn.NewError(svn.ErrFSNotFound, name)
-		}
-		return nil, svn.InvalidRevnum, nil, err
-	}
 	children, err := root.DirEntries(ctx, fullPath)
+	if errors.Is(err, svn.ErrFSNotDirectory) {
+		err = session.notDirectory(ctx, root, fullPath, resolved)
+	}
 	if err != nil {
 		return nil, svn.InvalidRevnum, nil, err
 	}
@@ -318,7 +314,7 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 		entry.Path = child.Name
 		entries = append(entries, *entry)
 	}
-	props, err := root.NodeProps(ctx, fullPath)
+	props, err := session.entryProps(ctx, root, fullPath)
 	return entries, resolved, props, err
 }
 

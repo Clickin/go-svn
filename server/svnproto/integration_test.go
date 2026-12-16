@@ -20,25 +20,6 @@ import (
 	"github.com/otuschhoff/go-svn/rasvn"
 )
 
-// info falls back from unsupported stat to check-path after the HEAD lookup.
-// Neither is implemented yet, so the CLI cannot complete this command.
-func TestApacheInfo(t *testing.T) {
-	s := newServer(t)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	go s.Serve(l)
-	defer s.Shutdown(ctx)
-	cmd := exec.CommandContext(ctx, "svn", "info", "--non-interactive", "--config-dir", t.TempDir(), "svn://"+l.Addr().String()+"/repo")
-	out, err := cmd.CombinedOutput()
-	if err == nil || !bytes.Contains(out, []byte("E210001: Unknown editor command 'check-path'")) {
-		t.Fatalf("expected unsupported check-path: %v: %s", err, out)
-	}
-}
-
 // -i runs Apache's normal untunnelled server over stdin/stdout. Give both
 // implementations identical scripts and the same FSFS repo; only challenges vary.
 func TestApacheWire(t *testing.T) {
@@ -57,6 +38,8 @@ func TestApacheWire(t *testing.T) {
 		{"commands", "", hello + auth + latest + reparent("svn://h/repo/trunk") + reparent("svn://h/repo") + reparent("svn://h/other%20repo") + "( bogus ( ) ) " + latest, 15, ""},
 		{"optional", "", "( 2 ( edit-pipeline svndiff1 mergeinfo ) 12:svn://h/repo 3:lib ( 3:app ) ) " + auth + latest, 6, ""},
 		{"invalid-url", "", hello + auth + reparent("not-a-url"), 4, ""},
+		{"malformed-dirent", "", hello + auth + "( get-dir ( 0: ( ) true true ( 1 ) ) ) ", 4, ""},
+		{"malformed-file", "", hello + auth + "( get-file ( 0: ( ) true ) ) ", 4, ""},
 		{"malformed", "", hello + auth + "( reparent ( 1 ) ) ", 4, ""},
 		{"bad-command", "", hello + auth + "( 3 ( ) ) ", 4, ""},
 		{"version", "", "( 1 ( edit-pipeline ) 12:svn://h/repo ) ", 1, ""},
