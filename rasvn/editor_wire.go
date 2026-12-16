@@ -25,8 +25,7 @@ type deltaStream struct {
 }
 
 func (conn *connection) driveEditor(ctx context.Context, editor delta.Editor, replay bool) error {
-	// shortcut: Apache does not acknowledge a drained abort-edit (editorp.c drive_editor2); kept for existing client behaviour, revisit with client policy.
-	return driveEditor(ctx, conn.reader, conn.writer, editor, replay, true)
+	return DriveEditor(ctx, conn.reader, conn.writer, editor, replay)
 }
 
 // DriveEditor reads ra_svn commands from r and drives editor through close-edit
@@ -35,10 +34,6 @@ func (conn *connection) driveEditor(ctx context.Context, editor delta.Editor, re
 // an error from the local editor, it has already written the failure to the peer;
 // callers must not write it again. Apache returns SVN_NO_ERROR in this case.
 func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor, forReplay bool) error {
-	return driveEditor(ctx, r, w, editor, forReplay, false)
-}
-
-func driveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor, forReplay, ackDrainedAbort bool) error {
 	if editor == nil {
 		return fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
 	}
@@ -77,7 +72,7 @@ func driveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 				return writeErr
 			}
 			if command != "close-edit" && command != "abort-edit" {
-				if drainErr := drainEditor(r, w, ackDrainedAbort); drainErr != nil {
+				if drainErr := drainEditor(r); drainErr != nil {
 					return drainErr
 				}
 			}
@@ -430,7 +425,7 @@ func (w *Writer) writeFailure(err error) error {
 
 func commandResponse(status string, items ...Item) Item { return List(Word(status), List(items...)) }
 
-func drainEditor(r *Reader, w *Writer, ackDrainedAbort bool) error {
+func drainEditor(r *Reader) error {
 	for {
 		item, err := r.Decode()
 		if err != nil {
@@ -443,12 +438,7 @@ func drainEditor(r *Reader, w *Writer, ackDrainedAbort bool) error {
 			return malformed("invalid editor command while aborting")
 		}
 		switch item.List[0].Word {
-		case "abort-edit":
-			if ackDrainedAbort {
-				return w.write(commandResponse("success"))
-			}
-			return nil
-		case "success":
+		case "abort-edit", "success":
 			return nil
 		}
 	}
