@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,18 @@ type DockerServers struct {
 }
 
 func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions) *DockerServers {
+	t.Helper()
+	return startDockerServers(t, repositoriesRoot, options, "")
+}
+
+// StartAnonymousDockerServers enables the Satisfy Any variant used by
+// davautocheck so mod_authz_svn can allow reads without a Basic challenge.
+func StartAnonymousDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions) *DockerServers {
+	t.Helper()
+	return startDockerServers(t, repositoriesRoot, options, "  Satisfy Any\n")
+}
+
+func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions, access string) *DockerServers {
 	t.Helper()
 	docker := testutil.RequireTool(t, "docker", "GOSVN_DOCKER_BIN")
 	if options.Username == "" {
@@ -86,7 +99,7 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 		write("authz", data)
 		authzFile = "/run/go-svn/options/authz"
 	}
-	write("dav.conf", []byte(davDirectives(options.DisableV2, authzFile)))
+	write("dav.conf", []byte(davDirectives(options.DisableV2, authzFile)+access))
 	project := "gosvn-" + strconv.Itoa(os.Getpid()) + "-" + svnPort
 	environment := append(os.Environ(),
 		"GOSVN_REPOS_ROOT="+repositoriesRoot,
@@ -133,7 +146,7 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 		"svnserve": net.JoinHostPort("127.0.0.1", svnPort),
 		"httpd":    net.JoinHostPort("127.0.0.1", httpPort),
 	} {
-		if err := waitForAddress(ctx, address); err != nil {
+		if err := waitForAddress(ctx, address, name == "httpd" && !options.TLS); err != nil {
 			servers.Close()
 			t.Fatalf("wait for Docker %s: %v", name, err)
 		}
@@ -167,13 +180,22 @@ func dockerComposePath(t testing.TB) string {
 	return path
 }
 
-func waitForAddress(ctx context.Context, address string) error {
+func waitForAddress(ctx context.Context, address string, probeHTTP bool) error {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		connection, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
-		if err == nil {
-			_ = connection.Close()
+		// Docker may accept TCP connections before httpd is listening.
+		if probeHTTP {
+			req, err := http.NewRequestWithContext(ctx, http.MethodHead, "http://"+address+"/", nil)
+			if err != nil {
+				return err
+			}
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				resp.Body.Close()
+				return nil
+			}
+		} else if conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address); err == nil {
+			conn.Close()
 			return nil
 		}
 		select {

@@ -38,6 +38,17 @@ type Fixture struct {
 
 func Run(t *testing.T, fixture Fixture) {
 	t.Helper()
+	run(t, fixture, true)
+}
+
+// RunReads runs the read and update checks without requiring replay support.
+func RunReads(t *testing.T, fixture Fixture) {
+	t.Helper()
+	run(t, fixture, false)
+}
+
+func run(t *testing.T, fixture Fixture, replay bool) {
+	t.Helper()
 	t.Run("Identity", func(t *testing.T) {
 		session := open(t, fixture)
 		defer session.Close()
@@ -311,15 +322,16 @@ func Run(t *testing.T, fixture Fixture) {
 		if got := treeFile(updated.Root(), fixture.FilePath); got != fixture.Content {
 			t.Fatalf("updated content=%q", got)
 		}
-		replayed := delta.NewTreeBuilder()
-		replayRevision := fixture.Latest
-		if replayRevision > 1 {
-			replayRevision = 1
+		if replay {
+			replayed := delta.NewTreeBuilder()
+			replayRevision := fixture.Latest
+			if replayRevision > 1 {
+				replayRevision = 1
+			}
+			if err := session.Replay(ctx, replayRevision, 0, true, replayed); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if err := session.Replay(ctx, replayRevision, 0, true, replayed); err != nil {
-			t.Fatal(err)
-		}
-
 		operations := []struct {
 			name  string
 			start func(delta.Editor) (ra.Reporter, error)
@@ -346,17 +358,18 @@ func Run(t *testing.T, fixture Fixture) {
 				t.Fatalf("%s finish: %v", operation.name, err)
 			}
 		}
-		begun, finished := 0, 0
-		if err := session.ReplayRange(ctx, 1, fixture.Latest, 0, true, func(svn.Revnum, svn.Props) (delta.Editor, error) {
-			begun++
-			return discardEditor{}, nil
-		}, func(svn.Revnum, svn.Props, delta.Editor) error {
-			finished++
-			return nil
-		}); err != nil || begun != int(fixture.Latest) || finished != begun {
-			t.Fatalf("replay range begun=%d finished=%d error=%v", begun, finished, err)
+		if replay {
+			begun, finished := 0, 0
+			if err := session.ReplayRange(ctx, 1, fixture.Latest, 0, true, func(svn.Revnum, svn.Props) (delta.Editor, error) {
+				begun++
+				return discardEditor{}, nil
+			}, func(svn.Revnum, svn.Props, delta.Editor) error {
+				finished++
+				return nil
+			}); err != nil || begun != int(fixture.Latest) || finished != begun {
+				t.Fatalf("replay range begun=%d finished=%d error=%v", begun, finished, err)
+			}
 		}
-
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
 		err = session.List(cancelled, "", fixture.Latest, nil, svn.DepthInfinity, svn.DirentKind, func(string, *svn.Dirent) error { return nil })

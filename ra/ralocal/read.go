@@ -10,6 +10,35 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// NodeMetadata returns entry and node properties without listing children,
+// plus a revision at which the node is reachable by its current path. A copy
+// of a directory may leave its children's created revisions unchanged.
+func (session *Session) NodeMetadata(ctx context.Context, name string, revision svn.Revnum) (svn.Props, svn.Revnum, error) {
+	full := session.join(name)
+	root, rev, err := session.readRoot(ctx, full, revision)
+	if err != nil {
+		return nil, svn.InvalidRevnum, err
+	}
+	props, err := session.entryProps(ctx, root, full)
+	if err != nil {
+		return nil, svn.InvalidRevnum, err
+	}
+	// mod_dav_svn/util.c: dav_svn__get_safe_cr. FSFS's latest history
+	// point is the later of the node change and the enclosing copy.
+	created, err := root.NodeCreatedRevision(ctx, full)
+	if err != nil {
+		return nil, svn.InvalidRevnum, err
+	}
+	if created < rev {
+		_, copied, err := root.ClosestCopy(ctx, full)
+		if err != nil {
+			return props, rev, nil
+		}
+		created = max(created, copied)
+	}
+	return props, created, nil
+}
+
 // FileChecksum returns the stored checksum of a readable file.
 func (session *Session) FileChecksum(ctx context.Context, name string, revision svn.Revnum, kind svn.ChecksumKind) (*svn.Checksum, error) {
 	full := session.join(name)
