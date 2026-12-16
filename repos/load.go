@@ -345,8 +345,9 @@ func (repository *Repository) finishLoadRevision(ctx context.Context, revision *
 		return nil
 	}
 	committed, err := revision.transaction.Commit(ctx, nil, false)
-	if err != nil {
-		return err
+	// libsvn_repos/load-fs-vtable.c:1120-1137 clears post-publication errors.
+	if !committed.IsValid() {
+		return abortLoad(ctx, revision, err)
 	}
 	revisions[revision.number] = committed
 	if date, exists := revision.properties["svn:date"]; exists {

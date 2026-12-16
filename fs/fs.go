@@ -98,6 +98,7 @@ type Txn interface {
 	Properties(context.Context) (svn.Props, error)
 	ChangeProperty(context.Context, string, []byte) error
 	Root(context.Context) (TxnRoot, error)
+	// Commit returns a valid revision iff published, even on a later error.
 	Commit(context.Context, map[string]string, bool) (svn.Revnum, error)
 	Abort(context.Context) error
 }
