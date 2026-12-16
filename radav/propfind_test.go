@@ -11,13 +11,14 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestDecodeDAVXMLWithColonInCustomProperty(t *testing.T) {
 	body := []byte(`<D:multistatus xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:response><D:propstat><D:prop><C:matrix:root>value</C:matrix:root></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
 	var result multistatus
-	if err := decodeDAVXML(body, &result); err != nil {
+	if err := davxml.PropertyDecoder(body).Decode(&result); err != nil {
 		t.Fatal(err)
 	}
 	properties, err := versionedProps(result.Responses[0].Propstats[0].Properties.Values)

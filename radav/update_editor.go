@@ -14,6 +14,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -212,6 +213,7 @@ func (reporter *updateReporter) requestBody() []byte {
 
 func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor, explicitClose bool) error {
 	var stack []editorNode
+	var skelta bool
 	rootOpened, reportEnded := false, false
 	for {
 		token, err := decoder.Token()
@@ -261,6 +263,8 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 			}
 			revision := revisionAttribute(value, "rev")
 			switch value.Name.Local {
+			case "update-report":
+				skelta = attribute(value, "send-all") != "true"
 			case "target-revision":
 				if err := editor.SetTargetRevision(ctx, revision); err != nil {
 					return err
@@ -323,7 +327,8 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 				if copyFrom != nil {
 					deltaBase = session.httpV2RevisionURL(copyFrom.Rev, strings.TrimPrefix(copyFrom.Path, "/"))
 				}
-				stack = append(stack, editorNode{name: callbackName, file: file, deltaBase: deltaBase})
+				// libsvn_ra_serf/update.c:1622: skelta adds imply a GET.
+				stack = append(stack, editorNode{name: callbackName, file: file, deltaBase: deltaBase, fetchFile: skelta})
 			case "delete-entry":
 				if len(stack) == 0 || stack[len(stack)-1].dir == nil {
 					return malformed("delete-entry without parent")
@@ -380,6 +385,7 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 				if checksum == "" {
 					checksum = attribute(value, "checksum")
 				}
+				stack[len(stack)-1].fetchFile = false
 				if err := applyEncodedDelta(ctx, stack[len(stack)-1].file, checksum, text); err != nil {
 					return err
 				}
@@ -540,7 +546,7 @@ func (session *Session) fetchDelta(ctx context.Context, file delta.FileEditor, h
 	if err != nil {
 		return err
 	}
-	if !strings.EqualFold(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]), "application/vnd.svn-svndiff") {
+	if !strings.EqualFold(strings.TrimSpace(strings.Split(response.Header.Get("Content-Type"), ";")[0]), davxml.Svndiff) {
 		buffer := make([]byte, 32<<10)
 		for {
 			count, readErr := response.Body.Read(buffer)

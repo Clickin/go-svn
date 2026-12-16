@@ -23,6 +23,10 @@ func TestHTTPv1BaselineDiscovery(t *testing.T) {
 			case "/repo":
 				_, _ = io.WriteString(writer, multistatusXML(propResponseXML("/repo", `<D:version-controlled-configuration><D:href>/repo/!svn/vcc/default</D:href></D:version-controlled-configuration><V:repository-uuid>legacy-uuid</V:repository-uuid><V:baseline-relative-path></V:baseline-relative-path>`)))
 			case "/repo/!svn/vcc/default":
+				if request.Header.Get("Label") == "4" {
+					_, _ = io.WriteString(writer, multistatusXML(propResponseXML("/repo/!svn/bln/4", `<D:version-name>4</D:version-name><D:baseline-collection><D:href>/repo/!svn/bc/4/</D:href></D:baseline-collection>`)))
+					return
+				}
 				if request.Header.Get("Label") == "3" {
 					_, _ = io.WriteString(writer, multistatusXML(propResponseXML("/repo/!svn/bln/3", `<C:id>three</C:id>`)))
 					return

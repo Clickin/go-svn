@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -77,8 +78,8 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 		return nil, malformed("LOCK response contains no lock token")
 	}
 	value := parsed.Discovery.Locks[0]
-	lock := &svn.Lock{Path: name, Token: strings.TrimSpace(value.Token), Owner: response.Header.Get("X-SVN-Lock-Owner"), Comment: value.Owner}
-	if created := response.Header.Get("X-SVN-Creation-Date"); created != "" {
+	lock := &svn.Lock{Path: name, Token: strings.TrimSpace(value.Token), Owner: response.Header.Get(davxml.LockOwner), Comment: value.Owner}
+	if created := response.Header.Get(davxml.CreationDate); created != "" {
 		lock.CreationDate, err = time.Parse(time.RFC3339Nano, created)
 		if err != nil {
 			return nil, malformed("invalid lock creation date %q", created)
