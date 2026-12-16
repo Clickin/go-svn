@@ -44,13 +44,9 @@ func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		response, err := reader.Decode()
-		if err != nil {
-			serverDone <- err
-			return
-		}
-		if response.Kind != ListKind || response.List[0].Word != "success" {
-			serverDone <- malformed("expected abort success")
+		// editorp.c: svn_ra_svn_drive_editor2 drains abort-edit without a reply.
+		if _, err := reader.Decode(); !errors.Is(err, io.EOF) {
+			serverDone <- malformed("unexpected reply after drained abort-edit")
 			return
 		}
 		serverDone <- nil
@@ -58,6 +54,7 @@ func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 	if err := conn.driveEditor(context.Background(), editor, false); !errors.Is(err, want) {
 		t.Fatalf("drive error = %v", err)
 	}
+	clientStream.Close()
 	if editor.aborts != 1 {
 		t.Fatalf("abort calls = %d", editor.aborts)
 	}
@@ -131,10 +128,7 @@ func TestReportCallbackFailureConsumesOuterResponse(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		if _, err := reader.Decode(); err != nil {
-			serverDone <- err
-			return
-		}
+		// editorp.c: the next tuple is the outer response, not an abort ack.
 		if err := writeTestItem(writer, List(Word("success"), List())); err != nil {
 			serverDone <- err
 			return
