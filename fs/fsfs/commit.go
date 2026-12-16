@@ -567,7 +567,8 @@ func permanentIDPart(temporary string, revision svn.Revnum) string {
 	if counter == "" {
 		counter = "0"
 	}
-	return counter + "-" + strconv.FormatInt(int64(revision), 36)
+	// Apache libsvn_fs_fs/id.c:171-175 uses a base-36 counter but a decimal revision.
+	return counter + "-" + strconv.FormatInt(int64(revision), 10)
 }
 
 func (filesystem *FS) unpackedRevisionPath(revision svn.Revnum) string {
