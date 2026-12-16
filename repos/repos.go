@@ -26,6 +26,7 @@ type Repository struct {
 	fs           fs.FS
 	user         *string
 	capabilities string
+	hooksEnv     string
 	readHistory  func(context.Context, string) (bool, error)
 }
 
@@ -491,6 +492,10 @@ func (repository *Repository) previousLocation(ctx context.Context, root fs.Root
 	if err != nil || origin >= appeared {
 		return svn.InvalidRevnum, fs.HistoryEntry{}, err
 	}
+	return repository.copyLocation(ctx, name, copyPath, appeared)
+}
+
+func (repository *Repository) copyLocation(ctx context.Context, name, copyPath string, appeared svn.Revnum) (svn.Revnum, fs.HistoryEntry, error) {
 	dst, err := repository.fs.RevisionRoot(ctx, appeared)
 	if err != nil {
 		return svn.InvalidRevnum, fs.HistoryEntry{}, err
@@ -668,8 +673,13 @@ func (repository *Repository) GetInheritedProps(ctx context.Context, nodePath st
 	if err != nil {
 		return nil, err
 	}
-	parts := strings.Split(clean(nodePath), "/")
 	result := make([]ra.InheritedProps, 0)
+	// libsvn_repos/fs-wrap.c:1070 stops before taking the dirname of root.
+	nodePath = clean(nodePath)
+	if nodePath == "" {
+		return result, nil
+	}
+	parts := strings.Split(nodePath, "/")
 	for index := 0; index < len(parts); index++ {
 		ancestor := strings.Join(parts[:index], "/")
 		props, err := root.NodeProps(ctx, ancestor)

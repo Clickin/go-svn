@@ -85,9 +85,8 @@ func (a *Authz) global(repo, user string) (rights, bool) {
 }
 
 type filteredTree struct {
-	repo, user string
-	root       node
-	hasSuffix  bool
+	root      node
+	hasSuffix bool
 }
 
 type localRule struct {
@@ -106,12 +105,15 @@ type node struct {
 
 // Ported from subversion/libsvn_repos/authz.c (1.15.0): get_user_rules, filter_tree, create_user_authz, process_acl, insert_path
 func (a *Authz) tree(repo, user string) *filteredTree {
-	// Like Apache's local cache, retain just the last pair. Only publish
-	// finished trees; concurrent misses can build independently.
-	if t := a.filtered.Load(); t != nil && t.repo == repo && t.user == user {
-		return t
+	// authz.c:filter_tree also caches filtered rules by repository and user.
+	key := [2]string{repo, user}
+	a.mu.Lock()
+	cached := a.filtered[key]
+	a.mu.Unlock()
+	if cached != nil {
+		return cached
 	}
-	t := &filteredTree{repo: repo, user: user}
+	t := &filteredTree{}
 	var branch []*node
 	for index := range a.acls {
 		c := &a.acls[index]
@@ -143,7 +145,21 @@ func (a *Authz) tree(repo, user string) *filteredTree {
 		n.localRule = localRule{c.seq, g.bits}
 	}
 	t.root.finish(-1)
-	a.filtered.Store(t)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.filtered == nil {
+		a.filtered = make(map[[2]string]*filteredTree)
+	}
+	if existing := a.filtered[key]; existing != nil {
+		return existing
+	}
+	if len(a.filtered) >= 32 {
+		for k := range a.filtered {
+			delete(a.filtered, k)
+			break
+		}
+	}
+	a.filtered[key] = t
 	return t
 }
 

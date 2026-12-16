@@ -51,6 +51,9 @@ func (repository *Repository) Unlock(ctx context.Context, nodePath, token string
 func (repository *Repository) LockMany(ctx context.Context, base string, revisions map[string]svn.Revnum, owner, comment string, steal bool, callback ra.LockCallback) error {
 	targets := make([]lockTarget, 0, len(revisions))
 	for _, name := range slices.Sorted(maps.Keys(revisions)) {
+		if invalidEditPath(base) || invalidEditPath(name) {
+			return svn.ErrFSPathSyntax
+		}
 		targets = append(targets, lockTarget{name, path.Join("/", base, name), fsaccess.NewLockToken(), revisions[name]})
 	}
 	return repository.changeLocks(ctx, targets, owner, comment, time.Time{}, false, steal, true, callback)
@@ -61,6 +64,9 @@ func (repository *Repository) LockMany(ctx context.Context, base string, revisio
 func (repository *Repository) UnlockMany(ctx context.Context, base string, tokens map[string]string, breakLock bool, callback ra.LockCallback) error {
 	targets := make([]lockTarget, 0, len(tokens))
 	for _, name := range slices.Sorted(maps.Keys(tokens)) {
+		if invalidEditPath(base) || invalidEditPath(name) {
+			return svn.ErrFSPathSyntax
+		}
 		targets = append(targets, lockTarget{name: name, path: path.Join("/", base, name), token: tokens[name]})
 	}
 	return repository.changeLocks(ctx, targets, "", "", time.Time{}, true, breakLock, false, callback)

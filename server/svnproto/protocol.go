@@ -194,7 +194,7 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 		c.logRepo = filepath.Base(loc.ReposRoot)
 	}
 	c.root = loc.ReposURL
-	session, err := ralocal.NewSession(loc.Repository.WithClientCapabilities(hooks), c.root, url)
+	session, err := ralocal.NewSession(loc.Repository.WithClientCapabilities(hooks).WithHooksEnv(cfg.HooksEnv), c.root, url)
 	if err != nil {
 		return c.reject(err)
 	}

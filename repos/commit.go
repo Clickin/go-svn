@@ -69,6 +69,9 @@ func (options *CommitOptions) checkAuthz(ctx context.Context, name string, write
 }
 
 func (repository *Repository) GetCommitEditor(ctx context.Context, options CommitOptions) (delta.Editor, error) {
+	if invalidEditPath(options.BasePath) {
+		return nil, svn.ErrFSPathSyntax
+	}
 	if err := options.checkAuthz(ctx, "", true, false); err != nil {
 		return nil, err
 	}
@@ -197,7 +200,10 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 }
 
 func (directory *commitDir) DeleteEntry(ctx context.Context, name string, revision svn.Revnum) error {
-	nodePath := directory.editor.fullPath(name)
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return err
+	}
 	// libsvn_repos/commit.c: delete_entry treats a missing target as stale.
 	kind, err := directory.editor.root.CheckPath(ctx, nodePath)
 	if err != nil {
@@ -273,7 +279,10 @@ func (directory *commitDir) add(ctx context.Context, nodePath string, source *de
 }
 
 func (directory *commitDir) AddDirectory(ctx context.Context, name string, source *delta.CopySource) (delta.DirEditor, error) {
-	nodePath := directory.editor.fullPath(name)
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return nil, err
+	}
 	if err := directory.add(ctx, nodePath, source, true); err != nil {
 		return nil, err
 	}
@@ -282,7 +291,10 @@ func (directory *commitDir) AddDirectory(ctx context.Context, name string, sourc
 }
 
 func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revision svn.Revnum) (delta.DirEditor, error) {
-	nodePath := directory.editor.fullPath(name)
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return nil, err
+	}
 	kind, err := directory.editor.root.CheckPath(ctx, nodePath)
 	if err != nil {
 		return nil, err
@@ -314,7 +326,10 @@ func (directory *commitDir) ChangeProp(ctx context.Context, name string, value [
 func (*commitDir) AbsentDirectory(context.Context, string) error { return nil }
 
 func (directory *commitDir) AddFile(ctx context.Context, name string, source *delta.CopySource) (delta.FileEditor, error) {
-	nodePath := directory.editor.fullPath(name)
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return nil, err
+	}
 	if err := directory.add(ctx, nodePath, source, false); err != nil {
 		return nil, err
 	}
@@ -323,7 +338,10 @@ func (directory *commitDir) AddFile(ctx context.Context, name string, source *de
 }
 
 func (directory *commitDir) OpenFile(ctx context.Context, name string, revision svn.Revnum) (delta.FileEditor, error) {
-	nodePath := directory.editor.fullPath(name)
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return nil, err
+	}
 	if err := directory.editor.options.checkAuthz(ctx, nodePath, false, false); err != nil {
 		return nil, err
 	}
@@ -381,17 +399,28 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 	return nil
 }
 
-func (editor *commitEditor) fullPath(name string) string {
-	return cleanCommitPath(path.Join(editor.options.BasePath, name))
+// Never let path.Join resolve a backpath against the session base.
+func invalidEditPath(name string) bool {
+	return strings.ContainsRune(name, 0) || strings.Contains("/"+name+"/", "/../")
+}
+
+func (editor *commitEditor) fullPath(name string) (string, error) {
+	if invalidEditPath(name) {
+		return "", svn.ErrFSPathSyntax
+	}
+	return cleanCommitPath(path.Join(editor.options.BasePath, name)), nil
 }
 
 func (editor *commitEditor) checkOutOfDate(ctx context.Context, nodePath string, revision svn.Revnum) error {
 	if !revision.IsValid() {
 		return nil
 	}
-	for addedPath := range editor.added {
-		if nodePath == addedPath || strings.HasPrefix(nodePath, strings.TrimSuffix(addedPath, "/")+"/") {
+	for p := nodePath; ; p = path.Dir(p) {
+		if editor.added[p] {
 			return nil
+		}
+		if p == "/" {
+			break
 		}
 	}
 	kind, err := editor.baseRoot.CheckPath(ctx, nodePath)
