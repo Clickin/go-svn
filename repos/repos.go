@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"slices"
 	"sort"
@@ -306,11 +307,7 @@ func inheritedMergeinfo(ctx context.Context, root fs.Root, name string) (mergein
 			if parent == name {
 				return info, nil
 			}
-			result := make(mergeinfo.Mergeinfo)
-			for source, ranges := range mergeinfo.InheritableMergeinfo(info) {
-				result[path.Join(source, strings.TrimPrefix(name, parent))] = ranges
-			}
-			return result, nil
+			return adjustMergeinfo(info, strings.TrimPrefix(name, parent)), nil
 		}
 		if parent == "/" {
 			return nil, nil
@@ -686,6 +683,16 @@ func (repository *Repository) GetInheritedProps(ctx context.Context, nodePath st
 	return result, nil
 }
 
+// FSFS tree.c: get_mergeinfo_for_path_internal calls svn_mergeinfo_inheritable2
+// and svn_fs__append_to_merged_froms only when inheriting from an ancestor.
+func adjustMergeinfo(info mergeinfo.Mergeinfo, suffix string) mergeinfo.Mergeinfo {
+	result := make(mergeinfo.Mergeinfo)
+	for source, ranges := range mergeinfo.InheritableMergeinfo(info) {
+		result[path.Join(source, suffix)] = ranges
+	}
+	return result
+}
+
 func (repository *Repository) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
 	root, _, err := repository.Root(ctx, revision)
 	if err != nil {
@@ -693,32 +700,38 @@ func (repository *Repository) GetMergeinfo(ctx context.Context, paths []string, 
 	}
 	result := make(map[string]mergeinfo.Mergeinfo)
 	for _, nodePath := range paths {
-		current := clean(nodePath)
-		for {
+		target := clean(nodePath)
+		for current := target; ; current = clean(path.Dir("/" + current)) {
 			props, err := root.NodeProps(ctx, current)
 			if err != nil {
 				return nil, err
 			}
-			if raw, ok := props["svn:mergeinfo"]; ok {
-				result[nodePath], err = mergeinfo.Parse(string(raw))
+			if raw, ok := props["svn:mergeinfo"]; ok && (current != target || inheritance != mergeinfo.InheritanceNearestAncestor) {
+				info, err := mergeinfo.Parse(string(raw))
+				if errors.Is(err, svn.ErrMergeinfoParseError) {
+					break // FSFS issue #3896: invalid mergeinfo masks ancestors.
+				}
 				if err != nil {
 					return nil, err
 				}
+				if current != target {
+					info = adjustMergeinfo(info, strings.TrimPrefix(target, current))
+				}
+				result[nodePath] = info
 				break
 			}
 			if inheritance == mergeinfo.InheritanceExplicit || current == "" {
 				break
 			}
-			current = clean(path.Dir("/" + current))
 		}
 		if descendants {
-			catalog, err := root.Mergeinfo(ctx, clean(nodePath), true)
+			catalog, err := root.Mergeinfo(ctx, target, true)
 			if err != nil {
 				return nil, err
 			}
-			for catalogPath, info := range catalog {
-				result[catalogPath] = info
-			}
+			// Root.Mergeinfo includes the target; only children are explicit here.
+			delete(catalog, target)
+			maps.Copy(result, catalog)
 		}
 	}
 	return result, nil
