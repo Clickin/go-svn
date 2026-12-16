@@ -125,6 +125,7 @@ jobs:
           - { package: ./rasvn, target: FuzzItemRoundTrip }
           - { package: ./rasvn, target: FuzzReader }
           - { package: ./server/authz, target: FuzzParse }
+          - { package: ./server/authz, target: FuzzCheck }
           - { package: ./svn/hashfile, target: FuzzRead }
           - { package: ./svn/path, target: FuzzURICanonicalize }
           - { package: ./svn/skel, target: FuzzParse }

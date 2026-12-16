@@ -2,12 +2,15 @@
 // Derived from Apache Subversion 1.15.0 (Apache License 2.0).
 package authz
 
+import "sync/atomic"
+
 // Authz is an immutable authorization model. ACLs are sorted by path and
 // repository; seq preserves definition order for resolving equivalent matches.
 type Authz struct {
 	acls             []acl
 	anon, authn, neg *globalRights
 	users            map[string]*globalRights
+	filtered         atomic.Pointer[filteredTree]
 }
 
 type acl struct {

@@ -9,6 +9,7 @@
 ./rasvn FuzzItemRoundTrip
 ./rasvn FuzzReader
 ./server/authz FuzzParse
+./server/authz FuzzCheck
 ./svn/hashfile FuzzRead
 ./svn/path FuzzURICanonicalize
 ./svn/skel FuzzParse

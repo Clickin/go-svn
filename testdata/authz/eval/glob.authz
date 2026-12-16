@@ -1,0 +1,14 @@
+[:glob:/src/*]
+* = r
+[:glob:/src/pre*]
+$authenticated = rw
+[:glob:/src/*.tmp]
+* =
+[:glob:/src/p?e*.tmp]
+alice = r
+[:glob:/src/a\*b]
+* = rw
+[:glob:/src/q\??]
+* = rw
+[:glob:/src/[abc]]
+* = rw

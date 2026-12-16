@@ -1,0 +1,12 @@
+[/]
+* = rw
+[:glob:/**/hidden]
+* =
+[:glob:/lib/**/public]
+* = r
+[/lib/old/x]
+* =
+[:glob:/lib/old/**]
+* = rw
+[:glob:/lib/**/public/**/data]
+alice = rw

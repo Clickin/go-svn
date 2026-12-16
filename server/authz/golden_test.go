@@ -63,33 +63,17 @@ func ruleString(path []segment) string {
 	return tag + "[" + b.String() + "]"
 }
 
-// The fixture probes an unknown authenticated user, so combine inverted and
-// authenticated rights as in authz_info.c:svn_authz__get_global_rights.
-func (a *Authz) probe(repo string) (rights, string) {
-	result := rights{min: write}
-	status := "implicit"
-	for _, g := range []*globalRights{a.neg, a.authn} {
-		if g == nil {
-			continue
-		}
-		result.min &= g.any.min
-		result.max |= g.any.max
-		if r, ok := g.perRepo[repo]; ok {
-			status = "explicit"
-			result.min &= r.min
-			result.max |= r.max
-		}
-	}
-	return result, status
-}
-
 // Ported from subversion/tests/libsvn_repos/authz-test.c (1.15.0): test_authz_parse
 func (a *Authz) dump() string {
 	const user, repo = "wunga", "bloop"
 	var b strings.Builder
 	print := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
 	print("Access check for ('%s', '%s')\n", user, repo)
-	r, status := a.probe(repo)
+	r, found := a.global(repo, user)
+	status := "implicit"
+	if found {
+		status = "explicit"
+	}
 	print("Global rights: min=%s, max=%s (%s)\n\n[rules]\n", mode(r.min), mode(r.max), status)
 	groups := map[string]map[string]bool{}
 	for _, c := range a.acls {
