@@ -67,7 +67,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		transaction.root = &TxnRoot{transaction: transaction, node: newTxnNode(revisionRoot, "/", revisionRoot.root)}
 		transaction.changes = make(map[string]fsapi.PathChange)
 	}
-	var committed svn.Revnum
+	committed := svn.InvalidRevnum
 	var reps []*Representation
 	err := transaction.filesystem.withDBLock(ctx, "write-lock", func() error {
 		youngest, err := transaction.filesystem.YoungestRevision(ctx)
@@ -88,8 +88,8 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 				return fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, nodePath)
 			}
 		}
-		committed = youngest + 1
-		builder := &commitBuilder{transaction: transaction, revision: committed, nextItem: 3 + int64(len(transaction.entries)), nodes: make(map[*txnNode]*commitNode), offset: transaction.protoSize, physical: transaction.filesystem.format.Addressing == AddressingPhysical}
+		next := youngest + 1
+		builder := &commitBuilder{transaction: transaction, revision: next, nextItem: 3 + int64(len(transaction.entries)), nodes: make(map[*txnNode]*commitNode), offset: transaction.protoSize, physical: transaction.filesystem.format.Addressing == AddressingPhysical}
 		if transaction.filesystem.config.EnableRepSharing {
 			builder.props = make(map[string]repCandidate)
 		}
@@ -109,7 +109,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		if err != nil {
 			return err
 		}
-		revisionPath := transaction.filesystem.unpackedRevisionPath(committed)
+		revisionPath := transaction.filesystem.unpackedRevisionPath(next)
 		if err := os.MkdirAll(filepath.Dir(revisionPath), 0o755); err != nil {
 			return err
 		}
@@ -118,7 +118,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 			return err
 		}
 		properties["svn:date"] = []byte(svn.FormatDate(time.Now().UTC()))
-		revpropPath := transaction.filesystem.unpackedRevpropPath(committed)
+		revpropPath := transaction.filesystem.unpackedRevpropPath(next)
 		if err := os.MkdirAll(filepath.Dir(revpropPath), 0755); err != nil {
 			return err
 		}
@@ -130,8 +130,17 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 			return err
 		}
 		currentPath := filepath.Join(transaction.filesystem.path, "db", "current")
-		if err := writeFileAtomic(currentPath, []byte(strconv.FormatInt(int64(committed), 10)+"\n"), 0o666); err != nil {
-			// A directory sync can fail after current already points at these files.
+		if err := replaceFile(currentPath, []byte(strconv.FormatInt(int64(next), 10)+"\n"), 0o666); err != nil {
+			return err
+		}
+		// libsvn_fs_fs/transaction.c:3916-3926. The rename publishes the revision,
+		// even if syncing the directory or cleaning up fails.
+		committed = next
+		syncDir := transaction.syncCurrentDir
+		if syncDir == nil {
+			syncDir = syncDirectory
+		}
+		if err := syncDir(filepath.Dir(currentPath)); err != nil {
 			return err
 		}
 		if !keepLocks {

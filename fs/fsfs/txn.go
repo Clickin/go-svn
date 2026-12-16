@@ -31,6 +31,8 @@ type Transaction struct {
 	cache      *sql.DB
 	textReps   map[string]repCandidate
 	nextRep    int64
+
+	syncCurrentDir func(string) error // test override for the sync after renaming current
 }
 
 func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn, error) {
@@ -215,6 +217,13 @@ func writeHashAtomic(name string, properties svn.Props) error {
 }
 
 func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
+	if err := replaceFile(name, data, mode); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(name))
+}
+
+func replaceFile(name string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(name)
 	info, err := os.Stat(name)
 	if err != nil && !os.IsNotExist(err) {
@@ -242,10 +251,7 @@ func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := renameFile(temporaryName, name); err != nil {
-		return err
-	}
-	return syncDirectory(dir)
+	return renameFile(temporaryName, name)
 }
 
 func syncDirectory(dir string) error {
