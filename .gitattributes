@@ -1,0 +1,2 @@
+# Dumps, hash files and golden outputs depend on exact bytes.
+**/testdata/** -text
