@@ -3,6 +3,7 @@ package repos_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,25 @@ func TestReport(t *testing.T) {
 		mustHistory(t, r.FinishReport(ctx))
 		return tree.Root()
 	}
+	t.Run("shared_rep_revert", func(t *testing.T) {
+		store, err := fs.Open(ctx, repo.Path())
+		mustHistory(t, err)
+		txn, err := store.BeginTxn(ctx, 6)
+		mustHistory(t, err)
+		root, err := txn.Root(ctx)
+		mustHistory(t, err)
+		// Restore r2's bytes, but the working copy still needs r7's metadata.
+		mustHistory(t, root.ApplyText(ctx, "/copy/f", strings.NewReader("2")))
+		_, err = txn.Commit(ctx, nil, false)
+		mustHistory(t, err)
+		wc := checkout(t, 2, "/old")
+		r := begin(t, delta.NewTreeBuilderFrom(wc), 7, "/old", "", "/copy", deep)
+		mustHistory(t, r.SetPath(ctx, "", 2, deep, false, ""))
+		mustHistory(t, r.FinishReport(ctx))
+		if got := string(wc.Children["f"].Props["svn:entry:committed-rev"]); got != "7" {
+			t.Fatalf("committed revision = %q, want 7", got)
+		}
+	})
 	t.Run("start_empty", func(t *testing.T) {
 		root := checkout(t, 3, "/")
 		file := root.Children["old"].Children["f"]

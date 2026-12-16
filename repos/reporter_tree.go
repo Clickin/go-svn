@@ -51,8 +51,10 @@ func (b *Report) compareNodes(ctx context.Context, src fs.Root, from, to string)
 		}
 		related = a.ID.Node == c.ID.Node
 		if related && !b.ignore && a.Kind == svn.NodeFile {
+			// fs_fs.c: svn_fs_fs__noderev_same_rep_key distinguishes writes sharing storage.
 			same := func(x, y *fsfs.Representation) bool {
-				return x == y || x != nil && y != nil && x.Revision == y.Revision && x.Item == y.Item
+				return x == y || x != nil && y != nil && x.Revision == y.Revision &&
+					x.Item == y.Item && x.Uniquifier == y.Uniquifier
 			}
 			unchanged = same(a.Properties, c.Properties) && same(a.Text, c.Text)
 		}
