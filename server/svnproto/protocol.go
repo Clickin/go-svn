@@ -230,7 +230,12 @@ var commands = map[string]func(*connection, context.Context, []rasvn.Item) error
 	"get-iprops":            (*connection).getInheritedProps,
 	"list":                  (*connection).list,
 	"get-deleted-rev":       (*connection).getDeletedRev,
-	"lock-many":             (*connection).lockMany,
+	"lock":                  (*connection).lock,
+	"lock-many":             lockMany(false),
+	"unlock":                (*connection).unlock,
+	"unlock-many":           lockMany(true),
+	"replay":                replay(false),
+	"replay-range":          replay(true),
 	"get-lock":              (*connection).getLock,
 	"get-locks":             (*connection).getLocks,
 }
