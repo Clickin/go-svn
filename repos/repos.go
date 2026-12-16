@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -522,35 +523,164 @@ func (repository *Repository) GetDeletedRev(ctx context.Context, nodePath string
 	return svn.InvalidRevnum, nil
 }
 
+// Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos__prev_location
+func (repository *Repository) previousLocation(ctx context.Context, root fs.Root, name string) (svn.Revnum, fs.HistoryEntry, error) {
+	copyPath, appeared, err := root.ClosestCopy(ctx, name)
+	if err != nil || !appeared.IsValid() {
+		return svn.InvalidRevnum, fs.HistoryEntry{}, err
+	}
+	// ClosestCopy can report a parent directory copied before this child was added.
+	origin, err := root.NodeOrigin(ctx, name)
+	if err != nil || origin >= appeared {
+		return svn.InvalidRevnum, fs.HistoryEntry{}, err
+	}
+	dst, err := repository.fs.RevisionRoot(ctx, appeared)
+	if err != nil {
+		return svn.InvalidRevnum, fs.HistoryEntry{}, err
+	}
+	changes, err := dst.PathsChanged(ctx)
+	if err != nil {
+		return svn.InvalidRevnum, fs.HistoryEntry{}, err
+	}
+	change, ok := changes[copyPath]
+	if !ok {
+		change = changes[clean(copyPath)]
+	}
+	if change.CopyFromPath == "" || !change.CopyFromRev.IsValid() || change.CopyFromRev >= appeared {
+		return svn.InvalidRevnum, fs.HistoryEntry{}, fmt.Errorf("%w: invalid copy source for %s@%d", svn.ErrFSCorrupt, copyPath, appeared)
+	}
+	source := path.Join("/", change.CopyFromPath, strings.TrimPrefix(name, copyPath))
+	return appeared, fs.HistoryEntry{Path: source, Revision: change.CopyFromRev}, nil
+}
+
+// Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_trace_node_locations
 func (repository *Repository) GetLocations(ctx context.Context, nodePath string, peg svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
-	history, err := repository.nodeHistory(ctx, nodePath, peg, true)
+	root, peg, err := repository.Root(ctx, peg)
 	if err != nil {
 		return nil, err
 	}
-	result := make(map[svn.Revnum]string)
-	for _, revision := range revisions {
-		if location, ok := historyLocation(history, revision); ok {
-			result[revision] = location
+	name := "/" + clean(nodePath)
+	pending := slices.Clone(revisions)
+	slices.Sort(pending)
+	slices.Reverse(pending)
+	// Start at the youngest requested descendant of the peg, if any.
+	for len(pending) > 0 && pending[0] > peg {
+		future, err := repository.fs.RevisionRoot(ctx, pending[0])
+		if err != nil {
+			return nil, err
 		}
+		history, err := future.NodeHistory(ctx, name, true)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range history {
+			if entry.Revision <= peg {
+				if entry.Path == name {
+					root = future
+				}
+				break
+			}
+		}
+		if root.Revision() > peg {
+			break
+		}
+		pending = pending[1:]
+	}
+	result := make(map[svn.Revnum]string)
+	for len(pending) > 0 {
+		appeared, prev, err := repository.previousLocation(ctx, root, name)
+		if err != nil {
+			return nil, err
+		}
+		if !appeared.IsValid() {
+			break
+		}
+		for len(pending) > 0 && pending[0] >= appeared {
+			result[pending[0]] = name
+			pending = pending[1:]
+		}
+		for len(pending) > 0 && pending[0] > prev.Revision {
+			pending = pending[1:]
+		}
+		name = prev.Path
+		root, err = repository.fs.RevisionRoot(ctx, prev.Revision)
+		if err != nil {
+			return nil, err
+		}
+	}
+	id, err := root.NodeID(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	for _, rev := range pending {
+		candidate, err := repository.fs.RevisionRoot(ctx, rev)
+		if err != nil {
+			return nil, err
+		}
+		kind, err := candidate.CheckPath(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if kind == svn.NodeNone {
+			break
+		}
+		other, err := candidate.NodeID(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if other != id {
+			break
+		}
+		result[rev] = name
 	}
 	return result, nil
 }
 
+// Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_node_location_segments
 func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
-	history, err := repository.nodeHistory(ctx, nodePath, peg, true)
+	root, peg, err := repository.Root(ctx, peg)
 	if err != nil {
 		return err
 	}
-	for index, entry := range history {
-		rangeEnd := min(entry.Revision, start)
-		rangeStart := end
-		if index+1 < len(history) {
-			rangeStart = max(rangeStart, history[index+1].Revision+1)
+	if !start.IsValid() {
+		start = peg
+	}
+	if !end.IsValid() {
+		end = 0
+	}
+	if start > peg || end > start {
+		return fmt.Errorf("%w: range %d:%d at peg %d", svn.ErrFSNoSuchRevision, start, end, peg)
+	}
+	send := func(name string, lo, hi svn.Revnum) error {
+		lo, hi = max(lo, end), min(hi, start)
+		if lo > hi {
+			return nil
 		}
-		if rangeStart <= rangeEnd {
-			if err := handler(ra.LocationSegment{Path: clean(entry.Path), RangeStart: rangeStart, RangeEnd: rangeEnd}); err != nil {
+		return handler(ra.LocationSegment{Path: clean(name), RangeStart: lo, RangeEnd: hi})
+	}
+	name := "/" + clean(nodePath)
+	for root.Revision() >= end {
+		appeared, prev, err := repository.previousLocation(ctx, root, name)
+		if err != nil {
+			return err
+		}
+		if !appeared.IsValid() {
+			origin, err := root.NodeOrigin(ctx, name)
+			if err != nil {
 				return err
 			}
+			return send(name, origin, root.Revision())
+		}
+		if err := send(name, appeared, root.Revision()); err != nil {
+			return err
+		}
+		if err := send("", prev.Revision+1, appeared-1); err != nil {
+			return err
+		}
+		name = prev.Path
+		root, err = repository.fs.RevisionRoot(ctx, prev.Revision)
+		if err != nil {
+			return err
 		}
 	}
 	return nil
