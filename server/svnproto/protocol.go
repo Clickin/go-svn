@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
@@ -22,6 +21,9 @@ type connection struct {
 	tunnelUser string
 	session    *ralocal.Session
 	root       string
+	cfg        *server.RepoConfig
+	repo, user string
+	allowed    ralocal.AuthzFunc
 }
 
 func (c *connection) read(pattern string, values ...any) error {
@@ -125,22 +127,25 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	if err != nil {
 		// handle_config_error: never expose operator diagnostics or passwords.
 		code, ok := svn.ErrorCode(err)
+		// find_repos' non-SASL build error is a public, fixed diagnostic.
+		if code == svn.ErrBadConfigValue {
+			return c.reject(err)
+		}
 		if !ok {
 			code = svn.ErrBadConfigValue
 		}
 		return c.reject(code)
 	}
-	if err = c.authenticate(cfg); err != nil {
-		return err
-	}
+	c.cfg, c.repo = cfg, loc.AuthzReposName
 	c.root = loc.ReposURL
 	session, err := ralocal.NewSession(loc.Repository.WithClientCapabilities(hooks), c.root, url)
 	if err != nil {
 		return c.reject(err)
 	}
-	session.SetUser("")
-	session.SetAuthz(permissions(cfg, loc.AuthzReposName, ""))
 	c.session = session
+	if err = c.authRequest(server.ReadAccess, false); err != nil {
+		return err
+	}
 	uuid, err := session.UUID(ctx)
 	if err != nil {
 		return err
@@ -156,53 +161,22 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	return c.reply("w(ccl)", "success", uuid, c.root, repoCaps)
 }
 
-// serve.c: send_mechs, internal_auth_request and auth. EXTERNAL and CRAM-MD5
-// are advertised in Apache order but cannot establish an identity yet.
-func (c *connection) authenticate(cfg *server.RepoConfig) error {
-	var mechs []rasvn.Item
-	if cfg.AnonAccess >= server.ReadAccess {
-		mechs = append(mechs, rasvn.Word("ANONYMOUS"))
-	}
-	if cfg.AuthAccess >= server.ReadAccess {
-		if c.tunnelUser != "" {
-			mechs = append(mechs, rasvn.Word("EXTERNAL"))
-		}
-		if cfg.Users != nil {
-			mechs = append(mechs, rasvn.Word("CRAM-MD5"))
-		}
-	}
-	if len(mechs) == 0 {
-		return c.reject(svn.NewError(svn.ErrRANotAuthorized, "No access allowed to this repository"))
-	}
-	if err := c.reply("w(lc)", "success", mechs, cfg.Realm); err != nil {
-		return err
-	}
-	for {
-		var mech, token string
-		if err := c.read("w(?c)", &mech, &token); err != nil {
-			return err
-		}
-		if mech == "ANONYMOUS" && cfg.AnonAccess >= server.ReadAccess {
-			return c.reply("w()", "success")
-		}
-		if err := c.reply("w(c)", "failure", "Must authenticate with listed mechanism"); err != nil {
-			return err
-		}
-	}
-}
-
-// serve.c: current_access, lookup_access and authz_check_access. ralocal
-// enforces must_have_access without re-auth (ErrRANotAuthorized). These
-// first two commands use only trivial_auth_request, not a root ACL check.
+// serve.c: current_access, lookup_access and authz_check_access. Only the
+// authz identity is case-folded (convert_case uses byte-wise APR functions).
 func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 	access := cfg.AnonAccess
 	if user != "" {
 		access = cfg.AuthAccess
-		switch cfg.ForceUsernameCase {
-		case "upper":
-			user = strings.ToUpper(user)
-		case "lower":
-			user = strings.ToLower(user)
+		if cfg.ForceUsernameCase != "" {
+			b := []byte(user)
+			for i, ch := range b {
+				if cfg.ForceUsernameCase == "upper" && 'a' <= ch && ch <= 'z' {
+					b[i] -= 'a' - 'A'
+				} else if cfg.ForceUsernameCase == "lower" && 'A' <= ch && ch <= 'Z' {
+					b[i] += 'a' - 'A'
+				}
+			}
+			user = string(b)
 		}
 	}
 	return func(ctx context.Context, path string, write, recursive bool) (bool, error) {
@@ -244,6 +218,9 @@ func (c *connection) commands(ctx context.Context) error {
 		}
 		if handle := commands[name]; handle != nil {
 			err = handle(c, ctx, params)
+			if err == svn.ErrRANotAuthorized {
+				err = c.failure(err)
+			}
 		} else {
 			err = c.failure(svn.NewError(svn.ErrRASvnUnknownCmd, fmt.Sprintf("Unknown editor command '%s'", name)))
 		}
@@ -256,7 +233,7 @@ func (c *connection) commands(ctx context.Context) error {
 
 // serve.c: get_latest_rev.
 func (c *connection) latest(ctx context.Context, _ []rasvn.Item) error {
-	if err := c.reply("w(()c)", "success", ""); err != nil {
+	if err := c.trivialAuthRequest(); err != nil {
 		return err
 	}
 	rev, err := c.session.LatestRevision(ctx)
@@ -277,7 +254,7 @@ func (c *connection) reparent(ctx context.Context, params []rasvn.Item) error {
 	if !svnpath.URIIsCanonical(url) {
 		return svn.ErrBadURL
 	}
-	if err := c.reply("w(()c)", "success", ""); err != nil {
+	if err := c.trivialAuthRequest(); err != nil {
 		return err
 	}
 	if err := c.session.Reparent(ctx, url); err != nil {

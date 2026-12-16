@@ -58,26 +58,39 @@ func Challenge(hostname string) (string, error) {
 //
 // Ported from subversion/libsvn_ra_svn/cram.c (1.15.0): svn_ra_svn_cram_server, compute_digest
 func (db *DB) VerifyCRAM(challenge, response string) (user string, ok bool) {
+	user, failure := db.VerifyCRAMResponse(challenge, response)
+	return user, failure == ""
+}
+
+// VerifyCRAMResponse returns the authenticated user or svnserve's wire failure
+// message. Unlike VerifyCRAM this distinguishes unknown users from bad passwords.
+func (db *DB) VerifyCRAMResponse(challenge, response string) (user, failure string) {
+	const malformed = "Malformed client response in authentication"
 	sep := strings.LastIndexByte(response, ' ')
-	if sep <= 0 || len(response)-sep-1 != 2*md5.Size {
-		return "", false
+	if sep < 0 || len(response)-sep-1 != 2*md5.Size || strings.IndexByte(response, 0) >= 0 {
+		return "", malformed
+	}
+	digest := response[sep+1:]
+	for _, c := range digest {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return "", malformed
+		}
 	}
 	user = response[:sep]
 	// Lookup trims option names, but whitespace in the response is significant.
-	if strings.TrimSpace(user) != user {
-		return "", false
+	if user == "" || strings.TrimSpace(user) != user {
+		return "", "Username not found"
 	}
 	password, found := db.doc.Lookup("users", user)
 	if !found {
-		return "", false
+		return "", "Username not found"
 	}
 	mac := hmac.New(md5.New, []byte(password))
 	mac.Write([]byte(challenge))
-	// Compare encoded bytes to enforce Apache's lowercase-only hex syntax.
 	var expected [2 * md5.Size]byte
 	hex.Encode(expected[:], mac.Sum(nil))
-	if subtle.ConstantTimeCompare(expected[:], []byte(response[sep+1:])) != 1 {
-		return "", false
+	if subtle.ConstantTimeCompare(expected[:], []byte(digest)) != 1 {
+		return "", "Password incorrect"
 	}
-	return user, true
+	return user, ""
 }

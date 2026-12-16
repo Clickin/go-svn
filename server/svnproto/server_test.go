@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,6 +28,15 @@ func newServer(t *testing.T) *Server {
 		t.Fatal(err)
 	}
 	return &Server{Locator: server.Locator{Root: root}}
+}
+
+func configure(t *testing.T, s *Server, config, passwd string) {
+	t.Helper()
+	for name, data := range map[string]string{"svnserve.conf": "[general]\n" + config, "authz": "[repo:/]\n* =\n", "passwd": passwd} {
+		if err := os.WriteFile(filepath.Join(s.Locator.Root, "repo", "conf", name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestClientShutdown(t *testing.T) {
@@ -92,9 +102,9 @@ func TestPipe(t *testing.T) {
 	if got := read("success").List[0].List; len(got) != 2 || got[1].Word != "EXTERNAL" {
 		t.Fatal(got)
 	}
-	send("( EXTERNAL ( ) ) ")
+	send("( EXTERNAL ( 5:Alice ) ) ")
 	read("failure")
-	send("( ANONYMOUS ( ) ) ")
+	send("( EXTERNAL ( 5:alice ) ) ")
 	read("success")
 	read("success")
 	send("( bogus ( ) ) ")
