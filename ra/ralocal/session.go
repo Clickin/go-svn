@@ -17,7 +17,6 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
-	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -29,6 +28,7 @@ type Session struct {
 	rootURL    string
 	url        string
 	base       string
+	authz      AuthzFunc
 }
 
 func init() { ra.Register("file", open) }
@@ -177,32 +177,41 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 	return session.repository.ChangeRevisionProp(ctx, resolved, name, value, oldValue, dontCare)
 }
 
+// Ported from subversion/svnserve/serve.c (1.15.0): check_path.
 func (session *Session) CheckPath(ctx context.Context, name string, revision svn.Revnum) (svn.NodeKind, error) {
-	root, _, err := session.repository.Root(ctx, revision)
+	fullPath := session.join(name)
+	root, _, err := session.readRoot(ctx, fullPath, revision)
 	if err != nil {
 		return svn.NodeUnknown, err
 	}
-	return root.CheckPath(ctx, session.join(name))
+	return root.CheckPath(ctx, fullPath)
 }
 
+// Ported from subversion/svnserve/serve.c (1.15.0): stat_cmd.
+// Ported from subversion/libsvn_repos/list.c (1.15.0): svn_repos_stat, fill_dirent.
 func (session *Session) Stat(ctx context.Context, name string, revision svn.Revnum) (*svn.Dirent, error) {
-	root, _, err := session.repository.Root(ctx, revision)
+	fullPath := session.join(name)
+	root, _, err := session.readRoot(ctx, fullPath, revision)
 	if err != nil {
 		return nil, err
 	}
-	entry, err := session.repository.Dirent(ctx, root, session.join(name), svn.DirentAll)
+	entry, err := session.repository.Dirent(ctx, root, fullPath, svn.DirentAll)
 	if entry != nil {
-		entry.Path = path.Base(clean(name))
+		entry.Path = "" // stat_cmd sends no name.
+		if entry.Kind == svn.NodeDir {
+			entry.Size = -1
+		}
 	}
 	return entry, err
 }
 
+// Ported from subversion/svnserve/serve.c (1.15.0): get_file.
 func (session *Session) GetFile(ctx context.Context, name string, revision svn.Revnum, destination io.Writer, wantProps bool) (svn.Revnum, svn.Props, error) {
-	root, resolved, err := session.repository.Root(ctx, revision)
+	fullPath := session.join(name)
+	root, resolved, err := session.readRoot(ctx, fullPath, revision)
 	if err != nil {
 		return svn.InvalidRevnum, nil, err
 	}
-	fullPath := session.join(name)
 	kind, err := root.CheckPath(ctx, fullPath)
 	if err != nil {
 		return svn.InvalidRevnum, nil, err
@@ -222,12 +231,13 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 	return resolved, props, err
 }
 
+// Ported from subversion/svnserve/serve.c (1.15.0): get_dir.
 func (session *Session) GetDir(ctx context.Context, name string, revision svn.Revnum, fields svn.DirentFields) ([]svn.Dirent, svn.Revnum, svn.Props, error) {
-	root, resolved, err := session.repository.Root(ctx, revision)
+	fullPath := session.join(name)
+	root, resolved, err := session.readRoot(ctx, fullPath, revision)
 	if err != nil {
 		return nil, svn.InvalidRevnum, nil, err
 	}
-	fullPath := session.join(name)
 	kind, err := root.CheckPath(ctx, fullPath)
 	if err != nil || kind != svn.NodeDir {
 		if err == nil {
@@ -241,7 +251,11 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	}
 	entries := make([]svn.Dirent, 0, len(children))
 	for _, child := range children {
-		entry, err := session.repository.Dirent(ctx, root, path.Join(fullPath, child.Name), fields)
+		childPath := path.Join(fullPath, child.Name)
+		if !session.lookupRead(ctx, childPath) {
+			continue
+		}
+		entry, err := session.repository.Dirent(ctx, root, childPath, fields)
 		if err != nil {
 			return nil, svn.InvalidRevnum, nil, err
 		}
@@ -252,12 +266,22 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	return entries, resolved, props, err
 }
 
+// Ported from subversion/svnserve/serve.c (1.15.0): list.
+// Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): svn_ra_local__list.
+// Ported from subversion/libsvn_repos/list.c (1.15.0): svn_repos_list, do_list.
 func (session *Session) List(ctx context.Context, name string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
-	root, _, err := session.repository.Root(ctx, revision)
+	start := session.join(name)
+	root, _, err := session.readRoot(ctx, start, revision)
 	if err != nil {
 		return err
 	}
-	start := session.join(name)
+	if depth < svn.DepthEmpty {
+		return svn.ErrReposBadArgs
+	}
+	allowed, err := session.canRead(ctx, "/"+start)
+	if err != nil || !allowed {
+		return err
+	}
 	kind, err := root.CheckPath(ctx, start)
 	if err != nil {
 		return err
@@ -265,43 +289,65 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 	if kind == svn.NodeNone {
 		return svn.NewError(svn.ErrFSNotFound, name)
 	}
-	var walk func(string, string, int) error
-	walk = func(fullPath, relative string, level int) error {
+	if patterns != nil && len(patterns) == 0 {
+		return nil
+	}
+	// Ported from subversion/libsvn_repos/list.c (1.15.0): report_dirent, fill_dirent.
+	var walk func(string, svn.NodeKind, svn.Depth) error
+	walk = func(fullPath string, kind svn.NodeKind, depth svn.Depth) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		entry, err := session.repository.Dirent(ctx, root, fullPath, fields)
-		if err != nil {
-			return err
+		name := "/" + fullPath
+		match := matches(patterns, name[strings.LastIndexByte(name, '/')+1:])
+		if !match && kind == svn.NodeFile {
+			return nil
 		}
-		if relative != "" && matches(patterns, relative) {
-			entry.Path = relative
-			if err := handler(relative, entry); err != nil {
+		if fullPath != start {
+			allowed, err := session.canRead(ctx, name)
+			if err != nil || !allowed {
 				return err
 			}
 		}
-		if entry.Kind != svn.NodeDir && fields&svn.DirentKind != 0 || depth == svn.DepthEmpty {
+		if match {
+			entry := &svn.Dirent{Kind: kind}
+			if fields&^svn.DirentKind != 0 {
+				var err error
+				entry, err = session.repository.Dirent(ctx, root, fullPath, svn.DirentAll)
+				if err != nil {
+					return err
+				}
+				if kind == svn.NodeDir {
+					entry.Size = -1
+				}
+			}
+			entry.Path = name
+			if err := handler(name, entry); err != nil {
+				return err
+			}
+		}
+		if kind != svn.NodeDir || depth == svn.DepthEmpty {
 			return nil
 		}
 		children, err := root.DirEntries(ctx, fullPath)
 		if err != nil {
-			return nil
+			return err
+		}
+		childDepth := svn.DepthEmpty
+		if depth == svn.DepthInfinity {
+			childDepth = depth
 		}
 		for _, child := range children {
 			if depth == svn.DepthFiles && child.Kind == svn.NodeDir {
 				continue
 			}
-			if level > 0 && depth != svn.DepthInfinity && depth != svn.DepthUnknown {
-				continue
-			}
-			childRelative := strings.TrimPrefix(path.Join(relative, child.Name), "./")
-			if err := walk(path.Join(fullPath, child.Name), childRelative, level+1); err != nil {
+			if err := walk(path.Join(fullPath, child.Name), child.Kind, childDepth); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	return walk(start, "", 0)
+	return walk(start, kind, depth)
 }
 
 func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler func(*svn.LogEntry) error) error {
@@ -540,14 +586,8 @@ func propertyDiff(previous, current svn.Props) svn.Props {
 	return result
 }
 
-func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
-	return session.repository.GetMergeinfo(ctx, session.paths(paths), revision, inheritance, descendants)
-}
-
-func (session *Session) GetInheritedProps(ctx context.Context, name string, revision svn.Revnum) ([]ra.InheritedProps, error) {
-	return session.repository.GetInheritedProps(ctx, session.join(name), revision)
-}
-
+// Ported from subversion/svnserve/serve.c (1.15.0): get_deleted_rev.
+// No path check; the protocol represents an invalid revision with an error.
 func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end svn.Revnum) (svn.Revnum, error) {
 	return session.repository.GetDeletedRev(ctx, session.join(name), peg, end)
 }
@@ -627,14 +667,6 @@ func newLockToken() string {
 	return fmt.Sprintf("opaquelocktoken:%x-%x-%x-%x-%x", value[0:4], value[4:6], value[6:8], value[8:10], value[10:16])
 }
 
-func (session *Session) GetLock(ctx context.Context, name string) (*svn.Lock, error) {
-	return session.repository.GetLock(ctx, session.join(name))
-}
-
-func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Depth) (map[string]*svn.Lock, error) {
-	return session.repository.GetLocks(ctx, session.join(name), depth)
-}
-
 func (*Session) Close() error { return nil }
 
 func (session *Session) join(name string) string { return clean(path.Join(session.base, name)) }
@@ -676,9 +708,6 @@ func matches(patterns []string, name string) bool {
 	}
 	for _, pattern := range patterns {
 		if matched, _ := path.Match(pattern, name); matched {
-			return true
-		}
-		if matched, _ := path.Match(pattern, path.Base(name)); matched {
 			return true
 		}
 	}
