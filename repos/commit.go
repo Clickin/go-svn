@@ -36,6 +36,7 @@ type commitEditor struct {
 type commitDir struct {
 	editor   *commitEditor
 	nodePath string
+	base     svn.Revnum
 }
 
 type commitFile struct {
@@ -90,7 +91,7 @@ func (editor *commitEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (
 	if kind != svn.NodeDir {
 		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, basePath)
 	}
-	return &commitDir{editor: editor, nodePath: basePath}, nil
+	return &commitDir{editor: editor, nodePath: basePath, base: revision}, nil
 }
 
 func (editor *commitEditor) CloseEdit(ctx context.Context) error {
@@ -162,14 +163,11 @@ func (directory *commitDir) AddDirectory(ctx context.Context, name string, sourc
 		return nil, err
 	}
 	directory.editor.added[nodePath] = true
-	return &commitDir{editor: directory.editor, nodePath: nodePath}, nil
+	return &commitDir{editor: directory.editor, nodePath: nodePath, base: svn.InvalidRevnum}, nil
 }
 
 func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revision svn.Revnum) (delta.DirEditor, error) {
 	nodePath := directory.editor.fullPath(name)
-	if err := directory.editor.checkOutOfDate(ctx, nodePath, revision); err != nil {
-		return nil, err
-	}
 	kind, err := directory.editor.root.CheckPath(ctx, nodePath)
 	if err != nil {
 		return nil, err
@@ -177,10 +175,15 @@ func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revi
 	if kind != svn.NodeDir {
 		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, nodePath)
 	}
-	return &commitDir{editor: directory.editor, nodePath: nodePath}, nil
+	return &commitDir{editor: directory.editor, nodePath: nodePath, base: revision}, nil
 }
 
 func (directory *commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
+	// Matches libsvn_repos/commit.c: open_directory permits mixed-revision
+	// parents; change_dir_prop checks the directory's own base revision.
+	if err := directory.editor.checkOutOfDate(ctx, directory.nodePath, directory.base); err != nil {
+		return err
+	}
 	return directory.editor.root.ChangeNodeProp(ctx, directory.nodePath, name, value)
 }
 

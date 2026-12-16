@@ -473,10 +473,16 @@ type cleanupWindowReader struct {
 func (reader *cleanupWindowReader) NextWindow() (*delta.Window, error) {
 	window, err := reader.WindowReader.NextWindow()
 	if err != nil {
-		closeTempFiles(reader.files)
-		reader.files = nil
+		reader.Close()
 	}
 	return window, err
+}
+
+// Close also releases the temporary files if an editor stops before EOF.
+func (reader *cleanupWindowReader) Close() error {
+	closeTempFiles(reader.files)
+	reader.files = nil
+	return nil
 }
 
 func closeTempFiles(files []*os.File) {

@@ -16,10 +16,6 @@ type reportNode struct {
 }
 
 func (database *Database) Crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter) (resultErr error) {
-	return database.crawl(ctx, targetPath, depth, reporter, false, false)
-}
-
-func (database *Database) crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter, emptyRoot, suppressRootLink bool) (resultErr error) {
 	target, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
@@ -57,13 +53,17 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 			return err
 		}
 	}
-	if len(nodes) == 0 {
-		if emptyRoot {
-			err = reporter.SetPath(ctx, "", 0, depth, true, "")
-		} else {
-			err = reporter.DeletePath(ctx, "")
+	// Matches libsvn_wc/adm_crawler.c: svn_wc_crawl_revisions6 always starts
+	// with set_path, even when the target is absent or linked.
+	if len(nodes) == 0 || nodes[0].row.relpath != target ||
+		(nodes[0].row.presence != string(PresenceNormal) && nodes[0].row.presence != string(PresenceIncomplete)) {
+		if depth == svn.DepthUnknown {
+			depth = svn.DepthInfinity
 		}
-		if err != nil {
+		if err := reporter.SetPath(ctx, "", 0, depth, false, ""); err != nil {
+			return err
+		}
+		if err := reporter.DeletePath(ctx, ""); err != nil {
 			return err
 		}
 		return reporter.FinishReport(ctx)
@@ -96,7 +96,16 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 			}
 		}
 		expectedReposPath := path.Join(parentReposPath, path.Base(row.relpath))
-		switched := row.relpath != "" && expectedReposPath != row.reposPath && !(suppressRootLink && reportPath == "")
+		switched := row.relpath != "" && expectedReposPath != row.reposPath
+		if index == 0 {
+			if err := reporter.SetPath(ctx, "", row.revision, nodeDepth, row.presence == string(PresenceIncomplete), ""); err != nil {
+				return err
+			}
+			revisions[row.relpath] = row.revision
+			if row.kind == svn.NodeDir.String() || !switched && item.lock == "" {
+				continue
+			}
+		}
 		parentRevision, parentKnown := revisions[parent]
 		mustReport := index == 0 || switched || !parentKnown || row.revision != parentRevision || item.lock != "" || row.presence == string(PresenceIncomplete) || (row.kind == svn.NodeDir.String() && nodeDepth != svn.DepthInfinity)
 		if mustReport {

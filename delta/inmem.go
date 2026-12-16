@@ -144,6 +144,14 @@ func (directory *treeDir) child(path string, kind svn.NodeKind) (*TreeNode, erro
 	return node, nil
 }
 
+// SetCopyBase seeds a copied file when the driver can supply its pristine
+// bytes and properties. The subsequent edit is relative to this source.
+func (file *treeFile) SetCopyBase(contents []byte, props svn.Props) {
+	file.node.Content = contents
+	file.node.ContentChecksum = svn.Sum(svn.ChecksumMD5, contents)
+	file.node.Props = props.Clone()
+}
+
 func (file *treeFile) ApplyTextDelta(_ context.Context, base *svn.Checksum) (WindowHandler, error) {
 	if base != nil {
 		if !supportedChecksumKind(base.Kind) {
