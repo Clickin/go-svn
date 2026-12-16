@@ -146,7 +146,7 @@ func initialRevision(format Format) ([]byte, error) {
 		{number: 2, kind: p2lNodeRevision, data: record},
 		{number: 1, kind: p2lChanges, data: []byte("\n")},
 	}}
-	return builder.logicalRevision()
+	return builder.revisionSuffix()
 }
 
 func writeInitialRevprops(buffer *bytes.Buffer) error {

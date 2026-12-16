@@ -3,125 +3,125 @@ package fsfs
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
 	"encoding/binary"
-	"encoding/hex"
 	"fmt"
-	"sort"
+	"os"
+	"path"
 	"strconv"
 	"strings"
 
+	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
-type txnRepresentation struct {
-	representation *Representation
-	offset         int64
-	data           []byte
-	kind           uint32
-}
-
-func (root *TxnRoot) persist(ctx context.Context) error {
+// transaction.c: svn_fs_fs__put_node_revision, set_entry and write_change_entry.
+// Only the first mutation of a child changes its ID in the parent.
+func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *txnNode, kind fsapi.ChangeKind, text, props bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var nodes []*txnNode
-	if err := collectTxnNodes(ctx, root.node, &nodes); err != nil {
-		return err
+	t := root.transaction
+	name := node.createdPath
+	copyPath, rev := "", svn.InvalidRevnum
+	if kind == fsapi.ChangeAdd {
+		copyPath, rev = node.copyFromPath, node.copyFromRev
 	}
-	nextItem := root.transaction.nextNode
-	var protorev bytes.Buffer
-	representations := make([]txnRepresentation, 0)
-	for _, node := range nodes {
-		if !node.dirty {
-			continue
+	changed := node
+	root.recordChange(name, kind, node.kind, text, props, copyPath, rev)
+	update := !node.dirty || kind != fsapi.ChangeModify
+	if kind != fsapi.ChangeDelete {
+		node.dirty = true
+		if err := t.putNode(node, props); err != nil {
+			return err
 		}
-		var text *Representation
-		if node.kind == svn.NodeFile && (node.textModified || node.newNode) {
-			if err := node.loadContent(ctx); err != nil {
+	}
+	for i := len(ancestors) - 1; i >= 0 && update; i-- {
+		parent := ancestors[i]
+		update = !parent.dirty
+		parent.dirty = true
+		if !parent.childrenWritten {
+			if err := t.putNode(parent, false); err != nil {
 				return err
-			}
-			item := int64(protorev.Len())
-			if root.transaction.filesystem.format.Addressing == AddressingLogical {
-				item = nextItem
-				nextItem++
-			}
-			md5Sum, sha1Sum := md5.Sum(node.content), sha1.Sum(node.content)
-			uniquifier := nextItem
-			nextItem++
-			text = &Representation{Revision: -1, Item: item, Length: int64(len(node.content)), ExpandedSize: int64(len(node.content)), MD5: hex.EncodeToString(md5Sum[:]), SHA1: hex.EncodeToString(sha1Sum[:]), Uniquifier: root.transaction.name + "/_" + strconv.FormatInt(uniquifier, 36)}
-			data := append(append([]byte("PLAIN\n"), node.content...), []byte("ENDREP\n")...)
-			representations = append(representations, txnRepresentation{representation: text, offset: int64(protorev.Len()), data: data, kind: uint32(p2lFileRepresentation)})
-			protorev.Write(data)
-		} else {
-			text = node.baseNode.Text
-		}
-		if node.kind == svn.NodeDir && node.childrenReady {
-			values := make(svn.Props, len(node.children))
-			for name, child := range node.children {
-				values[name] = []byte(child.kind.String() + " " + root.transaction.txnNodeID(child))
-			}
-			if err := writeTxnHash(root.transaction.nodePath(node)+".children", values); err != nil {
-				return err
-			}
-			text = nil
-		}
-		var properties *Representation
-		if node.propsModified || node.newNode {
-			if err := node.loadProperties(ctx); err != nil {
-				return err
-			}
-			if len(node.properties) != 0 {
-				if err := writeTxnHash(root.transaction.nodePath(node)+".props", node.properties); err != nil {
-					return err
-				}
-				properties = &Representation{Revision: -1}
 			}
 		} else {
-			properties = node.baseNode.Properties
+			key := path.Base(node.createdPath)
+			record := fmt.Sprintf("D %d\n%s\n", len(key), key)
+			if kind != fsapi.ChangeDelete || i != len(ancestors)-1 {
+				value := node.kind.String() + " " + t.txnNodeID(node)
+				record = fmt.Sprintf("K %d\n%s\nV %d\n%s\n", len(key), key, len(value), value)
+			}
+			if err := appendFile(t.nodePath(parent)+".children", []byte(record)); err != nil {
+				return err
+			}
 		}
-		if err := writeFileAtomic(root.transaction.nodePath(node), root.transaction.nodeRecord(node, text, properties), 0o666); err != nil {
+		node = parent
+	}
+	if kind == fsapi.ChangeAdd {
+		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" 0\n\x00"), 0666); err != nil {
 			return err
 		}
 	}
-	if err := writeFileAtomic(root.transaction.protorevPath(), protorev.Bytes(), 0o666); err != nil {
-		return err
+	var data bytes.Buffer
+	// tree.c:2601 uses the deleted node's own ID so prior edits fold.
+	id := changed.baseNode.ID.String()
+	if changed.dirty {
+		id = t.txnNodeID(changed)
 	}
-	if root.transaction.filesystem.format.Addressing == AddressingLogical {
-		if err := root.transaction.writeProtoIndexes(representations); err != nil {
-			return err
-		}
-		if err := writeFileAtomic(root.transaction.path("itemidx"), []byte(strconv.FormatInt(nextItem, 10)), 0o666); err != nil {
-			return err
-		}
+	fmt.Fprintf(&data, "%s %s-%s %t %t", id, kind, changed.kind.String(), text, props)
+	if t.filesystem.format.Addressing == AddressingLogical {
+		data.WriteString(" false")
 	}
-	root.transaction.nextNode = nextItem
-	if err := writeFileAtomic(root.transaction.path("next-ids"), []byte(strconv.FormatInt(nextItem, 36)+" 0\n\x00"), 0o666); err != nil {
-		return err
+	fmt.Fprintf(&data, " %s\n", name)
+	if rev.IsValid() {
+		fmt.Fprintf(&data, "%d %s", rev, copyPath)
 	}
-	return writeFileAtomic(root.transaction.path("changes"), root.transaction.transactionChanges(ctx), 0o666)
+	data.WriteByte('\n')
+	return appendFile(t.path("changes"), data.Bytes())
 }
 
-func collectTxnNodes(ctx context.Context, node *txnNode, result *[]*txnNode) error {
-	if !node.dirty {
-		return nil
-	}
-	*result = append(*result, node)
-	if node.kind == svn.NodeDir && node.childrenReady {
-		names := make([]string, 0, len(node.children))
-		for name := range node.children {
-			names = append(names, name)
+func (t *Transaction) putNode(node *txnNode, props bool) error {
+	file := t.nodePath(node)
+	if node.kind == svn.NodeDir && node.childrenReady && !node.childrenWritten {
+		values := make(svn.Props, len(node.children))
+		for name, child := range node.children {
+			id := child.baseNode.ID.String()
+			if child.dirty {
+				id = t.txnNodeID(child)
+			}
+			values[name] = []byte(child.kind.String() + " " + id)
 		}
-		sort.Strings(names)
-		for _, name := range names {
-			if err := collectTxnNodes(ctx, node.children[name], result); err != nil {
+		if err := writeTxnHash(file+".children", values); err != nil {
+			return err
+		}
+		node.childrenWritten = true
+	}
+	properties := node.baseNode.Properties
+	if node.propsModified {
+		if props {
+			if err := writeTxnHash(file+".props", node.properties); err != nil {
 				return err
 			}
 		}
+		properties = &Representation{Revision: -1}
 	}
-	return ctx.Err()
+	text := node.baseNode.Text
+	if node.text != nil {
+		text = node.text
+	}
+	return os.WriteFile(file, t.nodeRecord(node, text, properties), 0666)
+}
+
+func appendFile(name string, data []byte) error {
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0666)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (transaction *Transaction) txnNodeID(node *txnNode) string {
@@ -161,53 +161,19 @@ func (transaction *Transaction) nodeRecord(node *txnNode, text, properties *Repr
 	return record.Bytes()
 }
 
-func (transaction *Transaction) transactionChanges(ctx context.Context) []byte {
-	paths := make([]string, 0, len(transaction.changes))
-	for nodePath := range transaction.changes {
-		paths = append(paths, nodePath)
-	}
-	sort.Strings(paths)
-	var data bytes.Buffer
-	for _, nodePath := range paths {
-		change := transaction.changes[nodePath]
-		id := "0.0.t" + transaction.name
-		if node, _, err := transaction.root.lookup(ctx, nodePath); err == nil && node != nil {
-			id = transaction.txnNodeID(node)
-		}
-		fmt.Fprintf(&data, "%s %s-%s %t %t", id, change.Kind, change.NodeKind.String(), change.TextModified, change.PropsModified)
-		if transaction.filesystem.format.Addressing == AddressingLogical {
-			fmt.Fprint(&data, " false")
-		}
-		fmt.Fprintf(&data, " %s\n", change.Path)
-		if change.CopyFromRev.IsValid() && change.CopyFromPath != "" {
-			fmt.Fprintf(&data, "%d %s\n", change.CopyFromRev, change.CopyFromPath)
-		} else {
-			fmt.Fprintln(&data)
-		}
-	}
-	return data.Bytes()
-}
-
-func (transaction *Transaction) writeProtoIndexes(representations []txnRepresentation) error {
-	sort.Slice(representations, func(left, right int) bool {
-		return representations[left].representation.Item < representations[right].representation.Item
-	})
+func (t *Transaction) appendIndexes(e p2lEntry) error {
 	var l2p, p2l bytes.Buffer
-	for _, item := range representations {
-		binary.Write(&l2p, binary.LittleEndian, uint64(item.offset+1))
-		binary.Write(&l2p, binary.LittleEndian, uint64(item.representation.Item))
-		binary.Write(&p2l, binary.LittleEndian, uint64(item.offset))
-		binary.Write(&p2l, binary.LittleEndian, uint64(len(item.data)))
-		binary.Write(&p2l, binary.LittleEndian, item.kind)
-		checksum := fnv1a32x4(item.data)
-		binary.Write(&p2l, binary.LittleEndian, checksum)
-		binary.Write(&p2l, binary.LittleEndian, [3]uint32{})
-		binary.Write(&p2l, binary.LittleEndian, uint64(item.representation.Item))
-	}
-	if err := writeFileAtomic(transaction.path("index.l2p"), l2p.Bytes(), 0o666); err != nil {
+	binary.Write(&l2p, binary.LittleEndian, [2]int64{e.offset + 1, e.item})
+	binary.Write(&p2l, binary.LittleEndian, [2]int64{e.offset, e.size})
+	binary.Write(&p2l, binary.LittleEndian, [5]uint32{uint32(e.kind), e.checksum})
+	binary.Write(&p2l, binary.LittleEndian, e.item)
+	if err := appendFile(t.path("index.l2p"), l2p.Bytes()); err != nil {
 		return err
 	}
-	return writeFileAtomic(transaction.path("index.p2l"), p2l.Bytes(), 0o666)
+	if err := appendFile(t.path("index.p2l"), p2l.Bytes()); err != nil {
+		return err
+	}
+	return os.WriteFile(t.path("itemidx"), []byte(strconv.FormatInt(e.item+1, 10)), 0666)
 }
 
 func writeTxnHash(name string, values svn.Props) error {

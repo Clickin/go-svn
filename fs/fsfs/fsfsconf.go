@@ -37,13 +37,15 @@ type Config struct {
 
 func defaultConfig(format int) Config {
 	compression := CompressionZlib
-	if format >= 8 {
+	if format < 2 {
+		compression = CompressionNone
+	} else if format >= 8 {
 		compression = CompressionLZ4
 	}
 	return Config{
 		EnableRepSharing:         true,
-		EnableDirDeltification:   true,
-		EnablePropsDeltification: true,
+		EnableDirDeltification:   format >= 4,
+		EnablePropsDeltification: format >= 4,
 		MaxDeltificationWalk:     1023,
 		MaxLinearDeltification:   16,
 		Compression:              compression,
@@ -78,20 +80,22 @@ func readConfig(path string, format int) (Config, error) {
 	if result.EnableRepSharing, err = configBool(document, "rep-sharing", "enable-rep-sharing", result.EnableRepSharing); err != nil {
 		return Config{}, err
 	}
-	if result.EnableDirDeltification, err = configBool(document, "deltification", "enable-dir-deltification", result.EnableDirDeltification); err != nil {
-		return Config{}, err
-	}
-	if result.EnablePropsDeltification, err = configBool(document, "deltification", "enable-props-deltification", result.EnablePropsDeltification); err != nil {
-		return Config{}, err
-	}
-	if result.MaxDeltificationWalk, err = configInt(document, "deltification", "max-deltification-walk", result.MaxDeltificationWalk, 0, 1<<31-1); err != nil {
-		return Config{}, err
-	}
-	if result.MaxLinearDeltification, err = configInt(document, "deltification", "max-linear-deltification", result.MaxLinearDeltification, 1, 1<<31-1); err != nil {
-		return Config{}, err
-	}
-	if err = parseCompression(document, format, &result); err != nil {
-		return Config{}, err
+	if format >= 4 {
+		if result.EnableDirDeltification, err = configBool(document, "deltification", "enable-dir-deltification", result.EnableDirDeltification); err != nil {
+			return Config{}, err
+		}
+		if result.EnablePropsDeltification, err = configBool(document, "deltification", "enable-props-deltification", result.EnablePropsDeltification); err != nil {
+			return Config{}, err
+		}
+		if result.MaxDeltificationWalk, err = configInt(document, "deltification", "max-deltification-walk", result.MaxDeltificationWalk, -1<<31, 1<<31-1); err != nil {
+			return Config{}, err
+		}
+		if result.MaxLinearDeltification, err = configInt(document, "deltification", "max-linear-deltification", result.MaxLinearDeltification, -1<<31, 1<<31-1); err != nil {
+			return Config{}, err
+		}
+		if err = parseCompression(document, format, &result); err != nil {
+			return Config{}, err
+		}
 	}
 	if result.RevPropPackSize, err = configInt(document, "packed-revprops", "revprop-pack-size", result.RevPropPackSize/1024, 1, 1<<31-1); err != nil {
 		return Config{}, err
@@ -111,8 +115,8 @@ func readConfig(path string, format int) (Config, error) {
 		return Config{}, err
 	}
 	result.P2LPageSize *= 1024
-	if !powerOfTwo(result.BlockSize) || !powerOfTwo(result.L2PPageSize) || !powerOfTwo(result.P2LPageSize) || !powerOfTwo(result.MaxLinearDeltification) {
-		return Config{}, fmt.Errorf("%w: FSFS page and linear deltification sizes must be powers of two", svn.ErrFSCorrupt)
+	if !powerOfTwo(result.BlockSize) || !powerOfTwo(result.L2PPageSize) || !powerOfTwo(result.P2LPageSize) {
+		return Config{}, fmt.Errorf("%w: FSFS page sizes must be powers of two", svn.ErrFSCorrupt)
 	}
 	if result.VerifyBeforeCommit, err = configBool(document, "debug", "verify-before-commit", result.VerifyBeforeCommit); err != nil {
 		return Config{}, err
@@ -149,10 +153,17 @@ func configInt(document *config.Document, section, option string, fallback, mini
 
 func parseCompression(document *config.Document, format int, result *Config) error {
 	value := strings.ToLower(strings.TrimSpace(document.Get("deltification", "compression", "")))
-	if value == "" {
-		level, err := configInt(document, "deltification", "compression-level", int64(result.CompressionLevel), 0, 9)
-		result.CompressionLevel = int(level)
+	// libsvn_fs_fs/fs_fs.c:864-927. The legacy setting always selects svndiff1.
+	if document.Get("deltification", "compression-level", "") != "" {
+		if value != "" {
+			return fmt.Errorf("%w: compression and compression-level are mutually exclusive", svn.ErrFSCorrupt)
+		}
+		level, err := configInt(document, "deltification", "compression-level", 5, -1<<31, 1<<31-1)
+		result.Compression, result.CompressionLevel = CompressionZlib, int(max(0, min(9, level)))
 		return err
+	}
+	if value == "" {
+		return nil
 	}
 	switch value {
 	case "none":

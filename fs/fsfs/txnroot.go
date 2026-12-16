@@ -3,8 +3,13 @@ package fsfs
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"fmt"
+	"hash"
+	"hash/fnv"
 	"io"
+	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -22,25 +27,25 @@ type TxnRoot struct {
 }
 
 type txnNode struct {
-	base          *Root
-	baseNode      NodeRevision
-	basePath      string
-	kind          svn.NodeKind
-	createdPath   string
-	children      map[string]*txnNode
-	childrenReady bool
-	properties    svn.Props
-	propsReady    bool
-	content       []byte
-	contentReady  bool
-	dirty         bool
-	textModified  bool
-	propsModified bool
-	newNode       bool
-	copyFromPath  string
-	copyFromRev   svn.Revnum
-	temporaryID   string
-	inheritFrom   *txnNode
+	base            *Root
+	baseNode        NodeRevision
+	basePath        string
+	kind            svn.NodeKind
+	createdPath     string
+	children        map[string]*txnNode
+	childrenReady   bool
+	properties      svn.Props
+	propsReady      bool
+	text            *Representation
+	offset          int64
+	childrenWritten bool
+	dirty           bool
+	propsModified   bool
+	newNode         bool
+	copyFromPath    string
+	copyFromRev     svn.Revnum
+	temporaryID     string
+	inheritFrom     *txnNode
 }
 
 func newTxnNode(root *Root, nodePath string, node NodeRevision) *txnNode {
@@ -104,11 +109,7 @@ func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer i
 	if node.kind != svn.NodeFile {
 		return fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
 	}
-	if err := node.loadContent(ctx); err != nil {
-		return err
-	}
-	_, err = writer.Write(node.content)
-	return err
+	return root.transaction.fileContents(ctx, node, writer)
 }
 
 func (root *TxnRoot) MakeDir(ctx context.Context, nodePath string) error {
@@ -141,18 +142,14 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 	}
 	temporaryID := "_" + strconv.FormatInt(root.transaction.nextNode, 36)
 	root.transaction.nextNode++
-	child := &txnNode{kind: kind, createdPath: cleaned, basePath: cleaned, newNode: true, dirty: true, textModified: kind == svn.NodeFile, propsReady: true, properties: make(svn.Props), copyFromRev: svn.InvalidRevnum, temporaryID: temporaryID}
+	child := &txnNode{kind: kind, createdPath: cleaned, basePath: cleaned, newNode: true, propsReady: true, properties: make(svn.Props), copyFromRev: svn.InvalidRevnum, temporaryID: temporaryID}
 	child.inheritFrom = parent.copyBranch()
 	if kind == svn.NodeDir {
 		child.childrenReady = true
 		child.children = make(map[string]*txnNode)
-	} else {
-		child.contentReady = true
 	}
 	parent.children[name] = child
-	root.markDirty(append(ancestors, parent))
-	root.recordChange(cleaned, fsapi.ChangeAdd, kind, true, false, "", svn.InvalidRevnum)
-	return root.persist(ctx)
+	return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeAdd, true, false)
 }
 
 func (root *TxnRoot) Delete(ctx context.Context, nodePath string) error {
@@ -177,9 +174,7 @@ func (root *TxnRoot) Delete(ctx context.Context, nodePath string) error {
 		return fmt.Errorf("%w: %s", svn.ErrFSNotFound, cleaned)
 	}
 	delete(parent.children, name)
-	root.markDirty(append(ancestors, parent))
-	root.recordChange(cleaned, fsapi.ChangeDelete, child.kind, false, false, "", svn.InvalidRevnum)
-	return root.persist(ctx)
+	return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeDelete, false, false)
 }
 
 func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, sourcePath, destinationPath string) error {
@@ -219,9 +214,7 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 	root.transaction.nextNode++
 	copyNode.dirty = true
 	parent.children[name] = copyNode
-	root.markDirty(append(ancestors, parent))
-	root.recordChange(cleaned, fsapi.ChangeAdd, copyNode.kind, false, false, sourceNode.CreatedPath, sourceRevision)
-	return root.persist(ctx)
+	return root.persist(ctx, append(ancestors, parent), copyNode, fsapi.ChangeAdd, false, false)
 }
 
 func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
@@ -243,21 +236,16 @@ func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, 
 		node.properties[name] = append([]byte(nil), value...)
 	}
 	node.propsModified = true
-	root.markDirty(append(ancestors, node))
-	root.recordChange(node.createdPath, fsapi.ChangeModify, node.kind, false, true, "", svn.InvalidRevnum)
-	return root.persist(ctx)
+	return root.persist(ctx, ancestors, node, fsapi.ChangeModify, false, true)
 }
 
 func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.Reader) error {
+	t := root.transaction
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return err
-	}
-	root.transaction.mu.Lock()
-	defer root.transaction.mu.Unlock()
 	node, ancestors, err := root.require(ctx, nodePath)
 	if err != nil {
 		return err
@@ -265,74 +253,118 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 	if node.kind != svn.NodeFile {
 		return fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
 	}
-	node.content = data
-	node.contentReady = true
-	node.textModified = true
-	root.markDirty(append(ancestors, node))
-	root.recordChange(node.createdPath, fsapi.ChangeModify, svn.NodeFile, true, false, "", svn.InvalidRevnum)
-	return root.persist(ctx)
+	if err = t.appendText(ctx, node, reader); err != nil {
+		return err
+	}
+	return root.persist(ctx, ancestors, node, fsapi.ChangeModify, true, false)
 }
 
+// Keep seekable source views and unfinished deltas in the txn directory.
+// Handlers may be abandoned without Close, so keep no open descriptors.
 func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (delta.WindowHandler, error) {
-	root.transaction.mu.Lock()
-	defer root.transaction.mu.Unlock()
-	node, ancestors, err := root.require(ctx, nodePath)
+	t := root.transaction
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	node, _, err := root.require(ctx, nodePath)
 	if err != nil {
 		return nil, err
 	}
 	if node.kind != svn.NodeFile {
 		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
 	}
-	if err := node.loadContent(ctx); err != nil {
+	h := &txnWindowHandler{root: root, ctx: ctx, path: nodePath, target: t.path("delta-" + randomUUID())}
+	base, err := os.CreateTemp(t.directory(), "source-")
+	if err != nil {
 		return nil, err
 	}
-	if checksum != nil && !svn.Sum(checksum.Kind, node.content).Equal(*checksum) {
+	h.base = base.Name()
+	var out io.Writer = base
+	var digest hash.Hash
+	if checksum != nil {
+		switch checksum.Kind {
+		case svn.ChecksumMD5:
+			digest = md5.New()
+		case svn.ChecksumSHA1:
+			digest = sha1.New()
+		case svn.ChecksumFNV1a32:
+			digest = fnv.New32a()
+		default:
+			base.Close()
+			return nil, svn.ErrChecksumMismatch
+		}
+		out = io.MultiWriter(base, digest)
+	}
+	counted := &countingWriter{writer: out}
+	err = t.fileContents(ctx, node, counted)
+	if closeErr := base.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	h.size = counted.count
+	if checksum != nil && !bytes.Equal(digest.Sum(nil), checksum.Digest) {
 		return nil, fmt.Errorf("%w: base checksum", svn.ErrChecksumMismatch)
 	}
-	return &txnWindowHandler{root: root, node: node, ancestors: ancestors, base: append([]byte(nil), node.content...)}, nil
+	if err = os.WriteFile(h.target, nil, 0600); err != nil {
+		return nil, err
+	}
+	return h, nil
 }
 
 type txnWindowHandler struct {
-	root      *TxnRoot
-	node      *txnNode
-	ancestors []*txnNode
-	base      []byte
-	target    bytes.Buffer
-	closed    bool
+	root               *TxnRoot
+	ctx                context.Context
+	base, target, path string
+	size               int64
+	closed             bool
 }
 
-func (handler *txnWindowHandler) Window(window *delta.Window) error {
-	if handler.closed {
+func (h *txnWindowHandler) Window(w *delta.Window) error {
+	if w == nil {
+		return h.Close()
+	}
+	if h.closed {
 		return fmt.Errorf("text delta is closed")
 	}
-	if window == nil {
-		return handler.Close()
+	if err := h.ctx.Err(); err != nil {
+		return err
 	}
-	start := int(window.SourceOffset)
-	if start < 0 || start+window.SourceLength > len(handler.base) {
+	if w.SourceLength < 0 || w.SourceLength > delta.MaxWindowSize || w.TargetLength > delta.MaxWindowSize || w.SourceOffset < 0 || w.SourceOffset > h.size-int64(w.SourceLength) {
 		return fmt.Errorf("%w: source view", svn.ErrSvndiffInvalidOps)
 	}
-	content, err := delta.ApplyWindow(handler.base[start:start+window.SourceLength], *window)
+	source := make([]byte, w.SourceLength)
+	if len(source) > 0 {
+		f, err := os.Open(h.base)
+		if err != nil {
+			return err
+		}
+		_, err = f.ReadAt(source, w.SourceOffset)
+		f.Close()
+		if err != nil {
+			return err
+		}
+	}
+	data, err := delta.ApplyWindow(source, *w)
 	if err != nil {
 		return err
 	}
-	_, err = handler.target.Write(content)
-	return err
+	return appendFile(h.target, data)
 }
 
-func (handler *txnWindowHandler) Close() error {
-	if handler.closed {
+func (h *txnWindowHandler) Close() error {
+	if h.closed {
 		return fmt.Errorf("text delta is already closed")
 	}
-	handler.closed = true
-	handler.root.transaction.mu.Lock()
-	defer handler.root.transaction.mu.Unlock()
-	handler.node.content = append([]byte(nil), handler.target.Bytes()...)
-	handler.node.contentReady = true
-	handler.node.textModified = true
-	handler.root.markDirty(append(handler.ancestors, handler.node))
-	handler.root.recordChange(handler.node.createdPath, fsapi.ChangeModify, svn.NodeFile, true, false, "", svn.InvalidRevnum)
-	return handler.root.persist(context.Background())
+	h.closed = true
+	defer os.Remove(h.base)
+	defer os.Remove(h.target)
+	f, err := os.Open(h.target)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return h.root.ApplyText(h.ctx, h.path, f)
 }
 
 func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*txnNode, error) {
@@ -442,25 +474,6 @@ func (node *txnNode) loadProperties(ctx context.Context) error {
 	node.properties = properties
 	node.propsReady = true
 	return nil
-}
-
-func (node *txnNode) loadContent(ctx context.Context) error {
-	if node.contentReady {
-		return nil
-	}
-	var content bytes.Buffer
-	if err := node.base.FileContents(ctx, node.basePath, &content); err != nil {
-		return err
-	}
-	node.content = content.Bytes()
-	node.contentReady = true
-	return nil
-}
-
-func (root *TxnRoot) markDirty(nodes []*txnNode) {
-	for _, node := range nodes {
-		node.dirty = true
-	}
 }
 
 func (root *TxnRoot) recordChange(nodePath string, kind fsapi.ChangeKind, nodeKind svn.NodeKind, text, properties bool, copyPath string, copyRevision svn.Revnum) {
