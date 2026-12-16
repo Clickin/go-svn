@@ -2,6 +2,8 @@ package ralocal
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"path"
 	"slices"
 
@@ -19,7 +21,8 @@ import (
 type AuthzFunc func(ctx context.Context, path string, write, recursive bool) (bool, error)
 
 // SetAuthz restricts the session; nil (the default) disables checks. Call it
-// before using the session. These checks cover per-path reads, history, revprops, reports and replay.
+// before using the session. These checks cover reads, history, revprops,
+// reports, replay, commits and locks.
 func (session *Session) SetAuthz(fn AuthzFunc) { session.authz = fn }
 
 // Ported from subversion/svnserve/serve.c (1.15.0): authz_check_access_cb_func.
@@ -42,6 +45,66 @@ func (session *Session) canRead(ctx context.Context, absolute string) (bool, err
 func (session *Session) lookupRead(ctx context.Context, fullPath string) bool {
 	ok, err := session.canRead(ctx, "/"+fullPath)
 	return err == nil && ok
+}
+
+func (session *Session) lookupWrite(ctx context.Context, absolute string) bool {
+	if session.authz == nil {
+		return true
+	}
+	ok, err := session.authz(ctx, absolute, true, false)
+	return err == nil && ok
+}
+
+func (session *Session) requireWrite(ctx context.Context, needsUsername bool) error {
+	if err := session.getUsername(ctx); err != nil {
+		return err
+	}
+	if session.authz != nil && (!session.lookupWrite(ctx, "") || needsUsername && session.repository.Username() == "") {
+		return svn.ErrRANotAuthorized
+	}
+	return nil
+}
+
+// Ported from svnserve/serve.c: lock_many, unlock_many. Even single-target
+// RA calls use the batch protocol. Only authorized paths reach hooks and FS.
+func changeLocks[T any](ctx context.Context, session *Session, targets map[string]T, needsUsername bool, callback ra.LockCallback, apply func(map[string]T, ra.LockCallback) error) error {
+	if err := session.requireWrite(ctx, needsUsername); err != nil {
+		return err
+	}
+	if session.authz == nil {
+		return apply(targets, callback)
+	}
+	type result struct {
+		lock *svn.Lock
+		err  error
+	}
+	results := make(map[string]result, len(targets))
+	allowed := make(map[string]T, len(targets))
+	for name, value := range targets {
+		if session.lookupWrite(ctx, "/"+session.join(name)) {
+			allowed[name] = value
+		} else {
+			results[name] = result{err: svn.ErrRANotAuthorized}
+		}
+	}
+	err := apply(allowed, func(name string, lock *svn.Lock, err error) error {
+		results[name] = result{lock, err}
+		return nil
+	})
+	for _, name := range slices.Sorted(maps.Keys(targets)) {
+		r, ok := results[name]
+		if !ok {
+			r.err = svn.ErrFSLockOperationFailed
+		}
+		itemErr := r.err
+		if callback != nil {
+			itemErr = callback(name, r.lock, r.err)
+		}
+		if itemErr != nil {
+			return errors.Join(itemErr, err)
+		}
+	}
+	return err
 }
 
 func (session *Session) readRoot(ctx context.Context, fullPath string, revision svn.Revnum) (fs.Root, svn.Revnum, error) {

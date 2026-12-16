@@ -106,6 +106,10 @@ alice = rw
 }
 
 func authzOracle(t *testing.T, base, localDir, suffix, rules string, compare func(*testing.T, ra.Session, ra.Session)) {
+	authzOracleAccess(t, base, localDir, suffix, rules, "read", compare)
+}
+
+func authzOracleAccess(t *testing.T, base, localDir, suffix, rules, anonAccess string, compare func(*testing.T, ra.Session, ra.Session)) {
 	serve := testutil.RequireTool(t, "svnserve", "GOSVN_SVNSERVE")
 	ctx := t.Context()
 	repo, err := repos.Open(ctx, localDir)
@@ -126,7 +130,7 @@ func authzOracle(t *testing.T, base, localDir, suffix, rules string, compare fun
 	write(filepath.Join(conf, "passwd"), "[users]\nalice = password\n")
 	// rasvn prefers ANONYMOUS. Offer only one identity per connection, so
 	// denied anonymous reads cannot start a mid-command password challenge.
-	for _, user := range []struct{ name, anon, auth string }{{"", "read", "none"}, {"alice", "none", "write"}} {
+	for _, user := range []struct{ name, anon, auth string }{{"", anonAccess, "none"}, {"alice", "none", "write"}} {
 		label := user.name
 		if label == "" {
 			label = "anonymous"
@@ -140,6 +144,7 @@ func authzOracle(t *testing.T, base, localDir, suffix, rules string, compare fun
 			if err != nil {
 				t.Fatal(err)
 			}
+			local.SetUser(user.name)
 			local.SetAuthz(func(_ context.Context, path string, write, recursive bool) (bool, error) {
 				access := authz.Read
 				if write {

@@ -186,6 +186,32 @@ func hookEvents(t *testing.T, dir string) string {
 	return strings.ReplaceAll(string(data), dir, "REPO")
 }
 
+func TestAnonymousBreakLockHooks(t *testing.T) {
+	ctx := t.Context()
+	s := hookSession(t)
+	s.SetUser("alice")
+	hookCheck(t, hookCommit(t, s, 0, nil))
+	hookCheck(t, s.Lock(ctx, map[string]svn.Revnum{hookFile: 1}, "", false, nil))
+	dir := s.repository.Path()
+	installHookDump(t, dir)
+	s.SetUser("")
+	for _, force := range []bool{false, true} {
+		err := s.Unlock(ctx, map[string]string{hookFile: ""}, force, nil)
+		if !errors.Is(err, svn.ErrFSNoUser) {
+			t.Fatalf("break=%v: %v", force, err)
+		}
+	}
+	events := hookEvents(t, dir)
+	if strings.Count(events, "pre-unlock<") != 1 || !strings.Contains(events, "pre-unlock<REPO></a b><><><1>") || strings.Contains(events, "post-unlock<") {
+		t.Fatal(events)
+	}
+	lock, err := s.GetLock(ctx, hookFile)
+	hookCheck(t, err)
+	if lock == nil || lock.Owner != "alice" {
+		t.Fatalf("lock after anonymous break: %+v", lock)
+	}
+}
+
 func TestSessionHooks(t *testing.T) {
 	s := hookSession(t)
 	s.repository = s.repository.WithClientCapabilities([]string{"mergeinfo", "depth"})

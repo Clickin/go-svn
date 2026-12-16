@@ -23,6 +23,9 @@ type CommitOptions struct {
 	LockTokens    map[string]string
 	KeepLocks     bool
 	Callback      func(*ra.CommitInfo) error
+	// Authz checks absolute repository paths, or "" for access anywhere.
+	// A nil callback allows all access.
+	Authz func(ctx context.Context, path string, write, recursive bool) (bool, error)
 }
 
 type commitEditor struct {
@@ -37,17 +40,37 @@ type commitEditor struct {
 }
 
 type commitDir struct {
-	editor   *commitEditor
-	nodePath string
-	base     svn.Revnum
+	editor       *commitEditor
+	nodePath     string
+	base         svn.Revnum
+	checkedWrite bool
 }
 
 type commitFile struct {
-	editor   *commitEditor
-	nodePath string
+	editor       *commitEditor
+	nodePath     string
+	checkedWrite bool
+}
+
+// Ported from libsvn_repos/commit.c: check_authz.
+func (options *CommitOptions) checkAuthz(ctx context.Context, name string, write, recursive bool) error {
+	if options.Authz == nil {
+		return nil
+	}
+	allowed, err := options.Authz(ctx, name, write, recursive)
+	if err != nil || allowed {
+		return err
+	}
+	if write {
+		return svn.ErrAuthzUnwritable
+	}
+	return svn.ErrAuthzUnreadable
 }
 
 func (repository *Repository) GetCommitEditor(ctx context.Context, options CommitOptions) (delta.Editor, error) {
+	if err := options.checkAuthz(ctx, "", true, false); err != nil {
+		return nil, err
+	}
 	base, err := repository.Youngest(ctx)
 	if err != nil {
 		return nil, err
@@ -181,29 +204,72 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 
 func (directory *commitDir) DeleteEntry(ctx context.Context, name string, revision svn.Revnum) error {
 	nodePath := directory.editor.fullPath(name)
+	if directory.editor.options.Authz != nil {
+		kind, err := directory.editor.root.CheckPath(ctx, nodePath)
+		if err != nil {
+			return err
+		}
+		if err := directory.checkEntry(ctx, nodePath, kind == svn.NodeDir); err != nil {
+			return err
+		}
+	}
 	if err := directory.editor.checkOutOfDate(ctx, nodePath, revision); err != nil {
 		return err
 	}
 	return directory.editor.root.Delete(ctx, nodePath)
 }
 
+func (directory *commitDir) checkEntry(ctx context.Context, nodePath string, recursive bool) error {
+	options := &directory.editor.options
+	if err := options.checkAuthz(ctx, nodePath, true, recursive); err != nil {
+		return err
+	}
+	return options.checkAuthz(ctx, path.Dir(nodePath), true, false)
+}
+
+// Ported from libsvn_repos/commit.c: add_file_or_directory.
+func (directory *commitDir) add(ctx context.Context, nodePath string, source *delta.CopySource, isDir bool) error {
+	editor := directory.editor
+	if err := directory.checkEntry(ctx, nodePath, isDir && source != nil); err != nil {
+		return err
+	}
+	if source == nil {
+		if isDir {
+			return editor.root.MakeDir(ctx, nodePath)
+		}
+		return editor.root.MakeFile(ctx, nodePath)
+	}
+	sourcePath, err := editor.copySourcePath(source.Path)
+	if err != nil {
+		return err
+	}
+	if err := editor.options.checkAuthz(ctx, sourcePath, false, isDir); err != nil {
+		return err
+	}
+	// TxnRoot.Copy accepts either kind; don't let AddFile bypass recursive checks.
+	if editor.options.Authz != nil && !isDir {
+		root, _, err := editor.repository.Root(ctx, source.Rev)
+		if err != nil {
+			return err
+		}
+		kind, err := root.CheckPath(ctx, sourcePath)
+		if err != nil {
+			return err
+		}
+		if kind == svn.NodeDir {
+			return svn.ErrFSNotFile
+		}
+	}
+	return editor.root.Copy(ctx, source.Rev, sourcePath, nodePath)
+}
+
 func (directory *commitDir) AddDirectory(ctx context.Context, name string, source *delta.CopySource) (delta.DirEditor, error) {
 	nodePath := directory.editor.fullPath(name)
-	var err error
-	if source == nil {
-		err = directory.editor.root.MakeDir(ctx, nodePath)
-	} else {
-		sourcePath, pathErr := directory.editor.copySourcePath(source.Path)
-		if pathErr != nil {
-			return nil, pathErr
-		}
-		err = directory.editor.root.Copy(ctx, source.Rev, sourcePath, nodePath)
-	}
-	if err != nil {
+	if err := directory.add(ctx, nodePath, source, true); err != nil {
 		return nil, err
 	}
 	directory.editor.added[nodePath] = true
-	return &commitDir{editor: directory.editor, nodePath: nodePath, base: svn.InvalidRevnum}, nil
+	return &commitDir{editor: directory.editor, nodePath: nodePath, base: svn.InvalidRevnum, checkedWrite: true}, nil
 }
 
 func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revision svn.Revnum) (delta.DirEditor, error) {
@@ -221,8 +287,14 @@ func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revi
 func (directory *commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
 	// Matches libsvn_repos/commit.c: open_directory permits mixed-revision
 	// parents; change_dir_prop checks the directory's own base revision.
-	if err := directory.editor.checkOutOfDate(ctx, directory.nodePath, directory.base); err != nil {
-		return err
+	if !directory.checkedWrite {
+		if err := directory.editor.options.checkAuthz(ctx, directory.nodePath, true, false); err != nil {
+			return err
+		}
+		if err := directory.editor.checkOutOfDate(ctx, directory.nodePath, directory.base); err != nil {
+			return err
+		}
+		directory.checkedWrite = true
 	}
 	return directory.editor.root.ChangeNodeProp(ctx, directory.nodePath, name, value)
 }
@@ -231,25 +303,18 @@ func (*commitDir) AbsentDirectory(context.Context, string) error { return nil }
 
 func (directory *commitDir) AddFile(ctx context.Context, name string, source *delta.CopySource) (delta.FileEditor, error) {
 	nodePath := directory.editor.fullPath(name)
-	var err error
-	if source == nil {
-		err = directory.editor.root.MakeFile(ctx, nodePath)
-	} else {
-		sourcePath, pathErr := directory.editor.copySourcePath(source.Path)
-		if pathErr != nil {
-			return nil, pathErr
-		}
-		err = directory.editor.root.Copy(ctx, source.Rev, sourcePath, nodePath)
-	}
-	if err != nil {
+	if err := directory.add(ctx, nodePath, source, false); err != nil {
 		return nil, err
 	}
 	directory.editor.added[nodePath] = true
-	return &commitFile{editor: directory.editor, nodePath: nodePath}, nil
+	return &commitFile{editor: directory.editor, nodePath: nodePath, checkedWrite: true}, nil
 }
 
 func (directory *commitDir) OpenFile(ctx context.Context, name string, revision svn.Revnum) (delta.FileEditor, error) {
 	nodePath := directory.editor.fullPath(name)
+	if err := directory.editor.options.checkAuthz(ctx, nodePath, false, false); err != nil {
+		return nil, err
+	}
 	if err := directory.editor.checkOutOfDate(ctx, nodePath, revision); err != nil {
 		return nil, err
 	}
@@ -266,11 +331,27 @@ func (directory *commitDir) OpenFile(ctx context.Context, name string, revision 
 func (*commitDir) AbsentFile(context.Context, string) error { return nil }
 func (*commitDir) Close(context.Context) error              { return nil }
 
+func (file *commitFile) checkWrite(ctx context.Context) error {
+	if !file.checkedWrite {
+		if err := file.editor.options.checkAuthz(ctx, file.nodePath, true, false); err != nil {
+			return err
+		}
+		file.checkedWrite = true
+	}
+	return nil
+}
+
 func (file *commitFile) ApplyTextDelta(ctx context.Context, checksum *svn.Checksum) (delta.WindowHandler, error) {
+	if err := file.checkWrite(ctx); err != nil {
+		return nil, err
+	}
 	return file.editor.root.ApplyTextDelta(ctx, file.nodePath, checksum)
 }
 
 func (file *commitFile) ChangeProp(ctx context.Context, name string, value []byte) error {
+	if err := file.checkWrite(ctx); err != nil {
+		return err
+	}
 	return file.editor.root.ChangeNodeProp(ctx, file.nodePath, name, value)
 }
 
