@@ -15,7 +15,9 @@ import (
 
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
+	_ "github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -150,6 +152,35 @@ func TestReadAndExportMatchReference(t *testing.T) {
 		sort.Strings(expected)
 		if !equalStrings(actual, expected) {
 			t.Fatalf("go-svn list=%v reference=%v", actual, expected)
+		}
+	})
+
+	t.Run("list file and svn", func(t *testing.T) {
+		serve := testutil.RequireTool(t, "svnserve", "GOSVN_SVNSERVE")
+		server := servers.StartSvnserve(t, filepath.Dir(repository.Path()), servers.SvnserveOptions{Path: serve})
+		defer server.Close()
+		for _, root := range []string{rootURL, server.URL + "repository"} {
+			for suffix, want := range map[string][]string{
+				"/trunk":     {"renamed", "sub", "sub/keyword"},
+				"/trunk/sub": {"keyword"},
+			} {
+				target := root + suffix
+				var got []string
+				err := instance.List(ctx, target, client.ListOptions{Depth: svn.DepthInfinity}, func(entry client.ListEntry) error {
+					if entry.Entry.Path != entry.Path || entry.URL != target+"/"+entry.Path {
+						t.Errorf("%s: inconsistent entry %+v", target, entry)
+					}
+					got = append(got, entry.Path)
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sort.Strings(got)
+				if !equalStrings(got, want) {
+					t.Errorf("%s: got %v, want %v", target, got, want)
+				}
+			}
 		}
 	})
 

@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -102,12 +103,31 @@ func (client *Client) List(ctx context.Context, targetValue string, options List
 	if fields == 0 {
 		fields = svn.DirentAll
 	}
-	return target.session.List(ctx, target.path, target.revision, options.Patterns, depth, fields, func(name string, entry *svn.Dirent) error {
-		if entry == nil || !matchesListPatterns(name, options.Patterns) {
+	return target.listChildren(ctx, options.Patterns, depth, fields, func(name string, entry *svn.Dirent) error {
+		if !matchesListPatterns(name, options.Patterns) {
 			return nil
 		}
 		copy := *entry
+		copy.Path = name
 		return callback(ListEntry{Path: name, URL: joinRepositoryURL(target.url, name), Entry: copy})
+	})
+}
+
+// Ported from subversion/libsvn_client/list.c (1.15.0): list_receiver.
+func (target *resolvedTarget) listChildren(ctx context.Context, patterns []string, depth svn.Depth, fields svn.DirentFields, receive func(string, *svn.Dirent) error) error {
+	base, ok := svnpath.URISkipAncestor(target.repositoryRoot, target.url)
+	if !ok {
+		return svn.ErrRAReposRootURLMismatch
+	}
+	return target.session.List(ctx, target.path, target.revision, patterns, depth, fields, func(name string, entry *svn.Dirent) error {
+		relative, ok := svnpath.FspathSkipAncestor(base, name)
+		if !ok {
+			return svn.ErrRASessionURLMismatch
+		}
+		if relative == "" || entry == nil {
+			return nil
+		}
+		return receive(relative, entry)
 	})
 }
 
