@@ -19,8 +19,16 @@ import (
 type AuthzFunc func(ctx context.Context, path string, write, recursive bool) (bool, error)
 
 // SetAuthz restricts the session; nil (the default) disables checks. Call it
-// before using the session. These checks cover per-path reads, history and revprops.
+// before using the session. These checks cover per-path reads, history, revprops, reports and replay.
 func (session *Session) SetAuthz(fn AuthzFunc) { session.authz = fn }
+
+// Ported from subversion/svnserve/serve.c (1.15.0): authz_check_access_cb_func.
+func (session *Session) authzRead() func(context.Context, string) (bool, error) {
+	if session.authz == nil {
+		return nil
+	}
+	return session.canRead
+}
 
 func (session *Session) canRead(ctx context.Context, absolute string) (bool, error) {
 	if session.authz == nil {

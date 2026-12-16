@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -59,7 +61,28 @@ func TestReportsSvnserve(t *testing.T) {
 			defer apache.Close()
 			local := open(fileURL(dir))
 			defer local.Close()
-			compareReports(t, apache, local, fixture)
+			bases := compareReports(t, apache, local, fixture, nil)
+			t.Run("authz", func(t *testing.T) {
+				const rules = `[repo:/]
+* = r
+[repo:/trunk]
+* =
+[repo:/trunk/link]
+* = r
+[repo:/gone]
+* =
+[repo:/branch/f]
+* =
+alice = r
+[repo:/branch/gone]
+* =
+[repo:/branches/feature/moved.txt]
+* =
+`
+				authzOracle(t, base, dir, "", rules, func(t *testing.T, local, remote ra.Session) {
+					compareReports(t, remote, local, fixture, bases)
+				})
+			})
 		})
 	}
 }
@@ -107,7 +130,7 @@ func reportBases(t *testing.T, s ra.Session, head svn.Revnum) map[string][]byte 
 	return bases
 }
 
-func compareReports(t *testing.T, apache, local ra.Session, fixture string) {
+func compareReports(t *testing.T, apache, local ra.Session, fixture string, pristine map[string][]byte) map[string][]byte {
 	ctx := t.Context()
 	head, err := apache.LatestRevision(ctx)
 	if err != nil {
@@ -118,6 +141,8 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string) {
 	// on a miss; temp_serializer.c: svn_fs_fs__deserialize_properties uses
 	// svn_hash__make (stable buckets) on a hit.
 	bases := reportBases(t, apache, head)
+	// A switched delta may use a WC base no longer readable under the ACL.
+	maps.Copy(bases, pristine)
 	check := func(t *testing.T, args string, drive func(ra.Session, *reportTrace) error) {
 		run := func(s ra.Session) []string {
 			e := &reportTrace{bases: bases}
@@ -157,19 +182,45 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string) {
 				if method == "DoSwitch" || method == "DoDiff" {
 					dest = branch
 				}
+				target := ""
+				if mode == "denied" {
+					if method == "DoUpdate" {
+						target = "trunk"
+					} else {
+						dest = "/trunk"
+					}
+				}
+				if mode == "denied-anchor" && method == "DoUpdate" {
+					// The file passes update's must_have_access, but its parent is unreadable.
+					target = "link"
+				}
 				args := fmt.Sprintf("%s r%d vs=%q depth=%s copy=%t ignore=%t text=%t base=%d %s", method, head, dest, depth, copyfrom, ignore, text, base, mode)
 				check(t, args, func(s ra.Session, e *reportTrace) error {
+					if mode == "denied-anchor" {
+						root := s.URL()
+						if err := s.Reparent(ctx, root+"/trunk"); err != nil {
+							t.Fatal(err)
+						}
+						defer func() {
+							if err := s.Reparent(ctx, root); err != nil {
+								t.Fatal(err)
+							}
+						}()
+					}
 					var p ra.Reporter
 					var err error
 					switch method {
 					case "DoUpdate":
-						p, err = s.DoUpdate(ctx, head, "", depth, copyfrom, ignore, e)
+						p, err = s.DoUpdate(ctx, head, target, depth, copyfrom, ignore, e)
 					case "DoSwitch":
 						p, err = s.DoSwitch(ctx, head, "", depth, s.URL()+dest, copyfrom, ignore, e)
 					case "DoStatus":
 						p, err = s.DoStatus(ctx, "", head, depth, e)
 					case "DoDiff":
 						p, err = s.DoDiff(ctx, head, "", depth, ignore, text, s.URL()+dest, e)
+					}
+					if mode == "denied" && method == "DoUpdate" && !errors.Is(err, svn.ErrRANotAuthorized) {
+						t.Errorf("%s update target: got %v, want RA_NOT_AUTHORIZED", s.URL(), err)
 					}
 					if err != nil {
 						return err
@@ -188,7 +239,11 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string) {
 						_ = p.AbortReport(ctx)
 						return err
 					}
-					return p.FinishReport(ctx)
+					err = p.FinishReport(ctx)
+					if (mode == "denied" || mode == "denied-anchor") && !errors.Is(err, svn.ErrAuthzRootUnreadable) {
+						t.Errorf("%s report root: got %v, want AUTHZ_ROOT_UNREADABLE", s.URL(), err)
+					}
+					return err
 				})
 			}
 			for _, depth := range []svn.Depth{svn.DepthEmpty, svn.DepthFiles, svn.DepthImmediates, svn.DepthInfinity} {
@@ -208,7 +263,13 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string) {
 				}
 			}
 			report(svn.DepthInfinity, false, false, method != "DoStatus", head, "start-empty")
+			if pristine != nil && method != "DoStatus" {
+				report(svn.DepthInfinity, false, false, true, 1, "denied")
+			}
 			if fixture == "tree" {
+				if pristine != nil && (method == "DoStatus" || method == "DoUpdate") {
+					report(svn.DepthInfinity, false, false, method == "DoUpdate", 1, "denied-anchor")
+				}
 				report(svn.DepthInfinity, false, false, method != "DoStatus", 2, "mixed")
 			}
 		})
@@ -232,6 +293,7 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string) {
 			}
 		}
 	})
+	return bases
 }
 
 type reportTrace struct {
