@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package fsfs
 
@@ -8,17 +8,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// On macOS, Apache svnmucc blocks on either fcntl or flock; unlike Linux,
+// fcntl alone suffices to serialize with APR there.
 func lockFile(file *os.File) error {
-	return waitLock(file, unix.FcntlFlock)
-}
-
-func waitLock(file *os.File, fcntl func(uintptr, int, *unix.Flock_t) error) error {
-	for {
-		err := fcntl(file.Fd(), unix.F_SETLKW, &unix.Flock_t{Type: unix.F_WRLCK})
-		if err != unix.EINTR {
-			return err
-		}
-	}
+	return waitLock(func() error {
+		return unix.FcntlFlock(file.Fd(), unix.F_SETLKW, &unix.Flock_t{Type: unix.F_WRLCK})
+	})
 }
 
 func unlockFile(file *os.File) error {
