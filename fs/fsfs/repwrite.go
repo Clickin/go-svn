@@ -84,7 +84,7 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 
 // libsvn_fs_fs/transaction.c: txdelta_to_svndiff, rep_write_get_baton,
 // rep_write_contents_close and write_container_delta_rep.
-func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64, item int64, src io.Reader, out io.Writer) (*Representation, error) {
+func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64, src io.Reader, out io.Writer) (*Representation, error) {
 	cfg := t.filesystem.config
 	props := kind == p2lFileProperties || kind == p2lDirProperties
 	plain := props && !cfg.EnablePropsDeltification || kind == p2lDirRepresentation && !cfg.EnableDirDeltification
@@ -133,10 +133,11 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	if _, err := io.WriteString(out, "ENDREP\n"); err != nil {
 		return nil, err
 	}
-	rep := &Representation{Revision: svn.InvalidRevnum, Item: item, Length: data.count, ExpandedSize: expanded.count, MD5: digest}
+	rep := &Representation{Revision: svn.InvalidRevnum, Length: data.count, ExpandedSize: expanded.count, MD5: digest}
 	if kind != p2lDirRepresentation {
 		rep.SHA1 = hex.EncodeToString(sha.Sum(nil))
-		rep.Uniquifier = t.name + "/_" + strconv.FormatInt(item, 36)
+		t.nextRep++
+		rep.Uniquifier = t.name + "/_" + strconv.FormatInt(t.nextRep, 36)
 	}
 	return rep, nil
 }
@@ -169,13 +170,27 @@ func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Read
 		item = int64(len(t.entries)) + 3
 	}
 	out := &countingWriter{writer: f}
-	rep, err := t.encodeRep(ctx, node, p2lFileRepresentation, item, src, out)
+	rep, err := t.encodeRep(ctx, node, p2lFileRepresentation, src, out)
 	if err != nil {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	if t.filesystem.config.EnableRepSharing {
+		old, err := t.sharedRep(ctx, repCandidate{rep: rep, offset: start, end: start + out.count}, nil)
+		if err != nil {
+			return err
+		}
+		if old.rep != nil {
+			if err = f.Truncate(start); err != nil {
+				return err
+			}
+			node.text, node.offset = old.rep, old.offset
+			return nil
+		}
+	}
+	rep.Item = item
 	if logical {
 		checksum, err := fnv1a32x4Reader(f, start, out.count)
 		if err != nil {
@@ -190,12 +205,21 @@ func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Read
 	node.text = rep
 	node.offset = start
 	t.protoSize += out.count
+	if t.filesystem.config.EnableRepSharing {
+		if t.textReps == nil {
+			t.textReps = make(map[string]repCandidate)
+		}
+		t.textReps[rep.SHA1] = repCandidate{rep: rep, offset: start, end: t.protoSize}
+	}
 	return nil
 }
 
 func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writer) error {
 	if node.text == nil {
 		return t.filesystem.writeRepresentation(ctx, node.baseNode.Text, w)
+	}
+	if node.text.Revision.IsValid() {
+		return t.filesystem.writeRepresentation(ctx, node.text, w)
 	}
 	f, err := os.Open(t.protorevPath())
 	if err != nil {
@@ -210,12 +234,26 @@ func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writ
 
 func (b *commitBuilder) container(ctx context.Context, node *txnNode, kind uint64, content []byte) (*Representation, error) {
 	var buf bytes.Buffer
-	item := b.nextNumber()
-	rep, err := b.transaction.encodeRep(ctx, node, kind, item, bytes.NewReader(content), &buf)
+	rep, err := b.transaction.encodeRep(ctx, node, kind, bytes.NewReader(content), &buf)
 	if err != nil {
 		return nil, err
 	}
+	if b.props != nil && kind != p2lDirRepresentation {
+		fresh := repCandidate{rep: rep, props: content}
+		old, err := b.transaction.sharedRep(ctx, fresh, b.props)
+		if err != nil {
+			return nil, err
+		}
+		if old.rep != nil {
+			if !old.rep.Revision.IsValid() {
+				old.rep.Revision = b.revision
+			}
+			return old.rep, nil
+		}
+		b.props[rep.SHA1] = fresh
+	}
 	rep.Revision = b.revision
-	b.addItem(item, kind, buf.Bytes())
+	rep.Item = b.nextNumber()
+	b.addItem(rep.Item, kind, buf.Bytes())
 	return rep, nil
 }

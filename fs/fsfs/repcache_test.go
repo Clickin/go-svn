@@ -1,0 +1,273 @@
+package fsfs
+
+import (
+	"bytes"
+	"database/sql"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func cacheCommit(t *testing.T, f *FS, data []byte, paths ...string) svn.Revnum {
+	t.Helper()
+	ctx := t.Context()
+	base, err := f.YoungestRevision(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.BeginTxn(ctx, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := tx.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range paths {
+		if err = root.MakeFile(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		if err = root.ApplyText(ctx, p, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+		if err = root.ChangeNodeProp(ctx, p, "key", []byte("value")); err != nil {
+			t.Fatal(err)
+		}
+		var got bytes.Buffer
+		if err = root.FileContents(ctx, p, &got); err != nil || !bytes.Equal(got.Bytes(), data) {
+			t.Fatalf("live %s: %v", p, err)
+		}
+	}
+	rev, err := tx.Commit(ctx, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rev
+}
+
+func cacheNode(t *testing.T, f *FS, rev svn.Revnum, p string) NodeRevision {
+	t.Helper()
+	root, err := f.RevisionRoot(t.Context(), rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := root.(*Root).NodeRevisionAt(t.Context(), p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestRepSharing(t *testing.T) {
+	f := concurrentRepo(t)
+	data := make([]byte, 256<<10)
+	rand.New(rand.NewSource(42)).Read(data)
+	cacheCommit(t, f, data, "/a", "/b")
+	cacheCommit(t, f, data, "/c")
+	a := cacheNode(t, f, 1, "/a")
+	for _, p := range []string{"/b", "/c"} {
+		n := cacheNode(t, f, 2, p)
+		for _, pair := range [][2]*Representation{{a.Text, n.Text}, {a.Properties, n.Properties}} {
+			if pair[0].Uniquifier == pair[1].Uniquifier {
+				t.Error("reused uniquifier")
+			}
+			if pair[0].Revision != pair[1].Revision || pair[0].Item != pair[1].Item {
+				t.Errorf("%s not shared: %+v vs %+v", p, pair[0], pair[1])
+			}
+		}
+	}
+	for rev, limit := range map[svn.Revnum]int64{1: int64(len(data)) + 8192, 2: 4096} {
+		info, err := os.Stat(f.unpackedRevisionPath(rev))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() > limit {
+			t.Errorf("r%d grew to %d bytes", rev, info.Size())
+		}
+	}
+}
+
+func TestRepCacheRows(t *testing.T) {
+	ctx := t.Context()
+	for _, format := range []int{6, 7, 8} {
+		t.Run(fmt.Sprint(format), func(t *testing.T) {
+			f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: format})
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := []byte("first")
+			cacheCommit(t, f, data, "/a")
+			db, err := sql.Open("sqlite", filepath.Join(f.path, "db", "rep-cache.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var version, count int
+			if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+				t.Fatal(err)
+			}
+			if version != 1+max(0, format-7) {
+				t.Errorf("schema v%d", version)
+			}
+			if err = db.QueryRow("SELECT COUNT(*) FROM rep_cache").Scan(&count); err != nil || count != 2 {
+				t.Fatalf("rows: %d, %v", count, err)
+			}
+			cacheCommit(t, f, []byte("other"), "/b")
+			a := cacheNode(t, f, 1, "/a").Text
+			b := cacheNode(t, f, 2, "/b").Text
+			tx, err := f.BeginTxn(ctx, 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Abort(ctx)
+			root, err := tx.Root(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = db.Exec("UPDATE rep_cache SET revision=3 WHERE hash=?", a.SHA1); err != nil {
+				t.Fatal(err)
+			}
+			if err = root.ApplyText(ctx, "/a", bytes.NewReader(data)); !errors.Is(err, svn.ErrFSCorrupt) {
+				t.Fatalf("future rep: %v", err)
+			}
+			if _, err = db.Exec("UPDATE rep_cache SET revision=?, offset=?, size=? WHERE hash=?", b.Revision, b.Item, b.Length, a.SHA1); err != nil {
+				t.Fatal(err)
+			}
+			if err = root.ApplyText(ctx, "/a", bytes.NewReader(data)); !errors.Is(err, svn.ErrFSAmbiguousChecksumRep) {
+				t.Fatalf("false hit: %v", err)
+			}
+			if _, err = db.Exec("UPDATE rep_cache SET expanded_size=22 WHERE hash=?", a.SHA1); err != nil {
+				t.Fatal(err)
+			}
+			if err = root.ApplyText(ctx, "/a", bytes.NewReader(data)); err != nil || tx.(*Transaction).protoSize == 0 {
+				t.Fatalf("size mismatch should be a miss: %v", err)
+			}
+		})
+	}
+}
+
+func TestRepCachePublication(t *testing.T) {
+	ctx := t.Context()
+	f := concurrentRepo(t)
+	tx, err := f.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := tx.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = root.MakeFile(ctx, "/a"); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.ApplyText(ctx, "/a", bytes.NewBufferString("pending")); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(f.path, "db", "rep-cache.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	checkEmpty := func() {
+		t.Helper()
+		var count int
+		if err := db.QueryRow("SELECT COUNT(*) FROM rep_cache").Scan(&count); err != nil || count != 0 {
+			t.Fatalf("unexpected rows: %d, %v", count, err)
+		}
+	}
+	checkEmpty()
+	// Fail just before publication, after the commit builder collected its reps.
+	if err = os.Mkdir(f.unpackedRevisionPath(1), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Commit(ctx, nil, false); err == nil {
+		t.Fatal("expected revision rename to fail")
+	}
+	checkEmpty()
+	if err = os.Remove(f.unpackedRevisionPath(1)); err != nil {
+		t.Fatal(err)
+	}
+	// A cache write error is post-commit and must not roll back the revision.
+	if _, err = db.Exec("CREATE TRIGGER reject BEFORE INSERT ON rep_cache BEGIN SELECT RAISE(FAIL, 'rejected'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if rev, err := tx.Commit(ctx, nil, false); err == nil || rev != 1 {
+		t.Fatalf("post-commit: r%d, %v", rev, err)
+	}
+	if head, err := f.YoungestRevision(ctx); err != nil || head != 1 {
+		t.Fatalf("HEAD: r%d, %v", head, err)
+	}
+	checkEmpty()
+}
+
+func TestRepCacheConcurrentApache(t *testing.T) {
+	if _, err := exec.LookPath("svnmucc"); err != nil {
+		t.Skip(err)
+	}
+	if _, err := exec.LookPath("svnadmin"); err != nil {
+		t.Skip(err)
+	}
+	f := concurrentRepo(t)
+	ctx := t.Context()
+	cacheCommit(t, f, []byte("common"), "/seed")
+	file := filepath.Join(t.TempDir(), "content")
+	if err := os.WriteFile(file, []byte("common"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for j := range 5 {
+			target := fmt.Sprintf("file://%s/f0-%d", f.path, j)
+			cmd := exec.CommandContext(ctx, "svnmucc", "-m", "add", "put", file, target, "propset", "unique", target, target)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Errorf("%v: %s", err, out)
+				return
+			}
+		}
+	}()
+	defer func() { <-done }()
+	for j := range 5 {
+		cacheCommit(t, f, []byte("common"), fmt.Sprintf("/f1-%d", j))
+		cacheCommit(t, f, []byte(fmt.Sprint(j)), fmt.Sprintf("/unique%d", j))
+	}
+	<-done
+	if out, err := exec.CommandContext(ctx, "svnadmin", "verify", "-q", f.path).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for i := range 2 {
+		for j := range 5 {
+			p := fmt.Sprintf("/f%d-%d", i, j)
+			if got := cacheNode(t, f, 16, p).Text.Revision; got != 1 {
+				t.Errorf("%s uses r%d", p, got)
+			}
+		}
+	}
+}
+
+func TestRepSharingDisabled(t *testing.T) {
+	if defaultConfig(3).EnableRepSharing {
+		t.Error("format 3 must not use rep sharing")
+	}
+	f := concurrentRepo(t)
+	if err := os.WriteFile(filepath.Join(f.path, "db", "fsfs.conf"), []byte("[rep-sharing]\nenable-rep-sharing = false\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := Open(t.Context(), f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheCommit(t, f, []byte("same"), "/a", "/b")
+	if cacheNode(t, f, 1, "/a").Text.Item == cacheNode(t, f, 1, "/b").Text.Item {
+		t.Error("shared while disabled")
+	}
+	if _, err = os.Stat(filepath.Join(f.path, "db", "rep-cache.db")); !os.IsNotExist(err) {
+		t.Errorf("unexpected cache: %v", err)
+	}
+}
