@@ -17,6 +17,14 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestCommitCopySourceURL(t *testing.T) {
+	db := &Database{repository: Repository{Root: "svn://h/r"}}
+	src := commitCopySource(db, &Info{Copied: true, CopyFromPath: "trunk/a b%20c", CopyFromRevision: 1})
+	if src == nil || src.Path != "svn://h/r/trunk/a%20b%2520c" {
+		t.Fatal(src)
+	}
+}
+
 func TestCommitInMemoryRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	repository := inmem.NewRepository("memory://wc-commit", "wc-commit-uuid")
@@ -24,6 +32,7 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 		Root: inmem.Directory(map[string]*inmem.Node{
 			"trunk": inmem.Directory(map[string]*inmem.Node{
 				"modified": inmem.File([]byte("old\n")),
+				"a b%20c":  inmem.File([]byte("literal\n")),
 				"deleted":  inmem.File([]byte("deleted\n")),
 				"directory": inmem.Directory(map[string]*inmem.Node{
 					"child": inmem.File([]byte("child\n")),
@@ -91,6 +100,9 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	copied := filepath.Join(working, "copied")
+	if err := database.Copy(ctx, filepath.Join(working, "a b%20c"), filepath.Join(working, "literal")); err != nil {
+		t.Fatal(err)
+	}
 	if err := database.Copy(ctx, filepath.Join(working, "modified"), copied); err != nil {
 		t.Fatal(err)
 	}
@@ -111,6 +123,7 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)
 		}
 	}
+	assertRepositoryFile(t, ctx, session, "literal", 3, "literal\n")
 	if kind, err := session.CheckPath(ctx, "directory", 3); err != nil || kind != svn.NodeNone {
 		t.Fatalf("moved source kind = %v, error = %v", kind, err)
 	}
@@ -1179,7 +1192,8 @@ func TestCommitChangelistFiltering(t *testing.T) {
 		RevisionProperties: svn.Props{"svn:log": []byte("stale after delete")}, Depth: svn.DepthInfinity,
 		Changelists: []string{"delete-case"},
 	})
-	if !errors.Is(err, svn.ErrFSOutOfDate) {
+	// libsvn_repos/commit.c: open_file queries the node before checking its age.
+	if !errors.Is(err, svn.ErrFSNotFound) {
 		t.Fatalf("concurrently deleted commit error = %v", err)
 	}
 	contents, readErr = os.ReadFile(selected)

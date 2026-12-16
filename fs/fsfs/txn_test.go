@@ -15,6 +15,36 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestTxnAddPaths(t *testing.T) {
+	ctx := t.Context()
+	store, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn, err := store.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer txn.Abort(ctx)
+	root, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "/C\\ri"
+	if err := root.MakeDir(ctx, name); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.MakeFile(ctx, name); !errors.Is(err, svn.ErrFSAlreadyExists) || err.Error() != "File already exists: filesystem '"+store.uuid+"', transaction '"+txn.Name()+"', path '"+name+"'" {
+		t.Fatalf("duplicate: %v", err)
+	}
+	if err := root.Copy(ctx, 0, "/", "/missing/child"); !errors.Is(err, svn.ErrFSNotFound) || err.Error() != "File not found: transaction '"+txn.Name()+"', path '/missing/child'" {
+		t.Fatalf("missing parent: %v", err)
+	}
+	if _, err := cleanPath("/a\x00b"); !errors.Is(err, svn.ErrFSPathSyntax) {
+		t.Fatalf("NUL: %v", err)
+	}
+}
+
 func TestTransactionLifecycleWithSVNAdmin(t *testing.T) {
 	svnadmin, err := exec.LookPath("svnadmin")
 	if err != nil {

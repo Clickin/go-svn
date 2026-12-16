@@ -26,7 +26,8 @@ func (filesystem *FS) RevisionRoot(ctx context.Context, revision svn.Revnum) (fs
 		return nil, err
 	}
 	if revision < 0 || revision > youngest {
-		return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+		// libsvn_fs_fs/fs_fs.c: svn_fs_fs__ensure_revision_exists.
+		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
 	file, err := filesystem.openRevision(revision)
 	if err != nil {

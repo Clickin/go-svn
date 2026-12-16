@@ -61,6 +61,25 @@ func historyWithCopy(t *testing.T, source svn.Revnum) *repos.Repository {
 
 var historyRevs = []svn.Revnum{0, 1, 2, 3, 4, 5, 6}
 
+func TestCopySharedChild(t *testing.T) {
+	ctx := t.Context()
+	repo := historyRepo(t)
+	store, err := fs.Open(ctx, repo.Path())
+	mustHistory(t, err)
+	txn, err := store.BeginTxn(ctx, 6)
+	mustHistory(t, err)
+	root, err := txn.Root(ctx)
+	mustHistory(t, err)
+	mustHistory(t, root.Copy(ctx, 6, "copy/f", "/second"))
+	_, err = txn.Commit(ctx, nil, false)
+	mustHistory(t, err)
+	locations, err := repo.GetLocations(ctx, "second", 7, []svn.Revnum{3, 6})
+	mustHistory(t, err)
+	if locations[6] != "/copy/f" || locations[3] != "/old/f" {
+		t.Fatal(locations)
+	}
+}
+
 func TestLocationHistoryCopyGap(t *testing.T) {
 	repo := historyWithCopy(t, 2)
 	ctx := t.Context()

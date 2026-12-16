@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type CommitOptions struct {
@@ -121,14 +122,8 @@ func (editor *commitEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (
 	if editor.done || !revision.IsValid() || revision > editor.base {
 		return nil, fmt.Errorf("%w: invalid commit root revision", svn.ErrIncorrectParams)
 	}
+	// libsvn_repos/commit.c: open_root leaves existence checks to the edit.
 	basePath := cleanCommitPath(editor.options.BasePath)
-	kind, err := editor.root.CheckPath(ctx, basePath)
-	if err != nil {
-		return nil, err
-	}
-	if kind != svn.NodeDir {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, basePath)
-	}
 	return &commitDir{editor: editor, nodePath: basePath, base: revision}, nil
 }
 
@@ -199,14 +194,16 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 
 func (directory *commitDir) DeleteEntry(ctx context.Context, name string, revision svn.Revnum) error {
 	nodePath := directory.editor.fullPath(name)
-	if directory.editor.options.Authz != nil {
-		kind, err := directory.editor.root.CheckPath(ctx, nodePath)
-		if err != nil {
-			return err
-		}
-		if err := directory.checkEntry(ctx, nodePath, kind == svn.NodeDir); err != nil {
-			return err
-		}
+	// libsvn_repos/commit.c: delete_entry treats a missing target as stale.
+	kind, err := directory.editor.root.CheckPath(ctx, nodePath)
+	if err != nil {
+		return err
+	}
+	if err := directory.checkEntry(ctx, nodePath, kind == svn.NodeDir); err != nil {
+		return err
+	}
+	if kind == svn.NodeNone {
+		return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, nodePath)
 	}
 	if err := directory.editor.checkOutOfDate(ctx, nodePath, revision); err != nil {
 		return err
@@ -242,7 +239,7 @@ func (directory *commitDir) add(ctx context.Context, nodePath string, source *de
 		return err
 	}
 	// TxnRoot.Copy accepts either kind; don't let AddFile bypass recursive checks.
-	if editor.options.Authz != nil && !isDir {
+	if editor.options.Authz != nil && (!isDir || sourcePath == "/") {
 		root, _, err := editor.repository.Root(ctx, source.Rev)
 		if err != nil {
 			return err
@@ -252,7 +249,20 @@ func (directory *commitDir) add(ctx context.Context, nodePath string, source *de
 			return err
 		}
 		if kind == svn.NodeDir {
-			return svn.ErrFSNotFile
+			if !isDir {
+				return svn.ErrFSNotFile
+			}
+			// authz.c: lookup consumes an empty segment at "/". Check each
+			// actual subtree too, so a root copy cannot bypass a child denial.
+			entries, err := root.DirEntries(ctx, sourcePath)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if err := editor.options.checkAuthz(ctx, "/"+entry.Name, false, entry.Kind == svn.NodeDir); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return editor.root.Copy(ctx, source.Rev, sourcePath, nodePath)
@@ -272,6 +282,9 @@ func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revi
 	kind, err := directory.editor.root.CheckPath(ctx, nodePath)
 	if err != nil {
 		return nil, err
+	}
+	if kind == svn.NodeNone {
+		return nil, svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("Path '%s' not present", name))
 	}
 	if kind != svn.NodeDir {
 		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, nodePath)
@@ -382,7 +395,7 @@ func (editor *commitEditor) checkOutOfDate(ctx context.Context, nodePath string,
 		return err
 	}
 	if kind == svn.NodeNone {
-		return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, nodePath)
+		return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: transaction '%s', path '%s'", editor.transaction.Name(), nodePath))
 	}
 	createdRevision, err := editor.baseRoot.NodeCreatedRevision(ctx, nodePath)
 	if err != nil {
@@ -402,7 +415,12 @@ func (editor *commitEditor) copySourcePath(value string) (string, error) {
 	if !strings.HasPrefix(value, root+"/") {
 		return "", fmt.Errorf("%w: copy source is outside repository", svn.ErrRAIllegalURL)
 	}
-	return cleanCommitPath(strings.TrimPrefix(value, root)), nil
+	// libsvn_repos/commit.c: add_file_or_directory decodes the URL once.
+	rel, err := svnpath.URIDecode(strings.TrimPrefix(value, root))
+	if err != nil || strings.ContainsRune(rel, 0) || cleanCommitPath(rel) != rel {
+		return "", svn.ErrRAIllegalURL
+	}
+	return rel, nil
 }
 
 func cleanCommitPath(value string) string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/otuschhoff/go-svn/fs"
@@ -245,16 +246,38 @@ func (walk *logWalk) reduceSearch(source string, span mergeinfo.Range) (svn.Revn
 	return low, high
 }
 
+// libsvn_repos/log.c: combine_mergeinfo_path_lists, handle_merged_revisions.
+// Search one band at a time: a newer revision may recursively merge a
+// lower band before we reach it. Do not mark that band processed yet.
 func (walk *logWalk) sendChildren(ctx context.Context, merged map[string]mergeinfoChange) error {
-	type child struct {
-		paths       []string
-		subtractive bool
+	type event struct {
+		source             string
+		subtractive, enter bool
 	}
-	children := make(map[svn.Revnum]child)
-	var revisions []svn.Revnum
+	events := make(map[svn.Revnum][]event)
 	for source, delta := range merged {
 		for i, ranges := range []mergeinfo.Rangelist{delta.added, delta.deleted} {
 			for _, span := range ranges {
+				events[span.End] = append(events[span.End], event{source, i == 1, true})
+				events[span.Start] = append(events[span.Start], event{source, i == 1, false})
+			}
+		}
+	}
+	bounds := slices.Sorted(maps.Keys(events))
+	active := map[bool]map[string]bool{false: {}, true: {}}
+	for i := len(bounds) - 1; i > 0; i-- {
+		span := mergeinfo.Range{Start: bounds[i-1], End: bounds[i]}
+		for _, e := range events[span.End] {
+			if e.enter {
+				active[e.subtractive][e.source] = true
+			} else {
+				delete(active[e.subtractive], e.source)
+			}
+		}
+		for _, subtractive := range []bool{false, true} {
+			children := make(map[svn.Revnum][]string)
+			var revisions []svn.Revnum
+			for source := range active[subtractive] {
 				low, high := walk.reduceSearch(source, span)
 				if low > high {
 					continue
@@ -264,23 +287,18 @@ func (walk *logWalk) sendChildren(ctx context.Context, merged map[string]mergein
 					return err
 				}
 				for r, paths := range history {
-					c, ok := children[r]
-					if !ok {
+					if _, ok := children[r]; !ok {
 						revisions = append(revisions, r)
-						c.subtractive = i == 1
 					}
-					c.paths = append(c.paths, paths...)
-					children[r] = c
+					children[r] = append(children[r], paths...)
 				}
 			}
-		}
-	}
-	slices.Sort(revisions)
-	slices.Reverse(revisions)
-	for _, r := range revisions {
-		c := children[r]
-		if err := walk.sendLog(ctx, r, c.paths, true, c.subtractive); err != nil {
-			return err
+			slices.Sort(revisions)
+			for _, r := range slices.Backward(revisions) {
+				if err := walk.sendLog(ctx, r, children[r], true, subtractive); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

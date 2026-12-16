@@ -247,7 +247,7 @@ func (b *Report) drive(ctx context.Context, rev svn.Revnum, info *pathInfo) erro
 	}
 	if b.target == "" {
 		if tk == svn.NodeNone {
-			return fmt.Errorf("%w: target %q does not exist", svn.ErrFSPathSyntax, b.dest)
+			return svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("Target path '%s' does not exist", b.dest))
 		}
 		if sk != svn.NodeDir || tk != svn.NodeDir {
 			return fmt.Errorf("%w: cannot replace a directory from within", svn.ErrFSPathSyntax)

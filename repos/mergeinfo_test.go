@@ -3,12 +3,37 @@ package repos_test
 import (
 	"errors"
 	"maps"
+	"slices"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/mergeinfo"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestNestedLogOverlappingSources(t *testing.T) {
+	ctx := t.Context()
+	repo := historyRepo(t)
+	store, err := fs.Open(ctx, repo.Path())
+	mustHistory(t, err)
+	// r7 merges r6, then r8 merges both r6 and r7. r6 belongs under r7.
+	for i, change := range []struct{ path, prop string }{{"/other", "/old:6"}, {"/copy", "/old:6\n/other:6-7"}} {
+		txn, err := store.BeginTxn(ctx, svn.Revnum(6+i))
+		mustHistory(t, err)
+		root, err := txn.Root(ctx)
+		mustHistory(t, err)
+		mustHistory(t, root.ChangeNodeProp(ctx, change.path, "svn:mergeinfo", []byte(change.prop)))
+		_, err = txn.Commit(ctx, nil, false)
+		mustHistory(t, err)
+	}
+	var got []svn.Revnum
+	err = repo.Log(ctx, ra.LogOptions{Paths: []string{"/copy"}, Start: 8, End: 8, IncludeMerged: true}, func(e *svn.LogEntry) error { got = append(got, e.Revision); return nil })
+	mustHistory(t, err)
+	if !slices.Equal(got, []svn.Revnum{8, 7, 6, svn.InvalidRevnum, svn.InvalidRevnum}) {
+		t.Fatal(got)
+	}
+}
 
 func TestGetMergeinfo(t *testing.T) {
 	ctx := t.Context()

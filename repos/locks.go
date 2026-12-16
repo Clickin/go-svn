@@ -16,6 +16,19 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// libsvn_fs/fs-loader.c: svn_fs_lock_many. Printable ASCII is XML-safe.
+func validateLockToken(token string) error {
+	if !strings.HasPrefix(token, "opaquelocktoken:") {
+		return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("Lock token URI '%s' has bad scheme; expected 'opaquelocktoken'", token))
+	}
+	for i := 0; i < len(token); i++ {
+		if token[i] < 32 || token[i] >= 127 {
+			return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("Lock token '%s' is not ASCII or is a control character at byte %d", token, i))
+		}
+	}
+	return nil
+}
+
 type lockTarget struct {
 	name, path, token string
 	revision          svn.Revnum
@@ -94,6 +107,10 @@ func (repository *Repository) changeLocks(ctx context.Context, targets []lockTar
 		if !unlock {
 			// hooks.c returns buf->data as a C string without trimming whitespace.
 			if token, _, _ := strings.Cut(output, "\x00"); token != "" {
+				if err := validateLockToken(token); err != nil {
+					report(target.name, nil, err)
+					continue
+				}
 				target.token = token
 			}
 		}

@@ -101,7 +101,8 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 				return err
 			}
 			if lockTokens[nodePath] != lock.Token {
-				return fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, nodePath)
+				// libsvn_fs_fs/lock.c: verify_lock.
+				return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("Cannot verify lock on path '%s'; no matching lock-token available", nodePath))
 			}
 		}
 		committed = youngest + 1

@@ -5,11 +5,48 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestCopySourceURL(t *testing.T) {
+	e := commitEditor{options: CommitOptions{RepositoryURL: "svn://h/r"}}
+	got, err := e.copySourcePath("svn://h/r/a%20b%2520c")
+	if err != nil || got != "/a b%20c" {
+		t.Fatalf("%q: %v", got, err)
+	}
+	for _, bad := range []string{"svn://h/r2/f", "svn://h/r/%2E%2E/f", "svn://h/r/%00", "svn://h/r/%zz"} {
+		if _, err := e.copySourcePath(bad); !errors.Is(err, svn.ErrRAIllegalURL) {
+			t.Fatalf("%q: %v", bad, err)
+		}
+	}
+}
+
+func TestMissingCommitTarget(t *testing.T) {
+	ctx := t.Context()
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed, err := repo.GetCommitEditor(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ed.AbortEdit(ctx)
+	root, err := ed.OpenRoot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.DeleteEntry(ctx, "gone", 0); !errors.Is(err, svn.ErrFSOutOfDate) {
+		t.Fatal(err)
+	}
+	if _, err := root.OpenFile(ctx, "gone", 0); !errors.Is(err, svn.ErrFSNotFound) || !strings.HasSuffix(err.Error(), ", path '/gone'") {
+		t.Fatal(err)
+	}
+}
 
 func TestCommitAuthz(t *testing.T) {
 	ctx := t.Context()
@@ -76,6 +113,12 @@ func TestCommitAuthz(t *testing.T) {
 		t.Fatalf("copy: %v", err)
 	}
 	expect(request{"/copy", true, true}, parent, denied)
+	// A root grant is insufficient if any subtree is denied.
+	denied = request{"/file", false, false}
+	if _, err := root.AddDirectory(ctx, "copy", src); !errors.Is(err, svn.ErrAuthzUnreadable) {
+		t.Fatalf("hidden root child copied: %v", err)
+	}
+	expect(request{"/copy", true, true}, parent, request{"/", false, true}, denied)
 	if _, err := root.AddFile(ctx, "copy", src); !errors.Is(err, svn.ErrFSNotFile) {
 		t.Fatalf("directory via AddFile: %v", err)
 	}

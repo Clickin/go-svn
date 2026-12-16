@@ -590,7 +590,8 @@ func (filesystem *FS) readNode(id ID) (NodeRevision, error) {
 }
 
 func cleanPath(value string) (string, error) {
-	if strings.ContainsRune(value, '\x00') || strings.Contains(value, "\\") {
+	// libsvn_subr/dirent_uri.c: fspaths use '/' even on Windows.
+	if strings.ContainsRune(value, '\x00') {
 		return "", fmt.Errorf("%w: invalid filesystem path %q", svn.ErrFSPathSyntax, value)
 	}
 	cleaned := path.Clean("/" + strings.TrimPrefix(value, "/"))

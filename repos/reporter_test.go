@@ -30,6 +30,20 @@ func TestReport(t *testing.T) {
 		mustHistory(t, r.FinishReport(ctx))
 		return tree.Root()
 	}
+	for _, tc := range []struct {
+		rev     svn.Revnum
+		code    svn.Code
+		message string
+	}{
+		{5, svn.ErrFSPathSyntax, "Target path '/old' does not exist"},
+		{7, svn.ErrFSNoSuchRevision, "No such revision 7"},
+	} {
+		r := begin(t, delta.NewTreeBuilder(), tc.rev, "/old", "", "", deep)
+		mustHistory(t, r.SetPath(ctx, "", 3, deep, false, ""))
+		if err := r.FinishReport(ctx); !errors.Is(err, tc.code) || err.Error() != tc.message {
+			t.Errorf("r%d: %v", tc.rev, err)
+		}
+	}
 	t.Run("start_empty", func(t *testing.T) {
 		root := checkout(t, 3, "/")
 		file := root.Children["old"].Children["f"]

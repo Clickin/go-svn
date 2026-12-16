@@ -718,8 +718,11 @@ func matches(patterns []string, name string) bool {
 	if len(patterns) == 0 {
 		return true
 	}
+	// libsvn_repos/list.c: matches_any; libsvn_subr/utf8proc.c: svn_utf__fuzzy_glob_match.
+	// shortcut: case fold only; accent decomposition needs Unicode normalization tables.
+	name = strings.ToLower(name)
 	for _, pattern := range patterns {
-		if matched, _ := path.Match(pattern, name); matched {
+		if matched, _ := path.Match(strings.ToLower(pattern), name); matched {
 			return true
 		}
 	}

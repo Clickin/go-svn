@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type CommitOptions struct {
@@ -292,7 +293,8 @@ func commitCopySource(database *Database, info *Info) *delta.CopySource {
 	if !info.Copied || info.CopyFromPath == "" || !info.CopyFromRevision.IsValid() {
 		return nil
 	}
-	return &delta.CopySource{Path: database.repository.Root + "/" + info.CopyFromPath, Rev: info.CopyFromRevision}
+	// libsvn_client/commit_util.c: add_committable builds the URL from a decoded relpath.
+	return &delta.CopySource{Path: database.repository.Root + "/" + svnpath.URIEncode(info.CopyFromPath), Rev: info.CopyFromRevision}
 }
 
 func sendPropertyChanges(ctx context.Context, change func(context.Context, string, []byte) error, base, working svn.Props) error {

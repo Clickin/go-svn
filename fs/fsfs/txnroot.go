@@ -118,6 +118,27 @@ func (root *TxnRoot) MakeFile(ctx context.Context, nodePath string) error {
 	return root.makeNode(ctx, nodePath, svn.NodeFile)
 }
 
+// libsvn_fs_fs/tree.c: open_path and include/private/svn_fs_util.h: SVN_FS__ALREADY_EXISTS.
+func (root *TxnRoot) addParent(ctx context.Context, cleaned, parentPath, name string) (*txnNode, []*txnNode, error) {
+	parent, ancestors, err := root.lookup(ctx, parentPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if parent == nil {
+		return nil, nil, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: transaction '%s', path '%s'", root.transaction.name, cleaned))
+	}
+	if parent.kind != svn.NodeDir {
+		return nil, nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, parentPath)
+	}
+	if err := parent.loadChildren(ctx); err != nil {
+		return nil, nil, err
+	}
+	if parent.children[name] != nil {
+		return nil, nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("File already exists: filesystem '%s', transaction '%s', path '%s'", root.transaction.filesystem.uuid, root.transaction.name, cleaned))
+	}
+	return parent, ancestors, nil
+}
+
 func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.NodeKind) error {
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
@@ -125,18 +146,9 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 	if err != nil {
 		return err
 	}
-	parent, ancestors, err := root.require(ctx, parentPath)
+	parent, ancestors, err := root.addParent(ctx, cleaned, parentPath, name)
 	if err != nil {
 		return err
-	}
-	if parent.kind != svn.NodeDir {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, parentPath)
-	}
-	if err := parent.loadChildren(ctx); err != nil {
-		return err
-	}
-	if parent.children[name] != nil {
-		return fmt.Errorf("%w: %s", svn.ErrFSAlreadyExists, cleaned)
 	}
 	temporaryID := "_" + strconv.FormatInt(root.transaction.nextNode, 36)
 	root.transaction.nextNode++
@@ -188,18 +200,9 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 	if err != nil {
 		return err
 	}
-	parent, ancestors, err := root.require(ctx, parentPath)
+	parent, ancestors, err := root.addParent(ctx, cleaned, parentPath, name)
 	if err != nil {
 		return err
-	}
-	if parent.kind != svn.NodeDir {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, parentPath)
-	}
-	if err := parent.loadChildren(ctx); err != nil {
-		return err
-	}
-	if parent.children[name] != nil {
-		return fmt.Errorf("%w: %s", svn.ErrFSAlreadyExists, cleaned)
 	}
 	sourceValue, err := root.transaction.filesystem.RevisionRoot(ctx, sourceRevision)
 	if err != nil {
@@ -210,16 +213,19 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 	if err != nil {
 		return err
 	}
-	copyNode := newTxnNode(sourceRoot, sourceNode.CreatedPath, sourceNode)
+	// libsvn_fs_fs/tree.c: copy_helper uses the requested path, not
+	// the last changed path of a descendant shared with an older tree.
+	sourcePath = path.Join("/", sourcePath)
+	copyNode := newTxnNode(sourceRoot, sourcePath, sourceNode)
 	copyNode.createdPath = cleaned
-	copyNode.copyFromPath = sourceNode.CreatedPath
+	copyNode.copyFromPath = sourcePath
 	copyNode.copyFromRev = sourceRevision
 	copyNode.temporaryID = "_" + strconv.FormatInt(root.transaction.nextNode, 36)
 	root.transaction.nextNode++
 	copyNode.dirty = true
 	parent.children[name] = copyNode
 	root.markDirty(append(ancestors, parent))
-	root.recordChange(cleaned, fsapi.ChangeAdd, copyNode.kind, false, false, sourceNode.CreatedPath, sourceRevision)
+	root.recordChange(cleaned, fsapi.ChangeAdd, copyNode.kind, false, false, sourcePath, sourceRevision)
 	return root.persist(ctx)
 }
 

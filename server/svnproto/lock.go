@@ -103,7 +103,12 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 		} else {
 			msg = fmt.Sprintf("'%s' is not a file in filesystem '%s'", full, uuid)
 		}
-	case svn.ErrFSBadLockToken, svn.ErrFSNoSuchLock:
+	case svn.ErrFSBadLockToken:
+		if _, ok := err.(*svn.Error); ok {
+			return err
+		}
+		fallthrough
+	case svn.ErrFSNoSuchLock:
 		code = svn.ErrFSNoSuchLock
 		msg = fmt.Sprintf("No lock on path '%s' in filesystem '%s'", full, uuid)
 	case svn.ErrFSPathAlreadyLocked, svn.ErrFSLockOwnerMismatch:

@@ -102,7 +102,7 @@ func TestSessionUser(t *testing.T) {
 	if err := s.Unlock(ctx, tokens, false, nil); !errors.Is(err, svn.ErrFSLockOwnerMismatch) {
 		t.Fatalf("unlock: %v", err)
 	}
-	if err := hookCommit(t, s, 1, tokens); !errors.Is(err, svn.ErrFSLockOwnerMismatch) {
+	if err := hookCommit(t, s, 1, tokens); !errors.Is(err, svn.ErrFSLockOwnerMismatch) || err.Error() != "User 'mallory' does not own lock on path '/a b' (currently locked by 'alice')" {
 		t.Fatalf("commit: %v", err)
 	}
 	s.SetUser("")
@@ -113,7 +113,7 @@ func TestSessionUser(t *testing.T) {
 		t.Fatalf("anonymous commit: %v", err)
 	}
 	s.SetUser("alice")
-	if err := hookCommit(t, s, 1, nil); !errors.Is(err, svn.ErrFSBadLockToken) {
+	if err := hookCommit(t, s, 1, nil); !errors.Is(err, svn.ErrFSBadLockToken) || err.Error() != "Cannot verify lock on path '/a b'; no matching lock-token available" {
 		t.Fatalf("missing token: %v", err)
 	}
 	hookCheck(t, hookCommit(t, s, 1, tokens))
@@ -235,6 +235,24 @@ func TestSessionHooks(t *testing.T) {
 	}
 }
 
+func TestInvalidHookToken(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX shell scripts")
+	}
+	s := hookSession(t)
+	s.SetUser("bob")
+	hookCheck(t, hookCommit(t, s, 0, nil))
+	for _, token := range []string{"wrong:token", "opaquelocktoken:é", "opaquelocktoken:x\n"} {
+		hookCheck(t, os.WriteFile(filepath.Join(s.repository.Path(), "hooks", "pre-lock"), []byte("#!/bin/sh\nprintf '"+token+"'"), 0755))
+		if err := s.Lock(t.Context(), map[string]svn.Revnum{hookFile: 1}, "", false, nil); !errors.Is(err, svn.ErrFSBadLockToken) {
+			t.Fatalf("%q: %v", token, err)
+		}
+		if l, err := s.GetLock(t.Context(), hookFile); err != nil || l != nil {
+			t.Fatalf("lock %+v: %v", l, err)
+		}
+	}
+}
+
 func TestBatchPostHookFailures(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires POSIX shell scripts")
@@ -243,13 +261,13 @@ func TestBatchPostHookFailures(t *testing.T) {
 	s := readFixture(t)
 	s.SetUser("bob")
 	dir := s.repository.Path()
-	for name, body := range map[string]string{"pre-lock": "printf ' token \\n'", "post-lock": "/bin/cat >> \"$1/events\"; exit 1", "post-unlock": "/bin/cat >> \"$1/events\"; exit 1"} {
+	for name, body := range map[string]string{"pre-lock": "printf 'opaquelocktoken:token '", "post-lock": "/bin/cat >> \"$1/events\"; exit 1", "post-unlock": "/bin/cat >> \"$1/events\"; exit 1"} {
 		hookCheck(t, os.WriteFile(filepath.Join(dir, "hooks", name), []byte("#!/bin/sh\n"+body+"\n"), 0755))
 	}
 	tokens := map[string]string{}
 	err := s.Lock(ctx, map[string]svn.Revnum{"a": 2, "hidden/b": 2}, "", true, func(name string, l *svn.Lock, err error) error {
 		hookCheck(t, err)
-		if l.Token != " token \n" {
+		if l.Token != "opaquelocktoken:token " {
 			t.Fatalf("token %q", l.Token)
 		}
 		tokens[name] = l.Token

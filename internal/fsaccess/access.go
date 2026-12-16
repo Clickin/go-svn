@@ -32,7 +32,8 @@ func CheckOwner(ctx context.Context, lock *svn.Lock) error {
 		return svn.ErrFSNoUser
 	}
 	if user != lock.Owner {
-		return fmt.Errorf("%w: %s", svn.ErrFSLockOwnerMismatch, lock.Path)
+		// libsvn_fs_fs/lock.c: verify_lock.
+		return svn.NewError(svn.ErrFSLockOwnerMismatch, fmt.Sprintf("User '%s' does not own lock on path '%s' (currently locked by '%s')", user, lock.Path, lock.Owner))
 	}
 	return nil
 }

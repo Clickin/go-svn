@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -120,6 +121,18 @@ func TestPipe(t *testing.T) {
 	}
 }
 
+func TestWrappedEditorFailure(t *testing.T) {
+	var buf bytes.Buffer
+	c := connection{writer: rasvn.NewWriter(&buf)}
+	peer := svn.Wrap(2, "stream", svn.NewError(2, "temp"))
+	if err := c.failure(fmt.Errorf("write svndiff window: %w", peer)); err != nil {
+		t.Fatal(err)
+	}
+	if got := buf.String(); got != "( failure ( ( 2 6:stream 0: 0 ) ( 2 4:temp 0: 0 ) ) ) " {
+		t.Fatal(got)
+	}
+}
+
 func TestFailure(t *testing.T) {
 	var buf bytes.Buffer
 	c := connection{writer: rasvn.NewWriter(&buf)}
@@ -145,6 +158,19 @@ func TestPanic(t *testing.T) {
 	}
 }
 
+func TestRootCopyPermissions(t *testing.T) {
+	for _, rules := range []string{"alice =\n* = rw", "* = rw\nalice ="} {
+		db, err := authz.Parse(strings.NewReader("[/]\n"+rules+"\n"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check := permissions(&server.RepoConfig{AuthAccess: server.WriteAccess, Authz: db}, "repo", "alice")
+		if ok, err := check(t.Context(), "/", false, true); err != nil || !ok {
+			t.Fatalf("root copy: %t %v", ok, err)
+		}
+	}
+}
+
 func TestPermissions(t *testing.T) {
 	db, err := authz.Parse(strings.NewReader("[repo:/]\n* = rw\n[repo:/private]\n* =\n"), nil)
 	if err != nil {
@@ -154,7 +180,7 @@ func TestPermissions(t *testing.T) {
 	for _, tc := range []struct {
 		path                   string
 		write, recursive, want bool
-	}{{"/", false, false, true}, {"/", true, false, false}, {"/private", false, false, false}, {"/", false, true, false}} {
+	}{{"/", false, false, true}, {"/", true, false, false}, {"/private", false, false, false}, {"/private", false, true, false}} {
 		if ok, err := check(t.Context(), tc.path, tc.write, tc.recursive); err != nil || ok != tc.want {
 			t.Fatalf("%+v: %t %v", tc, ok, err)
 		}

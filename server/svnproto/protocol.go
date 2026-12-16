@@ -57,7 +57,9 @@ func (c *connection) failure(err error) error {
 			code = svn.ErrFSGeneral
 		}
 		msg := code.DefaultMessage()
-		if e, ok := err.(*svn.Error); ok {
+		// Svndiff writers may wrap a peer's failure with local I/O context.
+		var e *svn.Error
+		if errors.As(err, &e) && e.Code == code {
 			msg = e.Error()
 			err = e.Child
 		} else {
@@ -193,9 +195,9 @@ func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 			need, level = authz.Write, server.WriteAccess
 		}
 		if recursive {
-			// Authz.Check consumes an empty segment at / and can miss
-			// descendant denials. Don't authorize a whole tree on that basis.
-			if path == "/" && cfg.Authz != nil {
+			// repos.commitDir.add checks root copy sources one subtree at a time.
+			// No equivalent protection exists for a recursive root write.
+			if path == "/" && write && cfg.Authz != nil {
 				return false, nil
 			}
 			need |= authz.Recursive

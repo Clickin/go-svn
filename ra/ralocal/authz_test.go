@@ -149,7 +149,7 @@ func TestListWithAndWithoutAuthz(t *testing.T) {
 			return entries
 		}
 		for _, fields := range []svn.DirentFields{0, svn.DirentKind} {
-			got := list([]string{"trunk", "hidden/b", "open"}, fields)
+			got := list([]string{"TrUnK", "hidden/b", "*PEN"}, fields)
 			want := []svn.Dirent{{Path: "/trunk", Kind: svn.NodeDir}, {Path: "/trunk/hidden/open", Kind: svn.NodeFile}}
 			if !slices.Equal(got, want) {
 				t.Errorf("fields %v: got %+v, want %+v", fields, got, want)
