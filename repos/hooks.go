@@ -103,7 +103,7 @@ func hookFailure(name string, code int, stderr string) error {
 }
 
 func (repository *Repository) hookEnvironment(hookName string) ([]string, error) {
-	environment := os.Environ()
+	environment := []string{}
 	file, err := os.Open(filepath.Join(repository.path, "conf", "hooks-env"))
 	if errors.Is(err, os.ErrNotExist) {
 		return environment, nil
@@ -120,31 +120,25 @@ func (repository *Repository) hookEnvironment(hookName string) ([]string, error)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.TrimSpace(line[1 : len(line)-1])
+		if line[0] == '[' {
+			if end := strings.IndexByte(line, ']'); end >= 0 {
+				section = line[1:end]
+			}
 			continue
 		}
-		name, value, found := strings.Cut(line, "=")
-		if !found || sections[section] == nil {
+		separator := strings.IndexAny(line, "=:")
+		if separator <= 0 || sections[section] == nil {
 			continue
 		}
-		sections[section][strings.TrimSpace(name)] = strings.TrimSpace(value)
+		sections[section][strings.TrimSpace(line[:separator])] = strings.TrimSpace(line[separator+1:])
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	values := make(map[string]string)
-	for _, entry := range environment {
-		if name, value, found := strings.Cut(entry, "="); found {
-			values[name] = value
-		}
+	values := sections[hookName]
+	if len(values) == 0 {
+		values = sections["default"]
 	}
-	for _, selected := range []string{"default", hookName} {
-		for name, value := range sections[selected] {
-			values[name] = value
-		}
-	}
-	environment = environment[:0]
 	for name, value := range values {
 		environment = append(environment, name+"="+value)
 	}

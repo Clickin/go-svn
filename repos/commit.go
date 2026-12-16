@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 	"path"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -53,6 +56,16 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 	if err != nil {
 		return nil, err
 	}
+	if repository.user != nil {
+		options.Properties = maps.Clone(options.Properties)
+		if options.Properties == nil {
+			options.Properties = make(svn.Props)
+		}
+		options.Properties["svn:author"] = []byte(*repository.user)
+		if *repository.user == "" {
+			options.LockTokens = nil
+		}
+	}
 	for name, value := range options.Properties {
 		if err := transaction.ChangeProperty(ctx, name, value); err != nil {
 			_ = transaction.Abort(ctx)
@@ -70,7 +83,7 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 		return nil, err
 	}
 	author := string(options.Properties["svn:author"])
-	if _, err := repository.RunHook(ctx, "start-commit", []string{repository.path, author, "", transaction.Name()}, nil); err != nil {
+	if _, err := repository.RunHook(ctx, "start-commit", []string{repository.path, author, repository.capabilities, transaction.Name()}, nil); err != nil {
 		_ = transaction.Abort(ctx)
 		return nil, err
 	}
@@ -94,16 +107,43 @@ func (editor *commitEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (
 	return &commitDir{editor: editor, nodePath: basePath, base: revision}, nil
 }
 
+// Ported from libsvn_repos/hooks.c: lock_token_content. URI autoescape
+// escapes only the unsafe ASCII subset, not existing escapes or UTF-8.
+func lockTokenContent(tokens map[string]string) []byte {
+	if len(tokens) == 0 {
+		return nil
+	}
+	var buf bytes.Buffer
+	buf.WriteString("LOCK-TOKENS:\n")
+	for _, name := range slices.Sorted(maps.Keys(tokens)) {
+		for i := 0; i < len(name); i++ {
+			c := name[i]
+			if strings.IndexByte(" \"<>\\^`{|}", c) >= 0 {
+				fmt.Fprintf(&buf, "%%%02X", c)
+			} else {
+				buf.WriteByte(c)
+			}
+		}
+		fmt.Fprintf(&buf, "|%s\n", tokens[name])
+	}
+	buf.WriteByte('\n')
+	return buf.Bytes()
+}
+
 func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 	if editor.done {
 		return fmt.Errorf("%w: commit editor complete", svn.ErrIncorrectParams)
 	}
 	editor.done = true
-	if _, err := editor.repository.RunHook(ctx, "pre-commit", []string{editor.repository.path, editor.transaction.Name()}, nil); err != nil {
+	if _, err := editor.repository.RunHook(ctx, "pre-commit", []string{editor.repository.path, editor.transaction.Name()}, lockTokenContent(editor.options.LockTokens)); err != nil {
 		_ = editor.transaction.Abort(ctx)
 		return err
 	}
-	revision, fsErr := editor.transaction.Commit(ctx, editor.options.LockTokens, editor.options.KeepLocks)
+	commitCtx := ctx
+	if user := editor.repository.user; user != nil {
+		commitCtx = fsaccess.WithUser(ctx, *user)
+	}
+	revision, fsErr := editor.transaction.Commit(commitCtx, editor.options.LockTokens, editor.options.KeepLocks)
 	if !revision.IsValid() {
 		_ = editor.transaction.Abort(ctx)
 		return fsErr

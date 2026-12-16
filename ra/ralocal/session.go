@@ -3,7 +3,7 @@ package ralocal
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/ra"
@@ -25,11 +26,12 @@ import (
 )
 
 type Session struct {
-	repository *repos.Repository
-	rootURL    string
-	url        string
-	base       string
-	authz      AuthzFunc
+	repository  *repos.Repository
+	rootURL     string
+	url         string
+	base        string
+	authz       AuthzFunc
+	credentials *auth.Baton
 }
 
 func init() { ra.Register("file", open) }
@@ -48,7 +50,7 @@ func NewSession(repository *repos.Repository, rootURL, sessionURL string) (*Sess
 	return session, nil
 }
 
-func open(ctx context.Context, parsed *url.URL, _ *ra.Callbacks) (ra.Session, string, error) {
+func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Session, string, error) {
 	if parsed.Host != "" && (!strings.EqualFold(parsed.Hostname(), "localhost") || parsed.Port() != "") {
 		return nil, "", fmt.Errorf("%w: file URL host %q", svn.ErrRAIllegalURL, parsed.Host)
 	}
@@ -65,17 +67,50 @@ func open(ctx context.Context, parsed *url.URL, _ *ra.Callbacks) (ra.Session, st
 	if err != nil {
 		return nil, "", err
 	}
+	// libsvn_ra_local/split_url.c asserts mergeinfo for file:// clients.
+	repository = repository.WithClientCapabilities([]string{string(ra.CapabilityMergeinfo)})
 	rootURL := fileURL(repositoryPath)
 	base = filepath.ToSlash(base)
 	session, err := NewSession(repository, rootURL, rootURL+"/"+svnpath.URIEncode(base))
 	if err != nil {
 		return nil, "", err
 	}
+	if callbacks != nil {
+		session.credentials = &callbacks.Auth
+	}
 	// Historically file sessions expose the decoded child path in their URL.
 	if base != "" {
 		session.url = rootURL + "/" + base
 	}
 	return session, session.URL(), nil
+}
+
+// SetUser sets the authenticated identity for subsequent writes, bypassing
+// username callbacks. An empty name explicitly selects anonymous access.
+func (session *Session) SetUser(name string) {
+	session.repository = session.repository.WithUser(name)
+	session.credentials = nil
+}
+
+// Ported from libsvn_ra_local/ra_plugin.c: get_username.
+func (session *Session) getUsername(ctx context.Context) error {
+	if session.credentials == nil {
+		return nil
+	}
+	uuid, err := session.UUID(ctx)
+	if err != nil {
+		return err
+	}
+	creds, err := session.credentials.GetCredentials(ctx, auth.Username, uuid, "")
+	if errors.Is(err, svn.ErrAuthnNoProvider) || errors.Is(err, svn.ErrAuthnProvidersExhausted) {
+		session.credentials = nil
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	session.SetUser(creds.Username)
+	return nil
 }
 
 func localFilePath(decodedPath, goos string) string {
@@ -190,6 +225,9 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 	}
 	resolved, err := session.repository.ResolveRevision(ctx, revision)
 	if err != nil {
+		return err
+	}
+	if err := session.getUsername(ctx); err != nil {
 		return err
 	}
 	return session.history().ChangeRevisionProp(ctx, resolved, name, value, oldValue, dontCare)
@@ -616,6 +654,9 @@ func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end
 }
 
 func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
+	if err := session.getUsername(ctx); err != nil {
+		return nil, err
+	}
 	tokens := make(map[string]string, len(lockTokens))
 	for name, token := range lockTokens {
 		tokens["/"+session.join(name)] = token
@@ -624,70 +665,17 @@ func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Prop
 }
 
 func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
-	names := make([]string, 0, len(pathRevisions))
-	for name := range pathRevisions {
-		names = append(names, name)
+	if err := session.getUsername(ctx); err != nil {
+		return err
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		fullPath := session.join(name)
-		root, _, itemErr := session.repository.Root(ctx, svn.InvalidRevnum)
-		if itemErr == nil {
-			var kind svn.NodeKind
-			kind, itemErr = root.CheckPath(ctx, fullPath)
-			if itemErr == nil && kind != svn.NodeFile {
-				itemErr = fmt.Errorf("%w: %s", svn.ErrFSNotFile, name)
-			}
-			if itemErr == nil && pathRevisions[name].IsValid() {
-				var created svn.Revnum
-				created, itemErr = root.NodeCreatedRevision(ctx, fullPath)
-				if itemErr == nil && created > pathRevisions[name] {
-					itemErr = fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, name)
-				}
-			}
-		}
-		var lock *svn.Lock
-		if itemErr == nil {
-			lock, itemErr = session.repository.Lock(ctx, fullPath, newLockToken(), "local", comment, time.Time{}, steal)
-		}
-		if callback != nil {
-			if err := callback(name, lock, itemErr); err != nil {
-				return err
-			}
-		} else if itemErr != nil {
-			return itemErr
-		}
-	}
-	return nil
+	return session.repository.LockMany(ctx, session.base, pathRevisions, "local", comment, steal, callback)
 }
 
 func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
-	names := make([]string, 0, len(pathTokens))
-	for name := range pathTokens {
-		names = append(names, name)
+	if err := session.getUsername(ctx); err != nil {
+		return err
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		itemErr := session.repository.Unlock(ctx, session.join(name), pathTokens[name], breakLock)
-		if callback != nil {
-			if err := callback(name, nil, itemErr); err != nil {
-				return err
-			}
-		} else if itemErr != nil {
-			return itemErr
-		}
-	}
-	return nil
-}
-
-func newLockToken() string {
-	var value [16]byte
-	if _, err := rand.Read(value[:]); err != nil {
-		return fmt.Sprintf("opaquelocktoken:local-%d", time.Now().UnixNano())
-	}
-	value[6] = value[6]&0x0f | 0x40
-	value[8] = value[8]&0x3f | 0x80
-	return fmt.Sprintf("opaquelocktoken:%x-%x-%x-%x-%x", value[0:4], value[4:6], value[6:8], value[8:10], value[10:16])
+	return session.repository.UnlockMany(ctx, session.base, pathTokens, breakLock, callback)
 }
 
 func (*Session) Close() error { return nil }

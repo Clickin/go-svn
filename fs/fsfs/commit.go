@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -86,12 +89,30 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 				return err
 			}
 		}
-		for nodePath := range transaction.changes {
+		locked := make(map[string]*svn.Lock)
+		for nodePath, change := range transaction.changes {
+			if change.Kind == fsapi.ChangeReplace || change.Kind == fsapi.ChangeDelete && change.NodeKind == svn.NodeDir {
+				// Removing a directory also touches locked descendants.
+				locks, err := transaction.filesystem.GetLocks(ctx, nodePath, svn.DepthInfinity)
+				if err != nil {
+					return err
+				}
+				maps.Copy(locked, locks)
+				continue
+			}
 			lock, err := transaction.filesystem.GetLock(ctx, nodePath)
 			if err != nil {
 				return err
 			}
-			if lock != nil && lockTokens[nodePath] != lock.Token {
+			if lock != nil {
+				locked[nodePath] = lock
+			}
+		}
+		for nodePath, lock := range locked {
+			if err := fsaccess.CheckOwner(ctx, lock); err != nil {
+				return err
+			}
+			if lockTokens[nodePath] != lock.Token {
 				return fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, nodePath)
 			}
 		}
@@ -167,15 +188,10 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 			return err
 		}
 		if !keepLocks {
-			for nodePath, token := range lockTokens {
-				if _, changed := transaction.changes[nodePath]; !changed {
-					continue
-				}
-				if lock, _ := transaction.filesystem.GetLock(ctx, nodePath); lock != nil && lock.Token == token {
-					digest := lockDigest(nodePath)
-					_ = os.Remove(transaction.filesystem.lockPath(digest))
-					_ = transaction.filesystem.updateLockParents(nodePath, digest, false)
-				}
+			for nodePath := range locked {
+				digest := lockDigest(nodePath)
+				_ = os.Remove(transaction.filesystem.lockPath(digest))
+				_ = transaction.filesystem.updateLockParents(nodePath, digest, false)
 			}
 		}
 		return transaction.removeData()

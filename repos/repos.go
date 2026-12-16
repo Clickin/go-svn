@@ -21,9 +21,33 @@ import (
 )
 
 type Repository struct {
-	path        string
-	fs          fs.FS
-	readHistory func(context.Context, string) (bool, error)
+	path         string
+	fs           fs.FS
+	user         *string
+	capabilities string
+	readHistory  func(context.Context, string) (bool, error)
+}
+
+// WithUser returns a view that attributes writes to name, overriding supplied
+// authors and lock owners. An empty name is anonymous. Without this view,
+// callers supply authors and lock owners, and revprop and unlock hooks get "".
+func (repository Repository) WithUser(name string) *Repository {
+	repository.user = &name
+	return &repository
+}
+
+// WithClientCapabilities returns a view advertising the given capabilities
+// to start-commit in client order. The default is none.
+func (repository Repository) WithClientCapabilities(capabilities []string) *Repository {
+	repository.capabilities = strings.Join(capabilities, ":")
+	return &repository
+}
+
+func (repository *Repository) username() string {
+	if repository.user != nil {
+		return *repository.user
+	}
+	return ""
 }
 
 type CreateOptions struct {
@@ -93,19 +117,24 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 	if access != fullAccess {
 		return svn.ErrAuthzUnreadable
 	}
+	if dontCare {
+		properties, err := repository.fs.RevisionProps(ctx, revision)
+		if err != nil {
+			return err
+		}
+		oldValue = properties[name]
+	}
 	action := "M"
 	if value == nil {
 		action = "D"
-	} else if properties, err := repository.fs.RevisionProps(ctx, revision); err != nil {
-		return err
-	} else if _, exists := properties[name]; !exists {
+	} else if oldValue == nil {
 		action = "A"
 	}
-	arguments := []string{repository.path, fmt.Sprint(revision), "", name, action}
+	arguments := []string{repository.path, fmt.Sprint(revision), repository.username(), name, action}
 	if _, err := repository.RunHook(ctx, "pre-revprop-change", arguments, value); err != nil {
 		return err
 	}
-	if err := repository.fs.ChangeRevisionProp(ctx, revision, name, value, oldValue, dontCare); err != nil {
+	if err := repository.fs.ChangeRevisionProp(ctx, revision, name, value, oldValue, false); err != nil {
 		return err
 	}
 	_, err = repository.RunHook(ctx, "post-revprop-change", arguments, oldValue)
@@ -118,41 +147,6 @@ func (repository *Repository) GetLock(ctx context.Context, nodePath string) (*sv
 
 func (repository *Repository) GetLocks(ctx context.Context, nodePath string, depth svn.Depth) (map[string]*svn.Lock, error) {
 	return repository.fs.GetLocks(ctx, nodePath, depth)
-}
-
-func (repository *Repository) Lock(ctx context.Context, nodePath, token, owner, comment string, expiration time.Time, steal bool) (*svn.Lock, error) {
-	stealArgument := ""
-	if steal {
-		stealArgument = "1"
-	}
-	arguments := []string{repository.path, "/" + strings.TrimPrefix(nodePath, "/"), owner, comment, stealArgument}
-	if output, err := repository.RunHook(ctx, "pre-lock", arguments, nil); err != nil {
-		return nil, err
-	} else if replacement := strings.TrimSpace(output); replacement != "" {
-		token = replacement
-	}
-	lock, err := repository.fs.Lock(ctx, nodePath, token, owner, comment, expiration, steal)
-	if err != nil {
-		return nil, err
-	}
-	_, err = repository.RunHook(ctx, "post-lock", []string{repository.path, owner}, []byte(lock.Path+"\n"))
-	return lock, err
-}
-
-func (repository *Repository) Unlock(ctx context.Context, nodePath, token string, breakLock bool) error {
-	breakArgument := ""
-	if breakLock {
-		breakArgument = "1"
-	}
-	canonicalPath := "/" + strings.TrimPrefix(nodePath, "/")
-	if _, err := repository.RunHook(ctx, "pre-unlock", []string{repository.path, canonicalPath, "", token, breakArgument}, nil); err != nil {
-		return err
-	}
-	if err := repository.fs.Unlock(ctx, nodePath, token, breakLock); err != nil {
-		return err
-	}
-	_, err := repository.RunHook(ctx, "post-unlock", []string{repository.path, ""}, []byte(canonicalPath+"\n"))
-	return err
 }
 
 func (repository *Repository) Root(ctx context.Context, revision svn.Revnum) (fs.Root, svn.Revnum, error) {
