@@ -57,8 +57,8 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 		}
 		node = parent
 	}
-	if kind == fsapi.ChangeAdd {
-		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" 0\n\x00"), 0666); err != nil {
+	if kind == fsapi.ChangeAdd || text {
+		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0666); err != nil {
 			return err
 		}
 	}
@@ -77,7 +77,11 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 		fmt.Fprintf(&data, "%d %s", rev, copyPath)
 	}
 	data.WriteByte('\n')
-	return appendFile(t.path("changes"), data.Bytes())
+	if err := appendFile(t.path("changes"), data.Bytes()); err != nil {
+		return err
+	}
+	t.changeSize += int64(data.Len())
+	return nil
 }
 
 func (t *Transaction) putNode(node *txnNode, props bool) error {
@@ -157,15 +161,27 @@ func (transaction *Transaction) nodeRecord(node *txnNode, text, properties *Repr
 	}
 	fmt.Fprintf(&record, "cpath: %s\n", node.createdPath)
 	node.writeCopyHeaders(&record, svn.InvalidRevnum)
+	node.writeMergeinfoHeaders(&record)
 	fmt.Fprintln(&record)
 	return record.Bytes()
+}
+
+func (node *txnNode) writeMergeinfoHeaders(record *bytes.Buffer) {
+	if node.baseNode.HasMergeinfoCount {
+		fmt.Fprintf(record, "minfo-cnt: %d\n", node.baseNode.MergeinfoCount)
+	}
+	if node.baseNode.MergeinfoHere {
+		fmt.Fprintln(record, "minfo-here: true")
+	}
+
 }
 
 func (t *Transaction) appendIndexes(e p2lEntry) error {
 	var l2p, p2l bytes.Buffer
 	binary.Write(&l2p, binary.LittleEndian, [2]int64{e.offset + 1, e.item})
 	binary.Write(&p2l, binary.LittleEndian, [2]int64{e.offset, e.size})
-	binary.Write(&p2l, binary.LittleEndian, [5]uint32{uint32(e.kind), e.checksum})
+	// index.c:1836-1872 writes six uint64s, including revision + 1.
+	binary.Write(&p2l, binary.LittleEndian, [3]uint64{e.kind, uint64(e.checksum), 0})
 	binary.Write(&p2l, binary.LittleEndian, e.item)
 	if err := appendFile(t.path("index.l2p"), l2p.Bytes()); err != nil {
 		return err

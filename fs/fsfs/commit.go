@@ -55,18 +55,25 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 	if err := ctx.Err(); err != nil {
 		return svn.InvalidRevnum, err
 	}
-	transaction.mu.Lock()
-	defer transaction.mu.Unlock()
-	defer transaction.closeRepCache()
-	if transaction.root == nil {
-		rootValue, err := transaction.filesystem.RevisionRoot(ctx, transaction.base)
-		if err != nil {
-			return svn.InvalidRevnum, err
+	committed := svn.InvalidRevnum
+	err := transaction.withLock(ctx, func() error {
+		if err := transaction.checkFresh(); err != nil {
+			return err
 		}
-		revisionRoot := rootValue.(*Root)
-		transaction.root = &TxnRoot{transaction: transaction, node: newTxnNode(revisionRoot, "/", revisionRoot.root)}
-		transaction.changes = make(map[string]fsapi.PathChange)
+		var err error
+		committed, err = transaction.commitLocked(ctx, lockTokens, keepLocks)
+		return err
+	})
+	if committed.IsValid() {
+		if cleanup := removeIfExists(transaction.protorevPath() + "-lock"); err == nil {
+			err = cleanup
+		}
 	}
+	return committed, err
+}
+
+func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map[string]string, keepLocks bool) (svn.Revnum, error) {
+	defer transaction.closeRepCache()
 	committed := svn.InvalidRevnum
 	var reps []*Representation
 	err := transaction.filesystem.withDBLock(ctx, "write-lock", func() error {
@@ -117,7 +124,13 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		if err != nil {
 			return err
 		}
-		properties["svn:date"] = []byte(svn.FormatDate(time.Now().UTC()))
+		// transaction.c:3614-3630: flags are not revision properties.
+		delete(properties, "svn:check-ood")
+		delete(properties, "svn:check-locks")
+		if string(properties["svn:client-date"]) != "1" {
+			properties["svn:date"] = []byte(svn.FormatDate(time.Now().UTC()))
+		}
+		delete(properties, "svn:client-date")
 		revpropPath := transaction.filesystem.unpackedRevpropPath(next)
 		if err := os.MkdirAll(filepath.Dir(revpropPath), 0755); err != nil {
 			return err
@@ -157,9 +170,6 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		}
 		return transaction.removeData()
 	})
-	if err == nil {
-		err = removeIfExists(transaction.protorevPath() + "-lock")
-	}
 	if err == nil && transaction.filesystem.config.EnableRepSharing {
 		err = transaction.cacheReps(context.WithoutCancel(ctx), reps)
 	}
@@ -179,9 +189,9 @@ func (t *Transaction) finalize(dest string, suffix []byte) (err error) {
 		f.Close()
 		return err
 	}
-	if info.Size() != t.protoSize {
+	if err = t.prepareProto(f, info.Size()); err != nil {
 		f.Close()
-		return fmt.Errorf("%w: unexpected protorev size", svn.ErrFSCorrupt)
+		return err
 	}
 	if _, err = f.Write(suffix); err == nil {
 		err = f.Chmod(0444)
@@ -314,12 +324,7 @@ func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte
 	}
 	fmt.Fprintf(&record, "cpath: %s\n", node.createdPath)
 	node.writeCopyHeaders(&record, info.id.Revision)
-	if node.baseNode.HasMergeinfoCount {
-		fmt.Fprintf(&record, "minfo-cnt: %d\n", node.baseNode.MergeinfoCount)
-	}
-	if node.baseNode.MergeinfoHere {
-		fmt.Fprintln(&record, "minfo-here: true")
-	}
+	node.writeMergeinfoHeaders(&record)
 	fmt.Fprintln(&record)
 	return record.Bytes()
 }

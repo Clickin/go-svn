@@ -77,7 +77,14 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 			}
 			change.CopyFromRev, change.CopyFromPath = revision, path
 		}
-		result[change.Path] = change
+		if root == nil {
+			result[change.Path] = change
+		} else if change.Kind == fs.ChangeReset {
+			delete(root.transaction.changes, name)
+			delete(root.deletions, name)
+		} else {
+			root.recordChange(name, change.Kind, kind, change.TextModified, change.PropsModified, change.CopyFromPath, change.CopyFromRev)
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err

@@ -136,8 +136,8 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	rep := &Representation{Revision: svn.InvalidRevnum, Length: data.count, ExpandedSize: expanded.count, MD5: digest}
 	if kind != p2lDirRepresentation {
 		rep.SHA1 = hex.EncodeToString(sha.Sum(nil))
-		t.nextRep++
-		rep.Uniquifier = t.name + "/_" + strconv.FormatInt(t.nextRep, 36)
+		rep.Uniquifier = t.name + "/_" + strconv.FormatInt(t.nextNode, 36)
+		t.nextNode++
 	}
 	return rep, nil
 }
@@ -148,13 +148,16 @@ func (t *Transaction) appendText(ctx context.Context, node *txnNode, src io.Read
 		return err
 	}
 	start := t.protoSize
-	end, err := f.Seek(0, io.SeekEnd)
-	if err != nil || end != start {
+	info, err := f.Stat()
+	if err == nil {
+		err = t.prepareProto(f, info.Size())
+	}
+	if err == nil {
+		_, err = f.Seek(start, io.SeekStart)
+	}
+	if err != nil {
 		f.Close()
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("%w: unexpected protorev size", svn.ErrFSCorrupt)
+		return err
 	}
 	defer func() {
 		if err != nil {

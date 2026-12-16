@@ -30,7 +30,8 @@ type Transaction struct {
 	entries    []p2lEntry
 	cache      *sql.DB
 	textReps   map[string]repCandidate
-	nextRep    int64
+	nextCopy   int64
+	changeSize int64
 
 	syncCurrentDir func(string) error // test override for the sync after renaming current
 }
@@ -71,8 +72,12 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 	return transaction, err
 }
 
-func (transaction *Transaction) Name() string             { return transaction.name }
-func (transaction *Transaction) BaseRevision() svn.Revnum { return transaction.base }
+func (transaction *Transaction) Name() string { return transaction.name }
+func (transaction *Transaction) BaseRevision() svn.Revnum {
+	transaction.mu.Lock()
+	defer transaction.mu.Unlock()
+	return transaction.base
+}
 
 func (transaction *Transaction) Root(ctx context.Context) (fsapi.TxnRoot, error) {
 	if err := ctx.Err(); err != nil {
@@ -80,16 +85,9 @@ func (transaction *Transaction) Root(ctx context.Context) (fsapi.TxnRoot, error)
 	}
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
-	if transaction.root != nil {
-		return transaction.root, nil
-	}
-	rootValue, err := transaction.filesystem.RevisionRoot(ctx, transaction.base)
-	if err != nil {
+	if err := transaction.checkFresh(); err != nil {
 		return nil, err
 	}
-	revisionRoot := rootValue.(*Root)
-	transaction.root = &TxnRoot{transaction: transaction, node: newTxnNode(revisionRoot, "/", revisionRoot.root)}
-	transaction.changes = make(map[string]fsapi.PathChange)
 	return transaction.root, nil
 }
 
@@ -124,16 +122,24 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 }
 
 func (transaction *Transaction) Abort(ctx context.Context) error {
-	transaction.mu.Lock()
-	defer transaction.mu.Unlock()
-	transaction.closeRepCache()
-	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
+	if err := transaction.withLock(context.WithoutCancel(ctx), func() error {
+		transaction.closeRepCache()
+		return transaction.removeData()
+	}); err != nil {
 		return err
 	}
 	return removeIfExists(transaction.protorevPath() + "-lock")
 }
 
 func (transaction *Transaction) create(ctx context.Context) error {
+	base, err := transaction.filesystem.RevisionRoot(ctx, transaction.base)
+	if err != nil {
+		return err
+	}
+	revisionRoot := base.(*Root)
+	node := newTxnNode(revisionRoot, "/", revisionRoot.root)
+	transaction.root = &TxnRoot{transaction: transaction, node: node}
+	transaction.changes = make(map[string]fsapi.PathChange)
 	directory := transaction.directory()
 	if err := os.Mkdir(directory, 0o777); err != nil {
 		return err
@@ -144,6 +150,7 @@ func (transaction *Transaction) create(ctx context.Context) error {
 		return err
 	}
 	for name, data := range map[string][]byte{
+		"node.0.0": transaction.nodeRecord(node, node.baseNode.Text, node.baseNode.Properties),
 		"changes":  nil,
 		"next-ids": []byte("0 0\n\x00"),
 	} {
@@ -168,7 +175,10 @@ func (transaction *Transaction) create(ctx context.Context) error {
 }
 
 func (transaction *Transaction) withLock(ctx context.Context, action func() error) error {
-	return withWriteLock(ctx, transaction.protorevPath()+"-lock", action)
+	transaction.mu.Lock()
+	defer transaction.mu.Unlock()
+	// transaction.c:303-353: fail rather than wait for another writer.
+	return transaction.filesystem.withRepoLock(ctx, filepath.Join("txn-protorevs", transaction.name+".rev-lock"), true, action)
 }
 
 func (transaction *Transaction) remove() error {
