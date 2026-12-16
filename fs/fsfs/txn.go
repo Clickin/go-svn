@@ -37,7 +37,7 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 		return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, base)
 	}
 	var transaction *Transaction
-	err = withWriteLock(ctx, filepath.Join(filesystem.path, "db", "txn-current-lock"), func() error {
+	err = filesystem.withDBLock(ctx, "txn-current-lock", func() error {
 		currentPath := filepath.Join(filesystem.path, "db", "txn-current")
 		data, readErr := os.ReadFile(currentPath)
 		if readErr != nil {

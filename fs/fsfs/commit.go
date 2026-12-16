@@ -65,7 +65,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		transaction.changes = make(map[string]fsapi.PathChange)
 	}
 	var committed svn.Revnum
-	err := withWriteLock(ctx, filepath.Join(transaction.filesystem.path, "db", "write-lock"), func() error {
+	err := transaction.filesystem.withDBLock(ctx, "write-lock", func() error {
 		youngest, err := transaction.filesystem.YoungestRevision(ctx)
 		if err != nil {
 			return err

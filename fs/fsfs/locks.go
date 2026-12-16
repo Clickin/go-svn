@@ -52,7 +52,7 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 		return nil, fmt.Errorf("%w: invalid lock parameters", svn.ErrIncorrectParams)
 	}
 	var result *svn.Lock
-	err = withWriteLock(ctx, filepath.Join(filesystem.path, "db", "write-lock"), func() error {
+	err = filesystem.withDBLock(ctx, "write-lock", func() error {
 		existing, err := filesystem.GetLock(ctx, canonical)
 		if err != nil {
 			return err
@@ -89,7 +89,7 @@ func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakL
 	if err != nil {
 		return err
 	}
-	return withWriteLock(ctx, filepath.Join(filesystem.path, "db", "write-lock"), func() error {
+	return filesystem.withDBLock(ctx, "write-lock", func() error {
 		lock, err := filesystem.GetLock(ctx, canonical)
 		if err != nil {
 			return err
