@@ -45,6 +45,10 @@ func (filesystem *FS) writeRepresentationDepth(ctx context.Context, representati
 	if err != nil {
 		return err
 	}
+	return filesystem.expand(ctx, representation, header, writer, depth)
+}
+
+func (filesystem *FS) expand(ctx context.Context, representation *Representation, header representationHeader, writer io.Writer, depth int) error {
 	defer header.close()
 	md5Digest := md5.New()
 	sha1Digest := sha1.New()
@@ -104,7 +108,11 @@ func (filesystem *FS) readRepresentation(representation *Representation) (repres
 		reader.Close()
 		return representationHeader{}, err
 	}
-	if offset < 0 || offset >= file.size {
+	return headerAt(reader, offset, file.size, representation)
+}
+
+func headerAt(reader *os.File, offset, size int64, representation *Representation) (representationHeader, error) {
+	if offset < 0 || offset >= size {
 		reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation offset is outside revision file", svn.ErrFSCorrupt)
 	}
@@ -118,7 +126,7 @@ func (filesystem *FS) readRepresentation(representation *Representation) (repres
 		reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation header is incomplete", svn.ErrFSCorrupt)
 	}
-	if representation.Length < 0 || offset+int64(len(line)) > file.size || representation.Length > file.size-offset-int64(len(line)) {
+	if representation.Length < 0 || offset+int64(len(line)) > size || representation.Length > size-offset-int64(len(line)) {
 		reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation data is truncated", svn.ErrFSCorrupt)
 	}

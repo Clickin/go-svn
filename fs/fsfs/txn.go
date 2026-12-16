@@ -25,6 +25,8 @@ type Transaction struct {
 	root       *TxnRoot
 	changes    map[string]fsapi.PathChange
 	nextNode   int64
+	protoSize  int64
+	entries    []p2lEntry
 }
 
 func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn, error) {
@@ -116,6 +118,8 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 }
 
 func (transaction *Transaction) Abort(ctx context.Context) error {
+	transaction.mu.Lock()
+	defer transaction.mu.Unlock()
 	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
@@ -236,6 +240,10 @@ func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
 	if err := os.Rename(temporaryName, name); err != nil {
 		return err
 	}
+	return syncDirectory(dir)
+}
+
+func syncDirectory(dir string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}

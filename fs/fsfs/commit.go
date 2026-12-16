@@ -4,8 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
-	"crypto/sha1"
-	"encoding/hex"
+
 	"fmt"
 	"maps"
 	"os"
@@ -34,7 +33,6 @@ type revisionItem struct {
 	number int64
 	kind   uint64
 	data   []byte
-	offset int64
 }
 
 type commitNode struct {
@@ -49,6 +47,8 @@ type commitBuilder struct {
 	nextItem    int64
 	nodes       map[*txnNode]*commitNode
 	items       []*revisionItem
+	offset      int64
+	physical    bool
 }
 
 func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[string]string, keepLocks bool) (svn.Revnum, error) {
@@ -106,52 +106,40 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 			}
 		}
 		committed = youngest + 1
-		builder := &commitBuilder{transaction: transaction, revision: committed, nextItem: 3, nodes: make(map[*txnNode]*commitNode)}
-		var revisionData []byte
-		if transaction.filesystem.format.Addressing == AddressingLogical {
-			if err := builder.assignNodes(ctx, transaction.root.node, true); err != nil {
-				return err
-			}
-			if err := builder.buildNode(ctx, transaction.root.node); err != nil {
-				return err
-			}
-			changes, err := builder.buildChanges(ctx)
-			if err != nil {
-				return err
-			}
-			builder.items = append(builder.items, &revisionItem{number: 1, kind: p2lChanges, data: changes})
-			data, revisionErr := builder.logicalRevision()
-			if revisionErr != nil {
-				return revisionErr
-			}
-			revisionData = data
-		} else {
-			data, revisionErr := builder.physicalRevision(ctx)
-			if revisionErr != nil {
-				return revisionErr
-			}
-			revisionData = data
+		builder := &commitBuilder{transaction: transaction, revision: committed, nextItem: 3 + int64(len(transaction.entries)), nodes: make(map[*txnNode]*commitNode), offset: transaction.protoSize, physical: transaction.filesystem.format.Addressing == AddressingPhysical}
+		if err := builder.buildNode(ctx, transaction.root.node); err != nil {
+			return err
+		}
+		changes, err := builder.buildChanges(ctx)
+		if err != nil {
+			return err
+		}
+		if builder.physical {
+			changes = fmt.Appendf(changes, "%d %d\n", builder.nodes[transaction.root.node].id.Item, builder.offset)
+		}
+		builder.addItem(1, p2lChanges, changes)
+		revisionData, err := builder.revisionSuffix()
+		if err != nil {
+			return err
 		}
 		revisionPath := transaction.filesystem.unpackedRevisionPath(committed)
 		if err := os.MkdirAll(filepath.Dir(revisionPath), 0o755); err != nil {
 			return err
 		}
-		if err := writeFileAtomic(revisionPath, revisionData, 0o444); err != nil {
-			return err
-		}
 		properties, err := transaction.Properties(ctx)
 		if err != nil {
-			_ = os.Remove(revisionPath)
 			return err
 		}
 		properties["svn:date"] = []byte(svn.FormatDate(time.Now().UTC()))
 		revpropPath := transaction.filesystem.unpackedRevpropPath(committed)
-		if err := os.MkdirAll(filepath.Dir(revpropPath), 0o755); err != nil {
-			_ = os.Remove(revisionPath)
+		if err := os.MkdirAll(filepath.Dir(revpropPath), 0755); err != nil {
 			return err
 		}
 		if err := writeHashAtomic(revpropPath, properties); err != nil {
-			_ = os.Remove(revisionPath)
+			return err
+		}
+		if err := transaction.finalize(revisionPath, revisionData); err != nil {
+			_ = os.Remove(revpropPath)
 			return err
 		}
 		currentPath := filepath.Join(transaction.filesystem.path, "db", "current")
@@ -174,136 +162,65 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 	return committed, err
 }
 
-func (builder *commitBuilder) physicalRevision(ctx context.Context) ([]byte, error) {
-	var data bytes.Buffer
-	if err := builder.buildPhysicalNode(ctx, builder.transaction.root.node, &data); err != nil {
-		return nil, err
-	}
-	rootOffset := builder.nodes[builder.transaction.root.node].id.Item
-	changes, err := builder.buildChanges(ctx)
+// transaction.c: write_final_rev. Append only metadata and publish the
+// synced protorev before advancing current.
+func (t *Transaction) finalize(dest string, suffix []byte) (err error) {
+	name := t.protorevPath()
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	changesOffset := data.Len()
-	data.Write(changes)
-	fmt.Fprintf(&data, "%d %d\n", rootOffset, changesOffset)
-	return data.Bytes(), nil
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
+	if info.Size() != t.protoSize {
+		f.Close()
+		return fmt.Errorf("%w: unexpected protorev size", svn.ErrFSCorrupt)
+	}
+	if _, err = f.Write(suffix); err == nil {
+		err = f.Chmod(0444)
+	}
+	if err == nil {
+		err = syncFile(f)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(name, dest)
+	}
+	if err != nil {
+		_ = os.Chmod(name, info.Mode().Perm())
+		_ = os.Truncate(name, t.protoSize)
+		return err
+	}
+	return syncDirectory(filepath.Dir(dest))
 }
 
-func (builder *commitBuilder) buildPhysicalNode(ctx context.Context, node *txnNode, data *bytes.Buffer) error {
-	if !node.dirty && node != builder.transaction.root.node {
-		return nil
+func (b *commitBuilder) nextNumber() int64 {
+	if b.physical {
+		return b.offset
 	}
-	if node.kind == svn.NodeDir {
-		if err := node.loadChildren(ctx); err != nil {
-			return err
-		}
-		for _, name := range sortedTxnChildren(node.children) {
-			if node.children[name].dirty {
-				if err := builder.buildPhysicalNode(ctx, node.children[name], data); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	info := &commitNode{}
-	builder.nodes[node] = info
-	if node.kind == svn.NodeDir {
-		values := make(svn.Props, len(node.children))
-		for name, child := range node.children {
-			childID := child.baseNode.ID
-			if childInfo := builder.nodes[child]; childInfo != nil {
-				childID = childInfo.id
-			}
-			values[name] = []byte(child.kind.String() + " " + childID.String())
-		}
-		var directory bytes.Buffer
-		if err := hashfile.Write(&directory, values); err != nil {
-			return err
-		}
-		info.text = builder.addPhysicalRepresentation(data, directory.Bytes(), false)
-	} else if node.textModified || node.newNode {
-		if err := node.loadContent(ctx); err != nil {
-			return err
-		}
-		info.text = builder.addPhysicalRepresentation(data, node.content, true)
-	} else {
-		info.text = node.baseNode.Text
-	}
-	if node.propsModified || node.newNode {
-		if err := node.loadProperties(ctx); err != nil {
-			return err
-		}
-		if len(node.properties) != 0 {
-			var properties bytes.Buffer
-			if err := hashfile.Write(&properties, node.properties); err != nil {
-				return err
-			}
-			info.properties = builder.addPhysicalRepresentation(data, properties.Bytes(), false)
-		}
-	} else {
-		info.properties = node.baseNode.Properties
-	}
-	item := int64(data.Len())
-	nodeID, copyID := node.baseNode.ID.Node, node.copyID(builder.revision)
-	if node.newNode {
-		nodeID = permanentIDPart(node.temporaryID, builder.revision)
-	}
-	info.id = ID{Node: nodeID, Copy: copyID, Revision: builder.revision, Item: item}
-	data.Write(builder.nodeRecord(node, info))
-	return nil
+	n := b.nextItem
+	b.nextItem++
+	return n
 }
 
-func (builder *commitBuilder) addPhysicalRepresentation(data *bytes.Buffer, content []byte, shareable bool) *Representation {
-	item := int64(data.Len())
-	md5Sum, sha1Sum := md5.Sum(content), sha1.Sum(content)
-	representation := &Representation{Revision: builder.revision, Item: item, Length: int64(len(content)), ExpandedSize: int64(len(content)), MD5: hex.EncodeToString(md5Sum[:])}
-	if shareable {
-		representation.SHA1 = hex.EncodeToString(sha1Sum[:])
-		representation.Uniquifier = builder.transaction.name + "/_" + strconv.FormatInt(item, 36)
-	}
-	data.WriteString("PLAIN\n")
-	data.Write(content)
-	data.WriteString("ENDREP\n")
-	return representation
-}
-
-func (builder *commitBuilder) assignNodes(ctx context.Context, node *txnNode, root bool) error {
-	if !node.dirty && !root {
-		return nil
-	}
-	item := int64(2)
-	if !root {
-		item = builder.nextItem
-		builder.nextItem++
-	}
-	nodeID, copyID := node.baseNode.ID.Node, node.copyID(builder.revision)
-	if node.newNode {
-		nodeID = permanentIDPart(node.temporaryID, builder.revision)
-	}
-	builder.nodes[node] = &commitNode{id: ID{Node: nodeID, Copy: copyID, Revision: builder.revision, Item: item}}
-	if node.kind == svn.NodeDir && node.childrenReady {
-		names := sortedTxnChildren(node.children)
-		for _, name := range names {
-			if node.children[name].dirty {
-				if err := builder.assignNodes(ctx, node.children[name], false); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return ctx.Err()
+func (b *commitBuilder) addItem(number int64, kind uint64, data []byte) {
+	b.items = append(b.items, &revisionItem{number: number, kind: kind, data: data})
+	b.offset += int64(len(data))
 }
 
 func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) error {
-	info := builder.nodes[node]
-	if info == nil {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if node.kind == svn.NodeDir {
-		if err := node.loadChildren(ctx); err != nil {
-			return err
-		}
+	info := &commitNode{text: node.baseNode.Text, properties: node.baseNode.Properties}
+	builder.nodes[node] = info
+	var err error
+	if node.kind == svn.NodeDir && node.childrenWritten {
 		for _, name := range sortedTxnChildren(node.children) {
 			if node.children[name].dirty {
 				if err := builder.buildNode(ctx, node.children[name]); err != nil {
@@ -323,19 +240,18 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 		if err := hashfile.Write(&directory, values); err != nil {
 			return err
 		}
-		info.text = builder.addRepresentation(directory.Bytes(), p2lDirRepresentation)
-	} else if node.textModified || node.newNode {
-		if err := node.loadContent(ctx); err != nil {
+
+		info.text, err = builder.container(ctx, node, p2lDirRepresentation, directory.Bytes())
+		if err != nil {
 			return err
 		}
-		info.text = builder.addRepresentation(node.content, p2lFileRepresentation)
-	} else {
-		info.text = node.baseNode.Text
+	} else if node.text != nil {
+		rep := *node.text
+		rep.Revision = builder.revision
+		info.text = &rep
 	}
-	if node.propsModified || node.newNode {
-		if err := node.loadProperties(ctx); err != nil {
-			return err
-		}
+	if node.propsModified {
+		info.properties = nil
 		if len(node.properties) != 0 {
 			var properties bytes.Buffer
 			if err := hashfile.Write(&properties, node.properties); err != nil {
@@ -345,26 +261,24 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 			if node.kind == svn.NodeDir {
 				kind = p2lDirProperties
 			}
-			info.properties = builder.addRepresentation(properties.Bytes(), kind)
+			info.properties, err = builder.container(ctx, node, kind, properties.Bytes())
+			if err != nil {
+				return err
+			}
 		}
-	} else {
-		info.properties = node.baseNode.Properties
 	}
-	builder.items = append(builder.items, &revisionItem{number: info.id.Item, kind: p2lNodeRevision, data: builder.nodeRecord(node, info)})
-	return nil
-}
+	item := int64(2)
+	if builder.physical || node != builder.transaction.root.node {
+		item = builder.nextNumber()
+	}
+	nodeID, copyID := node.baseNode.ID.Node, node.copyID(builder.revision)
+	if node.newNode {
+		nodeID = permanentIDPart(node.temporaryID, builder.revision)
+	}
+	info.id = ID{Node: nodeID, Copy: copyID, Revision: builder.revision, Item: item}
 
-func (builder *commitBuilder) addRepresentation(content []byte, kind uint64) *Representation {
-	item := builder.nextItem
-	builder.nextItem++
-	md5Sum, sha1Sum := md5.Sum(content), sha1.Sum(content)
-	representation := &Representation{Revision: builder.revision, Item: item, Length: int64(len(content)), ExpandedSize: int64(len(content)), MD5: hex.EncodeToString(md5Sum[:]), SHA1: hex.EncodeToString(sha1Sum[:]), Uniquifier: builder.transaction.name + "/_" + strconv.FormatInt(item, 36)}
-	data := make([]byte, 0, len(content)+13)
-	data = append(data, "PLAIN\n"...)
-	data = append(data, content...)
-	data = append(data, "ENDREP\n"...)
-	builder.items = append(builder.items, &revisionItem{number: item, kind: kind, data: data})
-	return representation
+	builder.addItem(item, p2lNodeRevision, builder.nodeRecord(node, info))
+	return nil
 }
 
 func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte {
@@ -435,23 +349,35 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) ([]byte, error) 
 	return data.Bytes(), nil
 }
 
-func (builder *commitBuilder) logicalRevision() ([]byte, error) {
+func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
 	var data bytes.Buffer
-	entries := make([]p2lEntry, 0, len(builder.items))
-	locations := make(map[int64]int64, len(builder.items))
-	for _, item := range builder.items {
-		item.offset = int64(data.Len())
-		locations[item.number] = item.offset
-		if _, err := data.Write(item.data); err != nil {
-			return nil, err
-		}
-		entries = append(entries, p2lEntry{offset: item.offset, size: int64(len(item.data)), kind: item.kind, checksum: fnv1a32x4(item.data), revision: builder.revision, item: item.number})
+	var entries []p2lEntry
+	var start int64
+	if builder.transaction != nil {
+		start = builder.transaction.protoSize
+		entries = append(entries, builder.transaction.entries...)
 	}
+	locations := make(map[int64]int64, len(entries)+len(builder.items))
+	for i := range entries {
+		entries[i].revision = builder.revision
+		locations[entries[i].item] = entries[i].offset
+	}
+	for _, item := range builder.items {
+		offset := start + int64(data.Len())
+		data.Write(item.data)
+		if !builder.physical {
+			locations[item.number] = offset
+			entries = append(entries, p2lEntry{offset: offset, size: int64(len(item.data)), kind: item.kind, checksum: fnv1a32x4(item.data), revision: builder.revision, item: item.number})
+		}
+	}
+	if builder.physical {
+		return data.Bytes(), nil
+	}
+	l2pOffset := start + int64(data.Len())
 	l2p := encodeL2P(builder.revision, locations)
-	p2l := encodeP2L(builder.revision, int64(data.Len()), entries)
-	l2pOffset := data.Len()
+	p2l := encodeP2L(builder.revision, l2pOffset, entries)
 	data.Write(l2p)
-	p2lOffset := data.Len()
+	p2lOffset := start + int64(data.Len())
 	data.Write(p2l)
 	l2pDigest, p2lDigest := md5.Sum(l2p), md5.Sum(p2l)
 	footer := fmt.Sprintf("%d %x %d %x", l2pOffset, l2pDigest, p2lOffset, p2lDigest)
