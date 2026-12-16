@@ -11,6 +11,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -118,7 +119,7 @@ func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.
 			}
 		}
 		resource, err = session.legacyVCC(ctx)
-		headers = http.Header{"Label": {fmt.Sprint(revision)}}
+		headers = http.Header{davxml.Label: {fmt.Sprint(revision)}}
 	} else {
 		resource, err = session.revisionPropURL(ctx, revision)
 	}
@@ -149,7 +150,7 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 }
 func (session *Session) CheckPath(ctx context.Context, name string, revision svn.Revnum) (svn.NodeKind, error) {
 	entry, err := session.Stat(ctx, name, revision)
-	if errors.Is(err, svn.ErrRADAVPathNotFound) || errors.Is(err, svn.ErrFSNotFound) {
+	if err == nil && entry == nil {
 		return svn.NodeNone, nil
 	}
 	if err != nil {
@@ -163,6 +164,10 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 		return nil, err
 	}
 	responses, err := session.propfind(ctx, resource, "0")
+	// libsvn_ra_serf/stat.c:275: missing paths have no dirent.
+	if errors.Is(err, svn.ErrFSNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

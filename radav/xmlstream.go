@@ -8,21 +8,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
-
-type davError struct {
-	Human struct {
-		Code string `xml:"errcode,attr"`
-		Text string `xml:",chardata"`
-	} `xml:"human-readable"`
-}
 
 func responseError(response *http.Response) error {
 	data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	code := statusCode(response.StatusCode)
 	message := strings.TrimSpace(string(data))
-	var parsed davError
+	var parsed davxml.Error
 	if xml.Unmarshal(data, &parsed) == nil && strings.TrimSpace(parsed.Human.Text) != "" {
 		message = strings.TrimSpace(parsed.Human.Text)
 		if number, err := strconv.ParseUint(parsed.Human.Code, 10, 32); err == nil {
@@ -40,7 +34,8 @@ func statusCode(status int) svn.Code {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return svn.ErrRANotAuthorized
 	case http.StatusNotFound:
-		return svn.ErrRADAVPathNotFound
+		// libsvn_ra_serf/util.c:1868; a DAV errcode still takes precedence.
+		return svn.ErrFSNotFound
 	case http.StatusPreconditionFailed:
 		return svn.ErrRADAVPreconditionFailed
 	case http.StatusMethodNotAllowed:

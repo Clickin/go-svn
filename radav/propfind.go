@@ -9,12 +9,12 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
@@ -64,22 +64,13 @@ type multistatus struct {
 	Responses []propResponse `xml:"response"`
 }
 
-const propertyColonEscape = "__svn_colon__"
-
-var invalidQualifiedProperty = regexp.MustCompile(`(<\/?[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*):([A-Za-z_][A-Za-z0-9_.-]*)`)
-
-func decodeDAVXML(body []byte, target any) error {
-	body = invalidQualifiedProperty.ReplaceAll(body, []byte("${1}"+propertyColonEscape+"${2}"))
-	return xml.Unmarshal(body, target)
-}
-
 func (session *Session) propfind(ctx context.Context, rawURL, depth string) ([]propResponse, error) {
 	return session.propfindHeaders(ctx, rawURL, depth, nil)
 }
 
 func (session *Session) propfindHeaders(ctx context.Context, rawURL, depth string, extra http.Header) ([]propResponse, error) {
 	body := []byte(`<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`)
-	headers := http.Header{"Content-Type": []string{contentXML}, "Depth": []string{depth}}
+	headers := http.Header{"Content-Type": []string{contentXML}, davxml.Depth: []string{depth}}
 	for name, values := range extra {
 		headers[name] = append([]string(nil), values...)
 	}
@@ -96,7 +87,7 @@ func (session *Session) propfindHeaders(ctx context.Context, rawURL, depth strin
 		return nil, err
 	}
 	var result multistatus
-	if err := decodeDAVXML(responseBody, &result); err != nil {
+	if err := davxml.PropertyDecoder(responseBody).Decode(&result); err != nil {
 		return nil, malformed("invalid multistatus: %v", err)
 	}
 	return result.Responses, nil
@@ -222,19 +213,16 @@ func (session *Session) legacyRevisionResources(ctx context.Context, revision sv
 	if err != nil {
 		return "", "", svn.InvalidRevnum, err
 	}
-	responses, err := session.propfindHeaders(ctx, vcc, "0", http.Header{"Label": []string{strconv.FormatInt(int64(revision), 10)}})
+	responses, err := session.propfindHeaders(ctx, vcc, "0", http.Header{davxml.Label: []string{strconv.FormatInt(int64(revision), 10)}})
 	if err != nil {
 		return "", "", svn.InvalidRevnum, err
 	}
-	baseline, ok := responsePropertyHref(responses, nsDAV, "checked-in")
-	if !ok {
-		return "", "", svn.InvalidRevnum, malformed("checked-in baseline is missing")
+	// libsvn_ra_serf/property.c:664,715: Label selects the baseline
+	// directly. Only an unlabelled VCC needs checked-in discovery.
+	if len(responses) == 0 {
+		return "", "", svn.InvalidRevnum, malformed("baseline PROPFIND returned no responses")
 	}
-	baseline, err = resolveURL(vcc, baseline)
-	if err != nil {
-		return "", "", svn.InvalidRevnum, err
-	}
-	responses, err = session.propfind(ctx, baseline, "0")
+	baseline, err := resolveURL(vcc, responses[0].Href)
 	if err != nil {
 		return "", "", svn.InvalidRevnum, err
 	}
@@ -290,13 +278,7 @@ func findProperty(properties []property, space, local string) (property, bool) {
 func versionedProps(properties []property) (svn.Props, error) {
 	result := make(svn.Props)
 	for _, value := range properties {
-		name := ""
-		switch value.Name.Space {
-		case nsSVNProp:
-			name = "svn:" + value.Name.Local
-		case nsCustom:
-			name = strings.ReplaceAll(value.Name.Local, propertyColonEscape, ":")
-		}
+		name := davxml.PropertyName(value.Name)
 		if name == "" {
 			continue
 		}

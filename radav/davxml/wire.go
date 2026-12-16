@@ -1,0 +1,115 @@
+// Package davxml defines the Subversion DAV wire conventions shared by client and server.
+package davxml
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/xml"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+)
+
+// XML namespaces used by DAV live properties, reports and dead properties.
+const (
+	DAV     = "DAV:"
+	SVN     = "svn:"
+	DAVSVN  = "http://subversion.tigris.org/xmlns/dav/"
+	SVNProp = "http://subversion.tigris.org/xmlns/svn/"
+	Custom  = "http://subversion.tigris.org/xmlns/custom/"
+)
+
+// Svndiff is the media type for Subversion text deltas.
+const Svndiff = "application/vnd.svn-svndiff"
+
+// HTTP header names (svn_dav.h).
+const (
+	DAVHeader           = "DAV"
+	Label               = "Label"
+	Depth               = "Depth"
+	CreationDate        = "X-SVN-Creation-Date"
+	LockOwner           = "X-SVN-Lock-Owner"
+	DeltaBase           = "X-SVN-VR-Base"
+	YoungestRev         = "SVN-Youngest-Rev"
+	RepositoryUUID      = "SVN-Repository-UUID"
+	RepositoryMergeInfo = "SVN-Repository-MergeInfo"
+	RepositoryRoot      = "SVN-Repository-Root"
+	MeResource          = "SVN-Me-Resource"
+	RevRootStub         = "SVN-Rev-Root-Stub"
+	RevStub             = "SVN-Rev-Stub"
+	TxnRootStub         = "SVN-Txn-Root-Stub"
+	TxnStub             = "SVN-Txn-Stub"
+	VTxnRootStub        = "SVN-VTxn-Root-Stub"
+	VTxnStub            = "SVN-VTxn-Stub"
+	AllowBulkUpdates    = "SVN-Allow-Bulk-Updates"
+	SupportedPosts      = "SVN-Supported-Posts"
+)
+
+// Error is a DAV error response. Clients accept human-readable in any
+// namespace, including svn: on older servers.
+type Error struct {
+	XMLName xml.Name
+	Marker  struct{} `xml:"svn: error"`
+	Human   struct {
+		Namespace string `xml:"xmlns,attr"`
+		Code      string `xml:"errcode,attr"`
+		Text      string `xml:",chardata"`
+	} `xml:"human-readable"`
+}
+
+const propertyColonEscape = "__svn_colon__"
+
+var invalidQualifiedProperty = regexp.MustCompile(`(<\/?[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*):([A-Za-z_][A-Za-z0-9_.-]*)`)
+
+// PropertyDecoder accepts Apache custom tags like <C:matrix:root>,
+// which encoding/xml otherwise rejects as multiply qualified.
+func PropertyDecoder(body []byte) *xml.Decoder {
+	body = invalidQualifiedProperty.ReplaceAll(body, []byte("${1}"+propertyColonEscape+"${2}"))
+	return xml.NewDecoder(bytes.NewReader(body))
+}
+
+// WireName maps a repository property to its DAV namespace and local name.
+func WireName(name string) xml.Name {
+	if local, ok := strings.CutPrefix(name, SVN); ok {
+		return xml.Name{Space: SVNProp, Local: local}
+	}
+	return xml.Name{Space: Custom, Local: name}
+}
+
+// PropertyName reverses WireName after PropertyDecoder, ignoring live properties.
+func PropertyName(name xml.Name) string {
+	switch name.Space {
+	case SVNProp:
+		return SVN + name.Local
+	case Custom:
+		return strings.ReplaceAll(name.Local, propertyColonEscape, ":")
+	}
+	return ""
+}
+
+// EncodeValue returns XML-safe property text and its optional encoding attribute.
+func EncodeValue(value []byte) (string, string) {
+	if value == nil {
+		return "", ""
+	}
+	if !xmlSafe(value) {
+		return base64.StdEncoding.EncodeToString(value), "base64"
+	}
+	var output strings.Builder
+	_ = xml.EscapeText(&output, value)
+	return output.String(), ""
+}
+
+func xmlSafe(value []byte) bool {
+	if !utf8.Valid(value) {
+		return false
+	}
+	for len(value) > 0 {
+		character, size := utf8.DecodeRune(value)
+		if character != '\t' && character != '\n' && character != '\r' && (character < 0x20 || character == 0xfffe || character == 0xffff) {
+			return false
+		}
+		value = value[size:]
+	}
+	return true
+}
