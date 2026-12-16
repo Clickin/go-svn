@@ -205,7 +205,15 @@ func TestStorageScale(t *testing.T) {
 				t.Fatal(err)
 			}
 			tr := txn.(*Transaction)
-			initial, err := os.Stat(tr.protorevPath())
+			// On Windows os.Stat resolves the file ID lazily, after commit moved the path.
+			proto, err := os.Open(tr.protorevPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			initial, err := proto.Stat()
+			if closeErr := proto.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

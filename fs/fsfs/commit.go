@@ -75,7 +75,6 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 }
 
 func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map[string]string, keepLocks bool) (svn.Revnum, error) {
-	defer transaction.closeRepCache()
 	committed := svn.InvalidRevnum
 	var reps []*Representation
 	err := transaction.filesystem.withDBLock(ctx, "write-lock", func() error {
@@ -219,7 +218,7 @@ func (t *Transaction) finalize(dest string, suffix []byte) (err error) {
 		err = closeErr
 	}
 	if err == nil {
-		err = os.Rename(name, dest)
+		err = renameFile(name, dest)
 	}
 	if err != nil {
 		_ = os.Chmod(name, info.Mode().Perm())

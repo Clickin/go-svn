@@ -184,6 +184,9 @@ func TestOpenTxnInterruptedProto(t *testing.T) {
 	txnOK(t, err)
 	txnOK(t, r.MakeFile(ctx, "/a"))
 	txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("first")))
+	if tx.(*Transaction).cache != nil {
+		t.Fatal("rep-cache still open before transaction handoff")
+	}
 	file := tx.(*Transaction).protorevPath()
 	txnOK(t, appendFile(file, []byte("partial delta")))
 	tx = reopen(t, f.Path(), tx.Name())
