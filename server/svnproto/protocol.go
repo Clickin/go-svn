@@ -206,6 +206,9 @@ func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 
 // serve.c: main_commands; libsvn_ra_svn/marshal.c: handle_command.
 var commands = map[string]func(*connection, context.Context, []rasvn.Item) error{
+	"commit":                (*connection).commit,
+	"change-rev-prop":       changeRevProp(false),
+	"change-rev-prop2":      changeRevProp(true),
 	"update":                reportCommand("update"),
 	"switch":                reportCommand("switch"),
 	"status":                reportCommand("status"),
@@ -227,6 +230,7 @@ var commands = map[string]func(*connection, context.Context, []rasvn.Item) error
 	"get-iprops":            (*connection).getInheritedProps,
 	"list":                  (*connection).list,
 	"get-deleted-rev":       (*connection).getDeletedRev,
+	"lock-many":             (*connection).lockMany,
 	"get-lock":              (*connection).getLock,
 	"get-locks":             (*connection).getLocks,
 }
