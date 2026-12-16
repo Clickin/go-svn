@@ -9,7 +9,16 @@ import (
 )
 
 func lockFile(file *os.File) error {
-	return unix.FcntlFlock(file.Fd(), unix.F_SETLKW, &unix.Flock_t{Type: unix.F_WRLCK, Whence: 0, Start: 0, Len: 0})
+	return waitLock(file, unix.FcntlFlock)
+}
+
+func waitLock(file *os.File, fcntl func(uintptr, int, *unix.Flock_t) error) error {
+	for {
+		err := fcntl(file.Fd(), unix.F_SETLKW, &unix.Flock_t{Type: unix.F_WRLCK})
+		if err != unix.EINTR {
+			return err
+		}
+	}
 }
 
 func unlockFile(file *os.File) error {

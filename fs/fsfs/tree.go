@@ -150,6 +150,7 @@ func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange
 	if err != nil {
 		return nil, err
 	}
+	defer file.reader.Close()
 	var data []byte
 	if root.filesystem.format.Addressing == AddressingLogical {
 		data, err = file.itemData(root.revision, 1)
@@ -568,6 +569,7 @@ func (filesystem *FS) readNode(id ID) (NodeRevision, error) {
 	if err != nil {
 		return NodeRevision{}, err
 	}
+	defer file.reader.Close()
 	offset, err := file.itemOffset(id.Revision, id.Item)
 	if err != nil {
 		return NodeRevision{}, err

@@ -1,11 +1,13 @@
 package fsfs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -109,15 +111,12 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 		} else {
 			properties[name] = append([]byte(nil), value...)
 		}
-		return writeHashAtomic(transaction.path("props"), properties)
+		return writeTxnHash(transaction.path("props"), properties)
 	})
 }
 
 func (transaction *Transaction) Abort(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := transaction.withLock(ctx, transaction.removeData); err != nil {
+	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
 	return removeIfExists(transaction.protorevPath() + "-lock")
@@ -129,7 +128,7 @@ func (transaction *Transaction) create(ctx context.Context) error {
 		return err
 	}
 	properties := svn.Props{"svn:date": []byte(svn.FormatDate(time.Now().UTC()))}
-	if err := writeHashAtomic(transaction.path("props"), properties); err != nil {
+	if err := writeTxnHash(transaction.path("props"), properties); err != nil {
 		_ = transaction.remove()
 		return err
 	}
@@ -151,7 +150,10 @@ func (transaction *Transaction) create(ctx context.Context) error {
 		_ = transaction.remove()
 		return err
 	}
-	return ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, transaction.remove())
+	}
+	return nil
 }
 
 func (transaction *Transaction) withLock(ctx context.Context, action func() error) error {
@@ -196,41 +198,53 @@ func (transaction *Transaction) protorevPath() string {
 }
 
 func writeHashAtomic(name string, properties svn.Props) error {
-	temporary, err := os.CreateTemp(filepath.Dir(name), ".tmp-*")
-	if err != nil {
+	var data bytes.Buffer
+	if err := hashfile.Write(&data, properties); err != nil {
 		return err
 	}
-	temporaryName := temporary.Name()
-	defer os.Remove(temporaryName)
-	if err := hashfile.Write(temporary, properties); err != nil {
-		temporary.Close()
-		return err
-	}
-	if err := temporary.Close(); err != nil {
-		return err
-	}
-	return os.Rename(temporaryName, name)
+	return writeFileAtomic(name, data.Bytes(), 0o444)
 }
 
 func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
-	temporary, err := os.CreateTemp(filepath.Dir(name), ".tmp-*")
+	dir := filepath.Dir(name)
+	info, err := os.Stat(name)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if info != nil {
+		mode = 0o600
+	}
+	temporaryName := filepath.Join(dir, ".tmp-"+randomUUID())
+	temporary, err := os.OpenFile(temporaryName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}
-	temporaryName := temporary.Name()
 	defer os.Remove(temporaryName)
-	if _, err := temporary.Write(data); err != nil {
-		temporary.Close()
+	_, err = temporary.Write(data)
+	if err == nil && info != nil {
+		err = temporary.Chmod(info.Mode().Perm())
+	}
+	if err == nil {
+		err = syncFile(temporary)
+	}
+	if closeErr := temporary.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		return err
 	}
-	if err := temporary.Chmod(mode); err != nil {
-		temporary.Close()
+	if err := os.Rename(temporaryName, name); err != nil {
 		return err
 	}
-	if err := temporary.Close(); err != nil {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	parent, err := os.Open(dir)
+	if err != nil {
 		return err
 	}
-	return os.Rename(temporaryName, name)
+	defer parent.Close()
+	return syncFile(parent)
 }
 
 func trimSpace(data []byte) []byte {

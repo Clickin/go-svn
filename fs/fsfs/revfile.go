@@ -19,7 +19,7 @@ import (
 )
 
 type revisionFile struct {
-	path      string
+	reader    *os.File
 	size      int64
 	start     int64
 	end       int64
@@ -116,13 +116,8 @@ func (file *revisionFile) readRange(start, end int64) ([]byte, error) {
 	if start < 0 || end < start || end > file.size || end-start > int64(^uint(0)>>1) {
 		return nil, fmt.Errorf("%w: invalid revision file range", svn.ErrFSCorrupt)
 	}
-	reader, err := os.Open(file.path)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
 	data := make([]byte, int(end-start))
-	if _, err := reader.ReadAt(data, start); err != nil && err != io.EOF {
+	if _, err := file.reader.ReadAt(data, start); err != nil && err != io.EOF {
 		return nil, err
 	}
 	return data, nil
@@ -148,27 +143,45 @@ func (filesystem *FS) openRevision(revision svn.Revnum) (*revisionFile, error) {
 	if revision < 0 {
 		return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
 	}
+	minimum := filesystem.MinUnpackedRevision()
 	path, start, end, err := filesystem.revisionPath(revision)
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(path)
+	// Keep this descriptor through index and payload reads: pack may unlink path.
+	reader, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if revision >= minimum && filesystem.format.Layout == LayoutSharded && filesystem.format.Number >= 4 {
+				n, e := readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
+				if e != nil || n < 0 || n%filesystem.format.ShardSize != 0 {
+					return nil, fmt.Errorf("%w: invalid min-unpacked-rev", svn.ErrFSCorrupt)
+				}
+				if int64(revision) < n {
+					filesystem.minUnpackedRev.CompareAndSwap(int64(minimum), n)
+					return filesystem.openRevision(revision)
+				}
+			}
 			return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
 		}
+		return nil, err
+	}
+	info, err := reader.Stat()
+	if err != nil {
+		reader.Close()
 		return nil, err
 	}
 	if end == 0 {
 		end = info.Size()
 	}
-	file := &revisionFile{path: path, size: info.Size(), start: start, end: end}
+	file := &revisionFile{reader: reader, size: info.Size(), start: start, end: end}
 	if filesystem.format.Addressing == AddressingLogical {
 		if locations, dataEnd, found := filesystem.indexCache.get(path); found {
 			file.locations, file.dataEnd = locations, dataEnd
 		} else {
-			file.locations, file.dataEnd, err = parseLogicalIndexesFile(path, info.Size())
+			file.locations, file.dataEnd, err = parseLogicalIndexesFile(reader, info.Size())
 			if err != nil {
+				reader.Close()
 				return nil, err
 			}
 			filesystem.indexCache.put(path, file.locations, file.dataEnd)
@@ -183,7 +196,7 @@ func (filesystem *FS) revisionPath(revision svn.Revnum) (string, int64, int64, e
 		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), 0, 0, nil
 	}
 	shard := int64(revision) / filesystem.format.ShardSize
-	if revision >= filesystem.minUnpackedRev {
+	if revision >= filesystem.MinUnpackedRevision() {
 		return filepath.Join(base, strconv.FormatInt(shard, 10), strconv.FormatInt(int64(revision), 10)), 0, 0, nil
 	}
 	pack := filepath.Join(base, strconv.FormatInt(shard, 10)+".pack", "pack")
@@ -247,12 +260,7 @@ func (file *revisionFile) physicalTrailer() (int64, int64, error) {
 	return file.start + root, file.start + changes, nil
 }
 
-func parseLogicalIndexesFile(path string, size int64) (map[svn.Revnum]map[int64]int64, int64, error) {
-	reader, err := os.Open(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer reader.Close()
+func parseLogicalIndexesFile(reader io.ReaderAt, size int64) (map[svn.Revnum]map[int64]int64, int64, error) {
 	if size < 2 {
 		return nil, 0, fmt.Errorf("%w: empty logical revision file", svn.ErrFSCorrupt)
 	}

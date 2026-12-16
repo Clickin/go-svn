@@ -33,6 +33,7 @@ func (filesystem *FS) RevisionRoot(ctx context.Context, revision svn.Revnum) (fs
 	if err != nil {
 		return nil, err
 	}
+	defer file.reader.Close()
 	var offset int64
 	if filesystem.format.Addressing == AddressingLogical {
 		offset, err = file.itemOffset(revision, 2)

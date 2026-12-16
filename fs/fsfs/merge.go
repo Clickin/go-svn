@@ -89,35 +89,32 @@ func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePat
 	if err != nil {
 		return err
 	}
-	latestChildren := make(map[string]NodeRevision, len(entries))
-	for name, entry := range entries {
-		child, err := latest.filesystem.readNode(entry.id)
-		if err != nil {
-			return err
-		}
-		latestChildren[name] = child
+	ancestor, err := node.base.directoryEntries(ctx, node.baseNode)
+	if err != nil {
+		return err
 	}
-	for name, child := range node.children {
-		childPath := path.Join(nodePath, name)
-		current, exists := latestChildren[name]
-		if !child.dirty {
-			if exists {
-				node.children[name] = newTxnNode(latest, childPath, current)
-			} else {
-				delete(node.children, name)
-			}
+	// tree.c:merge leaves the target alone when the source ID is unchanged.
+	for name := range ancestor {
+		if _, exists := entries[name]; !exists {
+			delete(node.children, name)
+		}
+	}
+	for name, entry := range entries {
+		if old, exists := ancestor[name]; exists && entry.id == old.id {
 			continue
 		}
-		if exists && !child.newNode {
+		childPath := path.Join(nodePath, name)
+		if child := node.children[name]; child != nil && child.dirty {
 			if err := mergeTxnDirectory(ctx, child, latest, childPath); err != nil {
 				return err
 			}
+			continue
 		}
-		delete(latestChildren, name)
-	}
-	for name, child := range latestChildren {
-		childPath := path.Join(nodePath, name)
-		node.children[name] = newTxnNode(latest, childPath, child)
+		current, err := latest.filesystem.readNode(entry.id)
+		if err != nil {
+			return err
+		}
+		node.children[name] = newTxnNode(latest, childPath, current)
 	}
 	if !node.newNode {
 		node.base, node.baseNode, node.basePath = latest, latestNode, nodePath

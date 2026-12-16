@@ -156,8 +156,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		}
 		currentPath := filepath.Join(transaction.filesystem.path, "db", "current")
 		if err := writeFileAtomic(currentPath, []byte(strconv.FormatInt(int64(committed), 10)+"\n"), 0o666); err != nil {
-			_ = os.Remove(revisionPath)
-			_ = os.Remove(revpropPath)
+			// A directory sync can fail after current already points at these files.
 			return err
 		}
 		if !keepLocks {
