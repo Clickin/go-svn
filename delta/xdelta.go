@@ -24,6 +24,16 @@ func buildSourceIndex(source []byte) map[uint32][]int {
 
 func buildWindow(source, target []byte, sourceOffset int64) Window {
 	window := Window{SourceOffset: sourceOffset, SourceLength: len(source), TargetLength: len(target)}
+	// libsvn_delta/text_delta.c:156 and xdelta.c:383-395. Imports and
+	// unchanged windows need neither a match table nor a rolling scan.
+	if len(source) == 0 {
+		appendLiteral(&window, target)
+		return window
+	}
+	if len(target) > 0 && bytes.HasPrefix(source, target) {
+		window.Ops = []Op{{Kind: OpSource, Length: len(target)}}
+		return window
+	}
 	index := buildSourceIndex(source)
 	literalStart := 0
 	position := 0
