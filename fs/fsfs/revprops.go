@@ -20,7 +20,7 @@ func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnu
 	if name == "" {
 		return fmt.Errorf("%w: empty revision property name", svn.ErrIncorrectParams)
 	}
-	return withWriteLock(ctx, filepath.Join(filesystem.path, "db", "write-lock"), func() error {
+	return filesystem.withDBLock(ctx, "write-lock", func() error {
 		youngest, err := filesystem.YoungestRevision(ctx)
 		if err != nil {
 			return err
