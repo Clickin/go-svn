@@ -21,6 +21,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type Session struct {
@@ -642,15 +643,12 @@ func resolve(value, fallback svn.Revnum) svn.Revnum {
 }
 
 func relativeURL(root, raw string) (string, bool) {
-	root = strings.TrimSuffix(root, "/")
-	raw = strings.TrimSuffix(raw, "/")
-	if raw == root {
-		return "", true
+	rel, ok := svnpath.URISkipAncestor(root, raw)
+	// Reject parent components rather than letting clean silently resolve them.
+	if !ok || strings.ContainsRune(rel, 0) || clean(rel) != rel {
+		return "", false
 	}
-	if strings.HasPrefix(raw, root+"/") {
-		return clean(strings.TrimPrefix(raw, root+"/")), true
-	}
-	return "", false
+	return rel, true
 }
 
 func matches(patterns []string, name string) bool {
