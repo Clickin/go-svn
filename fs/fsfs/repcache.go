@@ -9,14 +9,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/otuschhoff/go-svn/svn"
 	_ "modernc.org/sqlite"
 )
 
 // libsvn_fs_fs/rep-cache.c: open_rep_cache. Keep one connection per
-// transaction, but never a SQLite transaction across FSFS lock acquisition.
+// locked operation: callers can reopen a transaction and discard this handle.
 func (t *Transaction) openRepCache(ctx context.Context) error {
 	if t.cache != nil {
 		return nil
@@ -73,8 +72,6 @@ func (t *Transaction) openRepCache(ctx context.Context) error {
 		db.Close()
 		return err
 	}
-	// An abandoned transaction must not leak database/sql’s opener goroutine.
-	runtime.AddCleanup(t, func(db *sql.DB) { db.Close() }, db)
 	t.cache = db
 	return nil
 }

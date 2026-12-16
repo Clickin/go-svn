@@ -122,10 +122,7 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 }
 
 func (transaction *Transaction) Abort(ctx context.Context) error {
-	if err := transaction.withLock(context.WithoutCancel(ctx), func() error {
-		transaction.closeRepCache()
-		return transaction.removeData()
-	}); err != nil {
+	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
 	return removeIfExists(transaction.protorevPath() + "-lock")
@@ -177,6 +174,7 @@ func (transaction *Transaction) create(ctx context.Context) error {
 func (transaction *Transaction) withLock(ctx context.Context, action func() error) error {
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
+	defer transaction.closeRepCache()
 	// transaction.c:303-353: fail rather than wait for another writer.
 	return transaction.filesystem.withRepoLock(ctx, filepath.Join("txn-protorevs", transaction.name+".rev-lock"), true, action)
 }
