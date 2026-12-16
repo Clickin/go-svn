@@ -153,12 +153,19 @@ func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.
 	return session.repository.DatedRevision(ctx, date)
 }
 
+func (session *Session) history() *repos.Repository {
+	if session.authz == nil {
+		return session.repository
+	}
+	return session.repository.WithHistoryAuthz(session.canRead)
+}
+
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
 	resolved, err := session.repository.ResolveRevision(ctx, revision)
 	if err != nil {
 		return nil, err
 	}
-	return session.repository.RevisionProps(ctx, resolved)
+	return session.history().RevisionProps(ctx, resolved)
 }
 
 func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name string) ([]byte, bool, error) {
@@ -171,11 +178,21 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 }
 
 func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
+	// Ported from subversion/svnserve/serve.c (1.15.0): do_change_rev_prop.
+	if session.authz != nil {
+		ok, err := session.authz(ctx, "", true, false)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return svn.ErrRANotAuthorized
+		}
+	}
 	resolved, err := session.repository.ResolveRevision(ctx, revision)
 	if err != nil {
 		return err
 	}
-	return session.repository.ChangeRevisionProp(ctx, resolved, name, value, oldValue, dontCare)
+	return session.history().ChangeRevisionProp(ctx, resolved, name, value, oldValue, dontCare)
 }
 
 // Ported from subversion/svnserve/serve.c (1.15.0): check_path.
@@ -353,11 +370,11 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 
 func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler func(*svn.LogEntry) error) error {
 	options.Paths = session.paths(options.Paths)
-	return session.repository.Log(ctx, options, handler)
+	return session.history().Log(ctx, options, handler)
 }
 
 func (session *Session) GetLocations(ctx context.Context, name string, peg svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
-	return session.repository.GetLocations(ctx, session.join(name), peg, revisions)
+	return session.history().GetLocations(ctx, session.join(name), peg, revisions)
 }
 
 func (session *Session) GetLocationSegments(ctx context.Context, name string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
@@ -367,7 +384,7 @@ func (session *Session) GetLocationSegments(ctx context.Context, name string, pe
 	}
 	start = resolve(start, resolve(peg, latest))
 	end = resolve(end, 0)
-	return session.repository.GetLocationSegments(ctx, session.join(name), resolve(peg, latest), start, end, handler)
+	return session.history().GetLocationSegments(ctx, session.join(name), resolve(peg, latest), start, end, handler)
 }
 
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_get_file_revs2.
@@ -383,6 +400,10 @@ func (session *Session) GetFileRevs(ctx context.Context, name string, start, end
 	points, err := session.interestingFileRevisions(ctx, session.join(name), start, end, false)
 	if err != nil {
 		return err
+	}
+	// svn_repos_get_file_revs2 asserts a nonempty forward mainline.
+	if start <= end && len(points) == 0 && session.authz != nil {
+		return svn.ErrAssertionFail
 	}
 	if includeMerged {
 		points, err = session.addMergedFileRevisions(ctx, points, start)
@@ -422,6 +443,13 @@ func (session *Session) interestingFileRevisions(ctx context.Context, nodePath s
 	}
 	points := make([]fileRevisionPoint, 0, len(history))
 	for _, item := range history {
+		ok, err := session.canRead(ctx, "/"+clean(item.Path))
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
 		points = append(points, fileRevisionPoint{path: item.Path, revision: item.Revision, merged: merged})
 		if item.Revision <= low {
 			break

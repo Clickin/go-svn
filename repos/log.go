@@ -25,6 +25,11 @@ func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, ha
 		return fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, high)
 	}
 	rootLog := len(options.Paths) == 1 && clean(options.Paths[0]) == "" || len(options.Paths) == 0 && !options.IncludeMerged
+	if rootLog {
+		if err := repository.requireReadable(ctx, "/"); err != nil {
+			return err
+		}
+	}
 	var natural []ra.LocationSegment
 	if options.IncludeMerged {
 		for _, name := range options.Paths {
@@ -81,7 +86,7 @@ func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, ha
 	}
 }
 
-// Ported from subversion/libsvn_repos/log.c (1.15.0): get_path_histories, check_history.
+// Ported from subversion/libsvn_repos/log.c (1.15.0): get_path_histories, get_history, check_history.
 func (repository *Repository) logHistory(ctx context.Context, paths []string, low, high svn.Revnum, strict, merged bool) (map[svn.Revnum][]string, error) {
 	root, _, err := repository.Root(ctx, high)
 	if err != nil {
@@ -89,6 +94,9 @@ func (repository *Repository) logHistory(ctx context.Context, paths []string, lo
 	}
 	result := make(map[svn.Revnum][]string)
 	for _, name := range paths {
+		if err := repository.requireReadable(ctx, name); err != nil {
+			return nil, err
+		}
 		history, err := root.NodeHistory(ctx, name, !strict)
 		if merged && errors.Is(err, svn.ErrFSNotFound) {
 			continue
@@ -98,6 +106,13 @@ func (repository *Repository) logHistory(ctx context.Context, paths []string, lo
 		}
 		for i, item := range history {
 			if item.Revision < low {
+				break
+			}
+			ok, err := repository.readable(ctx, item.Path)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
 				break
 			}
 			// check_history advances to the predecessor before looking up mergeinfo.
@@ -146,7 +161,7 @@ func (walk *logWalk) sendLog(ctx context.Context, rev svn.Revnum, targets []stri
 	var err error
 	var root fs.Root
 	var changes map[string]fs.PathChange
-	if options.DiscoverChangedPaths || options.IncludeMerged {
+	if options.DiscoverChangedPaths || options.IncludeMerged || walk.readHistory != nil && rev > 0 {
 		root, _, err = walk.Root(ctx, rev)
 		if err != nil {
 			return err
@@ -156,12 +171,6 @@ func (walk *logWalk) sendLog(ctx context.Context, rev svn.Revnum, targets []stri
 			return err
 		}
 	}
-	// svnserve/serve.c:path_change_receiver streams changes before send_log
-	// can suppress a revision. The next revision_receiver closes the list.
-	if options.DiscoverChangedPaths {
-		walk.pending = append(walk.pending, svnChanges(changes)...)
-	}
-	send := !nested || !walk.seen[rev] && interestingMerge(rev, changes, walk.natural)
 	var merged map[string]mergeinfoChange
 	if options.IncludeMerged && rev > 0 {
 		merged, err = walk.mergeinfoChanges(ctx, root, changes, targets)
@@ -169,11 +178,21 @@ func (walk *logWalk) sendLog(ctx context.Context, rev svn.Revnum, targets []stri
 			return err
 		}
 	}
+	access, err := walk.detectChanged(ctx, changes)
+	if err != nil {
+		return err
+	}
+	// svnserve/serve.c:path_change_receiver streams changes before send_log
+	// can suppress a revision. The next revision_receiver closes the list.
+	if options.DiscoverChangedPaths {
+		walk.pending = append(walk.pending, svnChanges(changes)...)
+	}
+	send := !nested || !walk.seen[rev] && interestingMerge(rev, changes, walk.natural)
 	if send {
 		if nested {
 			walk.seen[rev] = true
 		}
-		props, err := walk.RevisionProps(ctx, rev)
+		props, err := walk.visibleProps(ctx, rev, access)
 		if err != nil {
 			return err
 		}

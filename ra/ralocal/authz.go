@@ -14,11 +14,12 @@ import (
 
 // AuthzFunc reports whether the session user has access to an absolute canonical
 // fs path such as "/" or "/trunk/a". write=false asks for read access; recursive
-// asks for access on path and everything below it.
+// asks for access on path and everything below it. An empty path asks whether
+// the user has access anywhere in the repository.
 type AuthzFunc func(ctx context.Context, path string, write, recursive bool) (bool, error)
 
 // SetAuthz restricts the session; nil (the default) disables checks. Call it
-// before using the session. Currently only per-path reads enforce these checks.
+// before using the session. These checks cover per-path reads, history and revprops.
 func (session *Session) SetAuthz(fn AuthzFunc) { session.authz = fn }
 
 func (session *Session) canRead(ctx context.Context, absolute string) (bool, error) {
