@@ -16,6 +16,8 @@ import (
 const (
 	MaxWindowSize             = 100 * 1024
 	maxInstructionSectionSize = MaxWindowSize * 21
+	// Apache svndiff.c allows SVN__MAX_ENCODED_UINT_LEN bytes for the original length.
+	maxEncodedVarintLen = 10
 )
 
 type Decoder struct {
@@ -60,7 +62,7 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 		}
 		header[index] = value
 	}
-	if header[0] > math.MaxInt64 || header[1] > MaxWindowSize || header[2] > MaxWindowSize || header[3] > maxInstructionSectionSize || header[4] > MaxWindowSize {
+	if header[0] > math.MaxInt64 || header[1] > MaxWindowSize || header[2] > MaxWindowSize || header[3] > maxInstructionSectionSize || header[4] > MaxWindowSize+maxEncodedVarintLen {
 		return nil, fmt.Errorf("%w: window sizes exceed limits", svn.ErrSvndiffCorruptWindow)
 	}
 	sourceOffset := int64(header[0])
