@@ -1,0 +1,38 @@
+// Package fsaccess carries a session identity to checks under the FS write lock.
+package fsaccess
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+type userKey struct{}
+
+func NewLockToken() string {
+	var value [16]byte
+	rand.Read(value[:])
+	value[6] = value[6]&0x0f | 0x40
+	value[8] = value[8]&0x3f | 0x80
+	return fmt.Sprintf("opaquelocktoken:%x-%x-%x-%x-%x", value[0:4], value[4:6], value[6:8], value[8:10], value[10:16])
+}
+
+func WithUser(ctx context.Context, user string) context.Context {
+	return context.WithValue(ctx, userKey{}, user)
+}
+
+func CheckOwner(ctx context.Context, lock *svn.Lock) error {
+	user, set := ctx.Value(userKey{}).(string)
+	if !set { // Legacy callers only supply a token.
+		return nil
+	}
+	if user == "" {
+		return svn.ErrFSNoUser
+	}
+	if user != lock.Owner {
+		return fmt.Errorf("%w: %s", svn.ErrFSLockOwnerMismatch, lock.Path)
+	}
+	return nil
+}
