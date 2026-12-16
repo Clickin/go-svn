@@ -5,6 +5,7 @@ package ralocal
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -25,8 +26,7 @@ import (
 
 func TestAuthzSvnserve(t *testing.T) {
 	admin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
-	serve := testutil.RequireTool(t, "svnserve", "GOSVN_SVNSERVE")
-	ctx := t.Context()
+
 	base := t.TempDir()
 	dir := filepath.Join(base, "repo")
 	wc := filepath.Join(base, "wc")
@@ -52,10 +52,6 @@ func TestAuthzSvnserve(t *testing.T) {
 	svnCmd("delete", "trunk/hidden/gone")
 	svnCmd("commit", "-m", "delete")
 	svnCmd("lock", "-m", "locked", "trunk/visible", "trunk/hidden/secret", "trunk/hidden/open", "trunk/staff")
-	repo, err := repos.Open(ctx, dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	const rules = `[repo:/]
 * = r
 [repo:/trunk/hidden]
@@ -66,11 +62,66 @@ func TestAuthzSvnserve(t *testing.T) {
 * =
 alice = rw
 `
+	authzOracle(t, base, dir, "/trunk", rules, compareAuthzReads)
+}
+
+func TestAuthzHistorySvnserve(t *testing.T) {
+	admin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
+	base := t.TempDir()
+	dir := filepath.Join(base, "repo")
+	runCommand(t, base, admin, "create", dir)
+	buildHistory(t, base, dir, historyLoader(t, admin, dir))
+	runCommand(t, base, "svnmucc", "-U", fileURL(dir), "-m", "private", "put", "three", "copy")
+	runCommand(t, base, "svnmucc", "-U", fileURL(dir), "-m", "publish", "mv", "copy", "public")
+	testutil.InstallAcceptingHook(t, dir, "pre-revprop-change")
+	localDir := filepath.Join(base, "local")
+	runCommand(t, base, admin, "hotcopy", dir, localDir)
+	const rules = `[repo:/]
+* = r
+[repo:/copy]
+* =
+[repo:/branch/f]
+* =
+alice = rw
+`
+	authzOracle(t, base, localDir, "", rules, func(t *testing.T, local, remote ra.Session) {
+		denied := []string{"copy"}
+		if ok, err := local.(*Session).canRead(t.Context(), "/branch/f"); err != nil {
+			t.Fatal(err)
+		} else if !ok {
+			denied = append(denied, "branch/f")
+		}
+		compareHistory(t, remote, local, true, denied...)
+		for r := svn.Revnum(0); r <= 12; r++ {
+			change := func(s ra.Session) error {
+				return s.ChangeRevProp(t.Context(), r, "test:change", []byte("ok"), nil, true)
+			}
+			want, got := change(remote), change(local)
+			code, ok := svn.ErrorCode(want)
+			if want == nil && got != nil || want != nil && (!ok || !errors.Is(got, code)) {
+				t.Errorf("ChangeRevProp r%d local %v, svnserve %v", r, got, want)
+			}
+		}
+	})
+}
+
+func authzOracle(t *testing.T, base, localDir, suffix, rules string, compare func(*testing.T, ra.Session, ra.Session)) {
+	serve := testutil.RequireTool(t, "svnserve", "GOSVN_SVNSERVE")
+	ctx := t.Context()
+	repo, err := repos.Open(ctx, localDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, value string) {
+		if err := os.WriteFile(name, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	acl, err := authz.Parse(strings.NewReader(rules), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conf := filepath.Join(dir, "conf")
+	conf := filepath.Join(base, "repo", "conf")
 	write(filepath.Join(conf, "authz"), rules)
 	write(filepath.Join(conf, "passwd"), "[users]\nalice = password\n")
 	// rasvn prefers ANONYMOUS. Offer only one identity per connection, so
@@ -85,7 +136,7 @@ alice = rw
 			server := servers.StartSvnserve(t, base, servers.SvnserveOptions{Path: serve})
 			defer server.Close()
 			root := server.URL + "repo"
-			local, err := NewSession(repo, root, root+"/trunk")
+			local, err := NewSession(repo, root, root+suffix)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -111,7 +162,7 @@ alice = rw
 				t.Fatal(err)
 			}
 			defer remote.Close()
-			compareAuthzReads(t, local, remote)
+			compare(t, local, remote)
 		})
 	}
 }

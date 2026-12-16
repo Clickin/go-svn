@@ -37,13 +37,7 @@ func TestHistorySvnserve(t *testing.T) {
 			base := t.TempDir()
 			dir := filepath.Join(base, "repo")
 			runCommand(t, base, admin, "create", dir)
-			load := func(data []byte) {
-				cmd := exec.Command(admin, "load", "--quiet", dir)
-				cmd.Stdin = bytes.NewReader(data)
-				if out, err := cmd.CombinedOutput(); err != nil {
-					t.Fatalf("load: %v: %s", err, out)
-				}
-			}
+			load := historyLoader(t, admin, dir)
 			if dump == "history" {
 				buildHistory(t, base, dir, load)
 			} else {
@@ -71,6 +65,16 @@ func TestHistorySvnserve(t *testing.T) {
 	}
 }
 
+func historyLoader(t *testing.T, admin, dir string) func([]byte) {
+	return func(data []byte) {
+		cmd := exec.Command(admin, "load", "--quiet", dir)
+		cmd.Stdin = bytes.NewReader(data)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("load: %v: %s", err, out)
+		}
+	}
+}
+
 func buildHistory(t *testing.T, base, dir string, load func([]byte)) {
 	commit := func(args ...string) {
 		runCommand(t, base, "svnmucc", append([]string{"-U", fileURL(dir), "--with-revprop", "test:id=custom", "-m", args[0]}, args...)...)
@@ -95,7 +99,7 @@ func buildHistory(t *testing.T, base, dir string, load func([]byte)) {
 	load([]byte(fmt.Sprintf("SVN-fs-dump-format-version: 2\n\nRevision-number: 10\nProp-content-length: %d\nContent-length: %d\n\n%s\n", len(props), len(props), props)))
 }
 
-func compareHistory(t *testing.T, a, b ra.Session, extra bool) {
+func compareHistory(t *testing.T, a, b ra.Session, extra bool, denied ...string) {
 	ctx := t.Context()
 	head, err := a.LatestRevision(ctx)
 	if err != nil {
@@ -153,6 +157,7 @@ func compareHistory(t *testing.T, a, b ra.Session, extra bool) {
 	if extra {
 		paths = append(paths, "old/f")
 	}
+	paths = append(paths, denied...)
 	slices.Sort(paths)
 	paths = slices.Compact(paths)
 	log := func(o ra.LogOptions) {
@@ -201,6 +206,11 @@ func compareHistory(t *testing.T, a, b ra.Session, extra bool) {
 			}
 		}
 		for _, bounds := range [][2]svn.Revnum{{0, -1}, {-1, -1}, {head, 0}, {1, 2}, {head - 1, head}, {head, head}, {2, head}, {0, head - 1}} {
+			// rev_hunt.c:svn_repos_get_file_revs2 asserts a nonempty forward
+			// mainline. svnserve aborts instead of replying for denied files.
+			if slices.Contains(denied, p) && resolve(bounds[0], head) <= resolve(bounds[1], head) {
+				continue
+			}
 			for _, merged := range []bool{false, true} {
 				check(fmt.Sprintf("GetFileRevs %q %d:%d merged=%t", p, bounds[0], bounds[1], merged), func(s ra.Session) (any, error) { return historyFiles(ctx, s, p, bounds[0], bounds[1], merged) })
 			}

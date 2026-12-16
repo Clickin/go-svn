@@ -21,8 +21,9 @@ import (
 )
 
 type Repository struct {
-	path string
-	fs   fs.FS
+	path        string
+	fs          fs.FS
+	readHistory func(context.Context, string) (bool, error)
 }
 
 type CreateOptions struct {
@@ -76,10 +77,22 @@ func (repository *Repository) Youngest(ctx context.Context) (svn.Revnum, error) 
 }
 
 func (repository *Repository) RevisionProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
-	return repository.fs.RevisionProps(ctx, revision)
+	access, err := repository.revisionAccess(ctx, revision)
+	if err != nil {
+		return nil, err
+	}
+	return repository.visibleProps(ctx, revision, access)
 }
 
 func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
+	// Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_change_rev_prop4.
+	access, err := repository.revisionAccess(ctx, revision)
+	if err != nil {
+		return err
+	}
+	if access != fullAccess {
+		return svn.ErrAuthzUnreadable
+	}
 	action := "M"
 	if value == nil {
 		action = "D"
@@ -95,7 +108,7 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 	if err := repository.fs.ChangeRevisionProp(ctx, revision, name, value, oldValue, dontCare); err != nil {
 		return err
 	}
-	_, err := repository.RunHook(ctx, "post-revprop-change", arguments, oldValue)
+	_, err = repository.RunHook(ctx, "post-revprop-change", arguments, oldValue)
 	return err
 }
 
@@ -512,6 +525,9 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 		return nil, err
 	}
 	name := "/" + clean(nodePath)
+	if err := repository.requireReadable(ctx, name); err != nil {
+		return nil, err
+	}
 	pending := slices.Clone(revisions)
 	slices.Sort(pending)
 	slices.Reverse(pending)
@@ -538,6 +554,9 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 		}
 		pending = pending[1:]
 	}
+	if err := repository.requireReadable(ctx, name); err != nil {
+		return nil, err
+	}
 	result := make(map[svn.Revnum]string)
 	for len(pending) > 0 {
 		appeared, prev, err := repository.previousLocation(ctx, root, name)
@@ -555,6 +574,13 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 			pending = pending[1:]
 		}
 		name = prev.Path
+		ok, err := repository.readable(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return result, nil
+		}
 		root, err = repository.fs.RevisionRoot(ctx, prev.Revision)
 		if err != nil {
 			return nil, err
@@ -611,7 +637,14 @@ func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath 
 		return handler(ra.LocationSegment{Path: clean(name), RangeStart: lo, RangeEnd: hi})
 	}
 	name := "/" + clean(nodePath)
+	if err := repository.requireReadable(ctx, name); err != nil {
+		return err
+	}
 	for root.Revision() >= end {
+		ok, err := repository.readable(ctx, name)
+		if err != nil || !ok {
+			return err
+		}
 		appeared, prev, err := repository.previousLocation(ctx, root, name)
 		if err != nil {
 			return err
