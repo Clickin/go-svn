@@ -230,14 +230,9 @@ func (builder *commitBuilder) buildPhysicalNode(ctx context.Context, node *txnNo
 		info.properties = node.baseNode.Properties
 	}
 	item := int64(data.Len())
-	nodeID, copyID := node.baseNode.ID.Node, node.baseNode.ID.Copy
+	nodeID, copyID := node.baseNode.ID.Node, node.copyID(builder.revision)
 	if node.newNode {
 		nodeID = permanentIDPart(node.temporaryID, builder.revision)
-	}
-	if node.copyFromRev.IsValid() {
-		copyID = permanentIDPart(node.temporaryID, builder.revision)
-	} else if node.newNode {
-		copyID = "0"
 	}
 	info.id = ID{Node: nodeID, Copy: copyID, Revision: builder.revision, Item: item}
 	data.Write(builder.nodeRecord(node, info))
@@ -267,14 +262,9 @@ func (builder *commitBuilder) assignNodes(ctx context.Context, node *txnNode, ro
 		item = builder.nextItem
 		builder.nextItem++
 	}
-	nodeID, copyID := node.baseNode.ID.Node, node.baseNode.ID.Copy
+	nodeID, copyID := node.baseNode.ID.Node, node.copyID(builder.revision)
 	if node.newNode {
 		nodeID = permanentIDPart(node.temporaryID, builder.revision)
-	}
-	if node.copyFromRev.IsValid() {
-		copyID = permanentIDPart(node.temporaryID, builder.revision)
-	} else if node.newNode {
-		copyID = "0"
 	}
 	builder.nodes[node] = &commitNode{id: ID{Node: nodeID, Copy: copyID, Revision: builder.revision, Item: item}}
 	if node.kind == svn.NodeDir && node.childrenReady {
@@ -377,19 +367,7 @@ func (builder *commitBuilder) nodeRecord(node *txnNode, info *commitNode) []byte
 		fmt.Fprintf(&record, "props: %s\n", formatRepresentation(info.properties))
 	}
 	fmt.Fprintf(&record, "cpath: %s\n", node.createdPath)
-	copyRootRevision, copyRootPath := node.baseNode.CopyRootRev, node.baseNode.CopyRootPath
-	if node.newNode && !node.copyFromRev.IsValid() {
-		copyRootRevision, copyRootPath = 0, "/"
-	}
-	if node.copyFromRev.IsValid() {
-		copyRootRevision, copyRootPath = builder.revision, node.createdPath
-	}
-	if copyRootRevision.IsValid() && copyRootPath != "" {
-		fmt.Fprintf(&record, "copyroot: %d %s\n", copyRootRevision, copyRootPath)
-	}
-	if node.copyFromRev.IsValid() {
-		fmt.Fprintf(&record, "copyfrom: %d %s\n", node.copyFromRev, node.copyFromPath)
-	}
+	node.writeCopyHeaders(&record, info.id.Revision)
 	if node.baseNode.HasMergeinfoCount {
 		fmt.Fprintf(&record, "minfo-cnt: %d\n", node.baseNode.MergeinfoCount)
 	}
