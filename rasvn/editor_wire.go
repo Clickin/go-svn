@@ -5,13 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 type editorDriver struct {
-	conn   *connection
+	conn   interface{ write(Item) error }
 	editor delta.Editor
 	dirs   map[string]delta.DirEditor
 	files  map[string]delta.FileEditor
@@ -24,38 +25,61 @@ type deltaStream struct {
 }
 
 func (conn *connection) driveEditor(ctx context.Context, editor delta.Editor, replay bool) error {
+	// shortcut: Apache does not acknowledge a drained abort-edit (editorp.c drive_editor2); kept for existing client behaviour, revisit with client policy.
+	return driveEditor(ctx, conn.reader, conn.writer, editor, replay, true)
+}
+
+// DriveEditor reads ra_svn commands from r and drives editor through close-edit
+// or abort-edit, or finish-replay when forReplay is true. It writes status to w
+// and drains remaining commands after an editor failure. If DriveEditor returns
+// an error from the local editor, it has already written the failure to the peer;
+// callers must not write it again. Apache returns SVN_NO_ERROR in this case.
+func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor, forReplay bool) error {
+	return driveEditor(ctx, r, w, editor, forReplay, false)
+}
+
+func driveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor, forReplay, ackDrainedAbort bool) error {
 	if editor == nil {
 		return fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
 	}
-	driver := &editorDriver{conn: conn, editor: editor, dirs: make(map[string]delta.DirEditor), files: make(map[string]delta.FileEditor), deltas: make(map[string]*deltaStream)}
+	driver := &editorDriver{
+		conn: w, editor: editor,
+		dirs:   make(map[string]delta.DirEditor),
+		files:  make(map[string]delta.FileEditor),
+		deltas: make(map[string]*deltaStream),
+	}
+	defer driver.abortDeltas(io.ErrUnexpectedEOF)
 	for {
-		item, err := conn.reader.Decode()
+		item, err := r.Decode()
+		if err == nil && (item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind) {
+			err = malformed("invalid editor command")
+		}
+		if err == nil && item.List[0].Word == "failure" {
+			err = decodeFailure(item.List[1].List)
+		}
 		if err != nil {
+			driver.abortDeltas(err)
 			_ = editor.AbortEdit(ctx)
 			return err
 		}
-		if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind {
-			_ = editor.AbortEdit(ctx)
-			return malformed("invalid editor command")
-		}
 		command := item.List[0].Word
-		if command == "finish-replay" && replay {
+		if command == "finish-replay" && forReplay {
 			return nil
 		}
 		finished, err := driver.dispatch(ctx, command, item.List[1].List)
 		if err != nil {
-			writeErr := conn.writeFailure(err)
+			writeErr := w.writeFailure(err)
 			driver.abortDeltas(err)
-			_ = editor.AbortEdit(ctx)
+			if command != "abort-edit" {
+				_ = editor.AbortEdit(ctx)
+			}
 			if writeErr != nil {
 				return writeErr
 			}
-			if command == "close-edit" {
-				return err
-			}
-			drainErr := conn.drainEditor(replay)
-			if drainErr != nil {
-				return drainErr
+			if command != "close-edit" && command != "abort-edit" {
+				if drainErr := drainEditor(r, w, ackDrainedAbort); drainErr != nil {
+					return drainErr
+				}
 			}
 			return err
 		}
@@ -142,11 +166,10 @@ func (driver *editorDriver) dispatch(ctx context.Context, command string, params
 		return true, driver.conn.write(commandResponse("success"))
 	case "abort-edit":
 		driver.abortDeltas(errors.New("server aborted edit"))
-		err := driver.editor.AbortEdit(ctx)
-		if writeErr := driver.conn.write(commandResponse("success")); err == nil {
-			err = writeErr
+		if err := driver.editor.AbortEdit(ctx); err != nil {
+			return true, err
 		}
-		return true, err
+		return true, driver.conn.write(commandResponse("success"))
 	default:
 		return false, malformed("unknown editor command %q", command)
 	}
@@ -243,6 +266,9 @@ func (driver *editorDriver) applyTextDelta(ctx context.Context, params []Item) e
 	checksum, err := optionalChecksum(params[1])
 	if err != nil {
 		return err
+	}
+	if driver.deltas[token] != nil {
+		return malformed("apply-textdelta already active")
 	}
 	handler, err := file.ApplyTextDelta(ctx, checksum)
 	if err != nil {
@@ -394,20 +420,23 @@ func optionalChecksum(item Item) (*svn.Checksum, error) {
 	return &checksum, nil
 }
 
-func (conn *connection) writeFailure(err error) error {
+func (w *Writer) writeFailure(err error) error {
 	code, ok := svn.ErrorCode(err)
 	if !ok {
 		code = svn.ErrRASvnCmdErr
 	}
-	return conn.write(commandResponse("failure", List(Number(uint64(code)), String([]byte(err.Error())), String(nil), Number(0))))
+	return w.write(commandResponse("failure", List(Number(uint64(code)), String([]byte(err.Error())), String(nil), Number(0))))
 }
 
 func commandResponse(status string, items ...Item) Item { return List(Word(status), List(items...)) }
 
-func (conn *connection) drainEditor(replay bool) error {
+func drainEditor(r *Reader, w *Writer, ackDrainedAbort bool) error {
 	for {
-		item, err := conn.reader.Decode()
+		item, err := r.Decode()
 		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, svn.ErrRASvnConnectionClosed) {
+				return nil
+			}
 			return err
 		}
 		if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind {
@@ -415,11 +444,12 @@ func (conn *connection) drainEditor(replay bool) error {
 		}
 		switch item.List[0].Word {
 		case "abort-edit":
-			return conn.write(commandResponse("success"))
-		case "finish-replay":
-			if replay {
-				return nil
+			if ackDrainedAbort {
+				return w.write(commandResponse("success"))
 			}
+			return nil
+		case "success":
+			return nil
 		}
 	}
 }

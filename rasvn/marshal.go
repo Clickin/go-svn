@@ -200,6 +200,13 @@ func (encoder *Encoder) Encode(item Item) error {
 
 func (encoder *Encoder) Flush() error { return encoder.writer.Flush() }
 
+func (encoder *Encoder) write(item Item) error {
+	if err := encoder.Encode(item); err != nil {
+		return err
+	}
+	return encoder.Flush()
+}
+
 func (encoder *Encoder) WriteTuple(pattern string, values ...any) error {
 	items, wrapped, err := buildTuple(pattern, values)
 	if err != nil {
