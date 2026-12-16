@@ -8,11 +8,25 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
 var updateGoldens = flag.Bool("update", false, "update golden test files")
+
+// InstallAcceptingHook installs a repository hook that always succeeds.
+func InstallAcceptingHook(t testing.TB, repoPath, name string) {
+	t.Helper()
+	script := "#!/bin/sh\nexit 0\n"
+	if runtime.GOOS == "windows" {
+		name += ".bat"
+		script = "@exit 0\r\n"
+	}
+	if err := os.WriteFile(filepath.Join(repoPath, "hooks", name), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // TempDir returns a temporary directory that is removed when the test ends.
 func TempDir(t testing.TB) string {

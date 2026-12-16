@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/conformance"
@@ -87,6 +88,7 @@ func TestNewSessionWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testutil.InstallAcceptingHook(t, repo.Path(), "pre-revprop-change")
 	conformance.RunWrites(t, conformance.WriteFixture{Open: clientOpener(repo), RootURL: clientRoot})
 }
 
@@ -100,6 +102,7 @@ func TestWriteConformance(t *testing.T) {
 		t.Fatalf("svnadmin create: %v\n%s", err, output)
 	}
 	rootURL := fileURL(repository)
+	testutil.InstallAcceptingHook(t, repository, "pre-revprop-change")
 	conformance.RunWrites(t, conformance.WriteFixture{
 		Open: func(t *testing.T) ra.Session {
 			t.Helper()
