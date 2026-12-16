@@ -71,6 +71,10 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 	logFile := f.String("log-file", "", "append command and error log")
 	version := f.Bool("version", false, "print version")
 	single := f.Bool("single-thread", false, "serve one connection at a time")
+	f.DurationVar(&s.HandshakeTimeout, "handshake-timeout", 0, "TCP handshake and initial authentication timeout")
+	f.DurationVar(&s.IdleTimeout, "idle-timeout", 0, "TCP read timeout after handshake")
+	f.DurationVar(&s.WriteTimeout, "write-timeout", 0, "TCP write timeout")
+	f.IntVar(&s.MaxAuthAttempts, "max-auth-attempts", 0, "attempts per authentication exchange (0 unlimited)")
 	f.IntVar(&s.MaxConnections, "max-threads", 256, "maximum concurrent clients")
 	f.Bool("foreground", true, "stay in foreground (always)")
 	compression := f.Int("compression", 5, "compression level (0-9)")
@@ -123,6 +127,9 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 	}
 	if threads && *single {
 		return errors.New("-T and --single-thread are mutually exclusive")
+	}
+	if s.HandshakeTimeout < 0 || s.IdleTimeout < 0 || s.WriteTimeout < 0 || s.MaxAuthAttempts < 0 {
+		return errors.New("timeouts and authentication attempt limit must not be negative")
 	}
 	s.MaxConnections = max(1, s.MaxConnections)
 	if *single {

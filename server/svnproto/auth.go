@@ -32,7 +32,10 @@ func (c *connection) authRequest(required server.Access, needsUsername bool) err
 	if err := c.reply("w(lc)", "success", mechs, c.cfg.Realm); err != nil {
 		return err
 	}
-	for {
+	for attempts := 0; ; attempts++ {
+		if c.maxAuthAttempts > 0 && attempts >= c.maxAuthAttempts {
+			return svn.ErrAuthnFailed
+		}
 		var mech, token, user, failure string
 		if err := c.read("w(?c)", &mech, &token); err != nil {
 			return err

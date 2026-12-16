@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/server"
@@ -25,6 +26,12 @@ type Server struct {
 	Compression                     *int  // nil uses the default, 0 disables svndiff compression.
 	MaxRequestSize, MaxResponseSize int64 // Bytes per command; zero disables the limit.
 	MaxConnections                  int   // Concurrent connections per listener; zero is unlimited.
+
+	// Optional net.Conn deadlines. Zero leaves the corresponding I/O unrestricted.
+	HandshakeTimeout time.Duration // Total greeting through initial authentication.
+	IdleTimeout      time.Duration // Per read after the handshake.
+	WriteTimeout     time.Duration // Per write, including during the handshake.
+	MaxAuthAttempts  int           // Attempts per authentication exchange; zero is unlimited.
 
 	mu        sync.Mutex
 	listeners map[net.Listener]struct{}
@@ -57,20 +64,31 @@ func (s *Server) Serve(l net.Listener) error {
 	if s.MaxConnections > 0 {
 		slots = make(chan struct{}, s.MaxConnections)
 	}
+	var delay time.Duration
 	for {
 		if slots != nil {
 			slots <- struct{}{}
 		}
 		rw, err := l.Accept()
 		if err != nil {
+			if slots != nil {
+				<-slots
+			}
 			s.mu.Lock()
 			closed := s.done != nil
 			s.mu.Unlock()
 			if closed {
 				return ErrServerClosed
 			}
+			// Match net/http's backoff for temporary resource exhaustion.
+			if e, ok := err.(net.Error); ok && e.Temporary() {
+				delay = min(max(5*time.Millisecond, 2*delay), time.Second)
+				time.Sleep(delay)
+				continue
+			}
 			return err
 		}
+		delay = 0
 		// Account for accepted sockets even before ServeConn registers them.
 		s.wg.Go(func() {
 			_ = s.ServeConn(context.Background(), rw, "")
@@ -81,13 +99,46 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 }
 
+type timedConn struct {
+	net.Conn
+	handshake   time.Time
+	idle, write time.Duration
+}
+
+func (c *timedConn) Read(b []byte) (int, error) {
+	if c.handshake.IsZero() && c.idle > 0 {
+		if err := c.SetReadDeadline(time.Now().Add(c.idle)); err != nil {
+			return 0, err
+		}
+	}
+	return c.Conn.Read(b)
+}
+
+func (c *timedConn) Write(b []byte) (int, error) {
+	if c.write > 0 {
+		deadline := time.Now().Add(c.write)
+		if !c.handshake.IsZero() && c.handshake.Before(deadline) {
+			deadline = c.handshake
+		}
+		if err := c.SetWriteDeadline(deadline); err != nil {
+			return 0, err
+		}
+	}
+	return c.Conn.Write(b)
+}
+
 // ServeConn serves a single stream, closing it on return or cancellation if
 // it implements io.Closer. Other streams must arrange to unblock I/O themselves.
 // tunnelUser is the transport identity (svnserve -t), not an authenticated user.
 func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser string) (err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	c := &connection{reader: rasvn.NewLimitedReader(rw, s.MaxRequestSize), tunnelUser: tunnelUser,
+	var timed *timedConn
+	if conn, ok := rw.(net.Conn); ok && (s.HandshakeTimeout > 0 || s.IdleTimeout > 0 || s.WriteTimeout > 0) {
+		timed = &timedConn{Conn: conn, idle: s.IdleTimeout, write: s.WriteTimeout}
+		rw = timed
+	}
+	c := &connection{reader: rasvn.NewLimitedReader(rw, s.MaxRequestSize), tunnelUser: tunnelUser, maxAuthAttempts: s.MaxAuthAttempts,
 		logger: s.Logger, compression: 5, output: rw, maxResponse: s.MaxResponseSize}
 	if s.Compression != nil {
 		c.compression = *s.Compression
@@ -128,6 +179,8 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 			c.logEvent(slog.LevelDebug, "svnproto: connection failed", int(code))
 		}
 	}()
+	// Close the transport before joining a pending editor status read.
+	defer c.readers.Wait()
 	if cl, ok := rw.(io.Closer); ok {
 		// Join a concurrent cancellation close before reporting completion.
 		closeStream := sync.OnceFunc(func() { s.closeStream(cl) })
@@ -138,9 +191,19 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	if timed != nil && s.HandshakeTimeout > 0 {
+		timed.handshake = time.Now().Add(s.HandshakeTimeout)
+		if err = timed.SetDeadline(timed.handshake); err != nil {
+			return err
+		}
+	}
 	err = c.handshake(ctx, s)
 	if c.session != nil {
 		defer c.session.Close()
+	}
+	if err == nil && timed != nil && !timed.handshake.IsZero() {
+		timed.handshake = time.Time{}
+		err = timed.SetDeadline(time.Time{})
 	}
 	if err == nil {
 		err = c.commands(ctx)

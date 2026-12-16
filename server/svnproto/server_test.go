@@ -84,6 +84,26 @@ func TestResponseLimit(t *testing.T) {
 	}
 }
 
+func TestCommandLogCode(t *testing.T) {
+	var log bytes.Buffer
+	s := newServer(t)
+	s.Logger = slog.New(slog.NewTextHandler(&log, nil))
+	input := hello + "( ANONYMOUS ( ) ) ( reparent ( 13:svn://h/other ) ) ( get-latest-rev ( ) ) "
+	if err := s.ServeConn(t.Context(), struct {
+		io.Reader
+		io.Writer
+	}{strings.NewReader(input), io.Discard}, ""); err != nil {
+		t.Fatal(err)
+	}
+	for cmd, code := range map[string]string{"reparent": "170000", "get-latest-rev": "0"} {
+		_, tail, ok := strings.Cut(log.String(), "msg="+cmd+" ")
+		line, _, _ := strings.Cut(tail, "\n")
+		if !ok || !strings.HasSuffix(line, "apr_err="+code) {
+			t.Error(log.String())
+		}
+	}
+}
+
 func TestPipe(t *testing.T) {
 	s := newServer(t)
 	client, peer := net.Pipe()

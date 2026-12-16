@@ -68,7 +68,7 @@ func TestReportFailureAtEnd(t *testing.T) {
 		input := "( delete-path ( 1:a ) ) ( delete-path ( 1:b ) ) ( set-path ( 0: 1 false ) ) ( " + end + " ( ) ) ( next ( ) ) "
 		c := connection{reader: rasvn.NewReader(strings.NewReader(input)), writer: rasvn.NewWriter(&out)}
 		r := &failedReporter{}
-		if err := c.acceptReport(t.Context(), r, nil); err != nil {
+		if err := c.acceptReport(t.Context(), r, nil, ""); err != nil {
 			t.Fatal(err)
 		}
 		var next string
@@ -82,6 +82,27 @@ func TestReportFailureAtEnd(t *testing.T) {
 		if !strings.HasPrefix(out.String(), fmt.Sprintf("%s( failure ( ( %d ", prefix, svn.ErrReposBadRevisionReport)) || strings.Count(out.String(), "failure") != 1 {
 			t.Fatal(out.String())
 		}
+	}
+}
+
+type countReporter struct{ failedReporter }
+
+func (r *countReporter) SetPath(context.Context, string, svn.Revnum, svn.Depth, bool, string) error {
+	r.calls++
+	return nil
+}
+
+func TestReportBudget(t *testing.T) {
+	const n = 65536
+	entry := "( set-path ( 65536:" + strings.Repeat("x", n) + " 0 false ) ) "
+	var inputs []io.Reader
+	for range 1025 {
+		inputs = append(inputs, strings.NewReader(entry))
+	}
+	c := connection{reader: rasvn.NewReader(io.MultiReader(inputs...))}
+	r := new(countReporter)
+	if err := c.acceptReport(t.Context(), r, nil, ""); err != svn.ErrRASvnRequestSize || !r.aborted || r.calls > 1024 {
+		t.Fatalf("%v: %+v", err, r)
 	}
 }
 

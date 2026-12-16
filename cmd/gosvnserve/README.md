@@ -22,9 +22,13 @@ References below are to Apache Subversion 1.15.0 `subversion/svnserve/` unless n
 | `--pid-file`, `--log-file` | Replace PID file at listener startup; leave it on exit. Append PID, UTC timestamp, host, user, repository and command or `ERR - 0 code message`. Log command names and safe diagnostics, not client arguments or raw errors (`svnserve.c:683`, `serve.c:155–181`, `logger.c:74–166`). |
 | `-c/--compression` | Clamp to 0–9, default 5. Zero omits compressed capabilities; svndiff1 uses zlib levels, svndiff2 uses LZ4 (`serve.c:2886, 4242`). |
 | `--max-request-size`, `--max-response-size` | MiB per incoming tuple or outgoing command, defaults 16/0; zero disables the respective wire limit. Over-limit streams terminate. Independent decoder safety limits remain, including 64 KiB of control-message strings and 64 MiB per string (`../libsvn_ra_svn/marshal.c:349–379, 1243, 1920`). |
+| `--handshake-timeout`, `--idle-timeout`, `--write-timeout` | Go durations (e.g. `30s`, `5m`), TCP only. Total time from greeting through initial authentication, time per subsequent read, and time per write respectively. All default to zero (disabled). |
+| `--max-auth-attempts` | Maximum mechanism selections per authentication exchange, including retries. Disconnect after the last failed attempt. Default zero (unlimited). |
 | `-T/--threads`, `--single-thread`, `--max-threads` | Goroutines by default; limit active clients to one or to the configured maximum (default 256, minimum 1). |
 | `--min-threads`, `-M/--memory-cache-size`, `--cache-txdeltas`, `--cache-fulltexts`, `--cache-revprops`, `--cache-nodeprops`, `--block-read`, `--client-speed` | Accepted and ignored. No APR worker pool, Apache FS cache or network tuning. Apache spells the thread options `--min-threads` and `--max-threads`. |
 | `-q/--quiet`, `--version`, `-h/--help` | Quiet version/one-shot output, Go program version and usage. |
 | `--service` | Unsupported. Windows runs as a console application, not an SCM service (`winservice.c:39–48`). |
+
+These four optional limits extend Apache svnserve. The equivalent `svnproto.Server` fields are `HandshakeTimeout`, `IdleTimeout`, `WriteTimeout` and `MaxAuthAttempts`. Unlike Apache's disk-backed reporter, in-memory reports have a 64 MiB safety budget (128 bytes per entry plus target, path, URL and token lengths). Editor tuples allow 4096 items and 64 MiB of string data regardless of the wire limit.
 
 SIGINT and SIGTERM cancel connections and wait up to five seconds for shutdown. There is no special SIGHUP reload handler (`svnserve.c:1271–1283, 1361–1362`).

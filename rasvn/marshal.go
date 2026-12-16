@@ -79,10 +79,15 @@ func (decoder *Decoder) DecodeLimited(items, stringBytes int) (Item, error) {
 	}
 	decoder.itemsLeft, decoder.bytesLeft = items, stringBytes
 	first, err := decoder.readNonWhitespace()
-	if err != nil {
-		return Item{}, err
+	var item Item
+	if err == nil {
+		item, err = decoder.decode(first, 0)
 	}
-	return decoder.decode(first, 0)
+	// A LimitedReader synthesizes EOF at its boundary, even mid-token.
+	if decoder.limited != nil && decoder.limited.N == 0 && errors.Is(err, io.EOF) {
+		return Item{}, svn.ErrRASvnRequestSize
+	}
+	return item, err
 }
 
 func (decoder *Decoder) decode(first byte, depth int) (Item, error) {
@@ -138,9 +143,15 @@ func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
 				}
 				decoder.bytesLeft -= int(number)
 			}
-			data := make([]byte, int(number))
-			if _, err := io.ReadFull(decoder.reader, data); err != nil {
-				return Item{}, malformedCause(err, "short string")
+			// marshal.c: read_string grows only as payload arrives.
+			const chunk = 1 << 20
+			data := make([]byte, 0, min(int(number), chunk))
+			for len(data) < int(number) {
+				start := len(data)
+				data = append(data, make([]byte, min(int(number)-start, chunk))...)
+				if _, err := io.ReadFull(decoder.reader, data[start:]); err != nil {
+					return Item{}, malformedCause(err, "short string")
+				}
 			}
 			if err := decoder.requireWhitespace(); err != nil {
 				return Item{}, err

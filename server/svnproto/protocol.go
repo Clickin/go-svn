@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
@@ -19,6 +20,9 @@ import (
 
 type connection struct {
 	reader               *rasvn.Reader
+	readers              sync.WaitGroup
+	maxAuthAttempts      int
+	commandCode          svn.Code
 	writer               *rasvn.Writer
 	tunnelUser           string
 	svndiff, compression int
@@ -68,14 +72,21 @@ func (c *connection) reply(pattern string, values ...any) error {
 	return c.writer.Flush()
 }
 
+func failureCode(err error) svn.Code {
+	if code, ok := svn.ErrorCode(err); ok {
+		return code
+	}
+	return svn.ErrFSGeneral
+}
+
 // libsvn_ra_svn/marshal.c: svn_ra_svn__write_cmd_failure. Release builds
 // send an empty source file and line zero. Only explicit SVN errors carry text.
 func (c *connection) failure(err error) error {
 	var chain []rasvn.Item
 	for err != nil {
-		code, ok := svn.ErrorCode(err)
-		if !ok {
-			code = svn.ErrFSGeneral
+		code := failureCode(err)
+		if c.commandCode == 0 {
+			c.commandCode = code
 		}
 		msg := code.DefaultMessage()
 		c.logEvent(slog.LevelError, msg, int(code))
@@ -294,8 +305,12 @@ func (c *connection) commands(ctx context.Context) error {
 			return err
 		}
 		if handle := commands[name]; handle != nil {
+			c.commandCode = 0
 			err = handle(c, ctx, params)
-			c.logEvent(slog.LevelInfo, name, 0)
+			if err != nil && c.commandCode == 0 {
+				c.commandCode = failureCode(err)
+			}
+			c.logEvent(slog.LevelInfo, name, int(c.commandCode))
 			if err == svn.ErrRANotAuthorized {
 				err = c.failure(err)
 			}

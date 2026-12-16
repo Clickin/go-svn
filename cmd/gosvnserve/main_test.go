@@ -15,6 +15,12 @@ import (
 	"github.com/otuschhoff/go-svn/server/svnproto"
 )
 
+func TestTimeoutFlags(t *testing.T) {
+	if run(t.Context(), []string{"--handshake-timeout=1s", "--idle-timeout=1m", "--write-timeout=5s", "--max-auth-attempts=3", "-h"}, nil, io.Discard, io.Discard) != 0 {
+		t.Fatal("limits rejected")
+	}
+}
+
 func TestOptions(t *testing.T) {
 	for _, args := range [][]string{nil, {"-i", "-d"}, {"-i", "--tunnel-user", "alice"}, {"-t", "--tunnel-user="}, {"-i", "--config-file="}, {"-i", "--max-request-size", "-1"}, {"-i", "-T", "--single-thread"}, {"--service"}} {
 		if run(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard) == 0 {

@@ -110,13 +110,15 @@ func reportCommand(command string) func(*connection, context.Context, []rasvn.It
 		if err != nil {
 			return c.failure(err)
 		}
-		return c.acceptReport(ctx, reporter, peer)
+		return c.acceptReport(ctx, reporter, peer, r.target)
 	}
 }
 
 // serve.c: accept_report, report_commands. Parse the entire pipeline even
 // after a reporter failure, but never apply another entry after that failure.
-func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, peer *editPeer) error {
+func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, peer *editPeer, target string) error {
+	// Unlike Apache's spill buffer, repos.Report retains each record and joined path.
+	budget := 64 << 20
 	var first error
 	for {
 		var name string
@@ -148,6 +150,11 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 				return err
 			}
 			if first == nil {
+				budget -= 128 + len(target) + len(entry.path) + len(entry.url) + len(entry.token)
+				if budget < 0 {
+					_ = reporter.AbortReport(ctx)
+					return svn.ErrRASvnRequestSize
+				}
 				switch name {
 				case "set-path":
 					first = reporter.SetPath(ctx, entry.path, entry.rev, entry.depth, entry.empty, entry.token)
@@ -217,7 +224,7 @@ type editPeer struct {
 func (p *editPeer) pending() error {
 	if p.status == nil {
 		p.status = make(chan error, 1)
-		go func() { p.status <- p.readStatus() }()
+		p.c.readers.Go(func() { p.status <- p.readStatus() })
 	}
 	select {
 	case err := <-p.status:
@@ -267,6 +274,9 @@ func (p *editPeer) readStatus() (err error) {
 
 func (p *editPeer) finish(ctx context.Context, driveErr error) error {
 	c := p.c
+	if errors.Is(driveErr, svn.ErrRASvnRequestSize) {
+		return svn.ErrRASvnRequestSize
+	}
 	if err := c.writer.Flush(); err != nil {
 		return err
 	}
@@ -275,6 +285,9 @@ func (p *editPeer) finish(ctx context.Context, driveErr error) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-p.status:
+			if err == svn.ErrRASvnRequestSize {
+				return err
+			}
 			if err != nil && driveErr == nil {
 				// The failure raced close-edit. The peer may still be draining.
 				if writeErr := c.reply("w()", "abort-edit"); writeErr != nil {

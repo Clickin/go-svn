@@ -163,6 +163,7 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 	// DriveEditor writes the close/abort status or the editor failure itself.
 	drive := &commitEditor{Editor: editor}
 	if err := rasvn.DriveEditor(ctx, c.reader, c.writer, drive, false); err != nil {
+		c.commandCode = failureCode(err)
 		if drive.closeFailed {
 			// DriveEditor drains errors during the edit, but not a rejected
 			// close-edit. The sender still acknowledges it with abort-edit.

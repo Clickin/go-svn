@@ -44,7 +44,11 @@ func replay(revs bool) func(*connection, context.Context, []rasvn.Item) error {
 				if e := c.writer.Flush(); e != nil {
 					return e
 				}
-				_ = (&editPeer{c: c}).readStatus()
+				// serve.c:3491 clears abort_edit errors, but marshal.c:1960
+				// still terminates a connection that exceeded its I/O budget.
+				if e := (&editPeer{c: c}).readStatus(); e == svn.ErrRASvnRequestSize {
+					return e
+				}
 				return c.readFailure(err, rev, "")
 			}
 			if err = c.writer.WriteTuple("w()", "finish-replay"); err != nil {
