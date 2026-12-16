@@ -7,6 +7,7 @@ import (
 )
 
 func TestDockerComposePath(t *testing.T) {
+	t.Setenv("GOSVN_DOCKER_COMPOSE", "")
 	path := dockerComposePath(t)
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -14,6 +15,17 @@ func TestDockerComposePath(t *testing.T) {
 	}
 	if !strings.Contains(string(content), "svnserve:") || !strings.Contains(string(content), "httpd:") {
 		t.Fatalf("compose file does not define both services:\n%s", content)
+	}
+}
+
+func TestDockerComposeOverride(t *testing.T) {
+	path := t.TempDir() + "/oracle.yaml"
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOSVN_DOCKER_COMPOSE", path)
+	if got := dockerComposePath(t); got != path {
+		t.Fatalf("got %q, want %q", got, path)
 	}
 }
 

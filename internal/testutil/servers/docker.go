@@ -169,11 +169,16 @@ func (s *DockerServers) Close() {
 
 func dockerComposePath(t testing.TB) string {
 	t.Helper()
-	_, source, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("locate docker.go")
+	// Set GOSVN_DOCKER_COMPOSE to an absolute compose file path to run
+	// StartDockerServers against another oracle with the same service layout.
+	path := os.Getenv("GOSVN_DOCKER_COMPOSE")
+	if path == "" {
+		_, source, _, ok := runtime.Caller(0)
+		if !ok {
+			t.Fatal("locate docker.go")
+		}
+		path = filepath.Join(filepath.Dir(source), "..", "..", "..", "testdata", "docker", "compose.yaml")
 	}
-	path := filepath.Clean(filepath.Join(filepath.Dir(source), "..", "..", "..", "testdata", "docker", "compose.yaml"))
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("locate Docker Compose file: %v", err)
 	}

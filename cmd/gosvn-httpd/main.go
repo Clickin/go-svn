@@ -9,7 +9,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,6 +19,7 @@ func main() {
 	var h dav.Handler
 	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	flag.StringVar(&h.ParentPath, "parent-path", "", "directory of repositories")
+	flag.StringVar(&h.MountPath, "mount-path", "", "decoded URL prefix, e.g. /svn")
 	flag.StringVar(&h.RootPath, "root-path", "", "single repository")
 	flag.StringVar(&h.AuthzFile, "authz-file", "", "Subversion access rules")
 	flag.BoolVar(&h.DisableV2, "disable-v2", false, "advertise HTTPv1 only")
@@ -27,10 +27,6 @@ func main() {
 	flag.Parse()
 	if (h.ParentPath == "") == (h.RootPath == "") {
 		log.Fatal("specify exactly one of --parent-path and --root-path")
-	}
-	// davautocheck publishes this parent under its work directory's URL.
-	if strings.HasSuffix(filepath.ToSlash(filepath.Clean(h.ParentPath)), "/svn-test-work/repositories") {
-		h.MountPath = "/svn-test-work/repositories"
 	}
 	var handler http.Handler = &h
 	if *file != "" {

@@ -35,6 +35,7 @@ def dav_command(server, addr, home):
     if server == 'go-dav':
         work = home / 'cmdline/svn-test-work'
         return ['/out/go-dav', '--listen', addr, '--parent-path', work / 'repositories',
+                '--mount-path', '/svn-test-work/repositories',
                 '--authz-file', work / 'authz', '--password-file', users]
     return ['sh', '/scripts/httpd.sh', addr, 'on' if server == 'dav-v2' else 'off']
 

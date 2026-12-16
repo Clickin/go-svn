@@ -42,9 +42,9 @@ Both DAV modes exit 1 with these same nine changes from svnserve. These are obse
 `GO_DAV_CMD` must name an executable file for the Linux image's architecture (a wrapper is fine). It is copied into the results directory and launched in the private cmdline directory as:
 
 ```text
-/out/go-dav --listen 127.0.0.1:PORT --parent-path /.../svn-test-work/repositories --authz-file /.../svn-test-work/authz --password-file /.../users
+/out/go-dav --listen 127.0.0.1:PORT --parent-path /.../svn-test-work/repositories --mount-path /svn-test-work/repositories --authz-file /.../svn-test-work/authz --password-file /.../users
 ```
 
-Serve `/svn-test-work/repositories/<repo>` from the parent path. The suite creates repositories and rewrites authz **after** startup. The password file is ready at launch. Stay in the foreground, accept TCP connections within five seconds (no stdout handshake), and exit on SIGTERM. Additional fixture URLs, including pristine and authz variants, are defined in `subversion/tests/cmdline/davautocheck.sh`.
+Serve `<mount-path>/<repo>` from the parent path. `--mount-path` is the decoded URL prefix, independent of the filesystem path; it defaults to the server root. The suite creates repositories and rewrites authz **after** startup. The password file is ready at launch. Stay in the foreground, accept TCP connections within five seconds (no stdout handshake), and exit on SIGTERM. Additional fixture URLs, including pristine and authz variants, are defined in `subversion/tests/cmdline/davautocheck.sh`.
 
 **Setup exception:** Apache normally imports the pristine Greek and Trojan trees over the selected transport before test 1. Without `commit`, this aborts every file. The runner changes only that fixture import destination in both disposable copies to `file://`. It does not redirect any test commits. Some tests only exercise the client or use local admin tools. A pass is not necessarily evidence that a particular server operation ran.
