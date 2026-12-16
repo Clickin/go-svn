@@ -10,6 +10,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): read_change.
 func parseChanges(data []byte) (map[string]fs.PathChange, error) {
 	result := make(map[string]fs.PathChange)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -19,7 +20,7 @@ func parseChanges(data []byte) (map[string]fs.PathChange, error) {
 		if line == "" {
 			continue
 		}
-		fields := strings.Fields(line)
+		fields := strings.SplitN(line, " ", 5)
 		if len(fields) < 5 {
 			return nil, fmt.Errorf("%w: invalid changed path %q", svn.ErrFSCorrupt, line)
 		}
@@ -40,14 +41,18 @@ func parseChanges(data []byte) (map[string]fs.PathChange, error) {
 		if changeKind != fs.ChangeAdd && changeKind != fs.ChangeDelete && changeKind != fs.ChangeModify && changeKind != fs.ChangeReplace && changeKind != fs.ChangeReset {
 			return nil, fmt.Errorf("%w: invalid change action %q", svn.ErrFSCorrupt, action)
 		}
-		pathIndex := 4
-		if len(fields) >= 6 && (fields[4] == "true" || fields[4] == "false") {
-			pathIndex = 5
+		name := fields[4]
+		if !strings.HasPrefix(name, "/") {
+			flag, rest, ok := strings.Cut(name, " ")
+			if !ok || (flag != "true" && flag != "false") {
+				return nil, fmt.Errorf("%w: invalid mergeinfo flag %q", svn.ErrFSCorrupt, line)
+			}
+			name = rest
 		}
-		if len(fields) <= pathIndex || (fields[2] != "true" && fields[2] != "false") || (fields[3] != "true" && fields[3] != "false") {
+		if !canonicalAbsolutePath(name) || (fields[2] != "true" && fields[2] != "false") || (fields[3] != "true" && fields[3] != "false") {
 			return nil, fmt.Errorf("%w: invalid changed path flags %q", svn.ErrFSCorrupt, line)
 		}
-		change := fs.PathChange{Path: fields[pathIndex], Kind: changeKind, NodeKind: kind, TextModified: fields[2] == "true", PropsModified: fields[3] == "true", CopyFromRev: svn.InvalidRevnum}
+		change := fs.PathChange{Path: name, Kind: changeKind, NodeKind: kind, TextModified: fields[2] == "true", PropsModified: fields[3] == "true", CopyFromRev: svn.InvalidRevnum}
 		if !scanner.Scan() {
 			return nil, fmt.Errorf("%w: changed path copyfrom line is missing", svn.ErrFSCorrupt)
 		}
