@@ -137,5 +137,15 @@ func isRepository(dir string) bool {
 // On unexpected probe errors, let repos.Open report the failure rather than
 // silently falling back to an enclosing repository (check_repos_path).
 func probeFailed(err error) bool {
+	// svn_types.h:277-287, io.c:2154-2164: valid FS names may be invalid on disk.
+	if os.PathSeparator == '\\' {
+		const (
+			errorInvalidName = syscall.Errno(123)
+			errorDirectory   = syscall.Errno(267)
+		)
+		if errors.Is(err, errorInvalidName) || errors.Is(err, errorDirectory) {
+			return false
+		}
+	}
 	return !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
 }

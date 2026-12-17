@@ -41,6 +41,8 @@ func TestLocate(t *testing.T) {
 		repo, fs, reposURL, authz string
 	}{
 		{"root", "svn://host/proj", "", false, "proj", "/", "svn://host/proj", "proj"},
+		// basic_tests.py:special_paths_in_repos; repos.c:1338-1362 walks past invalid local names.
+		{"special_names", "svn://host/proj/c:hi/C%3C", "", false, "proj", "/c:hi/C<", "svn://host/proj", "proj"},
 		{"deep", "svn://host/a/b/nested/inner/x/y", "", false, "a/b/nested", "/inner/x/y", "svn://host/a/b/nested", "a/b/nested"},
 		// serve.c:4290-4292 canonicalizes the greeting URL before find_repos
 		// removes one component per nonempty FS segment (path.c:282-330,355-372).
