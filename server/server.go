@@ -62,8 +62,14 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		return nil, err
 	}
 	// Like svnserve, follow symlinks placed under Root by the administrator.
-	var full, candidate string
+	var full, candidate, suffix string
 	if !unmappableHost {
+		// serve.c:3924-3949 splits on '/' only. A literal backslash belongs
+		// to the FS suffix, not to a Windows directory separator.
+		if i := strings.IndexByte(path, '\\'); os.PathSeparator == '\\' && i >= 0 {
+			cut := strings.LastIndexByte(path[:i], '/') + 1
+			path, suffix = path[:cut], path[cut:]
+		}
 		full = svnpath.DirentJoin(root, path)
 		candidate, err = findRoot(ctx, full)
 		if err != nil {
@@ -79,7 +85,7 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		return nil, err
 	}
 	name, _ := svnpath.DirentIsChild(root, candidate)
-	fsPath := svnpath.FspathCanonicalize(strings.TrimPrefix(full, candidate))
+	fsPath := svnpath.FspathJoin(strings.TrimPrefix(full, candidate), suffix)
 	reposURL := url
 	// Like svn_path_remove_components, cut the canonical URL once per nonempty FS component.
 	for part := range strings.SplitSeq(fsPath, "/") {
