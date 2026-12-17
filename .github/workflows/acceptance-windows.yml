@@ -33,13 +33,14 @@ jobs:
           name: native
           path: native/dist
 
-  svnserve:
+  compare:
     needs: build
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        server: [gosvnserve, gosvn-httpd]
     env:
       CGO_ENABLED: '0'
       PYTHONUTF8: '1'
@@ -56,14 +57,14 @@ jobs:
         with:
           name: native
           path: native
-      - run: go build -o gosvnserve.exe ./cmd/gosvnserve
+      - run: go build -o server.exe ./cmd/${{ matrix.server }}
       - name: Run suites
         run: >-
           python -B scripts/acceptance/run_windows.py --src native
-          --bin native/bin --go gosvnserve.exe --out results
-          --shard ${{ matrix.shard }} --shards ${{ strategy.job-total }}
+          --bin native/bin --go server.exe --out results ${{ matrix.server == 'gosvn-httpd' && '--dav' || '' }}
+          --shard ${{ matrix.shard }} --shards 8
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: svnserve-${{ matrix.shard }}
+          name: ${{ matrix.server }}-${{ matrix.shard }}
           path: results

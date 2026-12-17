@@ -3,17 +3,55 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from dav import dav_command
 from report import report
 from suite import execute, prepare
 
 
-def run(server, binary, script, bins, out):
+def httpd_command(addr, home, bins):
+    # Use the same pinned shell fragment as httpd.sh, with native absolute paths.
+    source = (home / 'cmdline/davautocheck.sh').read_text()
+    start = source.index('Alias /nodavroot ')
+    end = source.index('__EOF__', source.index('RedirectMatch           ^/svn-test-work/repositories/REDIRECT-TEMP-', start))
+    fragment = 'cat <<__EOF__\n' + source[start:end] + '__EOF__\n'
+    fragment = fragment.replace('$ABS_BUILDDIR/subversion/tests', '$ABS_BUILDDIR')
+    path = home.as_posix()
+    env = dict(os.environ, HTTPD_CFG='/dev/stdout', ABS_BUILDDIR=path,
+               HTTPD_USERS=f'"{path}/users"', HTTPD_GROUPS=f'"{path}/groups"',
+               HTTPD_DONTDOTHAT=path + '/dontdothat', ADVERTISE_V2_PROTOCOL='on',
+               CACHE_REVPROPS_SETTING='off', BLOCK_READ_SETTING='off', SVN_PATH_AUTHZ_LINE='')
+    bash = Path(shutil.which('git')).parents[1] / 'bin/bash.exe'
+    locations = subprocess.check_output([bash, '-e'], input=fragment.encode(), env=env).decode()
+    (home / 'groups').write_text('random: jrandom\nconstant: jconstant\n')
+    (home / 'dontdothat').write_text('[recursive-actions]\n/ = deny\n')
+    (home / 'empty').mkdir()
+    (home / 'mime.types').touch()
+    modules = ('mime alias dav dav_fs auth_basic authn_core authn_file authz_core authz_user '
+               'authz_groupfile authz_host access_compat dav_svn authz_svn dontdothat')
+    config = home / 'httpd.conf'
+    config.write_text(f'ServerRoot "{path}"\n' + ''.join(
+        f'LoadModule {mod}_module "{bins.parent.as_posix()}/modules/mod_{mod}.so"\n'
+        for mod in modules.split()) + f"""
+DocumentRoot empty
+ServerName localhost
+Listen {addr}
+PidFile httpd.pid
+ErrorLog error.log
+TypesConfig mime.types
+DavLockDB lock.db
+""" + locations)
+    # Single-process mode: terminating the suite must also release all repo handles.
+    return [bins / 'httpd.exe', '-X', '-f', config]
+
+
+def run(server, binary, script, bins, out, httpd_version):
     suite = script.name.removesuffix('_tests.py')
     log = out / f'{server}-{suite}.log'
     # Match svn's absolute paths even when TEMP contains an 8.3 alias (RUNNER~1).
@@ -24,14 +62,25 @@ def run(server, binary, script, bins, out):
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
-        cmd = [binary, '-d', '--foreground', '-r', root,
-               '--listen-host', '127.0.0.1', '--listen-port', str(port)]
+        addr = f'127.0.0.1:{port}'
         args = [sys.executable, script.name, f'--bin={bins}', f'--tools-bin={bins}',
-                '--parallel-instances=0', f'--url=svn://127.0.0.1:{port}']
+                '--parallel-instances=0']
+        if httpd_version:
+            cmd = dav_command(addr, Path(tmp), binary, bins / 'htpasswd.exe')
+            if not cmd:
+                cmd = httpd_command(addr, Path(tmp), bins)
+            args.extend(['--url=http://' + addr, '--httpd-version=' + httpd_version])
+        else:
+            cmd = [binary, '-d', '--foreground', '-r', root,
+                   '--listen-host', '127.0.0.1', '--listen-port', str(port)]
+            args.append('--url=svn://' + addr)
         env = dict(os.environ, HOME=tmp, USERPROFILE=tmp, APPDATA=tmp, PYTHONUTF8='1')
         try:
             return execute(server, suite, root, port, cmd, args, env, log)
         except Exception:
+            error = Path(tmp) / 'error.log'
+            if error.exists():
+                print(error.read_text(errors='replace')[-2000:], flush=True)
             if log.exists():
                 print(log.read_text(errors='replace')[-2000:], flush=True)
             raise
@@ -41,7 +90,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--src', required=True, type=Path)
     parser.add_argument('--bin', required=True, type=Path)
-    parser.add_argument('--go', type=Path, help='gosvnserve.exe; omit for Apache only')
+    parser.add_argument('--dav', action='store_true')
+    parser.add_argument('--go', type=Path, help='Go server executable; omit for Apache only')
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--shard', type=int, default=1)
     parser.add_argument('--shards', type=int, default=1)
@@ -61,13 +111,17 @@ def main():
         min(groups, key=lambda g: sum(sizes[x] for x in g)).append(s)
     suites = groups[options.shard - 1]
     bins = options.bin.resolve()
-    servers = {'apache': bins / 'svnserve.exe'}
+    httpd_version = None
+    if options.dav:
+        version = subprocess.check_output([bins / 'httpd.exe', '-v'], text=True)
+        httpd_version = re.search(r'Apache/([\d.]+)', version)[1]
+    servers = {'apache': None if options.dav else bins / 'svnserve.exe'}
     if options.go:
         servers['go'] = options.go.resolve()
     out = options.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(2) as pool:
-        jobs = [pool.submit(run, name, binary, scripts[s], bins, out)
+        jobs = [pool.submit(run, name, binary, scripts[s], bins, out, httpd_version)
                 for s in suites for name, binary in servers.items()]
         data = dict(job.result() for job in jobs)
     for server in servers:
