@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -15,7 +16,61 @@ import (
 	"github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/wc"
 )
+
+func TestWorkingPairPatchLimit(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	if _, err = c.Mucc(ctx, repo.URL(), []client.Action{{Kind: client.ActionPut, Path: "file", Content: []byte("base\n")}}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("base")}}); err != nil {
+		t.Fatal(err)
+	}
+	checkout := func() client.DiffTarget {
+		dir := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, repo.URL(), dir, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		return client.DiffTarget{Target: dir, Revision: svn.Revision{Kind: svn.RevisionWorking}}
+	}
+	left, right := checkout(), checkout()
+	const limit = 4 << 20
+	tooLarge := errors.New("patch exceeds 4 MiB")
+	diff := func(size int) (int, error) {
+		data := append(bytes.Repeat([]byte("x"), size), '\n')
+		if err := os.WriteFile(filepath.Join(right.Target, "file"), data, 0644); err != nil {
+			t.Fatal(err)
+		}
+		var stage bytes.Buffer
+		err := c.Diff(ctx, left, right, diffSink(func(p []byte) (int, error) {
+			if len(p) > limit-stage.Len() {
+				return 0, tooLarge
+			}
+			return stage.Write(p)
+		}), client.DiffOptions{Depth: svn.DepthInfinity})
+		if err != nil {
+			return 0, err
+		}
+		return stage.Len(), ctx.Err()
+	}
+	small, err := diff(1)
+	if err != nil || small < 2 {
+		t.Fatal(small, err)
+	}
+	for _, delta := range []int{-1, 0, 1} {
+		n, err := diff(limit + delta - small + 1)
+		if delta > 0 {
+			if !errors.Is(err, tooLarge) || n != 0 {
+				t.Fatalf("over limit: published %d: %v", n, err)
+			}
+		} else if err != nil || n != limit+delta {
+			t.Fatalf("delta %d: published %d: %v", delta, n, err)
+		}
+	}
+}
 
 type measuredDiffSession struct {
 	ra.Session
@@ -74,6 +129,13 @@ func TestIncrementalDiff(t *testing.T) {
 	}
 	if first != 1 || fmt.Sprint(reads) != "[a b]" {
 		t.Errorf("first write after %d reads, reads %v", first, reads)
+	}
+	// A different root cannot use a report. It must still emit before b.
+	first, reads = -1, nil
+	other := target(2)
+	other.Target = repo.URL() + "@2"
+	if err := c.Diff(ctx, target(1), other, sink, opts); err != nil || first != 1 {
+		t.Errorf("unrelated first write after %d reads %v: %v", first, reads, err)
 	}
 	reads = nil
 	count := 0

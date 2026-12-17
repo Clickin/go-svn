@@ -23,6 +23,54 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func diffServer(t *testing.T, repo *repos.Repository, transport, authz string) (string, *client.Client, []string) {
+	var auth []string
+	login := func(user, password string) *client.Client {
+		auth = []string{"--non-interactive", "--no-auth-cache", "--username", user, "--password", password}
+		return client.New(protocolClientCallbacks(user, password))
+	}
+	root := repo.URL()
+	instance := client.New(nil)
+	if strings.HasPrefix(transport, "dav") && os.Getenv("GOSVN_DOCKER") == "1" {
+		server := servers.StartDockerServers(t, filepath.Dir(repo.Path()), servers.DockerOptions{AuthzFile: authz, DisableV2: transport == "dav"})
+		t.Cleanup(server.Close)
+		root = strings.TrimSuffix(server.HTTPURL, "/") + "/" + filepath.Base(repo.Path())
+		instance = login(server.Username, server.Password)
+	} else if strings.HasPrefix(transport, "dav") {
+		bulk := servers.BulkUpdatesOff
+		if transport == "dav-bulk" {
+			bulk = servers.BulkUpdatesOn
+		}
+		server := servers.StartHTTPD(t, filepath.Dir(repo.Path()), servers.HTTPDOptions{AuthzFile: authz, DisableV2: transport == "dav", Auth: servers.HTTPAuthBasic, BulkUpdates: bulk})
+		t.Cleanup(server.Close)
+		root = strings.TrimSuffix(server.URL, "/") + "/" + filepath.Base(repo.Path())
+		instance = login(server.Username, server.Password)
+	} else if transport != "file" {
+		access := servers.AccessRead
+		if transport == "authenticated" {
+			access = servers.AccessNone
+		}
+		server := servers.StartSvnserve(t, repo.Path(), servers.SvnserveOptions{AnonymousAccess: access, AuthenticatedAccess: servers.AccessRead})
+		t.Cleanup(server.Close)
+		root = strings.TrimSuffix(server.URL, "/")
+		if authz != "" {
+			conf := filepath.Join(repo.Path(), "conf", "svnserve.conf")
+			data, err := os.ReadFile(conf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(conf, append(data, []byte("authz-db = "+authz+"\n")...), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if access == servers.AccessNone {
+			instance = login(server.Username, server.Password)
+		}
+	}
+
+	return root, instance, auth
+}
+
 func TestURLDiff(t *testing.T) {
 	ctx := context.Background()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
@@ -53,34 +101,7 @@ func TestURLDiff(t *testing.T) {
 	opts := client.DiffOptions{Depth: svn.DepthInfinity}
 	for _, transport := range []string{"file", "svn", "authenticated", "dav", "dav-bulk"} {
 		t.Run(transport, func(t *testing.T) {
-			root := repo.URL()
-			instance := c
-			if strings.HasPrefix(transport, "dav") && os.Getenv("GOSVN_DOCKER") == "1" {
-				server := servers.StartDockerServers(t, filepath.Dir(repo.Path()), servers.DockerOptions{DisableV2: transport == "dav"})
-				defer server.Close()
-				root = strings.TrimSuffix(server.HTTPURL, "/") + "/repo"
-				instance = client.New(protocolClientCallbacks(server.Username, server.Password))
-			} else if strings.HasPrefix(transport, "dav") {
-				bulk := servers.BulkUpdatesOff
-				if transport == "dav-bulk" {
-					bulk = servers.BulkUpdatesOn
-				}
-				server := servers.StartHTTPD(t, filepath.Dir(repo.Path()), servers.HTTPDOptions{Auth: servers.HTTPAuthBasic, BulkUpdates: bulk})
-				defer server.Close()
-				root = strings.TrimSuffix(server.URL, "/") + "/repo"
-				instance = client.New(protocolClientCallbacks(server.Username, server.Password))
-			} else if transport != "file" {
-				access := servers.AccessRead
-				if transport == "authenticated" {
-					access = servers.AccessNone
-				}
-				server := servers.StartSvnserve(t, repo.Path(), servers.SvnserveOptions{AnonymousAccess: access, AuthenticatedAccess: servers.AccessRead})
-				defer server.Close()
-				root = strings.TrimSuffix(server.URL, "/")
-				if access == servers.AccessNone {
-					instance = client.New(protocolClientCallbacks(server.Username, server.Password))
-				}
-			}
+			root, instance, _ := diffServer(t, repo, transport, "")
 			target := func(path string, r svn.Revnum) client.DiffTarget {
 				return client.DiffTarget{Target: fmt.Sprintf("%s%s@%d", root, path, r), Revision: numericClientRevision(r)}
 			}
@@ -143,6 +164,15 @@ func TestURLDiff(t *testing.T) {
 					}
 				})
 			}
+			t.Run("mid-report", func(t *testing.T) {
+				mid, stop := context.WithCancel(ctx)
+				defer stop()
+				count := 0
+				err := instance.DiffSummarize(mid, left, right, opts, func(client.DiffSummary) error { count++; stop(); return nil })
+				if !errors.Is(err, context.Canceled) || count != 1 {
+					t.Fatalf("%d callbacks, err=%v", count, err)
+				}
+			})
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()
 			var out bytes.Buffer

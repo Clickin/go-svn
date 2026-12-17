@@ -3,10 +3,10 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -14,6 +14,7 @@ import (
 	internaldiff "github.com/otuschhoff/go-svn/internal/diff"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -67,25 +68,6 @@ func (client *Client) Diff(ctx context.Context, left, right DiffTarget, output i
 	return client.runDiff(ctx, left, right, output, options, nil)
 }
 
-func applyWorkingCopyCopyBases(left, right map[string]diffNode) {
-	for name, destination := range right {
-		if !destination.copied || destination.copyFromPath == "" {
-			continue
-		}
-		for _, source := range left {
-			if strings.Trim(source.repositoryPath, "/") != strings.Trim(destination.copyFromPath, "/") {
-				continue
-			}
-			source.displayPath = destination.displayPath
-			source.repositoryPath = destination.repositoryPath
-			source.copied = true
-			source.copyFromPath = destination.copyFromPath
-			left[name] = source
-			break
-		}
-	}
-}
-
 // DiffSummarize stops on callback error. Earlier callbacks are not rolled back.
 func (client *Client) DiffSummarize(ctx context.Context, left, right DiffTarget, options DiffOptions, callback func(DiffSummary) error) error {
 	if callback == nil {
@@ -108,8 +90,10 @@ func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out i
 	if o.Depth == svn.DepthUnknown {
 		o.Depth = svn.DepthInfinity
 	}
+	// svn/diff-cmd.c:219-222: patch-compatible implies copies as adds.
+	o.ShowCopiesAsAdds = o.ShowCopiesAsAdds || o.PatchCompatible
+	aw, bw := isWorkingDiff(a, left), isWorkingDiff(b, right)
 	if a.repositoryRoot == b.repositoryRoot {
-		aw, bw := isWorkingDiff(a, left), isWorkingDiff(b, right)
 		switch {
 		case !aw && !bw:
 			return repositoryDiff(ctx, a, b, out, o, summary)
@@ -119,182 +103,27 @@ func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out i
 			return workingDiff(ctx, b, a, true, right.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
 		}
 	}
-	old, r1, err := resolvedDiffSnapshot(ctx, a, left, o.Depth)
-	if err != nil {
-		return err
-	}
-	next, r2, err := resolvedDiffSnapshot(ctx, b, right, o.Depth)
-	if err != nil {
-		return err
-	}
-	if !r2.IsValid() && summary == nil {
-		o.workingCopy = true
-		if !o.ShowCopiesAsAdds && !o.PatchCompatible {
-			applyWorkingCopyCopyBases(old, next)
+	l, r := diffTree{a, aw}, diffTree{b, bw}
+	o.workingCopy = r.working
+	return walkDiff(ctx, l, r, o.Depth, !o.PropertiesOnly || summary != nil, func(name string, old, next diffNode) error {
+		if next.copied && summary == nil && !o.ShowCopiesAsAdds && l.working && a.repositoryRoot == b.repositoryRoot {
+			rel, inside := svnpath.RelpathIsChild(a.workingInfo.RepositoryPath, next.copyFromPath)
+			if inside && filepath.IsLocal(filepath.FromSlash(rel)) {
+				source, _, err := l.read(ctx, rel, next.kind, !o.PropertiesOnly, svn.DepthEmpty)
+				if err == nil {
+					source.displayPath, source.repositoryPath = next.displayPath, next.repositoryPath
+					old = source
+				} else if !errors.Is(err, svn.ErrWCPathNotFound) && !os.IsNotExist(err) {
+					return err
+				}
+			}
 		}
-	}
-	return emitDiff(ctx, diffWriter{ctx, out}, old, next, r1, r2, o, summary)
+		return emitDiffNode(ctx, diffWriter{ctx, out}, name, old, next, l.rev(), r.rev(), o, summary)
+	})
 }
+
 func isWorkingDiff(t *resolvedTarget, v DiffTarget) bool {
 	return t.workingInfo != nil && (v.Revision.Kind == svn.RevisionUnspecified || v.Revision.Kind == svn.RevisionWorking)
-}
-
-func (client *Client) diffSnapshot(ctx context.Context, value DiffTarget, depth svn.Depth) (map[string]diffNode, svn.Revnum, error) {
-	target, err := client.resolveTarget(ctx, value.Target, InfoOptions{Revision: value.Revision})
-	if err != nil {
-		return nil, svn.InvalidRevnum, err
-	}
-	defer target.close()
-	return resolvedDiffSnapshot(ctx, target, value, depth)
-}
-func resolvedDiffSnapshot(ctx context.Context, target *resolvedTarget, value DiffTarget, depth svn.Depth) (map[string]diffNode, svn.Revnum, error) {
-	if depth == svn.DepthUnknown {
-		depth = svn.DepthInfinity
-	}
-	if isWorkingDiff(target, value) {
-		nodes, err := workingDiffSnapshot(ctx, target, depth)
-		return nodes, svn.InvalidRevnum, err
-	}
-	nodes := make(map[string]diffNode)
-	kind, err := target.session.CheckPath(ctx, target.path, target.revision)
-	if err != nil {
-		return nil, svn.InvalidRevnum, err
-	}
-	if kind == svn.NodeFile {
-		var content bytes.Buffer
-		_, properties, err := target.session.GetFile(ctx, target.path, target.revision, &content, true)
-		if err != nil {
-			return nil, svn.InvalidRevnum, err
-		}
-		displayPath := path.Base(target.url)
-		repositoryPath := path.Base(target.url)
-		if target.workingInfo != nil {
-			displayPath = target.workingInfo.Path
-			repositoryPath = target.workingInfo.RepositoryPath
-		}
-		nodes[path.Base(target.url)] = diffNode{kind: kind, content: content.Bytes(), properties: regularProps(properties), displayPath: displayPath, repositoryPath: repositoryPath}
-		return nodes, target.revision, nil
-	}
-	_, _, rootProperties, err := target.session.GetDir(ctx, target.path, target.revision, 0)
-	if err != nil {
-		return nil, svn.InvalidRevnum, err
-	}
-	displayPath := "."
-	if target.workingInfo != nil {
-		displayPath = target.workingInfo.Path
-	}
-	rootRepositoryPath := "."
-	if target.workingInfo != nil {
-		rootRepositoryPath = target.workingInfo.RepositoryPath
-	}
-	nodes["."] = diffNode{kind: svn.NodeDir, properties: regularProps(rootProperties), displayPath: displayPath, repositoryPath: rootRepositoryPath}
-	// Finish the streaming List response before reusing its RA session.
-	var children []string
-	err = target.listChildren(ctx, nil, depth, svn.DirentKind, func(name string, entry *svn.Dirent) error {
-		nodeDisplayPath := name
-		if target.workingInfo != nil {
-			nodeDisplayPath = filepath.Join(target.workingInfo.Path, filepath.FromSlash(name))
-		}
-		nodeRepositoryPath := name
-		if target.workingInfo != nil {
-			nodeRepositoryPath = path.Join(rootRepositoryPath, name)
-		}
-		node := diffNode{kind: entry.Kind, displayPath: nodeDisplayPath, repositoryPath: nodeRepositoryPath}
-		nodes[name] = node
-		children = append(children, name)
-		return ctx.Err()
-	})
-	if err != nil {
-		return nil, svn.InvalidRevnum, err
-	}
-	for _, name := range children {
-		if err := ctx.Err(); err != nil {
-			return nil, svn.InvalidRevnum, err
-		}
-		node := nodes[name]
-		if node.kind == svn.NodeFile {
-			var content bytes.Buffer
-			_, properties, err := target.session.GetFile(ctx, path.Join(target.path, name), target.revision, &content, true)
-			if err != nil {
-				return nil, svn.InvalidRevnum, err
-			}
-			node.content, node.properties = content.Bytes(), regularProps(properties)
-		} else {
-			_, _, properties, err := target.session.GetDir(ctx, path.Join(target.path, name), target.revision, 0)
-			if err != nil {
-				return nil, svn.InvalidRevnum, err
-			}
-			node.properties = regularProps(properties)
-		}
-		nodes[name] = node
-	}
-	return nodes, target.revision, nil
-}
-
-func workingDiffSnapshot(ctx context.Context, target *resolvedTarget, depth svn.Depth) (map[string]diffNode, error) {
-	root := target.workingInfo.Path
-	rootStat, err := os.Lstat(root)
-	if err != nil {
-		return nil, err
-	}
-	nodes := make(map[string]diffNode)
-	if !rootStat.IsDir() {
-		info, err := target.workingCopy.Info(ctx, root)
-		if err != nil {
-			return nil, err
-		}
-		content, err := canonicalDiffWorking(info)
-		if err != nil {
-			return nil, err
-		}
-		nodes[filepath.Base(root)] = diffNode{
-			kind: svn.NodeFile, content: content, properties: info.WorkingProperties.Clone(), displayPath: root, repositoryPath: info.RepositoryPath,
-			copied: info.Copied, copyFromPath: info.CopyFromPath,
-		}
-		return nodes, nil
-	}
-	rootInfo, err := target.workingCopy.Info(ctx, root)
-	if err != nil {
-		return nil, err
-	}
-	nodes["."] = diffNode{kind: svn.NodeDir, properties: rootInfo.WorkingProperties.Clone(), displayPath: root, repositoryPath: rootInfo.RepositoryPath}
-	err = filepath.WalkDir(root, func(filename string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		relative, err := filepath.Rel(root, filename)
-		if err != nil || relative == "." {
-			return err
-		}
-		if entry.IsDir() && entry.Name() == ".svn" {
-			return filepath.SkipDir
-		}
-		name := filepath.ToSlash(relative)
-		level := strings.Count(name, "/") + 1
-		if depth == svn.DepthEmpty || depth == svn.DepthFiles && entry.IsDir() || depth == svn.DepthImmediates && level > 1 {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		info, err := target.workingCopy.Info(ctx, filename)
-		if err != nil {
-			return nil
-		}
-		node := diffNode{
-			kind: info.Kind, properties: info.WorkingProperties.Clone(), displayPath: filename, repositoryPath: info.RepositoryPath,
-			copied: info.Copied, copyFromPath: info.CopyFromPath,
-		}
-		if info.Kind == svn.NodeFile {
-			node.content, err = canonicalDiffWorking(info)
-			if err != nil {
-				return err
-			}
-		}
-		nodes[name] = node
-		return nil
-	})
-	return nodes, err
 }
 
 func canonicalDiffWorking(info *wc.Info) ([]byte, error) {
@@ -321,37 +150,6 @@ func canonicalDiffWorking(info *wc.Info) ([]byte, error) {
 	return canonical.Bytes(), nil
 }
 
-func emitDiff(ctx context.Context, output io.Writer, left, right map[string]diffNode, leftRevision, rightRevision svn.Revnum, options DiffOptions, summary func(DiffSummary) error) error {
-	paths := make(map[string]bool)
-	for name := range left {
-		paths[name] = true
-	}
-	for name := range right {
-		paths[name] = true
-	}
-	names := make([]string, 0, len(paths))
-	for name := range paths {
-		names = append(names, name)
-	}
-	sort.Slice(names, func(first, second int) bool {
-		if options.workingCopy {
-			return names[first] < names[second]
-		}
-		firstRank := diffPathRank(names[first], left, right)
-		secondRank := diffPathRank(names[second], left, right)
-		if firstRank != secondRank {
-			return firstRank < secondRank
-		}
-		return names[first] < names[second]
-	})
-	for _, name := range names {
-		if err := emitDiffNode(ctx, output, name, left[name], right[name], leftRevision, rightRevision, options, summary); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, newNode diffNode, leftRevision, rightRevision svn.Revnum, options DiffOptions, summary func(DiffSummary) error) error {
 	if options.PatchCompatible {
 		options.IgnoreProperties = true
@@ -376,8 +174,8 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 	}
 	propertiesChanged := !equalProps(oldNode.properties, newNode.properties)
 	textChanged := !bytes.Equal(oldNode.content, newNode.content) || oldExists != newExists || options.Git && (oldNode.incomingText || newNode.incomingText)
-	if !textChanged && !propertiesChanged && !(options.Git && newNode.copied) {
-		if options.workingCopy && newNode.copied {
+	if !textChanged && !propertiesChanged && !(newNode.copied && (options.Git || options.NoDiffAdded)) {
+		if options.workingCopy && newNode.copied && !options.PropertiesOnly {
 			if _, err := fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName); err != nil {
 				return err
 			}
@@ -389,13 +187,13 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 		kind = oldNode.kind
 	}
 	if summary != nil {
-		if err := summary(DiffSummary{Path: displayName, Kind: kind, NodeStatus: status, TextModified: textChanged, PropertiesChanged: propertiesChanged}); err != nil {
+		if err := summary(DiffSummary{Path: displayName, Kind: kind, NodeStatus: status, TextModified: textChanged, PropertiesChanged: status == 'M' && propertiesChanged}); err != nil {
 			return err
 		}
 		return nil
 	}
 	wroteHeader := false
-	if kind == svn.NodeFile && textChanged && (status == 'A' && options.NoDiffAdded || status == 'D' && options.NoDiffDeleted) {
+	if kind == svn.NodeFile && ((status == 'A' || newNode.copied) && options.NoDiffAdded || status == 'D' && options.NoDiffDeleted) {
 		marker := "added"
 		if status == 'D' {
 			marker = "deleted"
@@ -500,15 +298,6 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 		}
 	}
 	return nil
-}
-
-func diffPathRank(name string, left, right map[string]diffNode) int {
-	_, oldExists := left[name]
-	_, newExists := right[name]
-	if oldExists && !newExists {
-		return 0
-	}
-	return 1
 }
 
 func gitFileMode(node diffNode) string {
