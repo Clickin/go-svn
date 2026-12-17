@@ -10,28 +10,33 @@ export SVN_SRC=/path/to/subversion-1.15.0
 GO_DAV_CMD=/path/to/linux-binary ./scripts/acceptance/run.sh --go-dav  # Apache DAV v2 vs supplied server
 ```
 
-All modes default to the same 20 files. Append suite stems for a subset, e.g. `--dav-v2 basic authz`. The optional first argument `--gosvnsync` substitutes the Go sync client in both lanes.
+All modes discover every `*_tests.py` in `subversion/tests/cmdline` (62 files in 1.15.0), in sorted order. No suites are excluded; Apache's own SKIP conditions still apply. Append suite stems for a subset, e.g. `--dav-v2 basic authz`. The optional first argument `--gosvnsync` substitutes the Go sync client in both lanes.
 
 The script prints its fresh `$TMPDIR/gosvn-accept.*` directory. `apache.tsv` is Apache **svnserve**; other lanes use `go.tsv`, `dav-v2.tsv`, `dav-v1.tsv` or `go-dav.tsv`. Each row contains test ID, status and title. `results.diff` compares the tables, `comparison.tsv` groups results, and `<lane>-<suite>.log` contains command traces including dummy credentials. **Any status difference exits 1**, even SKIP vs XFAIL or a change to PASS. Expected RA differences are not filtered. Startup failures, aborted suites and missing results (checked against `--list`) are harness errors, not completed comparisons. Test the comparator with `python3 -B scripts/acceptance/test_report.py`.
 
-The Docker build copies the read-only source and builds the CLI (including ra_serf), svnserve, Apache modules and C helpers together. The host cross-compiles gosvnserve with CGO disabled for the default mode. All tests run inside a network-isolated container on loopback, with a fresh writable cmdline copy per server and suite. Four jobs run concurrently; tests within each file run serially. No repository is mounted.
+The Docker build copies the read-only source and builds the CLI (including ra_serf), svnserve, Apache modules and C helpers together. The host cross-compiles gosvnserve with CGO disabled for the default mode. All tests run inside a network-isolated container on loopback, with a fresh writable cmdline copy per server and suite. Four jobs run concurrently; tests within each file run serially. Explicit `--parallel-instances=0` lets `Sandbox._ensure_authz` restore the default DAV rules between tests. In the disposable copy, the runner also fixes `TestRunner.list` to print the 16 `@Wimp` cases in `pegrev_parse` that 1.15.0 executes but omits from `--list`. No repository is mounted.
 
 `httpd.sh` uses the 1.15.0 `davautocheck.sh` location generator with Debian httpd 2.4. HTTPv2 and HTTPv1 refer to Subversion's DAV protocols (`SVNAdvertiseV2Protocol on/off`), not HTTP/2. Basic auth uses `htpasswd -s` (`{SHA}` plus base64 SHA-1), readable with Go's standard library. These unsalted hashes are **only for the suite's public test credentials**, not for deployment.
 
 ## 1.15.0 baseline
 
-All 20 suites (1,060 tests) on Linux with httpd 2.4.72 and serf 1.3.10:
+All 62 suites (2,007 tests per server) on Linux with httpd 2.4.72 and serf 1.3.10:
 
 | Server | PASS | SKIP | XFAIL | FAIL / XPASS |
 | --- | ---: | ---: | ---: | ---: |
-| Apache svnserve and gosvnserve | 1,025 | 9 | 26 | 0 |
-| Apache DAV HTTPv2 and HTTPv1 | 1,027 | 7 | 26 | 0 |
+| Apache svnserve | 1,834 | 108 | 65 | 0 |
+| gosvnserve | 1,824 | 108 | 65 | 10 / 0 |
+| Apache DAV HTTPv2 | 1,863 | 78 | 66 | 0 |
+| gosvn-httpd | 1,829 | 78 | 66 | 34 / 0 |
 
-Both DAV modes exit 1 with these same nine changes from svnserve. These are observations, not an allowlist.
+Against their respective Apache references, the default lane has 10 PASS → FAIL changes and `--go-dav` has 34. Both exit 1. The latter includes httpd-specific locations and redirects absent from the Go plug-in.
+
+`--dav-v2` exits 1 with these 37 changes from Apache svnserve. These are observations, not an allowlist.
 
 | svnserve → DAV | Test IDs (suite #number) |
 | --- | --- |
-| SKIP → PASS | basic #54, lock #54, lock #57, authz #28 |
+| SKIP → PASS | authz #28, basic #54, dav #1–2, lock #54 and #57, mod_authz_svn #1–2 and #4–11, mod_dav_svn #1–8, redirect #1–7 |
+| SKIP → XFAIL | mod_authz_svn #3 |
 | XFAIL → PASS | prop #42 |
 | PASS → XFAIL | lock #63, authz #35 |
 | XFAIL → SKIP | authz #13 |
@@ -47,4 +52,4 @@ Both DAV modes exit 1 with these same nine changes from svnserve. These are obse
 
 Serve `<mount-path>/<repo>` from the parent path. `--mount-path` is the decoded URL prefix, independent of the filesystem path; it defaults to the server root. The suite creates repositories and rewrites authz **after** startup. The password file is ready at launch. `--require-user` matches `Require valid-user`, including the initial OPTIONS before parallel LOCK requests. Stay in the foreground, accept TCP connections within five seconds (no stdout handshake), and exit on SIGTERM. Repeat `--location /prefix=repo:DIR` (SVNPath) or `--location /prefix=parent:DIR` (SVNParentPath) to share authentication and authz across mounts, as in `subversion/tests/cmdline/davautocheck.sh:582-635`. The separate authz-test-work authentication variants are not configured.
 
-**Setup exception:** Apache normally imports the pristine Greek and Trojan trees over the selected transport before test 1. Without `commit`, this aborts every file. The runner changes only that fixture import destination in both disposable copies to `file://`. It does not redirect any test commits. Some tests only exercise the client or use local admin tools. A pass is not necessarily evidence that a particular server operation ran.
+**Setup exception:** Apache normally imports the pristine Greek and Trojan trees over the selected transport before test 1. Without `commit`, this aborts every file. The runner sends those fixture imports to `file://` in both disposable copies. It does not redirect any test commits. Some tests only exercise the client or use local admin tools. A pass is not necessarily evidence that a particular server operation ran.

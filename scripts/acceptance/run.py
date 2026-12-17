@@ -19,10 +19,10 @@ if len(sys.argv) > 1 and sys.argv[1] in modes:
     version = subprocess.check_output(['apache2', '-v'], text=True)
     httpd_version = re.search(r'Apache/([\d.]+)', version)[1]
 
-suites = sys.argv[1:] or ('basic checkout update switch stat log blame cat info diff export prop '
-                          'copy commit revert lock authz svnsync mergeinfo merge').split()
+cmdline = Path('/src/subversion/tests/cmdline')
+suites = sys.argv[1:] or sorted(p.name.removesuffix('_tests.py') for p in cmdline.glob('*_tests.py'))
 
-if len(set(suites)) != len(suites) or not all(re.fullmatch(r'\w+', s) for s in suites):
+if not suites or len(set(suites)) != len(suites) or not all(re.fullmatch(r'\w+', s) for s in suites):
     sys.exit('Expected unique suite names, e.g. basic checkout')
 
 
@@ -49,7 +49,7 @@ def run(job):
     addr = f'127.0.0.1:{port}'
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / 'cmdline'
-        shutil.copytree('/src/subversion/tests/cmdline', root)
+        shutil.copytree(cmdline, root)
         subprocess.run(['chmod', '-R', 'u+w', root], check=True)
         # Bootstrap both pristine trees locally: otherwise missing commit aborts
         # the entire file before test 1. Test operations still use the selected transport.
@@ -58,7 +58,15 @@ def run(job):
         assert source.count('dump_dir, repos_url)') == 1
         actions.write_text(source.replace('dump_dir, repos_url)',
                           "dump_dir, 'file://' + os.path.abspath(repos_dir))"))
-        args = ['python3', script, '--bin=/bin-svn', '--tools-bin=/bin-svn']
+        # TestRunner.list() omits @Wimp tests even though run() executes them.
+        main = root / 'svntest/main.py'
+        source = main.read_text()
+        omitted = 'else:\n          print(" %3d    %-5s  %s%s"'
+        assert source.count(omitted) == 1
+        main.write_text(source.replace(omitted, 'print(" %3d    %-5s  %s%s"'))
+        # Sandbox._ensure_authz resets shared DAV rules only for explicit zero.
+        args = ['python3', script, '--bin=/bin-svn', '--tools-bin=/bin-svn',
+                '--parallel-instances=0']
         if server in ('apache', 'go'):
             binary = '/bin-svn/svnserve' if server == 'apache' else '/out/gosvnserve'
             cmd = [binary, '-d', '--foreground', '-r', root,
