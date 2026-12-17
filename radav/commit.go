@@ -783,7 +783,7 @@ func propertyElement(name string, value []byte, old *[]byte, hasOld bool) (strin
 	output.WriteString(local)
 	encoded, encoding := davxml.EncodeValue(value)
 	if value == nil {
-		output.WriteString(` V:old-value-absent="1"`)
+		output.WriteString(` V:` + davxml.Absent + `="1"`)
 	} else if encoding != "" {
 		output.WriteString(` V:encoding="base64"`)
 	}
@@ -792,7 +792,7 @@ func propertyElement(name string, value []byte, old *[]byte, hasOld bool) (strin
 		oldEncoded, oldEncoding := davxml.EncodeValue(pointerBytes(old))
 		output.WriteString(`<V:old-value`)
 		if old == nil {
-			output.WriteString(` V:old-value-absent="1"`)
+			output.WriteString(` V:` + davxml.Absent + `="1"`)
 		} else if oldEncoding != "" {
 			output.WriteString(` V:encoding="base64"`)
 		}
