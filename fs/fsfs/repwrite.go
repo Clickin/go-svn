@@ -134,7 +134,7 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 		return nil, err
 	}
 	rep := &Representation{Revision: svn.InvalidRevnum, Length: data.count, ExpandedSize: expanded.count, MD5: digest}
-	if kind != p2lDirRepresentation {
+	if kind != p2lDirRepresentation && t.filesystem.format.Number >= 4 {
 		rep.SHA1 = hex.EncodeToString(sha.Sum(nil))
 		rep.Uniquifier = t.name + "/_" + strconv.FormatInt(t.nextNode, 36)
 		t.nextNode++

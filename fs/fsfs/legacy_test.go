@@ -1,0 +1,157 @@
+package fsfs
+
+import (
+	"errors"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func TestLegacyAllocation(t *testing.T) {
+	ctx := t.Context()
+	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	begin := func(name string) *Transaction {
+		t.Helper()
+		txn, err := f.BeginTxn(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if txn.Name() != name {
+			t.Fatalf("got txn %s, want %s", txn.Name(), name)
+		}
+		return txn.(*Transaction)
+	}
+	first, second := begin("0-1"), begin("0-2")
+	for _, txn := range []*Transaction{first, second} {
+		if err := txn.root.MakeDir(ctx, "/"+txn.Name()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, txn := range []*Transaction{second, first} {
+		if _, err := txn.Commit(ctx, nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	current := filepath.Join(f.path, "db", "current")
+	if got, err := os.ReadFile(current); err != nil || string(got) != "2 3 1\n" {
+		t.Fatalf("current: %q, %v", got, err)
+	}
+	for _, name := range []string{"txn-current", "txn-current-lock", "txn-protorevs", "rep-cache.db", "min-unpacked-rev"} {
+		if _, err := os.Stat(filepath.Join(f.path, "db", name)); !os.IsNotExist(err) {
+			t.Errorf("unexpected %s: %v", name, err)
+		}
+	}
+	reused := begin("0-1")
+	if err := reused.root.MakeDir(ctx, "/new"); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceFile(current, []byte("2 bad! 1\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reused.Commit(ctx, nil, false); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("malformed current: %v", err)
+	}
+	if err := reused.Abort(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyWrites(t *testing.T) {
+	for _, tool := range []string{"svnadmin", "svnmucc", "svnlook"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(err)
+		}
+	}
+	for _, version := range []string{"1.3", "1.4", "1.5"} {
+		t.Run(version, func(t *testing.T) {
+			ctx := t.Context()
+			check := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := func(tool string, args ...string) string {
+				t.Helper()
+				out, err := exec.Command(tool, args...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s %v: %v\n%s", tool, args, err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			dir := t.TempDir()
+			repo, ref := filepath.Join(dir, "repo"), filepath.Join(dir, "ref")
+			for _, p := range []string{repo, ref} {
+				run("svnadmin", "create", "--compatible-version", version, p)
+			}
+			u := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(ref), "/")}).String()
+			file := filepath.Join(dir, "file")
+			check(os.WriteFile(file, []byte("contents"), 0600))
+			f, err := Open(ctx, repo)
+			check(err)
+			for base := svn.Revnum(0); base < 3; base++ {
+				txn, err := f.BeginTxn(ctx, base)
+				check(err)
+				if got := run("svnadmin", "lstxns", repo); got != txn.Name() {
+					t.Fatalf("lstxns: %s", got)
+				}
+				root, err := txn.Root(ctx)
+				check(err)
+				switch base {
+				case 0:
+					check(root.MakeDir(ctx, "/A"))
+					check(root.MakeFile(ctx, "/A/f"))
+					check(root.ApplyText(ctx, "/A/f", strings.NewReader("contents")))
+					check(root.ChangeNodeProp(ctx, "/A/f", "x", []byte("y")))
+					run("svnmucc", "-m", "add", "mkdir", u+"/A", "put", file, u+"/A/f", "propset", "x", "y", u+"/A/f")
+				case 1:
+					check(root.Copy(ctx, 1, "/A", "/B"))
+					run("svnmucc", "-m", "copy", "cp", "1", u+"/A", u+"/B")
+				case 2:
+					check(root.Delete(ctx, "/B"))
+					run("svnmucc", "-m", "delete", "rm", u+"/B")
+				}
+				if base != 0 {
+					txn, err = f.OpenTxn(ctx, txn.Name())
+					check(err)
+				}
+				if got := run("svnlook", "cat", "-t", txn.Name(), repo, "A/f"); got != "contents" {
+					t.Fatalf("svnlook: %s", got)
+				}
+				rev, err := txn.Commit(ctx, nil, false)
+				check(err)
+				for _, path := range []string{filepath.Join(repo, "db", "current"), f.unpackedRevisionPath(rev)} {
+					got, err := os.ReadFile(path)
+					check(err)
+					want, err := os.ReadFile(ref + strings.TrimPrefix(path, repo))
+					check(err)
+					if string(got) != string(want) {
+						t.Errorf("%s: got %q, Apache wrote %q", path, got, want)
+					}
+				}
+			}
+			run("svnadmin", "verify", repo)
+			if version == "1.3" {
+				run("svnadmin", "upgrade", repo)
+				f, err = Open(ctx, repo)
+				check(err)
+				txn, err := f.BeginTxn(ctx, 3)
+				check(err)
+				root, err := txn.Root(ctx)
+				check(err)
+				check(root.MakeDir(ctx, "/dir"))
+				_, err = txn.Commit(ctx, nil, false)
+				check(err)
+				run("svnadmin", "verify", repo)
+			}
+		})
+	}
+}

@@ -38,6 +38,12 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	if err != nil {
 		return nil, err
 	}
+	if f.format.Number < 3 {
+		t.legacyChanges, err = os.Stat(t.path("changes"))
+		if err != nil {
+			return nil, err
+		}
+	}
 	err = t.withLock(ctx, func() error { return t.load(ctx) })
 	if err != nil {
 		return nil, err
@@ -47,11 +53,16 @@ func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 
 // The changes log is append-only (transaction.c:1693-1733). Every successful
 // tree edit appends a record, even when folding will cancel the change.
-func (t *Transaction) checkFresh() error {
+func (t *Transaction) statChanges() (os.FileInfo, error) {
 	info, err := os.Stat(t.path("changes"))
-	if errors.Is(err, os.ErrNotExist) {
-		return svn.ErrFSNoSuchTransaction
+	if errors.Is(err, os.ErrNotExist) || err == nil && t.legacyChanges != nil && !os.SameFile(t.legacyChanges, info) {
+		return nil, svn.ErrFSNoSuchTransaction
 	}
+	return info, err
+}
+
+func (t *Transaction) checkFresh() error {
+	info, err := t.statChanges()
 	if err != nil {
 		return err
 	}

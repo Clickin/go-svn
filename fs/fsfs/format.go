@@ -36,7 +36,7 @@ func parseFormat(data []byte) (Format, error) {
 		return Format{}, formatError("missing FSFS format number")
 	}
 	number, err := strconv.Atoi(strings.TrimSpace(scanner.Text()))
-	if err != nil || number < 1 || number > 8 {
+	if err != nil || number < 1 || number == 5 || number > 8 {
 		return Format{}, formatError("unsupported FSFS format %q", strings.TrimSpace(scanner.Text()))
 	}
 	format := Format{Number: number, Layout: LayoutLinear, Addressing: AddressingPhysical}
@@ -47,6 +47,9 @@ func parseFormat(data []byte) (Format, error) {
 		}
 		switch fields[0] {
 		case "layout":
+			if number < 3 {
+				return Format{}, formatError("FSFS format %d does not support layout options", number)
+			}
 			if len(fields) == 2 && fields[1] == string(LayoutLinear) {
 				format.Layout = LayoutLinear
 				format.ShardSize = 0
@@ -60,6 +63,9 @@ func parseFormat(data []byte) (Format, error) {
 				return Format{}, formatError("invalid layout %q", scanner.Text())
 			}
 		case "addressing":
+			if number < 7 {
+				return Format{}, formatError("FSFS format %d does not support addressing options", number)
+			}
 			if len(fields) != 2 || fields[1] != string(AddressingPhysical) && fields[1] != string(AddressingLogical) {
 				return Format{}, formatError("invalid addressing %q", scanner.Text())
 			}
@@ -71,8 +77,9 @@ func parseFormat(data []byte) (Format, error) {
 	if err := scanner.Err(); err != nil {
 		return Format{}, err
 	}
-	if format.Number < 7 && format.Addressing != AddressingPhysical || format.Number >= 7 && format.Addressing != AddressingLogical {
-		return Format{}, formatError("FSFS format %d does not support %s addressing", format.Number, format.Addressing)
+	// fs_fs.c:573,1385: upgrades preserve physical addressing, even in format 8.
+	if format.Addressing == AddressingLogical && format.Layout != LayoutSharded {
+		return Format{}, formatError("logical addressing requires a sharded layout")
 	}
 	return format, nil
 }

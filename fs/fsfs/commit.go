@@ -49,6 +49,8 @@ type commitBuilder struct {
 	items       []*revisionItem
 	offset      int64
 	physical    bool
+	startNode   uint64
+	startCopy   uint64
 	props       map[string]repCandidate
 	reps        []*Representation
 }
@@ -67,7 +69,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		return err
 	})
 	if committed.IsValid() {
-		if cleanup := removeIfExists(transaction.protorevPath() + "-lock"); err == nil {
+		if cleanup := transaction.finishRemoval(); err == nil {
 			err = cleanup
 		}
 	}
@@ -78,7 +80,7 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 	committed := svn.InvalidRevnum
 	var reps []*Representation
 	err := transaction.filesystem.withDBLock(ctx, "write-lock", func() error {
-		youngest, err := transaction.filesystem.YoungestRevision(ctx)
+		youngest, startNode, startCopy, err := transaction.filesystem.readCurrent(ctx)
 		if err != nil {
 			return err
 		}
@@ -89,7 +91,7 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 		}
 		locked := make(map[string]*svn.Lock)
 		for nodePath, change := range transaction.changes {
-			if change.Kind == fsapi.ChangeReplace || change.Kind == fsapi.ChangeDelete && change.NodeKind == svn.NodeDir {
+			if change.Kind == fsapi.ChangeReplace || change.Kind == fsapi.ChangeDelete && change.NodeKind != svn.NodeFile {
 				// Removing a directory also touches locked descendants.
 				locks, err := transaction.filesystem.GetLocks(ctx, nodePath, svn.DepthInfinity)
 				if err != nil {
@@ -117,6 +119,17 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 		}
 		next := youngest + 1
 		builder := &commitBuilder{transaction: transaction, revision: next, nextItem: 3 + int64(len(transaction.entries)), nodes: make(map[*txnNode]*commitNode), offset: transaction.protoSize, physical: transaction.filesystem.format.Addressing == AddressingPhysical}
+		currentPath := filepath.Join(transaction.filesystem.path, "db", "current")
+		current := strconv.FormatInt(int64(next), 10) + "\n"
+		if transaction.filesystem.format.Number < 3 {
+			// transaction.c:3509: count even IDs of nodes deleted in the transaction.
+			builder.startNode, builder.startCopy = startNode, startCopy
+			node, copyID := startNode+uint64(transaction.nextNode), startCopy+uint64(transaction.nextCopy)
+			if node < startNode || copyID < startCopy {
+				return svn.ErrFSCorrupt
+			}
+			current = fmt.Sprintf("%d %s %s\n", next, strconv.FormatUint(node, 36), strconv.FormatUint(copyID, 36))
+		}
 		if transaction.filesystem.config.EnableRepSharing {
 			builder.props = make(map[string]repCandidate)
 		}
@@ -162,8 +175,7 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 			_ = os.Remove(revpropPath)
 			return err
 		}
-		currentPath := filepath.Join(transaction.filesystem.path, "db", "current")
-		if err := replaceFile(currentPath, []byte(strconv.FormatInt(int64(next), 10)+"\n"), 0o666); err != nil {
+		if err := replaceFile(currentPath, []byte(current), 0o666); err != nil {
 			return err
 		}
 		// libsvn_fs_fs/transaction.c:3916-3926. The rename publishes the revision,
@@ -318,9 +330,12 @@ func (builder *commitBuilder) buildNode(ctx context.Context, node *txnNode) erro
 	if builder.physical || node != builder.transaction.root.node {
 		item = builder.nextNumber()
 	}
-	nodeID, copyID := node.baseNode.ID.Node, node.copyID(builder.revision)
+	nodeID, copyID := node.baseNode.ID.Node, node.copyID()
+	if strings.HasPrefix(copyID, "_") {
+		copyID = builder.permanentIDPart(copyID, builder.startCopy)
+	}
 	if node.newNode {
-		nodeID = permanentIDPart(node.temporaryID, builder.revision)
+		nodeID = builder.permanentIDPart(node.temporaryID, builder.startNode)
 	}
 	info.id = ID{Node: nodeID, Copy: copyID, Revision: builder.revision, Item: item}
 
@@ -376,20 +391,18 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) ([]byte, error) 
 	var data bytes.Buffer
 	for _, nodePath := range paths {
 		change := builder.transaction.changes[nodePath]
-		id := "0.0.r0/2"
-		if node, _, err := builder.transaction.root.lookup(ctx, nodePath); err == nil && node != nil {
-			if info := builder.nodes[node]; info != nil {
-				id = info.id.String()
-			} else {
-				id = node.baseNode.ID.String()
+		id := builder.transaction.legacyIDs[nodePath]
+		if id == "" {
+			id = "0.0.r0/2"
+			if node, _, err := builder.transaction.root.lookup(ctx, nodePath); err == nil && node != nil {
+				if info := builder.nodes[node]; info != nil {
+					id = info.id.String()
+				} else {
+					id = node.baseNode.ID.String()
+				}
 			}
 		}
-		fmt.Fprintf(&data, "%s %s-%s %t %t false %s\n", id, change.Kind, change.NodeKind.String(), change.TextModified, change.PropsModified, change.Path)
-		if change.CopyFromRev.IsValid() && change.CopyFromPath != "" {
-			fmt.Fprintf(&data, "%d %s\n", change.CopyFromRev, change.CopyFromPath)
-		} else {
-			fmt.Fprintln(&data)
-		}
+		builder.transaction.writeChange(&data, id, change)
 	}
 	fmt.Fprintln(&data)
 	return data.Bytes(), nil
@@ -527,13 +540,18 @@ func sortedTxnChildren(children map[string]*txnNode) []string {
 	return names
 }
 
-func permanentIDPart(temporary string, revision svn.Revnum) string {
+// transaction.c:3091: global base-36 IDs before format 3, revision-local thereafter.
+func (b *commitBuilder) permanentIDPart(temporary string, start uint64) string {
 	counter := strings.TrimPrefix(temporary, "_")
 	if counter == "" {
 		counter = "0"
 	}
+	if start != 0 {
+		n, _ := strconv.ParseUint(counter, 36, 64) // validated when restoring mutable IDs
+		return strconv.FormatUint(start+n, 36)
+	}
 	// Apache libsvn_fs_fs/id.c:171-175 uses a base-36 counter but a decimal revision.
-	return counter + "-" + strconv.FormatInt(int64(revision), 10)
+	return counter + "-" + strconv.FormatInt(int64(b.revision), 10)
 }
 
 func (filesystem *FS) unpackedRevisionPath(revision svn.Revnum) string {

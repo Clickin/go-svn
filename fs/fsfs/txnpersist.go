@@ -76,15 +76,8 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 	if changed.dirty {
 		id = t.txnNodeID(changed)
 	}
-	fmt.Fprintf(&data, "%s %s-%s %t %t", id, kind, changed.kind.String(), text, props)
-	if t.filesystem.format.Addressing == AddressingLogical {
-		data.WriteString(" false")
-	}
-	fmt.Fprintf(&data, " %s\n", name)
-	if rev.IsValid() {
-		fmt.Fprintf(&data, "%d %s", rev, copyPath)
-	}
-	data.WriteByte('\n')
+	t.rememberLegacyID(name, id)
+	t.writeChange(&data, id, fsapi.PathChange{Path: name, Kind: kind, NodeKind: changed.kind, TextModified: text, PropsModified: props, CopyFromPath: copyPath, CopyFromRev: rev})
 	if err := appendFile(t.path("changes"), data.Bytes()); err != nil {
 		return err
 	}
@@ -137,7 +130,7 @@ func appendFile(name string, data []byte) error {
 }
 
 func (transaction *Transaction) txnNodeID(node *txnNode) string {
-	nodeID, copyID := node.baseNode.ID.Node, node.copyID(svn.InvalidRevnum)
+	nodeID, copyID := node.baseNode.ID.Node, node.copyID()
 	if node.newNode {
 		nodeID = node.temporaryID
 	}
@@ -175,6 +168,9 @@ func (transaction *Transaction) nodeRecord(node *txnNode, text, properties *Repr
 }
 
 func (node *txnNode) writeMergeinfoHeaders(record *bytes.Buffer) {
+	if node.base == nil || node.base.filesystem.format.Number < 3 {
+		return
+	}
 	if node.baseNode.HasMergeinfoCount {
 		fmt.Fprintf(record, "minfo-cnt: %d\n", node.baseNode.MergeinfoCount)
 	}

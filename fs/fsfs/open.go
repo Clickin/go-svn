@@ -144,14 +144,40 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 }
 
 func (filesystem *FS) YoungestRevision(ctx context.Context) (svn.Revnum, error) {
+	rev, _, _, err := filesystem.readCurrent(ctx)
+	return rev, err
+}
+
+// util.c:460-490: upgrades may leave old IDs after the revision number.
+// Only formats 1 and 2 need those counters to allocate the next revision.
+func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint64, error) {
 	if err := ctx.Err(); err != nil {
-		return svn.InvalidRevnum, err
+		return svn.InvalidRevnum, 0, 0, err
 	}
-	number, err := readNumber(filepath.Join(filesystem.path, "db", "current"))
-	if err != nil || number < 0 {
-		return svn.InvalidRevnum, fmt.Errorf("%w: invalid current revision", svn.ErrFSCorrupt)
+	path := filepath.Join(filesystem.path, "db", "current")
+	if filesystem.format.Number >= 3 {
+		number, err := readNumber(path)
+		if err != nil || number < 0 {
+			return svn.InvalidRevnum, 0, 0, fmt.Errorf("%w: invalid current revision", svn.ErrFSCorrupt)
+		}
+		return svn.Revnum(number), 0, 0, nil
 	}
-	return svn.Revnum(number), nil
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return svn.InvalidRevnum, 0, 0, err
+	}
+	line, ok := strings.CutSuffix(string(data), "\n")
+	fields := strings.Split(line, " ")
+	if !ok || len(fields) != 3 {
+		return svn.InvalidRevnum, 0, 0, svn.ErrFSCorrupt
+	}
+	rev, revErr := strconv.ParseUint(fields[0], 10, 63)
+	node, nodeErr := strconv.ParseUint(fields[1], 36, 64)
+	copyID, copyErr := strconv.ParseUint(fields[2], 36, 64)
+	if revErr != nil || nodeErr != nil || copyErr != nil || node == 0 || copyID == 0 {
+		return svn.InvalidRevnum, 0, 0, svn.ErrFSCorrupt
+	}
+	return svn.Revnum(rev), node, copyID, nil
 }
 
 func readNumber(path string) (int64, error) {
