@@ -284,7 +284,7 @@ func TestAtomicAndBinaryPropertyXML(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(body)
-	if !strings.Contains(text, `V:encoding="base64"`) || !strings.Contains(text, `<V:old-value V:old-value-absent="1">`) || !strings.Contains(text, `</V:old-value>AAEC`) {
+	if !strings.Contains(text, `V:encoding="base64"`) || !strings.Contains(text, `<V:old-value V:absent="1">`) || !strings.Contains(text, `</V:old-value>AAEC`) {
 		t.Fatalf("body=%s", text)
 	}
 	old := []byte("current")
@@ -293,7 +293,7 @@ func TestAtomicAndBinaryPropertyXML(t *testing.T) {
 		t.Fatal(err)
 	}
 	text = string(body)
-	if !strings.Contains(text, `C:custom:prop V:old-value-absent="1"`) || !strings.Contains(text, `<V:old-value>current</V:old-value>`) {
+	if !strings.Contains(text, `C:custom:prop V:absent="1"`) || !strings.Contains(text, `<V:old-value>current</V:old-value>`) {
 		t.Fatalf("delete body=%s", text)
 	}
 }

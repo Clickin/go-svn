@@ -19,6 +19,9 @@ const (
 	Custom  = "http://subversion.tigris.org/xmlns/custom/"
 )
 
+// Absent marks a missing property in an atomic PROPPATCH (svn_dav_protocol.h:55-56).
+const Absent = "absent"
+
 // Svndiff is the media type for Subversion text deltas.
 const Svndiff = "application/vnd.svn-svndiff"
 
