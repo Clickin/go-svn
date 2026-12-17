@@ -310,6 +310,9 @@ func (session *Session) GetLocks(ctx context.Context, path string, depth svn.Dep
 
 func (session *Session) GetDeletedRev(ctx context.Context, path string, pegRevision, endRevision svn.Revnum) (svn.Revnum, error) {
 	items, err := session.conn.command(ctx, "get-deleted-rev", String([]byte(path)), Number(uint64(pegRevision)), Number(uint64(endRevision)))
+	if errors.Is(err, svn.ErrEntryMissingRevision) {
+		return svn.InvalidRevnum, nil
+	}
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
