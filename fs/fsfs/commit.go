@@ -158,7 +158,7 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 		if err := writeHashAtomic(revpropPath, properties); err != nil {
 			return err
 		}
-		if err := transaction.finalize(revisionPath, revisionData); err != nil {
+		if err := transaction.finalize(revisionPath, revisionData, youngest); err != nil {
 			_ = os.Remove(revpropPath)
 			return err
 		}
@@ -193,7 +193,16 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 
 // transaction.c: write_final_rev. Append only metadata and publish the
 // synced protorev before advancing current.
-func (t *Transaction) finalize(dest string, suffix []byte) (err error) {
+func (t *Transaction) finalize(dest string, suffix []byte, previous svn.Revnum) (err error) {
+	// libsvn_fs_fs/transaction.c:3890-3895, util.c:631: inherit the previous revision (possibly packed).
+	ref, _, _, err := t.filesystem.revisionPath(previous)
+	if err != nil {
+		return err
+	}
+	perms, err := os.Stat(ref)
+	if err != nil {
+		return err
+	}
 	name := t.protorevPath()
 	f, err := os.OpenFile(name, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
@@ -209,7 +218,7 @@ func (t *Transaction) finalize(dest string, suffix []byte) (err error) {
 		return err
 	}
 	if _, err = f.Write(suffix); err == nil {
-		err = f.Chmod(0444)
+		err = f.Chmod(perms.Mode().Perm())
 	}
 	if err == nil {
 		err = syncFile(f)
