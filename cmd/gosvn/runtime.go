@@ -26,6 +26,7 @@ const (
 )
 
 type globalOptions struct {
+	messageSet     bool
 	configDir      string
 	configOptions  []string
 	username       string
@@ -37,60 +38,106 @@ type globalOptions struct {
 
 func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 	var options globalOptions
-	remaining := make([]string, 0, len(args))
-	for index := 0; index < len(args); index++ {
-		argument := args[index]
-		name, inlineValue, hasInline := strings.Cut(argument, "=")
-		requireValue := func() (string, error) {
-			if hasInline {
-				return inlineValue, nil
+	var flags, operands []string
+	var terminated, versionRequested bool
+	for len(args) > 0 {
+		arg := args[0]
+		args = args[1:]
+		if arg == "--" {
+			terminated = true
+			operands = append(operands, args...)
+			break
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			operands = append(operands, arg)
+			continue
+		}
+		name, value, inline := strings.Cut(strings.TrimPrefix(arg, "-"), "=")
+		if strings.HasPrefix(name, "-") {
+			name = name[1:]
+			if len(name) == 1 && shortOptions[name[0]] != "" {
+				name = shortOptions[name[0]]
 			}
-			index++
-			if index >= len(args) {
-				return "", fmt.Errorf("%s requires a value", name)
+		} else if !knownOption(name) {
+			// A short option taking a value consumes the rest of the cluster.
+			cluster := arg[1:]
+			for len(cluster) > 0 {
+				name = shortOptions[cluster[0]]
+				if name == "" {
+					return options, nil, fmt.Errorf("invalid option: -%c", cluster[0])
+				}
+				cluster = cluster[1:]
+				if takesValue(name) {
+					value, inline = strings.TrimPrefix(cluster, "="), cluster != ""
+					break
+				}
+				if cluster == "" {
+					break
+				}
+				flags = append(flags, "--"+name)
 			}
-			return args[index], nil
+		}
+		if name == "cl" {
+			name = "changelist"
+		}
+		if takesValue(name) && !inline {
+			if len(args) == 0 {
+				return options, nil, fmt.Errorf("--%s requires a value", name)
+			}
+			value, args = args[0], args[1:]
 		}
 		switch name {
-		case "--config-dir":
-			value, err := requireValue()
-			if err != nil {
-				return options, nil, err
-			}
+		case "config-dir":
 			options.configDir = value
-		case "--config-option":
-			value, err := requireValue()
-			if err != nil {
-				return options, nil, err
-			}
+		case "config-option":
 			options.configOptions = append(options.configOptions, value)
-		case "--username":
-			value, err := requireValue()
-			if err != nil {
-				return options, nil, err
-			}
+		case "username":
 			options.username = value
-		case "--password":
-			value, err := requireValue()
-			if err != nil {
-				return options, nil, err
-			}
+		case "password":
 			options.password = value
-		case "--non-interactive":
+		case "non-interactive":
 			options.nonInteractive = true
-		case "--no-auth-cache":
+		case "no-auth-cache":
 			options.noAuthCache = true
-		case "--trust-server-cert-failures":
-			value, err := requireValue()
-			if err != nil {
-				return options, nil, err
-			}
+		case "trust-server-cert-failures":
 			options.trustFailures = value
+		case "message":
+			options.messageSet = true
+			flags = append(flags, "--message="+value)
+		case "help":
+			operands = append([]string{"help"}, operands...)
+		case "version":
+			versionRequested = true
 		default:
-			remaining = append(remaining, argument)
+			flag := "--" + name
+			if takesValue(name) || inline {
+				flag += "=" + value
+			}
+			flags = append(flags, flag)
 		}
 	}
-	return options, remaining, nil
+	if len(operands) == 0 {
+		if versionRequested {
+			return options, []string{"version"}, nil
+		}
+		return options, flags, nil
+	}
+	command := canonicalCommand(operands[0])
+	if versionRequested && command != "help" {
+		return options, nil, &optionError{command, "version"}
+	}
+	if allowed, ok := acceptedOptions[command]; ok {
+		for _, flag := range flags {
+			name, _, _ := strings.Cut(flag[2:], "=")
+			if knownOption(name) && !containsOption(allowed, name) {
+				return options, nil, &optionError{command, name}
+			}
+		}
+	}
+	if len(flags) > 0 || terminated {
+		flags = append(flags, "--")
+	}
+	return options, append(append([]string{operands[0]}, flags...), operands[1:]...), nil
 }
 
 func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Writer) (*ra.Callbacks, error) {

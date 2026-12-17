@@ -2,11 +2,37 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
 
+// Like svn_cl__local_style_skip_ancestor, never synthesize ../ paths.
+func displayPath(path string) string {
+	if path == "" {
+		return "."
+	}
+	if !filepath.IsAbs(path) {
+		if strings.Contains(path, "://") {
+			return path
+		}
+		return filepath.Clean(path)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return path
+	}
+	rel, err := filepath.Rel(cwd, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return path
+	}
+	return rel
+}
+
 func (cmd *command) notify(event notify.Notify) {
+	event.Path = displayPath(event.Path)
 	switch event.Action {
 	case notify.ActionUpdateAdd:
 		fmt.Fprintf(cmd.stdout, "A    %s\n", event.Path)
@@ -17,15 +43,18 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionUpdateReplace:
 		fmt.Fprintf(cmd.stdout, "R    %s\n", event.Path)
 	case notify.ActionCommitAdded:
-		fmt.Fprintf(cmd.stdout, "Adding         %s\n", event.Path)
+		if event.Revision == 0 {
+			fmt.Fprintf(cmd.stdout, "A         %s\n", event.Path)
+		}
 	case notify.ActionCommitDeleted:
-		fmt.Fprintf(cmd.stdout, "Deleting       %s\n", event.Path)
+		if event.Revision == 0 {
+			fmt.Fprintf(cmd.stdout, "D         %s\n", event.Path)
+		}
 	case notify.ActionCommitModified:
 		fmt.Fprintf(cmd.stdout, "Sending        %s\n", event.Path)
 	case notify.ActionCommitReplaced:
 		fmt.Fprintf(cmd.stdout, "Replacing      %s\n", event.Path)
-	case notify.ActionCommitPostfixTxdelta:
-		fmt.Fprintln(cmd.stdout, "Transmitting file data .done")
+
 	case notify.ActionPropertyAdded:
 		fmt.Fprintf(cmd.stdout, "property 'added' set on '%s'\n", event.Path)
 	case notify.ActionPropertyModified:
@@ -33,7 +62,11 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionPropertyDeleted:
 		fmt.Fprintf(cmd.stdout, "property deleted from '%s'\n", event.Path)
 	case notify.ActionLocked:
-		fmt.Fprintf(cmd.stdout, "'%s' locked by user.\n", event.Path)
+		if event.Lock != nil {
+			fmt.Fprintf(cmd.stdout, "'%s' locked by user '%s'.\n", event.Path, event.Lock.Owner)
+		} else {
+			fmt.Fprintf(cmd.stdout, "'%s' locked by user.\n", event.Path)
+		}
 	case notify.ActionUnlocked:
 		fmt.Fprintf(cmd.stdout, "'%s' unlocked.\n", event.Path)
 	case notify.ActionChangelistSet:

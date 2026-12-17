@@ -142,7 +142,7 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", info.Revision)
+		fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 	}
 	return nil
 }
@@ -194,7 +194,7 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 		}
 		info, err := cmd.client.DeleteURL(ctx, root, paths, revision, svn.Props{props.Log: []byte(logMessage)})
 		if err == nil {
-			fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", info.Revision)
+			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 		}
 		return err
 	}
@@ -241,7 +241,7 @@ func (cmd *command) copy(ctx context.Context, args []string) error {
 		}
 		commit, err := cmd.client.CopyURLWithOptions(ctx, root, flags.Arg(0), destination, revision, info.Kind, client.CopyURLOptions{RevisionProperties: svn.Props{props.Log: []byte(logMessage)}, PinExternals: *pinExternals})
 		if err == nil {
-			fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", commit.Revision)
+			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
 		}
 		return err
 	}
@@ -274,7 +274,7 @@ func (cmd *command) move(ctx context.Context, args []string) error {
 		}
 		commit, err := cmd.client.MoveURL(ctx, root, flags.Arg(0), destination, info.Revision, info.Kind, svn.Props{props.Log: []byte(logMessage)})
 		if err == nil {
-			fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", commit.Revision)
+			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
 		}
 		return err
 	}
@@ -303,7 +303,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 		}
 		info, err := cmd.client.MkdirURL(ctx, root, paths, *parents, svn.Props{props.Log: []byte(logMessage)})
 		if err == nil {
-			fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", info.Revision)
+			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 		}
 		return err
 	}
@@ -512,7 +512,7 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	}
 	info, err := cmd.client.Import(ctx, flags.Arg(0), root, destination, client.ImportOptions{RevisionProperties: svn.Props{props.Log: []byte(logMessage)}, Depth: svn.DepthInfinity, Parents: *parents, NoIgnore: *noIgnore})
 	if err == nil {
-		fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", info.Revision)
+		fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 	}
 	return err
 }
@@ -732,14 +732,14 @@ func (cmd *command) repositoryTargets(ctx context.Context, values []string) (str
 }
 
 func (cmd *command) logMessage(value, filename string) (string, error) {
-	if value != "" && filename != "" {
+	if cmd.global.messageSet && filename != "" {
 		return "", fmt.Errorf("--message and --file are mutually exclusive")
 	}
 	if filename != "" {
 		contents, err := os.ReadFile(filename)
 		return string(contents), err
 	}
-	if value != "" {
+	if cmd.global.messageSet {
 		return value, nil
 	}
 	if cmd.global.nonInteractive {

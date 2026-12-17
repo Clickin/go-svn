@@ -41,6 +41,10 @@ func main() {
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	options, remaining, err := parseGlobalOptions(args)
+	if _, ok := err.(*optionError); ok {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "gosvn: E%06d: %v\n", errorCode(err), err)
 		return 1
@@ -145,17 +149,25 @@ func (cmd *command) usage() {
 	fmt.Fprintln(cmd.stdout, "subcommands: add, blame, cat, changelist, checkout, cleanup, commit, copy, delete, diff, export, import, info, list, lock, log, merge, mkdir, move, propdel, propget, proplist, propset, resolve, revert, status, switch, unlock, update, upgrade, help, version")
 }
 
-func (cmd *command) commandHelp(name string) error {
+func canonicalCommand(name string) string {
 	canonical := map[string]string{
 		"co": "checkout", "up": "update", "sw": "switch", "ci": "commit",
 		"del": "delete", "remove": "delete", "rm": "delete", "cp": "copy",
 		"mv": "move", "rename": "move", "ren": "move", "pset": "propset", "ps": "propset",
-		"pdel": "propdel", "pd": "propdel", "resolved": "resolve", "cl": "changelist",
+		"pdel": "propdel", "pd": "propdel", "cl": "changelist",
 		"ls": "list", "stat": "status", "st": "status", "praise": "blame", "annotate": "blame",
 		"di": "diff", "plist": "proplist", "pl": "proplist", "pget": "propget", "pg": "propget",
 	}
 	if resolved := canonical[name]; resolved != "" {
 		name = resolved
+	}
+	return name
+}
+
+func (cmd *command) commandHelp(name string) error {
+	name = canonicalCommand(name)
+	if name == "resolved" {
+		name = "resolve"
 	}
 	known := map[string]bool{
 		"add": true, "blame": true, "cat": true, "changelist": true, "checkout": true,
@@ -308,6 +320,7 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 		var statuses []*wc.Status
 		err = database.Status(ctx, target, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: *verbose}, func(status *wc.Status) error {
 			copy := *status
+			copy.Path = displayPath(copy.Path)
 			statuses = append(statuses, &copy)
 			return nil
 		})
