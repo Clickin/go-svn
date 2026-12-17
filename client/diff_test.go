@@ -2,11 +2,53 @@ package client
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+type failingDiffWriter struct {
+	remaining int
+	failed    bool
+	retried   bool
+}
+
+func (w *failingDiffWriter) Write(p []byte) (int, error) {
+	if w.failed {
+		w.retried = true
+		return 0, io.ErrClosedPipe
+	}
+	if len(p) > w.remaining {
+		w.failed = true
+		return w.remaining, io.ErrUnexpectedEOF
+	}
+	w.remaining -= len(p)
+	return len(p), nil
+}
+
+func TestDiffWriteError(t *testing.T) {
+	right := map[string]diffNode{
+		"a": {kind: svn.NodeFile, content: []byte("line\n")},
+		"b": {kind: svn.NodeFile, content: []byte{0, 1}, properties: svn.Props{"svn:mime-type": []byte("application/octet-stream")}},
+	}
+	var patch bytes.Buffer
+	if err := emitDiff(&patch, nil, right, 0, 1, DiffOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, section := range []string{"Index:", "@@", "Cannot display", "Property changes", "Added:", "##"} {
+		offset := strings.Index(patch.String(), section)
+		if offset < 0 {
+			t.Fatalf("missing %s", section)
+		}
+		w := &failingDiffWriter{remaining: offset + 1}
+		if err := emitDiff(w, nil, right, 0, 1, DiffOptions{}, nil); !errors.Is(err, io.ErrUnexpectedEOF) || w.retried {
+			t.Errorf("%s: got %v, retried=%v, want first write error", section, err, w.retried)
+		}
+	}
+}
 
 func TestEmitDiffLabelsAbsentSidesAsNonexistent(t *testing.T) {
 	left := map[string]diffNode{

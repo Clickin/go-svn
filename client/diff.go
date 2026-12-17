@@ -158,6 +158,8 @@ func (client *Client) diffSnapshot(ctx context.Context, value DiffTarget, depth 
 		rootRepositoryPath = target.workingInfo.RepositoryPath
 	}
 	nodes["."] = diffNode{kind: svn.NodeDir, properties: rootProperties, displayPath: displayPath, repositoryPath: rootRepositoryPath}
+	// Finish the streaming List response before reusing its RA session.
+	var children []string
 	err = target.listChildren(ctx, nil, depth, svn.DirentKind, func(name string, entry *svn.Dirent) error {
 		nodeDisplayPath := name
 		if target.workingInfo != nil {
@@ -168,24 +170,35 @@ func (client *Client) diffSnapshot(ctx context.Context, value DiffTarget, depth 
 			nodeRepositoryPath = path.Join(rootRepositoryPath, name)
 		}
 		node := diffNode{kind: entry.Kind, displayPath: nodeDisplayPath, repositoryPath: nodeRepositoryPath}
-		if entry.Kind == svn.NodeFile {
+		nodes[name] = node
+		children = append(children, name)
+		return ctx.Err()
+	})
+	if err != nil {
+		return nil, svn.InvalidRevnum, err
+	}
+	for _, name := range children {
+		if err := ctx.Err(); err != nil {
+			return nil, svn.InvalidRevnum, err
+		}
+		node := nodes[name]
+		if node.kind == svn.NodeFile {
 			var content bytes.Buffer
 			_, properties, err := target.session.GetFile(ctx, path.Join(target.path, name), target.revision, &content, true)
 			if err != nil {
-				return err
+				return nil, svn.InvalidRevnum, err
 			}
 			node.content, node.properties = content.Bytes(), properties
 		} else {
 			_, _, properties, err := target.session.GetDir(ctx, path.Join(target.path, name), target.revision, 0)
 			if err != nil {
-				return err
+				return nil, svn.InvalidRevnum, err
 			}
 			node.properties = properties
 		}
 		nodes[name] = node
-		return nil
-	})
-	return nodes, target.revision, err
+	}
+	return nodes, target.revision, nil
 }
 
 func workingDiffSnapshot(ctx context.Context, target *resolvedTarget, depth svn.Depth) (map[string]diffNode, error) {
@@ -329,7 +342,9 @@ func emitDiff(output io.Writer, left, right map[string]diffNode, leftRevision, r
 		textChanged := !bytes.Equal(oldNode.content, newNode.content) || oldExists != newExists
 		if !textChanged && !propertiesChanged {
 			if options.workingCopy && newNode.copied {
-				fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName)
+				if _, err := fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -349,7 +364,9 @@ func emitDiff(output io.Writer, left, right map[string]diffNode, leftRevision, r
 			if status == 'D' {
 				marker = "deleted"
 			}
-			fmt.Fprintf(output, "Index: %s (%s)\n===================================================================\n", displayName, marker)
+			if _, err := fmt.Fprintf(output, "Index: %s (%s)\n===================================================================\n", displayName, marker); err != nil {
+				return err
+			}
 			wroteHeader = true
 		}
 		if kind == svn.NodeFile && textChanged && !options.PropertiesOnly && !(status == 'A' && options.NoDiffAdded) && !(status == 'D' && options.NoDiffDeleted) {
@@ -374,20 +391,38 @@ func emitDiff(output io.Writer, left, right map[string]diffNode, leftRevision, r
 			} else if !rightRevision.IsValid() {
 				newLabel = newPath + "\t(working copy)"
 			}
-			binary := props.IsBinaryMIMEType(string(oldNode.properties[props.MIMEType])) || props.IsBinaryMIMEType(string(newNode.properties[props.MIMEType]))
+			oldMIME, newMIME := string(oldNode.properties[props.MIMEType]), string(newNode.properties[props.MIMEType])
+			oldBinary, newBinary := props.IsBinaryMIMEType(oldMIME), props.IsBinaryMIMEType(newMIME)
+			binary := oldBinary || newBinary
 			textDiff := internaldiff.Unified(oldNode.content, newNode.content, oldLabel, newLabel, diffOptions)
-			if binary || len(textDiff) != 0 || options.Git {
-				fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName)
+			if binary || len(textDiff) != 0 || options.Git || !oldExists {
+				if _, err := fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName); err != nil {
+					return err
+				}
 				if options.Git {
-					fmt.Fprintf(output, "diff --git %s %s\n", oldPath, newPath)
+					if _, err := fmt.Fprintf(output, "diff --git %s %s\n", oldPath, newPath); err != nil {
+						return err
+					}
 					if status == 'A' {
-						fmt.Fprintf(output, "new file mode %s\n", gitFileMode(newNode))
+						if _, err := fmt.Fprintf(output, "new file mode %s\n", gitFileMode(newNode)); err != nil {
+							return err
+						}
 					} else if status == 'D' {
-						fmt.Fprintf(output, "deleted file mode %s\n", gitFileMode(oldNode))
+						if _, err := fmt.Fprintf(output, "deleted file mode %s\n", gitFileMode(oldNode)); err != nil {
+							return err
+						}
 					}
 				}
 				if binary {
-					fmt.Fprintln(output, "Cannot display: file marked as a binary type.")
+					mime := newMIME
+					if oldBinary && !newBinary {
+						mime = oldMIME
+					} else if oldBinary && oldMIME != newMIME {
+						mime = fmt.Sprintf("(%s, %s)", oldMIME, newMIME)
+					}
+					if _, err := fmt.Fprintf(output, "Cannot display: file marked as a binary type.\nsvn:mime-type = %s\n", mime); err != nil {
+						return err
+					}
 				} else if _, err := output.Write(textDiff); err != nil {
 					return err
 				}
@@ -397,7 +432,9 @@ func emitDiff(output io.Writer, left, right map[string]diffNode, leftRevision, r
 		if propertiesChanged && !options.IgnoreProperties {
 			if !wroteHeader {
 				oldPath, newPath := displayName, displayName
-				fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName)
+				if _, err := fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName); err != nil {
+					return err
+				}
 				if options.Git {
 					repositoryPath := newNode.repositoryPath
 					if repositoryPath == "" {
@@ -407,7 +444,9 @@ func emitDiff(output io.Writer, left, right map[string]diffNode, leftRevision, r
 						repositoryPath = name
 					}
 					oldPath, newPath = "a/"+repositoryPath, "b/"+repositoryPath
-					fmt.Fprintf(output, "diff --git %s %s\n", oldPath, newPath)
+					if _, err := fmt.Fprintf(output, "diff --git %s %s\n", oldPath, newPath); err != nil {
+						return err
+					}
 				}
 				oldLabel := oldPath + "\t(revision " + revisionString(leftRevision) + ")"
 				newLabel := newPath + "\t(revision " + revisionString(rightRevision) + ")"
@@ -419,7 +458,9 @@ func emitDiff(output io.Writer, left, right map[string]diffNode, leftRevision, r
 				} else if !rightRevision.IsValid() {
 					newLabel = newPath + "\t(working copy)"
 				}
-				fmt.Fprintf(output, "--- %s\n+++ %s\n", oldLabel, newLabel)
+				if _, err := fmt.Fprintf(output, "--- %s\n+++ %s\n", oldLabel, newLabel); err != nil {
+					return err
+				}
 			}
 			if err := emitPropertyDiff(output, displayName, oldNode.properties, newNode.properties); err != nil {
 				return err
@@ -481,7 +522,9 @@ func emitPropertyDiff(output io.Writer, name string, oldProperties, newPropertie
 			continue
 		}
 		if !wroteHeader {
-			fmt.Fprintf(output, "\nProperty changes on: %s\n___________________________________________________________________\n", name)
+			if _, err := fmt.Fprintf(output, "\nProperty changes on: %s\n___________________________________________________________________\n", name); err != nil {
+				return err
+			}
 			wroteHeader = true
 		}
 		action := "Modified"
@@ -490,7 +533,9 @@ func emitPropertyDiff(output io.Writer, name string, oldProperties, newPropertie
 		} else if !newExists {
 			action = "Deleted"
 		}
-		fmt.Fprintf(output, "%s: %s\n", action, propertyName)
+		if _, err := fmt.Fprintf(output, "%s: %s\n", action, propertyName); err != nil {
+			return err
+		}
 		if diff := internaldiff.UnifiedProperty(oldValue, newValue); len(diff) > 0 {
 			if _, err := output.Write(diff); err != nil {
 				return err
