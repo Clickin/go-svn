@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -229,6 +230,15 @@ func (cmd *command) cat(ctx context.Context, args []string) error {
 
 func (cmd *command) list(ctx context.Context, args []string) error {
 	flags := newFlagSet("list", cmd.stderr)
+	var patterns []string
+	flags.Func("search", "match entry names against a glob", func(pattern string) error {
+		// svn/list-cmd.c:452-457 uses substring matching on Windows.
+		if runtime.GOOS == "windows" {
+			pattern = "*" + pattern + "*"
+		}
+		patterns = append(patterns, pattern)
+		return nil
+	})
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	verbose := flags.Bool("verbose", false, "show detailed information")
 	flags.BoolVar(verbose, "v", false, "show detailed information")
@@ -254,7 +264,7 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 	result := listXML{}
 	for _, target := range targets {
 		list := listXMLList{Path: target}
-		err := cmd.client.List(ctx, target, client.ListOptions{InfoOptions: client.InfoOptions{Revision: parsedRevision}, Depth: depth}, func(entry client.ListEntry) error {
+		err := cmd.client.List(ctx, target, client.ListOptions{Patterns: patterns, InfoOptions: client.InfoOptions{Revision: parsedRevision}, Depth: depth}, func(entry client.ListEntry) error {
 			if *xmlOutput {
 				list.Entries = append(list.Entries, makeListXMLEntry(entry))
 			} else if *verbose {

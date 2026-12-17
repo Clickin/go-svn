@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
@@ -103,10 +104,19 @@ func (client *Client) List(ctx context.Context, targetValue string, options List
 	if fields == 0 {
 		fields = svn.DirentAll
 	}
-	return target.listChildren(ctx, options.Patterns, depth, fields, func(name string, entry *svn.Dirent) error {
-		if !matchesListPatterns(name, options.Patterns) {
-			return nil
+	// svn/svn.c:2713-2725 prepares patterns before sending them to RA.
+	var patterns []string
+	if options.Patterns != nil {
+		patterns = make([]string, len(options.Patterns))
+		for i, pattern := range options.Patterns {
+			key, ok := svnutf.SearchKey(pattern)
+			if !ok {
+				return fmt.Errorf("%w: invalid UTF-8 in search pattern", svn.ErrUtf8procError)
+			}
+			patterns[i] = key
 		}
+	}
+	return target.listChildren(ctx, patterns, depth, fields, func(name string, entry *svn.Dirent) error {
 		copy := *entry
 		copy.Path = name
 		return callback(ListEntry{Path: name, URL: joinRepositoryURL(target.url, name), Entry: copy})
@@ -129,21 +139,6 @@ func (target *resolvedTarget) listChildren(ctx context.Context, patterns []strin
 		}
 		return receive(relative, entry)
 	})
-}
-
-func matchesListPatterns(name string, patterns []string) bool {
-	if len(patterns) == 0 {
-		return true
-	}
-	for _, pattern := range patterns {
-		if matched, _ := path.Match(pattern, name); matched {
-			return true
-		}
-		if matched, _ := path.Match(pattern, path.Base(name)); matched {
-			return true
-		}
-	}
-	return false
 }
 
 type LogOptions struct {
@@ -173,7 +168,13 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 	if len(ranges) == 0 {
 		ranges = []svn.RevisionRange{{Start: numericRevision(target.revision), End: numericRevision(0)}}
 	}
-	delivered := 0
+	var search svnutf.LogSearch
+	for _, pattern := range options.Search {
+		if err := search.Add(pattern, false); err != nil {
+			return err
+		}
+	}
+	searched := 0
 	for _, revisionRange := range ranges {
 		start, err := resolveRARevision(ctx, target.session, revisionRange.Start)
 		if err != nil {
@@ -189,7 +190,7 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 			StrictNodeHistory: options.StopOnCopy, IncludeMerged: options.IncludeMerged, RevProps: options.RevisionProperties,
 		}, func(entry *svn.LogEntry) error {
 			depth := len(parents)
-			if depth == 0 && options.Limit > 0 && delivered >= options.Limit {
+			if depth == 0 && options.Limit > 0 && searched >= options.Limit {
 				return nil
 			}
 			if !entry.Revision.IsValid() {
@@ -203,15 +204,16 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 				}
 				return nil
 			}
-			match := matchesLogSearch(entry, options.Search)
+			// svn/svn.c:955-956 limits entries searched, not matches.
+			if depth == 0 {
+				searched++
+			}
+			match := search.Match(entry, false, false)
 			if entry.HasChildren {
 				parents = append(parents, match)
 			}
 			if !match {
 				return nil
-			}
-			if depth == 0 {
-				delivered++
 			}
 			if err := callback(entry); err != nil {
 				return err
@@ -228,27 +230,11 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 		if err != nil {
 			return err
 		}
-		if options.Limit > 0 && delivered >= options.Limit {
+		if options.Limit > 0 && searched >= options.Limit {
 			break
 		}
 	}
 	return nil
-}
-
-func matchesLogSearch(entry *svn.LogEntry, search []string) bool {
-	if len(search) == 0 {
-		return true
-	}
-	haystack := entry.Author + "\n" + entry.Message
-	for _, change := range entry.ChangedPaths {
-		haystack += "\n" + change.Path
-	}
-	for _, term := range search {
-		if strings.Contains(strings.ToLower(haystack), strings.ToLower(term)) {
-			return true
-		}
-	}
-	return false
 }
 
 type PropertyOptions struct {

@@ -175,6 +175,12 @@ func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
 	if got := runCLI(t, "list", rootURL+"/trunk"); got != "readme.txt\n" {
 		t.Fatalf("list=%q", got)
 	}
+	if got := runCLI(t, "list", "--search", "absent", "--search", "RÉADME.*", rootURL+"/trunk"); got != "readme.txt\n" {
+		t.Fatalf("list --search=%q", got)
+	}
+	if got := runCLI(t, "list", "--search", "absent", rootURL+"/trunk"); got != "" {
+		t.Fatalf("list --search=%q", got)
+	}
 	var listed listXML
 	if output := runCLI(t, "list", "--xml", rootURL+"/trunk"); xml.Unmarshal([]byte(output), &listed) != nil || len(listed.Lists) != 1 || len(listed.Lists[0].Entries) != 1 || listed.Lists[0].Entries[0].Name != "readme.txt" {
 		t.Fatalf("list XML=%q parsed=%#v", output, listed)
@@ -195,6 +201,12 @@ func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
 	}
 	if got := runCLI(t, "log", rootURL+"/trunk/readme.txt"); !strings.Contains(got, "r1 |") || !strings.Contains(got, "seed") {
 		t.Fatalf("log=%q", got)
+	}
+	if got := runCLI(t, "log", "-v", "--search", "SÉ?D", "--search-and", "RÉADME", rootURL+"/trunk"); !strings.Contains(got, "r1 |") {
+		t.Fatalf("log search=%q", got)
+	}
+	if got := runCLI(t, "log", "--search", "SÉ?D", "--search-and", "RÉADME", rootURL+"/trunk"); got != "" {
+		t.Fatalf("log search=%q", got)
 	}
 	var history logXML
 	if output := runCLI(t, "log", "--xml", "-v", rootURL+"/trunk/readme.txt"); xml.Unmarshal([]byte(output), &history) != nil || len(history.Entries) != 1 || len(history.Entries[0].Paths) == 0 || history.Entries[0].Paths[0].CopyfromRev != nil {

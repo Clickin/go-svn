@@ -37,7 +37,7 @@ func TestMergedLogMarkers(t *testing.T) {
 	}
 
 	entries = nil
-	err = c.Log(ctx, branch, client.LogOptions{IncludeMerged: true, Search: []string{"record mergeinfo"}}, func(entry *svn.LogEntry) error {
+	err = c.Log(ctx, branch, client.LogOptions{IncludeMerged: true, Search: []string{"RÉCORD m?rgeinfo"}}, func(entry *svn.LogEntry) error {
 		entries = append(entries, entry)
 		return nil
 	})

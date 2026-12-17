@@ -10,11 +10,15 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func (cmd *command) log(ctx context.Context, args []string) error {
 	flags := newFlagSet("log", cmd.stderr)
+	var search svnutf.LogSearch
+	flags.Func("search", "match log fields against a glob", func(s string) error { return search.Add(s, false) })
+	flags.Func("search-and", "combine with the previous search pattern", func(s string) error { return search.Add(s, true) })
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	verbose := flags.Bool("verbose", false, "show changed paths")
 	flags.BoolVar(verbose, "v", false, "show changed paths")
@@ -39,6 +43,9 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 	result := logXML{}
 	for _, target := range targets {
 		err := cmd.client.Log(ctx, target, client.LogOptions{Ranges: ranges, Limit: *limit, DiscoverChangedPaths: *verbose, StopOnCopy: *stopOnCopy}, func(entry *svn.LogEntry) error {
+			if !search.Match(entry, !*xmlOutput, *quiet) {
+				return nil
+			}
 			if *xmlOutput {
 				result.Entries = append(result.Entries, makeLogXMLEntry(entry, *verbose))
 			} else {
