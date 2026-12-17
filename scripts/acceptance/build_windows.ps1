@@ -21,11 +21,20 @@ cl.exe /nologo /MD /O2 /c /I. /I../Apache24/include /DWIN32 /DWIN64 /DWIN32_LEAN
 lib.exe /nologo /out:serf-1.lib *.obj
 Pop-Location
 
+# SVN's inline build defines SQLITE_OMIT_WAL, which hides a Win32 filename helper.
+Push-Location sqlite-amalgamation-3500400
+New-Item -ItemType Directory include,lib | Out-Null
+Copy-Item sqlite3.h include
+cl.exe /nologo /MD /O2 /c sqlite3.c
+lib.exe /nologo /out:lib/sqlite3.lib sqlite3.obj
+Pop-Location
+
 Push-Location subversion-1.15.0
 python gen-make.py -t vcproj --vsnet-version=2022 --with-apr=../Apache24 --with-apr-util=../Apache24 --with-httpd=../Apache24 --with-zlib=../Apache24 --with-openssl=../Apache24 --with-serf=../serf-1.3.10 --with-sqlite=../sqlite-amalgamation-3500400
 $tools = 'svn','svnadmin','svnlook','svnmucc','svnserve','svnrdump','svnsync','svnversion','svndumpfilter','svnfsfs','svnauthz','svnauthz-validate','entries-dump','wc-lock-tester','wc-incomplete-tester','lock-helper','atomic-ra-revprop-change'
 $modules = 'mod_dav_svn','mod_authz_svn','mod_dontdothat'
-msbuild subversion_vcnet.sln /m /v:minimal /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145
+$targets = ($tools -replace '^','Programs\') + ($modules -replace '^','Libraries\')
+msbuild subversion_vcnet.sln /m /v:minimal /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 "/t:$($targets -join ';')"
 New-Item -ItemType Directory ../dist/subversion/tests -Force | Out-Null
 Copy-Item subversion/tests/cmdline ../dist/subversion/tests -Recurse
 Copy-Item ../Apache24/bin,../Apache24/modules ../dist -Recurse

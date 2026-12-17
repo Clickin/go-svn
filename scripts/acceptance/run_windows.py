@@ -19,7 +19,7 @@ def httpd_command(addr, home, bins):
     # Use the same pinned shell fragment as httpd.sh, with native absolute paths.
     source = (home / 'cmdline/davautocheck.sh').read_text()
     start = source.index('Alias /nodavroot ')
-    end = source.index('__EOF__', source.index('RedirectMatch           ^/svn-test-work/repositories/REDIRECT-TEMP-', start))
+    end = source.index('__EOF__', source.index('/REDIRECT-TEMP-', start))
     fragment = 'cat <<__EOF__\n' + source[start:end] + '__EOF__\n'
     fragment = fragment.replace('$ABS_BUILDDIR/subversion/tests', '$ABS_BUILDDIR')
     path = home.as_posix()
@@ -29,6 +29,7 @@ def httpd_command(addr, home, bins):
                CACHE_REVPROPS_SETTING='off', BLOCK_READ_SETTING='off', SVN_PATH_AUTHZ_LINE='')
     bash = Path(shutil.which('git')).parents[1] / 'bin/bash.exe'
     locations = subprocess.check_output([bash, '-e'], input=fragment.encode(), env=env).decode()
+    assert locations.count('<Location ') == 14 and 'REDIRECT-TEMP-' in locations
     (home / 'groups').write_text('random: jrandom\nconstant: jconstant\n')
     (home / 'dontdothat').write_text('[recursive-actions]\n/ = deny\n')
     (home / 'empty').mkdir()

@@ -18,22 +18,29 @@ The Docker build copies the read-only source and builds the CLI (including ra_se
 
 `httpd.sh` uses the 1.15.0 `davautocheck.sh` location generator with Debian httpd 2.4. HTTPv2 and HTTPv1 refer to Subversion's DAV protocols (`SVNAdvertiseV2Protocol on/off`), not HTTP/2. Basic auth uses `htpasswd -s` (`{SHA}` plus base64 SHA-1), readable with Go's standard library. These unsalted hashes are **only for the suite's public test credentials**, not for deployment.
 
-## Native Windows (phase 1)
+## Native Windows
 
-This lane compares Apache svnserve with gosvnserve only. Use a disposable Windows account or VM: unlike Docker, the native tests and their hooks run directly on the host. Use Go 1.26.x and Python 3.12. From the repository root in PowerShell, download, verify and extract the VisualSVN x64 binaries and Apache 1.15.0 sources using the [workflow's archive step](../../.github/workflows/acceptance-windows.yml) in a temporary directory, then point `--src` and `--bin` at the extracted directories:
+Use a disposable Windows VM: the suites and their hooks run directly on the host. Install Visual Studio 2026 with x64 C++ tools, PowerShell 7.4+, Python 3.12, Git for Windows and Go 1.26.x. From the repository root:
 
 ```powershell
 $env:CGO_ENABLED = '0'
 $env:PYTHONUTF8 = '1'
-$work = 'C:\svn-test'  # directory used for the archive step
+$work = [System.IO.Directory]::CreateTempSubdirectory().FullName
+$build = Resolve-Path scripts/acceptance/build_windows.ps1
+Push-Location $work
+pwsh -File $build
+Pop-Location
 go build -o "$work\gosvnserve.exe" ./cmd/gosvnserve
-python -B scripts/acceptance/run_windows.py --src "$work\subversion-1.15.0" `
-  --bin "$work\visualsvn\bin" --go "$work\gosvnserve.exe" --out "$work\results"
+go build -o "$work\gosvn-httpd.exe" ./cmd/gosvn-httpd
+python -B scripts/acceptance/run_windows.py --src "$work\dist" --bin "$work\dist\bin" `
+  --go "$work\gosvnserve.exe" --out "$work\svnserve"
+python -B scripts/acceptance/run_windows.py --src "$work\dist" --bin "$work\dist\bin" `
+  --dav --go "$work\gosvn-httpd.exe" --out "$work\dav"
 ```
 
-Append suite stems to select a subset, or `--shard 1 --shards 8` to reproduce a CI shard. Omit `--go` to check Apache suite completion alone. CI runs all 62 suites on manual dispatch or pushes to `server-CI-win-**`, uploading logs and comparison tables per shard. Each server gets a fresh cmdline copy and loopback port. The same pristine imports, listing fix and status checks apply as on Linux; Windows-specific Apache skips are respected.
+[build_windows.ps1](build_windows.ps1) checks archive hashes before extraction. It compiles serf 1.3.10 and uses gen-make.py and MSBuild to build Subversion 1.15.0 with SQLite 3.50.4. Apache Lounge httpd 2.4.72 supplies the SDK and runtime for the clients, all seven test helpers and three DAV modules. No VisualSVN binaries are used. Reuse `dist` for subsequent runs. The [workflow](../../.github/workflows/acceptance-windows.yml) caches it by build script hash (including all archive digests) and distributes it to both lanes.
 
-The binary distribution lacks `entries-dump`, `lock-helper`, `wc-lock-tester`, `wc-incomplete-tester`, `atomic-ra-revprop-change`, `svnauthz` and `svnauthz-validate`. Tests that invoke them can fail on **both** servers. See `Missing executable:` in the logs for direct invocations; `svnauthz` is also called from transaction hooks. No failures are converted to skips or filtered from the comparison. Matching statuses do not establish coverage beyond the missing helper call.
+Append suite stems to select a subset, or `--shard 1 --shards 8` to reproduce a CI shard. Omit `--go` for Apache alone. Manual dispatch or pushes to `server-CI-win-**` run all 62 suites and upload logs and comparison tables per shard. Each server gets a fresh cmdline copy and loopback port. DAV uses native single-process httpd, the upstream davautocheck location fragment via Git Bash and the same Go locations JSON as Linux. The same pristine imports, listing fix and status checks apply; Windows-specific Apache skips are respected. Matching failures are not filtered out.
 
 ## 1.15.0 baseline
 
@@ -69,6 +76,6 @@ Against their respective Apache references, the default and `--go-dav` lanes bot
 
 Serve `<mount-path>/<repo>` from the parent path. `--mount-path` is the decoded URL prefix, independent of the filesystem path; it defaults to the server root. The suite creates repositories and rewrites authz **after** startup. The password file is ready at launch. `--require-user` matches `Require valid-user`, including the initial OPTIONS before parallel LOCK requests. Stay in the foreground, accept TCP connections within five seconds (no stdout handshake), and exit on SIGTERM. Repeat `--location /prefix=repo:DIR` (SVNPath) or `--location /prefix=parent:DIR` (SVNParentPath) to share authentication and authz across mounts, as in `subversion/tests/cmdline/davautocheck.sh:582-635`.
 
-`run.py:dav_command` also writes a per-suite [JSON locations file](../../cmd/gosvn-httpd/README.md) for `--locations`. Its `Locations` array specifies `Prefix`, `Mode`, and (for DAV) `Parent`, with optional `AuthzFile`, `Lowercase`, `GroupFile`/`Group`, `Header`/`Value`, `ListParentPath` and `DenyRecursiveRoot`. `Redirects` entries specify `From`, `To` and `Status`. These implement the non-DAV OPTIONS endpoint, recursive root protection, authz variants (including `^/authz`), and 301/302 redirects from `davautocheck.sh:573-581,611-619,636-747`. The NoAuthWhenAnonymousAllowed test remains an upstream XFAIL on httpd 2.4.
+`dav.py:dav_command` also writes a per-suite [JSON locations file](../../cmd/gosvn-httpd/README.md) for `--locations`. Its `Locations` array specifies `Prefix`, `Mode`, and (for DAV) `Parent`, with optional `AuthzFile`, `Lowercase`, `GroupFile`/`Group`, `Header`/`Value`, `ListParentPath` and `DenyRecursiveRoot`. `Redirects` entries specify `From`, `To` and `Status`. These implement the non-DAV OPTIONS endpoint, recursive root protection, authz variants (including `^/authz`), and 301/302 redirects from `davautocheck.sh:573-581,611-619,636-747`. The NoAuthWhenAnonymousAllowed test remains an upstream XFAIL on httpd 2.4.
 
 **Setup exception:** Apache normally imports the pristine Greek and Trojan trees over the selected transport before test 1. Without `commit`, this aborts every file. The runner sends those fixture imports to `file://` in both disposable copies. It does not redirect any test commits. Some tests only exercise the client or use local admin tools. A pass is not necessarily evidence that a particular server operation ran.
