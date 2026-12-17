@@ -19,6 +19,32 @@ func TestWindowsBatchCommand(t *testing.T) {
 	}
 }
 
+func TestWindowsBatchHookEnvironment(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "hooks"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PARENT_ONLY", "inherited")
+	writeHook(t, root, "pre-lock.bat", "@echo parent:%PARENT_ONLY%\r\n")
+	repo := &Repository{path: root, hooksEnv: filepath.Join(root, "env")}
+	check := func(want string) {
+		t.Helper()
+		got, err := repo.RunHook(t.Context(), "pre-lock", nil, nil)
+		if err != nil || strings.TrimSpace(got) != want {
+			t.Fatalf("bat: %q, %v, want %q", got, err, want)
+		}
+	}
+	check("parent:inherited")
+	if err := os.WriteFile(repo.hooksEnv, []byte("[pre-commit]\nOTHER=1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("parent:inherited")
+	if err := os.WriteFile(repo.hooksEnv, []byte("[default]\nOTHER=1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check("parent:")
+}
+
 func TestWindowsBatchHooks(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "repo space")
 	if err := os.MkdirAll(filepath.Join(root, "hooks"), 0755); err != nil {
