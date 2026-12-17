@@ -123,6 +123,10 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)
 		}
 	}
+	var maxRevision svn.Revnum
+	if err := database.sql.QueryRowContext(ctx, `SELECT MAX(revision) FROM NODES_BASE WHERE file_external IS NULL AND presence='normal'`).Scan(&maxRevision); err != nil || maxRevision != 3 {
+		t.Errorf("svnversion max revision = %d, %v", maxRevision, err)
+	}
 	assertRepositoryFile(t, ctx, session, "literal", 3, "literal\n")
 	if kind, err := session.CheckPath(ctx, "directory", 3); err != nil || kind != svn.NodeNone {
 		t.Fatalf("moved source kind = %v, error = %v", kind, err)
@@ -284,6 +288,12 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 	t.Run("infinity-nested-file", func(t *testing.T) {
 		commit(t, svn.DepthInfinity)
 		assertRepositoryFile(t, ctx, session, "dir/child", revision, "child changed\n")
+		for name, want := range map[string]svn.Revnum{"": revision - 3, "root-file": revision - 2, "dir": revision - 1, "dir/child": revision} {
+			info, err := database.Info(ctx, filepath.Join(working, name))
+			if err != nil || info.Revision != want {
+				t.Errorf("%q after commit: want r%d, got %+v, %v", name, want, info, err)
+			}
+		}
 		if err := database.Status(ctx, working, StatusOptions{Depth: svn.DepthInfinity}, func(status *Status) error {
 			if status.NodeStatus != StatusNormal || status.PropertyStatus != StatusNormal {
 				t.Fatalf("post-commit status = %#v", status)
@@ -388,6 +398,10 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 	})
 	moved := filepath.Join(working, "moved")
 	t.Run("move-directory", func(t *testing.T) {
+		// A child commit leaves its directory out of date for deletion.
+		if _, err := database.Update(ctx, session, working, revision, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
 		if err := database.Move(ctx, filepath.Join(working, "dir"), moved, false); err != nil {
 			t.Fatal(err)
 		}
@@ -519,7 +533,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 		if err := database.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM ACTUAL_NODE WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ?)`, database.wcID, "copied-directory", "copied-directory/%").Scan(&actual); err != nil {
 			t.Fatal(err)
 		}
-		if nodes != 0 || actual != 0 {
+		if nodes != 1 || nodeDetails != "copied-directory@0:not-present" || actual != 0 {
 			t.Fatalf("deleted directory metadata: nodes=%d (%s) actual=%d", nodes, nodeDetails, actual)
 		}
 	})

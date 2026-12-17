@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -34,6 +35,10 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 	}()
 	if options.ShowUpdates {
 		info, err := db.Info(ctx, target)
+		// A repository-only status target has no WC row. Anchor at its parent.
+		if errors.Is(err, svn.ErrWCPathNotFound) {
+			info, err = db.Info(ctx, filepath.Dir(target))
+		}
 		if err != nil {
 			return against, err
 		}

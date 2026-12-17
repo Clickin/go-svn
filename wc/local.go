@@ -70,7 +70,7 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 			return fmt.Errorf("%w: %s is ignored", svn.ErrEntryNotFound, targetPath)
 		}
 	}
-	if _, err := database.Info(ctx, targetPath); err == nil && !options.Force {
+	if info, err := database.Info(ctx, targetPath); err == nil && info.Presence != PresenceNotPresent && !options.Force {
 		return fmt.Errorf("%w: %s", svn.ErrEntryExists, targetPath)
 	}
 	if options.Depth == svn.DepthUnknown {
@@ -217,7 +217,7 @@ func (database *Database) Copy(ctx context.Context, sourcePath, destinationPath 
 	if err := copyTree(sourcePath, destinationPath); err != nil {
 		return err
 	}
-	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_CURRENT WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, sourceRelpath, descendantPattern(sourceRelpath))
+	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_CURRENT WHERE wc_id=? AND presence!='not-present' AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, sourceRelpath, descendantPattern(sourceRelpath))
 	if err != nil {
 		return err
 	}
@@ -358,7 +358,7 @@ func (database *Database) insertDeleteLayer(ctx context.Context, relpath string)
 	if _, err := database.sql.ExecContext(ctx, `INSERT OR REPLACE INTO NODES
 		(wc_id, local_relpath, op_depth, parent_relpath, presence, kind)
 		SELECT wc_id, local_relpath, ?, parent_relpath, 'base-deleted', kind FROM NODES_BASE
-		WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, opDepth, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+		WHERE wc_id=? AND presence!='not-present' AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, opDepth, database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		rollback()
 		return err
 	}

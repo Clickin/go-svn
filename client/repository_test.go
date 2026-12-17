@@ -48,6 +48,57 @@ func commitRepositoryRoot(t *testing.T, c *client.Client, rootURL string) {
 	}
 }
 
+func TestCommitTargets(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	root := filepath.Join(t.TempDir(), "wc")
+	if _, err := c.Checkout(ctx, repo.URL(), root, svn.InvalidRevnum, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	a, b, other := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "other")
+	for _, name := range []string{a, b, other} {
+		if err := os.WriteFile(name, nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Add(ctx, name, wc.AddOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := wc.CommitOptions{Depth: svn.DepthInfinity, RevisionProperties: svn.Props{props.Log: []byte("two targets")}}
+	if _, err := c.CommitTargets(ctx, []string{a, filepath.Join(root, "unknown")}, opts); err == nil {
+		t.Fatal("accepted an unversioned target")
+	}
+	opts.Notify = func(n notify.Notify) {
+		if n.Action == notify.ActionCommitCompleted {
+			if err := os.WriteFile(a, []byte("later"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	commit, err := c.CommitTargets(ctx, []string{b, a, b}, opts)
+	if err != nil || commit.Revision != 1 {
+		t.Fatalf("commit = %+v, %v", commit, err)
+	}
+	db, err := wc.Open(ctx, root, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for name, want := range map[string]svn.Revnum{root: 0, a: 1, b: 1, other: svn.InvalidRevnum} {
+		info, err := db.Info(ctx, name)
+		if err != nil || info.Revision != want {
+			t.Errorf("%s: want r%d, got %+v, %v", name, want, info, err)
+		}
+	}
+	if contents, err := os.ReadFile(a); err != nil || string(contents) != "later" {
+		t.Fatalf("edit during commit: %q, %v", contents, err)
+	}
+}
+
 func TestCopyURLPinsExternals(t *testing.T) {
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})

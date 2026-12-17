@@ -44,21 +44,41 @@ func (node *commitNode) notify(fn notify.Func, action notify.Action) {
 }
 
 func (database *Database) Commit(ctx context.Context, session ra.Session, targetPath string, options CommitOptions) (*ra.CommitInfo, error) {
+	return database.CommitTargets(ctx, session, []string{targetPath}, options)
+}
+
+// CommitTargets harvests all targets before opening a single WC-rooted editor.
+func (database *Database) CommitTargets(ctx context.Context, session ra.Session, targets []string, options CommitOptions) (*ra.CommitInfo, error) {
+	if !database.writable {
+		return nil, svn.ErrWCNotLocked
+	}
+	if len(targets) == 0 {
+		return nil, svn.ErrIncorrectParams
+	}
 	if session == nil {
 		return nil, fmt.Errorf("%w: nil RA session", svn.ErrIncorrectParams)
 	}
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
 	}
-	targetRelpath, err := database.localRelpath(targetPath)
-	if err != nil {
-		return nil, err
+	nodes := make(map[string]*commitNode)
+	selected := make(map[string]bool)
+	for _, changelist := range options.Changelists {
+		selected[changelist] = true
 	}
-	nodes, rootNode, err := database.harvestCommit(ctx, targetPath, targetRelpath, options)
-	if err != nil {
-		return nil, err
+	for _, target := range targets {
+		if _, err := database.Info(ctx, target); err != nil {
+			return nil, err
+		}
+		if err := database.harvestCommit(ctx, target, options.Depth, selected, nodes); err != nil {
+			return nil, err
+		}
 	}
-	if len(nodes) == 0 && rootNode == nil {
+	targetPath := targets[0]
+	if len(targets) > 1 {
+		targetPath = database.wcRoot
+	}
+	if len(nodes) == 0 {
 		return nil, fmt.Errorf("%w: no changes to commit", svn.ErrClientNoVersionedParent)
 	}
 	lockTokens := make(map[string]string)
@@ -84,7 +104,7 @@ func (database *Database) Commit(ctx context.Context, session ra.Session, target
 	if err != nil {
 		return nil, err
 	}
-	if rootNode != nil {
+	if rootNode := nodes[""]; rootNode != nil {
 		rootNode.notify(options.Notify, notify.ActionCommitModified)
 		err = sendPropertyChanges(ctx, root.ChangeProp, rootNode.info.BaseProperties, rootNode.properties)
 	}
@@ -134,22 +154,8 @@ func (database *Database) Commit(ctx context.Context, session ra.Session, target
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionCommitCompleted, Path: targetPath, Revision: committed.Revision})
 	}
-	if err := database.preparePostCommit(ctx, targetRelpath, nodes, rootNode, options); err != nil {
+	if err := database.finalizeCommittedMetadata(ctx, nodes, baseInfo.RepositoryPath, committed, options); err != nil {
 		return committed, err
-	}
-	if _, err := database.Update(ctx, session, targetPath, committed.Revision, UpdateOptions{Depth: options.Depth, Force: true, Accept: ConflictTheirs}); err != nil {
-		return committed, err
-	}
-	if err := database.finalizeCommittedMetadata(ctx, nodes, rootNode, committed); err != nil {
-		return committed, err
-	}
-	for _, node := range nodes {
-		if node.status.NodeStatus == StatusDeleted || node.info.Kind == svn.NodeDir {
-			continue
-		}
-		if _, err := database.Enqueue(ctx, FileInstallWork(node.info.RelativePath, false, true, "")); err != nil {
-			return committed, err
-		}
 	}
 	if err := database.RunWorkQueue(ctx); err != nil {
 		return committed, err
@@ -217,14 +223,12 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 	return nil, nil
 }
 
-func (database *Database) harvestCommit(ctx context.Context, targetPath, targetRelpath string, options CommitOptions) (map[string]*commitNode, *commitNode, error) {
-	selected := make(map[string]bool)
-	for _, changelist := range options.Changelists {
-		selected[changelist] = true
-	}
-	nodes := make(map[string]*commitNode)
-	var rootNode *commitNode
-	err := database.Diff(ctx, targetPath, options.Depth, func(_ context.Context, difference *Difference) error {
+func (database *Database) harvestCommit(ctx context.Context, targetPath string, depth svn.Depth, selected map[string]bool, nodes map[string]*commitNode) error {
+	return database.Diff(ctx, targetPath, depth, func(_ context.Context, difference *Difference) error {
+		relpath := difference.RelativePath
+		if nodes[relpath] != nil {
+			return nil
+		}
 		if len(selected) != 0 && !selected[difference.Status.Changelist] {
 			return nil
 		}
@@ -234,10 +238,6 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath, targetR
 		}
 		if info.Conflict != nil {
 			return fmt.Errorf("%w: %s", svn.ErrWCFoundConflict, difference.Path)
-		}
-		relpath, ok := relativeCommitPath(targetRelpath, difference.RelativePath)
-		if !ok {
-			return nil
 		}
 		node := &commitNode{path: relpath, info: info, status: difference.Status, properties: difference.WorkingProperties.Clone()}
 		if difference.Base != nil {
@@ -249,14 +249,9 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath, targetR
 		if err != nil {
 			return err
 		}
-		if relpath == "" {
-			rootNode = node
-		} else {
-			nodes[relpath] = node
-		}
+		nodes[relpath] = node
 		return nil
 	})
-	return nodes, rootNode, err
 }
 
 func canonicalWorking(info *Info, source io.Reader) ([]byte, error) {
@@ -272,24 +267,10 @@ func canonicalWorking(info *Info, source io.Reader) ([]byte, error) {
 	return output.Bytes(), err
 }
 
-func relativeCommitPath(target, relpath string) (string, bool) {
-	if target == "" {
-		return relpath, true
-	}
-	if relpath == target {
-		return relpath, true
-	}
-	prefix := target + "/"
-	if len(relpath) > len(prefix) && relpath[:len(prefix)] == prefix {
-		return relpath, true
-	}
-	return "", false
-}
-
 func commitPaths(nodes map[string]*commitNode) []string {
 	paths := make([]string, 0, len(nodes))
 	for relpath := range nodes {
-		if !deletedAncestor(nodes, relpath) {
+		if relpath != "" && !deletedAncestor(nodes, relpath) {
 			paths = append(paths, relpath)
 		}
 	}
@@ -380,50 +361,11 @@ func sendTextDelta(ctx context.Context, file delta.FileEditor, base, working []b
 	return file.Close(ctx, &result)
 }
 
-func (database *Database) preparePostCommit(ctx context.Context, targetRelpath string, nodes map[string]*commitNode, rootNode *commitNode, options CommitOptions) error {
-	transaction, err := database.sql.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer transaction.Rollback()
-	for _, node := range nodes {
-		relpath := node.info.RelativePath
-		if node.status.NodeStatus == StatusDeleted {
-			if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
-				return err
-			}
-		} else if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0`, database.wcID, relpath); err != nil {
-			return err
-		}
-		if options.KeepChangelists && node.info.Changelist != "" {
-			if _, err := transaction.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL, conflict_data=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath); err != nil {
-				return err
-			}
-		} else if node.status.NodeStatus == StatusDeleted {
-			if _, err := transaction.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
-				return err
-			}
-		} else if _, err := transaction.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath); err != nil {
-			return err
-		}
-		if !options.KeepLocks && node.info.Lock != nil {
-			if _, err := transaction.ExecContext(ctx, `DELETE FROM LOCK WHERE repos_id=? AND repos_relpath=?`, database.repository.ID, node.info.RepositoryPath); err != nil {
-				return err
-			}
-		}
-	}
-	if rootNode != nil {
-		if _, err := transaction.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, rootNode.info.RelativePath); err != nil {
-			return err
-		}
-	}
-	return transaction.Commit()
-}
-
-func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes map[string]*commitNode, rootNode *commitNode, committed *ra.CommitInfo) error {
+// Collapse only harvested layers into BASE, as in libsvn_wc/wc_db.c global_commit.
+func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes map[string]*commitNode, repositoryBase string, committed *ra.CommitInfo, options CommitOptions) error {
 	checksums := make(map[string]svn.Checksum)
 	for _, node := range nodes {
-		if node.info.Kind != svn.NodeFile || node.status.NodeStatus == StatusDeleted || node.working == nil {
+		if node.info.Kind != svn.NodeFile || node.status.NodeStatus == StatusDeleted {
 			continue
 		}
 		temporary, err := os.CreateTemp("", "go-svn-committed-pristine-*")
@@ -456,27 +398,71 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 	if !committed.Date.IsZero() {
 		committedDate = committed.Date.UnixMicro()
 	}
-	update := func(relpath string) error {
-		_, err := transaction.ExecContext(ctx, `UPDATE NODES SET revision=?, changed_revision=?, changed_date=NULLIF(?, 0), changed_author=NULLIF(?, '') WHERE wc_id=? AND local_relpath=? AND op_depth=0`,
-			committed.Revision, committed.Revision, committedDate, committed.Author, database.wcID, relpath)
-		return err
-	}
 	for _, node := range nodes {
-		if node.status.NodeStatus != StatusDeleted {
-			if err := update(node.info.RelativePath); err != nil {
+		relpath := node.path
+		if node.status.NodeStatus == StatusDeleted {
+			if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
 				return err
 			}
-			if checksum, ok := checksums[node.info.RelativePath]; ok {
-				if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET checksum=?, translated_size=NULL, last_mod_time=NULL WHERE wc_id=? AND local_relpath=? AND op_depth=0`,
-					checksum.Serialize(), database.wcID, node.info.RelativePath); err != nil {
+			// The parent still describes its old revision. Report the missing child on update.
+			if !deletedAncestor(nodes, relpath) {
+				if _, err := transaction.ExecContext(ctx, `INSERT INTO NODES
+					(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind)
+					VALUES (?, ?, 0, ?, ?, ?, ?, 'not-present', ?)`,
+					database.wcID, relpath, svnpath.RelpathDirname(relpath), database.repository.ID, node.info.RepositoryPath, committed.Revision, node.info.Kind.String()); err != nil {
 					return err
 				}
 			}
+		} else {
+			reposPath := node.info.RepositoryPath
+			if node.info.OperationDepth > 0 {
+				reposPath = svnpath.RelpathJoin(repositoryBase, relpath)
+				if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth<?`, database.wcID, relpath, node.info.OperationDepth); err != nil {
+					return err
+				}
+			}
+			var checksum any
+			if sum, ok := checksums[relpath]; ok {
+				checksum = sum.Serialize()
+				work, err := WorkItem(workFileCommit, relpath).MarshalBinary()
+				if err != nil {
+					return err
+				}
+				if _, err := transaction.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES (?)`, work); err != nil {
+					return err
+				}
+			}
+			changedRev, date, author := committed.Revision, committedDate, committed.Author
+			if copiedDirectoryAncestor(nodes, relpath) && node.status.TextStatus != StatusModified && node.status.PropertyStatus != StatusModified {
+				changedRev, author, date = node.info.ChangedRevision, node.info.ChangedAuthor, 0
+				if !node.info.ChangedDate.IsZero() {
+					date = node.info.ChangedDate.UnixMicro()
+				}
+			}
+			if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET op_depth=0, repos_id=?, repos_path=?, revision=?, presence='normal',
+				moved_here=NULL, moved_to=NULL, file_external=NULLIF(file_external, 0), properties=?, checksum=?, translated_size=NULL, last_mod_time=NULL,
+				changed_revision=?, changed_date=NULLIF(?, 0), changed_author=NULLIF(?, '')
+				WHERE wc_id=? AND local_relpath=? AND op_depth=?`,
+				database.repository.ID, reposPath, committed.Revision, propertyBytes(node.properties), checksum, changedRev, date, author,
+				database.wcID, relpath, node.info.OperationDepth); err != nil {
+				return err
+			}
 		}
-	}
-	if rootNode != nil {
-		if err := update(rootNode.info.RelativePath); err != nil {
+		if options.KeepChangelists && node.info.Changelist != "" && node.status.NodeStatus != StatusDeleted {
+			if _, err := transaction.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL, conflict_data=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath); err != nil {
+				return err
+			}
+		} else if node.status.NodeStatus == StatusDeleted {
+			if _, err := transaction.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+				return err
+			}
+		} else if _, err := transaction.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath); err != nil {
 			return err
+		}
+		if node.info.Lock != nil && (!options.KeepLocks || node.status.NodeStatus == StatusDeleted || node.status.NodeStatus == StatusReplaced) {
+			if _, err := transaction.ExecContext(ctx, `DELETE FROM LOCK WHERE repos_id=? AND repos_relpath=?`, database.repository.ID, node.info.RepositoryPath); err != nil {
+				return err
+			}
 		}
 	}
 	return transaction.Commit()

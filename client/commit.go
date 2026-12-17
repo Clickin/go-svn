@@ -11,7 +11,15 @@ import (
 )
 
 func (client *Client) Commit(ctx context.Context, targetPath string, options wc.CommitOptions) (*ra.CommitInfo, error) {
-	database, session, err := client.openWorkingCopy(ctx, targetPath)
+	return client.CommitTargets(ctx, []string{targetPath}, options)
+}
+
+// CommitTargets commits the selected paths in one working copy as one revision.
+func (client *Client) CommitTargets(ctx context.Context, targets []string, options wc.CommitOptions) (*ra.CommitInfo, error) {
+	if len(targets) == 0 {
+		return nil, svn.ErrIncorrectParams
+	}
+	database, session, err := client.openWorkingCopy(ctx, targets[0])
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +48,7 @@ func (client *Client) Commit(ctx context.Context, targetPath string, options wc.
 		}
 	}
 	options.Notify = client.combineNotify(options.Notify)
-	committed, err := database.Commit(ctx, session, targetPath, options)
+	committed, err := database.CommitTargets(ctx, session, targets, options)
 	if err != nil && externalCommit != nil && errors.Is(err, svn.ErrClientNoVersionedParent) {
 		return externalCommit, nil
 	}

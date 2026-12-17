@@ -150,7 +150,7 @@ func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRe
 		revision = *options.Revision
 	}
 	target := ""
-	if status := statuses[targetRelpath]; status != nil && status.Kind != svn.NodeDir {
+	if status := statuses[targetRelpath]; status == nil || status.Kind != svn.NodeDir || status.NodeStatus == StatusUnversioned {
 		target = path.Base(targetRelpath)
 		editor.target = strings.TrimSuffix(targetRelpath, target)
 	}
@@ -160,6 +160,10 @@ func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRe
 	}
 	if err := database.Crawl(ctx, targetPath, options.Depth, reporter); err != nil {
 		return err
+	}
+	// A deleted file no longer has a lock URL (DAV would return 404).
+	if status := statuses[targetRelpath]; target != "" && status != nil && status.RepositoryStatus == StatusDeleted {
+		return nil
 	}
 	locks, err := options.Session.GetLocks(ctx, target, options.Depth)
 	if err != nil {

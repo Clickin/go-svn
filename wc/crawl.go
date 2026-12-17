@@ -79,7 +79,13 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 				return err
 			}
 		}
-		if row.presence == string(PresenceExcluded) || row.presence == string(PresenceServerExcluded) || row.presence == string(PresenceNotPresent) {
+		if row.presence == string(PresenceNotPresent) {
+			if err := reporter.DeletePath(ctx, reportPath); err != nil {
+				return err
+			}
+			continue
+		}
+		if row.presence == string(PresenceExcluded) || row.presence == string(PresenceServerExcluded) {
 			if err := reporter.SetPath(ctx, reportPath, svn.InvalidRevnum, svn.DepthExclude, false, ""); err != nil {
 				return err
 			}

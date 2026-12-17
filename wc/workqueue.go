@@ -18,6 +18,7 @@ import (
 )
 
 const (
+	workFileCommit     = "file-commit"
 	workFileInstall    = "file-install"
 	workFileRemove     = "file-remove"
 	workDirRemove      = "dir-remove"
@@ -127,6 +128,11 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 	arguments := item.Children[1:]
 	operation := string(item.Children[0].Atom)
 	switch operation {
+	case workFileCommit:
+		if len(arguments) != 1 {
+			return fmt.Errorf("invalid file-commit")
+		}
+		return database.commitFile(ctx, string(arguments[0].Atom))
 	case workFileInstall:
 		if len(arguments) < 3 || len(arguments) > 4 {
 			return fmt.Errorf("invalid file-install")
@@ -280,6 +286,47 @@ func movePath(source, destination string) error {
 	}
 	_ = os.RemoveAll(destination)
 	return os.Rename(source, destination)
+}
+
+// Like libsvn_wc/workqueue.c, don't overwrite or cache edits made during commit.
+func (database *Database) commitFile(ctx context.Context, relpath string) error {
+	name, err := database.resolveWorkPath(relpath)
+	if err != nil {
+		return err
+	}
+	info, err := database.Info(ctx, name)
+	if err != nil {
+		return err
+	}
+	stat, err := os.Lstat(name)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !stat.Mode().IsRegular() {
+		return nil
+	}
+	file, err := os.Open(name)
+	if err != nil {
+		return err
+	}
+	contents, err := canonicalWorking(info, file)
+	file.Close()
+	if err != nil {
+		return err
+	}
+	if info.Checksum == nil || !info.Checksum.Equal(svn.Sum(svn.ChecksumSHA1, contents)) {
+		return nil
+	}
+	if len(info.WorkingProperties[props.Keywords]) != 0 || len(info.WorkingProperties[props.EOLStyle]) != 0 {
+		return database.installFile(ctx, relpath, "", false, true)
+	}
+	if err := database.syncFileFlags(ctx, relpath); err != nil {
+		return err
+	}
+	return database.recordFileInfo(ctx, relpath)
 }
 
 func (database *Database) installFile(ctx context.Context, relpath, sourceRelpath string, useCommitTimes, record bool) error {

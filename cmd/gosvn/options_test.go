@@ -73,7 +73,7 @@ func TestCommitNotifications(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCLI(t, "rm", "b")
-	if got := runCLI(t, "ci", "-mchange"); got != "Sending        a\nDeleting       b\nTransmitting file data .done\nCommitting transaction...\nCommitted revision 2.\n" {
+	if got := runCLI(t, "ci", "-mchange", "a", "b"); got != "Sending        a\nDeleting       b\nTransmitting file data .done\nCommitting transaction...\nCommitted revision 2.\n" {
 		t.Fatal(got)
 	}
 	file := filepath.Join("..", "stale", "a")
@@ -81,6 +81,9 @@ func TestCommitNotifications(t *testing.T) {
 		t.Fatal(got)
 	}
 	if got := runCLI(t, "st", "-u", "--xml", "../stale"); !strings.Contains(got, `<repos-status item="deleted" props="none">`) || !strings.Contains(got, `<repos-status item="modified" props="none">`) {
+		t.Fatal(got)
+	}
+	if got := runCLI(t, "st", "-u", "--xml", filepath.Join("..", "stale", "b")); !strings.Contains(got, `<repos-status item="deleted" props="none">`) {
 		t.Fatal(got)
 	}
 	runCLI(t, "up", "../stale")
@@ -110,6 +113,9 @@ func TestRemoteStatus(t *testing.T) {
 		t.Fatal(got)
 	}
 	if got := runCLI(t, "st", "-uvq", "-r1"); strings.Contains(got, "*") || !strings.Contains(got, "Status against revision:      1") {
+		t.Fatal(got)
+	}
+	if got := runCLI(t, "st", "-u", "--xml", filepath.Join("dir", "sub")); !strings.Contains(got, `<wc-status item="none" props="none"`) || !strings.Contains(got, `<repos-status item="added" props="none">`) {
 		t.Fatal(got)
 	}
 	if got := runCLI(t, "st", "--show-updates", "--xml", "dir"); !strings.Contains(got, `<repos-status item="added" props="none">`) || !strings.Contains(got, `<against revision="2">`) {

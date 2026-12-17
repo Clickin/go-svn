@@ -126,6 +126,62 @@ func TestReporterSetupFailureRollsBackTransaction(t *testing.T) {
 	}
 }
 
+func TestUpdateEntryMetadata(t *testing.T) {
+	ctx := t.Context()
+	working := filepath.Join(t.TempDir(), "working")
+	db, err := Create(ctx, working, CreateOptions{RepositoryRoot: "memory://repository", RepositoryUUID: "uuid", Revision: 1, Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	editor, err := NewUpdateEditor(ctx, db, working, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := editor.SetTargetRevision(ctx, 4); err != nil {
+		t.Fatal(err)
+	}
+	root, err := editor.OpenRoot(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := root.AddFile(ctx, "file", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := file.ApplyTextDelta(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.Close(); err != nil {
+		t.Fatal(err)
+	}
+	const date = "2024-02-01T12:00:00.123456Z"
+	for key, value := range map[string]string{"committed-rev": "2", "last-author": "alice", "committed-date": date} {
+		if err := root.ChangeProp(ctx, "svn:entry:"+key, []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.ChangeProp(ctx, "svn:entry:"+key, []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.Close(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := editor.CloseEdit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", "file"} {
+		info, err := db.Info(ctx, filepath.Join(working, name))
+		if err != nil || info.Revision != 4 || info.ChangedRevision != 2 || info.ChangedAuthor != "alice" || svn.FormatDate(info.ChangedDate) != date || len(info.BaseProperties) != 0 {
+			t.Errorf("%q: %+v, %v", name, info, err)
+		}
+	}
+}
+
 func TestUpdateEditorRejectsPathTraversal(t *testing.T) {
 	ctx := context.Background()
 	working := filepath.Join(t.TempDir(), "working")

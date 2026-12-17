@@ -60,7 +60,14 @@ type updateEditor struct {
 	transactionOpen  bool
 }
 
+type entryMetadata struct {
+	revision *svn.Revnum
+	date     *int64
+	author   *string
+}
+
 type updateDirectory struct {
+	entry        entryMetadata
 	editor       *updateEditor
 	path         string
 	added        bool
@@ -76,6 +83,7 @@ type updateDirectory struct {
 }
 
 type updateFile struct {
+	entry         entryMetadata
 	editor        *updateEditor
 	path          string
 	added         bool
@@ -504,8 +512,7 @@ func (directory *updateDirectory) OpenDirectory(ctx context.Context, name string
 }
 
 func (directory *updateDirectory) ChangeProp(_ context.Context, name string, value []byte) error {
-	changeUpdateProperty(directory.props, name, value)
-	return nil
+	return directory.entry.changeProperty(directory.props, name, value)
 }
 
 func (directory *updateDirectory) AbsentDirectory(ctx context.Context, name string) error {
@@ -674,13 +681,14 @@ func (directory *updateDirectory) writeNode(ctx context.Context, presence Presen
 		parent = ""
 	}
 	_, err := directory.editor.database.sql.ExecContext(ctx, `INSERT INTO NODES
-		(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind, properties, depth, changed_revision)
-		VALUES (?, ?, 0, ?, ?, ?, ?, ?, 'dir', ?, ?, ?)
+		(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind, properties, depth, changed_revision, changed_date, changed_author)
+		VALUES (?, ?, 0, ?, ?, ?, ?, ?, 'dir', ?, ?, COALESCE(?, ?), ?, ?)
 		ON CONFLICT(wc_id, local_relpath, op_depth) DO UPDATE SET repos_id=excluded.repos_id, repos_path=excluded.repos_path,
 		revision=excluded.revision, presence=excluded.presence, kind='dir', properties=excluded.properties, depth=excluded.depth,
-		changed_revision=excluded.changed_revision`, directory.editor.database.wcID, relpath, nullableParent(relpath, parent),
+		changed_revision=COALESCE(?, NODES.changed_revision), changed_date=COALESCE(excluded.changed_date, NODES.changed_date),
+		changed_author=COALESCE(excluded.changed_author, NODES.changed_author)`, directory.editor.database.wcID, relpath, nullableParent(relpath, parent),
 		directory.editor.database.repository.ID, directory.editor.repositoryPath(directory.path), directory.editor.target,
-		string(presence), propertyBytes(directory.props), directory.depth.String(), directory.editor.target)
+		string(presence), propertyBytes(directory.props), directory.depth.String(), directory.entry.revision, directory.editor.target, directory.entry.date, directory.entry.author, directory.entry.revision)
 	return err
 }
 
@@ -778,8 +786,7 @@ func (windows *updateWindows) Close() error {
 }
 
 func (file *updateFile) ChangeProp(_ context.Context, name string, value []byte) error {
-	changeUpdateProperty(file.props, name, value)
-	return nil
+	return file.entry.changeProperty(file.props, name, value)
 }
 
 func (file *updateFile) Close(ctx context.Context, expected *svn.Checksum) error {
@@ -1022,12 +1029,13 @@ func (file *updateFile) writeNode(ctx context.Context, checksum *svn.Checksum) e
 		serialized = checksum.Serialize()
 	}
 	_, err := file.editor.database.sql.ExecContext(ctx, `INSERT INTO NODES
-		(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind, properties, checksum, changed_revision)
-		VALUES (?, ?, 0, ?, ?, ?, ?, 'normal', 'file', ?, ?, ?)
+		(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind, properties, checksum, changed_revision, changed_date, changed_author)
+		VALUES (?, ?, 0, ?, ?, ?, ?, 'normal', 'file', ?, ?, COALESCE(?, ?), ?, ?)
 		ON CONFLICT(wc_id, local_relpath, op_depth) DO UPDATE SET repos_id=excluded.repos_id, repos_path=excluded.repos_path,
 		revision=excluded.revision, presence='normal', kind='file', properties=excluded.properties, checksum=excluded.checksum,
-		changed_revision=excluded.changed_revision, translated_size=NULL, last_mod_time=NULL`, file.editor.database.wcID, relpath, parent,
-		file.editor.database.repository.ID, file.editor.repositoryPath(file.path), file.editor.target, propertyBytes(file.props), serialized, file.editor.target)
+		changed_revision=COALESCE(?, NODES.changed_revision), changed_date=COALESCE(excluded.changed_date, NODES.changed_date),
+		changed_author=COALESCE(excluded.changed_author, NODES.changed_author), translated_size=NULL, last_mod_time=NULL`, file.editor.database.wcID, relpath, parent,
+		file.editor.database.repository.ID, file.editor.repositoryPath(file.path), file.editor.target, propertyBytes(file.props), serialized, file.entry.revision, file.editor.target, file.entry.date, file.entry.author, file.entry.revision)
 	return err
 }
 
@@ -1076,16 +1084,35 @@ func copyFile(source, destination string) error {
 	return closeErr
 }
 
-func changeUpdateProperty(properties svn.Props, name string, value []byte) {
-	// Matches libsvn_wc/update_editor.c: entry metadata isn't versioned property data.
-	if !svn.IsRegularProp(name) {
-		return
+// Entry props describe the last change, not versioned properties or the update target.
+func (entry *entryMetadata) changeProperty(properties svn.Props, name string, value []byte) error {
+	if value == nil && svn.IsEntryProp(name) {
+		return nil
 	}
-	if value == nil {
-		delete(properties, name)
-	} else {
-		properties[name] = append([]byte(nil), value...)
+	switch name {
+	case "svn:entry:committed-rev":
+		number, err := strconv.ParseUint(string(value), 10, 63)
+		if err != nil {
+			return err
+		}
+		rev := svn.Revnum(number)
+		entry.revision = &rev
+	case "svn:entry:committed-date":
+		date, err := svn.ParseDate(string(value))
+		if err != nil {
+			return err
+		}
+		micros := date.UnixMicro()
+		entry.date = &micros
+	case "svn:entry:last-author":
+		author := string(value)
+		entry.author = &author
+	default:
+		if svn.IsRegularProp(name) {
+			setPropertyValue(properties, name, value, value != nil)
+		}
 	}
+	return nil
 }
 
 func nullableParent(relpath, parent string) any {

@@ -137,13 +137,8 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	for _, target := range defaultTargets(flags.Args()) {
-		_, err := cmd.client.Commit(ctx, target, wc.CommitOptions{RevisionProperties: svn.Props{props.Log: []byte(logMessage)}, Depth: depth, KeepLocks: *keepLocks, IncludeExternals: *includeExternals, Changelists: changelists})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err = cmd.client.CommitTargets(ctx, defaultTargets(flags.Args()), wc.CommitOptions{RevisionProperties: svn.Props{props.Log: []byte(logMessage)}, Depth: depth, KeepLocks: *keepLocks, IncludeExternals: *includeExternals, Changelists: changelists})
+	return err
 }
 
 func (cmd *command) add(ctx context.Context, args []string) error {
