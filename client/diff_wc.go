@@ -165,7 +165,7 @@ func (e *diffEditor) localNode(ctx context.Context, name string) error {
 		return nil
 	}
 	var remote diffNode
-	copyBase := missing && s.Copied && !e.reverse && e.summary == nil && !e.options.ShowCopiesAsAdds && !e.options.PatchCompatible
+	copyBase := missing && s.Copied && !e.reverse && e.summary == nil && !e.options.ShowCopiesAsAdds
 	if !missing || copyBase {
 		remote.kind = s.Kind
 		var buf bytes.Buffer
@@ -185,6 +185,14 @@ func (e *diffEditor) localNode(ctx context.Context, name string) error {
 func (e *diffEditor) compareWorking(ctx context.Context, name string, remote diffNode, copyBase bool) error {
 	w := e.wc
 	s := w.pending[name]
+	// With ancestry enabled a replacement is two independent changes.
+	if s != nil && remote.kind != svn.NodeNone && !copyBase && (e.options.Git || e.options.ShowCopiesAsAdds) && (w.deleted[name] || s.Copied) {
+		if err := e.emit(ctx, name, remote, diffNode{}, true); err != nil {
+			return err
+		}
+		w.deleted[name] = true
+		return nil
+	}
 	delete(w.pending, name)
 	var disk diffNode
 	if s != nil && s.NodeStatus != wc.StatusDeleted && s.NodeStatus != wc.StatusMissing {
@@ -207,6 +215,13 @@ func (e *diffEditor) compareWorking(ctx context.Context, name string, remote dif
 		return nil
 	}
 	node := *e
+	if s != nil && w.deleted[name] && !s.Copied && s.NodeStatus == wc.StatusNormal {
+		if e.reverse {
+			node.r1 = s.Revision
+		} else {
+			node.r2 = s.Revision
+		}
+	}
 	if s != nil && (w.local || copyBase) {
 		if e.reverse {
 			node.r2 = s.Revision
@@ -214,5 +229,5 @@ func (e *diffEditor) compareWorking(ctx context.Context, name string, remote dif
 			node.r1 = s.Revision
 		}
 	}
-	return node.emit(ctx, name, remote, disk, !bytes.Equal(remote.content, disk.content))
+	return node.emit(ctx, name, remote, disk, remote.incomingText || !bytes.Equal(remote.content, disk.content))
 }

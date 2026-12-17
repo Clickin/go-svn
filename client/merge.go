@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	internaldiff3 "github.com/otuschhoff/go-svn/internal/diff3"
@@ -43,27 +42,24 @@ func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarge
 			return err
 		}
 	}
-	leftNodes, leftRevision, err := client.diffSnapshot(ctx, left, options.Depth)
+	return client.mergeRange(ctx, database, left, right, targetPath, options, !options.IgnoreAncestry)
+}
+
+func (client *Client) mergeRange(ctx context.Context, database *wc.Database, left, right DiffTarget, targetPath string, options MergeOptions, checkAncestry bool) error {
+	a, err := client.resolveTarget(ctx, left.Target, InfoOptions{Revision: left.Revision})
 	if err != nil {
 		return err
 	}
-	rightNodes, rightRevision, err := client.diffSnapshot(ctx, right, options.Depth)
+	defer a.close()
+	b, err := client.resolveTarget(ctx, right.Target, InfoOptions{Revision: right.Revision})
 	if err != nil {
 		return err
 	}
-	if !options.IgnoreAncestry {
-		leftTarget, err := client.resolveTarget(ctx, left.Target, InfoOptions{Revision: left.Revision})
-		if err != nil {
-			return err
-		}
-		rightTarget, err := client.resolveTarget(ctx, right.Target, InfoOptions{Revision: right.Revision})
-		if err != nil {
-			leftTarget.close()
-			return err
-		}
-		common, ancestryErr := youngestCommonLocation(ctx, leftTarget, rightTarget)
-		leftTarget.close()
-		rightTarget.close()
+	defer b.close()
+	l, r := diffTree{a, isWorkingDiff(a, left)}, diffTree{b, isWorkingDiff(b, right)}
+	leftRevision, rightRevision := l.rev(), r.rev()
+	if checkAncestry {
+		common, ancestryErr := youngestCommonLocation(ctx, a, b)
 		if ancestryErr != nil {
 			return ancestryErr
 		}
@@ -72,10 +68,13 @@ func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarge
 		}
 	}
 	mergeNotify(options, notify.Notify{Action: notify.ActionMergeBegin, Path: targetPath, Revision: rightRevision})
-	if !options.RecordOnly && !options.DryRun {
-		if err := applyMergeSnapshot(ctx, database, targetPath, leftNodes, rightNodes, leftRevision, rightRevision, options); err != nil {
-			return err
+	if err := walkDiff(ctx, l, r, options.Depth, !options.RecordOnly && !options.DryRun, func(name string, before, after diffNode) error {
+		if options.RecordOnly || options.DryRun {
+			return nil
 		}
+		return mergeNode(ctx, database, targetPath, name, before, after, leftRevision, rightRevision, options)
+	}); err != nil {
+		return err
 	}
 	if options.DryRun {
 		return nil
@@ -106,24 +105,9 @@ func (client *Client) Merge(ctx context.Context, source, targetPath string, opti
 		}
 	}
 	for _, revisionRange := range options.Ranges {
-		left, leftRevision, err := client.diffSnapshot(ctx, DiffTarget{Target: source, Revision: revisionRange.Start}, options.Depth)
-		if err != nil {
+		left, right := DiffTarget{source, revisionRange.Start}, DiffTarget{source, revisionRange.End}
+		if err := client.mergeRange(ctx, database, left, right, targetPath, options, false); err != nil {
 			return err
-		}
-		right, rightRevision, err := client.diffSnapshot(ctx, DiffTarget{Target: source, Revision: revisionRange.End}, options.Depth)
-		if err != nil {
-			return err
-		}
-		mergeNotify(options, notify.Notify{Action: notify.ActionMergeBegin, Path: targetPath, Revision: rightRevision})
-		if !options.RecordOnly && !options.DryRun {
-			if err := applyMergeSnapshot(ctx, database, targetPath, left, right, leftRevision, rightRevision, options); err != nil {
-				return err
-			}
-		}
-		if !options.DryRun {
-			if err := client.recordMergeinfo(ctx, database, targetPath, source, leftRevision, rightRevision); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -223,57 +207,29 @@ func requireSingleRevision(ctx context.Context, database *wc.Database, targetPat
 	})
 }
 
-func applyMergeSnapshot(ctx context.Context, database *wc.Database, targetPath string, left, right map[string]diffNode, leftRevision, rightRevision svn.Revnum, options MergeOptions) error {
-	var deletions, directories, files, common []string
-	for name, before := range left {
-		after, exists := right[name]
-		if !exists {
-			if name != "." {
-				deletions = append(deletions, name)
-			}
-			continue
+func mergeNode(ctx context.Context, database *wc.Database, targetPath, name string, before, after diffNode, leftRevision, rightRevision svn.Revnum, options MergeOptions) error {
+	local := mergeLocalPath(targetPath, name)
+	switch {
+	case after.kind == svn.NodeNone:
+		if name == "." {
+			return nil
 		}
-		if before.kind == after.kind {
-			common = append(common, name)
-		} else if name != "." {
-			deletions = append(deletions, name)
-		}
-	}
-	for name, node := range right {
-		before, exists := left[name]
-		if (exists && before.kind == node.kind) || name == "." {
-			continue
-		}
-		if node.kind == svn.NodeDir {
-			directories = append(directories, name)
-		} else {
-			files = append(files, name)
-		}
-	}
-	sort.Slice(deletions, func(i, j int) bool { return pathDepth(deletions[i]) > pathDepth(deletions[j]) })
-	sort.Slice(directories, func(i, j int) bool { return pathDepth(directories[i]) < pathDepth(directories[j]) })
-	sort.Strings(files)
-	sort.Strings(common)
-	for _, name := range deletions {
-		local := mergeLocalPath(targetPath, name)
 		if err := database.Delete(ctx, local, wc.DeleteOptions{Force: options.Force}); err != nil {
 			if errors.Is(err, svn.ErrClientModified) {
-				if err := database.RecordTreeConflict(ctx, local, left[name].kind, "edited", "deleted", rightRevision); err != nil {
+				if err := database.RecordTreeConflict(ctx, local, before.kind, "edited", "deleted", rightRevision); err != nil {
 					return err
 				}
-				continue
+				return nil
 			}
 			return err
 		}
 		mergeNotify(options, notify.Notify{Action: notify.ActionUpdateDelete, Path: local})
-	}
-	for _, name := range directories {
-		local := mergeLocalPath(targetPath, name)
+	case before.kind == svn.NodeNone && after.kind == svn.NodeDir:
 		if reason, obstructed := mergeAddObstruction(ctx, database, local); obstructed {
 			if err := database.RecordTreeConflict(ctx, local, svn.NodeDir, reason, "added", rightRevision); err != nil {
 				return err
 			}
-			continue
+			return nil
 		}
 		if err := os.MkdirAll(local, 0o755); err != nil {
 			return err
@@ -282,32 +238,27 @@ func applyMergeSnapshot(ctx context.Context, database *wc.Database, targetPath s
 			return err
 		}
 		mergeNotify(options, notify.Notify{Action: notify.ActionUpdateAdd, Path: local, Kind: svn.NodeDir})
-	}
-	for _, name := range files {
-		local := mergeLocalPath(targetPath, name)
+	case before.kind == svn.NodeNone:
 		if reason, obstructed := mergeAddObstruction(ctx, database, local); obstructed {
 			if err := database.RecordTreeConflict(ctx, local, svn.NodeFile, reason, "added", rightRevision); err != nil {
 				return err
 			}
-			continue
+			return nil
 		}
 		if err := os.MkdirAll(filepath.Dir(local), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(local, right[name].content, 0o644); err != nil {
+		if err := os.WriteFile(local, after.content, 0o644); err != nil {
 			return err
 		}
 		if err := database.Add(ctx, local, wc.AddOptions{Parents: true, Force: options.Force}); err != nil {
 			return err
 		}
-		if err := applyMergedProperties(ctx, database, local, nil, right[name].properties, options); err != nil {
+		if err := applyMergedProperties(ctx, database, local, nil, after.properties, options); err != nil {
 			return err
 		}
 		mergeNotify(options, notify.Notify{Action: notify.ActionUpdateAdd, Path: local, Kind: svn.NodeFile})
-	}
-	for _, name := range common {
-		before, after := left[name], right[name]
-		local := mergeLocalPath(targetPath, name)
+	default:
 		if before.kind == svn.NodeFile && !bytes.Equal(before.content, after.content) {
 			mine, err := os.ReadFile(local)
 			if err != nil {
@@ -455,8 +406,4 @@ func mergeLocalPath(root, name string) string {
 		return root
 	}
 	return filepath.Join(root, filepath.FromSlash(name))
-}
-
-func pathDepth(name string) int {
-	return strings.Count(name, "/") + 1
 }

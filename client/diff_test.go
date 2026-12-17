@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 
@@ -28,6 +29,35 @@ func (w *failingDiffWriter) Write(p []byte) (int, error) {
 	}
 	w.remaining -= len(p)
 	return len(p), nil
+}
+
+func TestDiffBadChecksums(t *testing.T) {
+	for _, base := range []bool{true, false} {
+		e := &diffEditor{text: true, files: make(map[*os.File]bool)}
+		root, err := e.OpenRoot(t.Context(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := root.AddFile(t.Context(), "file", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad := svn.Sum(svn.ChecksumMD5, []byte("wrong"))
+		if base {
+			_, err = f.ApplyTextDelta(t.Context(), &bad)
+		} else {
+			if _, err = f.ApplyTextDelta(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			err = f.Close(t.Context(), &bad)
+		}
+		if !errors.Is(err, svn.ErrChecksumMismatch) {
+			t.Errorf("base=%v: %v", base, err)
+		}
+		if err = e.AbortEdit(t.Context()); err != nil || len(e.files) != 0 {
+			t.Fatal(err, len(e.files))
+		}
+	}
 }
 
 // Apache tests/cmdline/patch_tests.py:5782-5810.
@@ -57,12 +87,19 @@ func TestEmptyPropertyMembership(t *testing.T) {
 }
 
 func TestDiffWriteError(t *testing.T) {
-	right := map[string]diffNode{
-		"a": {kind: svn.NodeFile, content: []byte("line\n")},
-		"b": {kind: svn.NodeFile, content: []byte{0, 1}, properties: svn.Props{"svn:mime-type": []byte("application/octet-stream")}},
+	emit := func(w io.Writer) error {
+		for _, n := range []diffNode{
+			{kind: svn.NodeFile, content: []byte("line\n")},
+			{kind: svn.NodeFile, content: []byte{0, 1}, properties: svn.Props{"svn:mime-type": []byte("application/octet-stream")}},
+		} {
+			if err := emitDiffNode(t.Context(), w, "file", diffNode{}, n, 0, 1, DiffOptions{}, nil); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	var patch bytes.Buffer
-	if err := emitDiff(context.Background(), &patch, nil, right, 0, 1, DiffOptions{}, nil); err != nil {
+	if err := emit(&patch); err != nil {
 		t.Fatal(err)
 	}
 	for _, section := range []string{"Index:", "@@", "Cannot display", "Property changes", "Added:", "##"} {
@@ -71,21 +108,18 @@ func TestDiffWriteError(t *testing.T) {
 			t.Fatalf("missing %s", section)
 		}
 		w := &failingDiffWriter{remaining: offset + 1}
-		if err := emitDiff(context.Background(), w, nil, right, 0, 1, DiffOptions{}, nil); !errors.Is(err, io.ErrUnexpectedEOF) || w.retried {
+		if err := emit(w); !errors.Is(err, io.ErrUnexpectedEOF) || w.retried {
 			t.Errorf("%s: got %v, retried=%v, want first write error", section, err, w.retried)
 		}
 	}
 }
 
 func TestEmitDiffLabelsAbsentSidesAsNonexistent(t *testing.T) {
-	left := map[string]diffNode{
-		"deleted": {kind: svn.NodeFile, content: []byte("old\n")},
-	}
-	right := map[string]diffNode{
-		"added": {kind: svn.NodeFile, content: []byte("new\n")},
-	}
 	var output bytes.Buffer
-	if err := emitDiff(context.Background(), &output, left, right, 1, 2, DiffOptions{}, nil); err != nil {
+	if err := emitDiffNode(t.Context(), &output, "deleted", diffNode{kind: svn.NodeFile, content: []byte("old\n")}, diffNode{}, 1, 2, DiffOptions{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := emitDiffNode(t.Context(), &output, "added", diffNode{}, diffNode{kind: svn.NodeFile, content: []byte("new\n")}, 1, 2, DiffOptions{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, expected := range []string{
@@ -99,14 +133,9 @@ func TestEmitDiffLabelsAbsentSidesAsNonexistent(t *testing.T) {
 }
 
 func TestEmitGitDiffAndPatchCompatible(t *testing.T) {
-	right := map[string]diffNode{
-		"script": {
-			kind: svn.NodeFile, content: []byte("echo ok\n"), repositoryPath: "trunk/script",
-			properties: svn.Props{"svn:executable": []byte("*")},
-		},
-	}
+	right := diffNode{kind: svn.NodeFile, content: []byte("echo ok\n"), repositoryPath: "trunk/script", properties: svn.Props{"svn:executable": []byte("*")}}
 	var output bytes.Buffer
-	if err := emitDiff(context.Background(), &output, nil, right, 1, svn.InvalidRevnum, DiffOptions{Git: true}, nil); err != nil {
+	if err := emitDiffNode(t.Context(), &output, "script", diffNode{}, right, 1, svn.InvalidRevnum, DiffOptions{Git: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, expected := range []string{
@@ -119,10 +148,8 @@ func TestEmitGitDiffAndPatchCompatible(t *testing.T) {
 		}
 	}
 
-	left := map[string]diffNode{".": {kind: svn.NodeDir}}
-	right = map[string]diffNode{".": {kind: svn.NodeDir, properties: svn.Props{"custom:p": []byte("value")}}}
 	output.Reset()
-	if err := emitDiff(context.Background(), &output, left, right, 1, 2, DiffOptions{PatchCompatible: true}, nil); err != nil {
+	if err := emitDiffNode(t.Context(), &output, ".", diffNode{kind: svn.NodeDir}, diffNode{kind: svn.NodeDir, properties: svn.Props{"custom:p": []byte("value")}}, 1, 2, DiffOptions{PatchCompatible: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if output.Len() != 0 {

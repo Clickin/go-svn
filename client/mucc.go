@@ -367,24 +367,20 @@ func (client *Client) CopyURLWithOptions(ctx context.Context, repositoryURL, sou
 }
 
 func (client *Client) pinnedExternalActions(ctx context.Context, source, destination string, revision svn.Revnum) ([]Action, error) {
-	nodes, _, err := client.diffSnapshot(ctx, DiffTarget{Target: source, Revision: svn.Revision{Kind: svn.RevisionNumber, Number: revision}}, svn.DepthInfinity)
-	if err != nil {
-		return nil, err
-	}
 	target, err := client.resolveTarget(ctx, source, InfoOptions{Revision: svn.Revision{Kind: svn.RevisionNumber, Number: revision}})
 	if err != nil {
 		return nil, err
 	}
 	defer target.close()
 	var actions []Action
-	for name, node := range nodes {
+	err = walkDiff(ctx, diffTree{}, diffTree{target, false}, svn.DepthInfinity, false, func(name string, _, node diffNode) error {
 		value := node.properties[props.Externals]
 		if node.kind != svn.NodeDir || len(value) == 0 {
-			continue
+			return nil
 		}
 		definitions, err := wc.ParseExternals(string(value))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		definingURL := target.url
 		if name != "." {
@@ -394,7 +390,7 @@ func (client *Client) pinnedExternalActions(ctx context.Context, source, destina
 		for _, definition := range definitions {
 			externalURL, err := resolveExportExternalURL(target.repositoryRoot, definingURL, definition.URL)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			operative := definition.OperativeRevision
 			if operative.Kind == svn.RevisionUnspecified {
@@ -402,7 +398,7 @@ func (client *Client) pinnedExternalActions(ctx context.Context, source, destina
 			}
 			resolved, err := client.resolveTarget(ctx, externalURL, InfoOptions{Revision: operative, PegRevision: definition.PegRevision})
 			if err != nil {
-				return nil, err
+				return err
 			}
 			pinnedRevision := resolved.revision
 			resolved.close()
@@ -413,8 +409,9 @@ func (client *Client) pinnedExternalActions(ctx context.Context, source, destina
 			propertyPath = path.Join(destination, name)
 		}
 		actions = append(actions, Action{Kind: ActionSetProperty, Path: propertyPath, PropertyName: props.Externals, PropertyValue: []byte(strings.Join(lines, "\n") + "\n"), NodeKind: svn.NodeDir})
-	}
-	return actions, nil
+		return nil
+	})
+	return actions, err
 }
 
 func quoteExternalField(value string) string {

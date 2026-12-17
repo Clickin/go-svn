@@ -16,6 +16,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type reportEntry struct {
@@ -98,7 +99,15 @@ func (reporter *updateReporter) LinkPath(_ context.Context, name, rawURL string,
 	if err := validateRelpath(name); err != nil {
 		return err
 	}
-	reporter.entries = append(reporter.entries, reportEntry{path: name, url: rawURL, revision: revision, depth: depth, startEmpty: startEmpty, lockToken: lockToken})
+	// libsvn_ra_serf/update.c:2118-2138 sends a decoded repository fspath.
+	rel, ok := svnpath.URISkipAncestor(reporter.session.info.RepositoryRoot, rawURL)
+	if !ok {
+		return svn.ErrRAIllegalURL
+	}
+	if err := validateRelpath(rel); err != nil {
+		return err
+	}
+	reporter.entries = append(reporter.entries, reportEntry{path: name, url: "/" + rel, revision: revision, depth: depth, startEmpty: startEmpty, lockToken: lockToken})
 	return nil
 }
 
@@ -126,7 +135,7 @@ func (reporter *updateReporter) FinishReport(ctx context.Context) error {
 		return err
 	}
 	err = reporter.session.report(ctx, reportURL, body, func(decoder *xml.Decoder) error {
-		return reporter.session.driveEditor(ctx, decoder, reporter.editor, false, reporter.textDeltas)
+		return reporter.session.driveEditor(ctx, decoder, reporter.editor, reporter.operation, reporter.textDeltas)
 	})
 	if err != nil {
 		if abortErr := reporter.editor.AbortEdit(ctx); abortErr != nil {
@@ -211,7 +220,24 @@ func (reporter *updateReporter) requestBody() []byte {
 	return []byte(body.String())
 }
 
-func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor, explicitClose, textDeltas bool) error {
+func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor, operation string, textDeltas bool) error {
+	explicitClose := operation == "replay"
+	// Serf processes inline deletions while skelta GETs are pending
+	// (libsvn_ra_serf/update.c:243-256,1846-1864). Queue batons, not bodies.
+	var pending []editorNode
+	flush := func() error {
+		for _, node := range pending {
+			if err := session.fetchDelta(ctx, node.file, node.checkedIn, node.deltaBase, node.baseChecksum); err != nil {
+				return err
+			}
+			if err := node.file.Close(ctx, nil); err != nil {
+				return err
+			}
+		}
+		clear(pending)
+		pending = pending[:0]
+		return nil
+	}
 	var stack []editorNode
 	var skelta bool
 	rootOpened, reportEnded := false, false
@@ -449,14 +475,21 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 						return err
 					}
 				} else if node.fetchFile {
-					if err := session.fetchDelta(ctx, node.file, node.checkedIn, node.deltaBase, node.baseChecksum); err != nil {
-						return err
+					pending = append(pending, node)
+					if operation != "diff" || len(pending) == 50 {
+						if err := flush(); err != nil {
+							return err
+						}
 					}
+					continue
 				}
 				if err := node.file.Close(ctx, nil); err != nil {
 					return err
 				}
 			case "open-directory", "add-directory", "open-root":
+				if err := flush(); err != nil {
+					return err
+				}
 				node := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
 				if err := node.dir.Close(ctx); err != nil {
