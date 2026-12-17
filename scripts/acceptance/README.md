@@ -18,6 +18,34 @@ The Docker build copies the read-only source and builds the CLI (including ra_se
 
 `httpd.sh` uses the 1.15.0 `davautocheck.sh` location generator with Debian httpd 2.4. HTTPv2 and HTTPv1 refer to Subversion's DAV protocols (`SVNAdvertiseV2Protocol on/off`), not HTTP/2. Basic auth uses `htpasswd -s` (`{SHA}` plus base64 SHA-1), readable with Go's standard library. These unsalted hashes are **only for the suite's public test credentials**, not for deployment.
 
+## AT-02 release gate
+
+Release only when the **same candidate commit** completes all 62 suites with **0 status differences** on each of Linux svnserve, Linux DAV, Windows svnserve and Windows DAV, each against its matching Apache server. No allowlist, including historical differences below. Missing results, failed jobs and subset runs do not qualify. The Apache-only `--dav-v1` and `--dav-v2` comparisons do not count.
+
+On the candidate checkout, from the repository root with Docker:
+
+```sh
+export SVN_SRC=/path/to/subversion-1.15.0
+scripts/acceptance/run.sh
+dav_bin=$(mktemp -d)/gosvn-httpd
+GOOS=linux GOARCH=$(docker image inspect -f '{{.Architecture}}' gosvn-accept:1.15.0) CGO_ENABLED=0 \
+  go build -o "$dav_bin" ./cmd/gosvn-httpd
+GO_DAV_CMD="$dav_bin" scripts/acceptance/run.sh --go-dav
+```
+
+Keep both printed results directories: compare `apache.tsv` with `go.tsv` for svnserve and `dav-v2.tsv` with `go-dav.tsv` for DAV. Check each summary and `comparison.tsv`.
+
+For Windows, dispatch [acceptance-windows.yml](../../.github/workflows/acceptance-windows.yml) on the candidate branch or tag (`workflow_dispatch`):
+
+```sh
+gh workflow run acceptance-windows.yml --ref "$RELEASE_REF"
+gh run list --workflow acceptance-windows.yml --event workflow_dispatch
+gh run view "$RUN_ID" --json headSha,conclusion,url
+gh run download "$RUN_ID" --pattern 'gosvn*' --dir "$RESULTS_DIR"
+```
+
+Set `RELEASE_REF` to the published ref, select its `RUN_ID` from the list and set `RESULTS_DIR` to a fresh download directory. Verify the SHA and all 16 comparison jobs. The Actions run's artifacts `gosvnserve-1` through `gosvnserve-8` and `gosvn-httpd-1` through `gosvn-httpd-8` each contain that shard's logs, `apache.tsv`, `go.tsv`, `results.diff` and `comparison.tsv`.
+
 ## Native Windows
 
 Use a disposable Windows VM: the suites and their hooks run directly on the host. Install Visual Studio 2026 with x64 C++ tools, PowerShell 7.4+, Python 3.12, Git for Windows and Go 1.26.x. From the repository root:
@@ -42,7 +70,7 @@ python -B scripts/acceptance/run_windows.py --src "$work\dist" --bin "$work\dist
 
 Append suite stems to select a subset, or `--shard 1 --shards 8` to reproduce a CI shard. Omit `--go` for Apache alone. Manual dispatch or pushes to `server-CI-win-**` run all 62 suites and upload logs and comparison tables per shard. Each server gets a fresh cmdline copy and loopback port. DAV uses native single-process httpd, the upstream davautocheck location fragment via Git Bash and the same Go locations JSON as Linux. The same pristine imports, listing fix and status checks apply; Windows-specific Apache skips are respected. Matching failures are not filtered out.
 
-## 1.15.0 baseline
+## Historical 1.15.0 baseline
 
 All 62 suites (2,007 tests per server) on Linux with httpd 2.4.72 and serf 1.3.10:
 
