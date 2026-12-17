@@ -305,19 +305,48 @@ func regularProps(properties svn.Props) svn.Props {
 	return properties
 }
 
+// WalkTargets visits a versioned target and its descendants within depth.
+func (client *Client) WalkTargets(ctx context.Context, value string, revision svn.Revision, depth svn.Depth, visit func(string) error) error {
+	if depth <= svn.DepthEmpty {
+		return visit(value)
+	}
+	if !svnpath.IsURL(value) && (revision.Kind == svn.RevisionUnspecified || revision.Kind == svn.RevisionWorking || revision.Kind == svn.RevisionBase) {
+		db, err := wc.Open(ctx, value, wc.Options{})
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if _, err = db.Info(ctx, value); err != nil {
+			return err
+		}
+		return db.WalkProperties(ctx, value, depth, wc.PropertiesWorking, func(name string, _ svn.Props) error {
+			return visit(filepath.Join(db.RootPath(), filepath.FromSlash(name)))
+		})
+	}
+	if err := visit(value); err != nil {
+		return err
+	}
+	return client.List(ctx, value, ListOptions{InfoOptions: InfoOptions{Revision: revision}, Depth: depth}, func(entry ListEntry) error { return visit(entry.URL) })
+}
+
 func (client *Client) PropList(ctx context.Context, targetValue string, options PropertyOptions) (svn.Props, error) {
+	if !svnpath.IsURL(targetValue) && (options.Revision.Kind == svn.RevisionUnspecified || options.Revision.Kind == svn.RevisionWorking || options.Revision.Kind == svn.RevisionBase) {
+		db, err := wc.Open(ctx, targetValue, wc.Options{})
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
+		layer := wc.PropertiesWorking
+		if options.Base || options.Revision.Kind == svn.RevisionBase {
+			layer = wc.PropertiesBase
+		}
+		return db.PropList(ctx, targetValue, layer)
+	}
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
 		return nil, err
 	}
 	defer target.close()
-	if target.workingCopy != nil && (options.Revision.Kind == svn.RevisionUnspecified || options.Revision.Kind == svn.RevisionWorking || options.Revision.Kind == svn.RevisionBase) {
-		layer := wc.PropertiesWorking
-		if options.Base || options.Revision.Kind == svn.RevisionBase {
-			layer = wc.PropertiesBase
-		}
-		return target.workingCopy.PropList(ctx, target.workingInfo.Path, layer)
-	}
 	kind, err := target.session.CheckPath(ctx, target.path, target.revision)
 	if err != nil {
 		return nil, err
@@ -342,29 +371,66 @@ func (client *Client) PropGet(ctx context.Context, targetValue, name string, opt
 	return append([]byte(nil), value...), ok, nil
 }
 
+// ResolveRevision resolves a repository revision without tracing node history.
+func (client *Client) ResolveRevision(ctx context.Context, value string, rev svn.Revision) (svn.Revnum, error) {
+	target, err := client.resolveTarget(ctx, value, InfoOptions{})
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	defer target.close()
+	return resolveRARevision(ctx, target.session, rev)
+}
+
 func (client *Client) RevisionProperties(ctx context.Context, targetValue string, revision svn.Revision) (svn.Props, error) {
-	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{Revision: revision})
+	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
 	if err != nil {
 		return nil, err
 	}
 	defer target.close()
-	return target.session.RevProps(ctx, target.revision)
+	n, err := resolveRARevision(ctx, target.session, revision)
+	if err != nil {
+		return nil, err
+	}
+	return target.session.RevProps(ctx, n)
 }
 
 func (client *Client) SetRevisionProperty(ctx context.Context, targetValue string, revision svn.Revision, name string, value, oldValue []byte, force bool) error {
-	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{Revision: revision})
+	if force {
+		return client.ChangeRevisionProperty(ctx, targetValue, revision, name, value, nil, true)
+	}
+	return client.ChangeRevisionProperty(ctx, targetValue, revision, name, value, &oldValue, false)
+}
+
+// ChangeRevisionProperty validates the new value and optionally compares the
+// old value. A non-nil pointer to nil means the property must not exist.
+func (client *Client) ChangeRevisionProperty(ctx context.Context, targetValue string, revision svn.Revision, name string, value []byte, old *[]byte, force bool) error {
+	var oldValue []byte
+	if old != nil {
+		oldValue = *old
+	}
+	if value != nil && !props.ValidPropertyName(name) {
+		return svn.ErrClientPropertyName
+	}
+	if !force && name == "svn:author" && bytes.ContainsRune(value, '\n') {
+		return svn.ErrClientRevisionAuthorContainsNewline
+	}
+	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
 	if err != nil {
 		return err
 	}
 	defer target.close()
-	if err := target.session.ChangeRevProp(ctx, target.revision, name, value, oldValue, force); err != nil {
+	n, err := resolveRARevision(ctx, target.session, revision)
+	if err != nil {
+		return err
+	}
+	if err := target.session.ChangeRevProp(ctx, n, name, value, oldValue, old == nil); err != nil {
 		return err
 	}
 	action := notify.ActionRevisionPropertySet
 	if value == nil {
 		action = notify.ActionRevisionPropertyDeleted
 	}
-	client.notify(notify.Notify{Action: action, Path: targetValue, Revision: target.revision})
+	client.notify(notify.Notify{Action: action, Path: targetValue, PropertyName: name, Revision: n})
 	return nil
 }
 
@@ -408,6 +474,18 @@ func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targe
 	}
 	if start < 1 {
 		start = 1
+	}
+	if !showMerged {
+		ancestor, err := youngestCommonLocation(ctx, source, target)
+		if err != nil {
+			return nil, err
+		}
+		if ancestor >= start {
+			start = ancestor + 1
+		}
+	}
+	if start > end {
+		return nil, nil
 	}
 	changed := make(map[svn.Revnum]bool)
 	if err := source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: end, End: start, StrictNodeHistory: true}, func(entry *svn.LogEntry) error {

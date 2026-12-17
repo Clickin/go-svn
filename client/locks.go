@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -108,6 +110,62 @@ func setNeedsLockWritable(info *wc.Info, writable bool) error {
 	return os.Chmod(info.Path, mode)
 }
 
+// RelocatePrefix rewrites repository URLs, never the path within a repository.
+func (client *Client) RelocatePrefix(ctx context.Context, target, from, to string, ignoreExternals bool) error {
+	db, err := wc.Open(ctx, target, wc.Options{})
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	info, err := db.Info(ctx, target)
+	if err != nil {
+		return err
+	}
+	if info.RelativePath != "" {
+		return svn.NewError(svn.ErrWCInvalidRelocation, "Cannot relocate a path that is not the root of a working copy")
+	}
+	if from == "" {
+		from = info.URL
+	}
+	if !strings.HasPrefix(info.URL, from) {
+		return svn.NewError(svn.ErrWCInvalidRelocation, fmt.Sprintf("'%s' is not a prefix of '%s'", from, info.URL))
+	}
+	suffix := strings.TrimPrefix(info.URL, info.RepositoryRoot)
+	next := strings.TrimSuffix(to+strings.TrimPrefix(info.URL, from), "/")
+	if !strings.HasSuffix(next, suffix) {
+		return svn.ErrClientInvalidRelocation
+	}
+	root := strings.TrimSuffix(next, suffix)
+	if err := client.Relocate(ctx, target, root); err != nil {
+		return err
+	}
+	if ignoreExternals {
+		return nil
+	}
+	externals, err := db.Externals(ctx)
+	if err != nil {
+		return err
+	}
+	for _, ext := range externals {
+		if ext.Kind != svn.NodeDir || !filepath.IsLocal(ext.LocalPath) {
+			continue
+		}
+		p := filepath.Join(db.RootPath(), filepath.FromSlash(ext.LocalPath))
+		child, err := wc.Open(ctx, p, wc.Options{})
+		if err != nil {
+			continue
+		}
+		match := child.RootPath() == p && child.RepositoryUUID() == info.RepositoryUUID
+		child.Close()
+		if match {
+			if err := client.Relocate(ctx, p, root); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (client *Client) Relocate(ctx context.Context, targetPath, repositoryRoot string) error {
 	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
 	if err != nil {
@@ -122,6 +180,13 @@ func (client *Client) Relocate(ctx context.Context, targetPath, repositoryRoot s
 	uuid, err := session.UUID(ctx)
 	if err != nil {
 		return err
+	}
+	root, err := session.RepositoryRoot(ctx)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSuffix(repositoryRoot, "/") != root && !(strings.HasPrefix(repositoryRoot, "file://localhost/") && strings.Replace(repositoryRoot, "file://localhost/", "file:///", 1) == root) {
+		return svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("'%s' is not the root of the repository", repositoryRoot))
 	}
 	if uuid != database.RepositoryUUID() {
 		return fmt.Errorf("%w: repository UUID %s does not match working copy UUID %s", svn.ErrClientInvalidRelocation, uuid, database.RepositoryUUID())

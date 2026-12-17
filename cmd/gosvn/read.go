@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,6 +17,11 @@ import (
 
 func (cmd *command) log(ctx context.Context, args []string) error {
 	flags := newFlagSet("log", cmd.stderr)
+	depth := depthFlag(flags, svn.DepthUnknown)
+	showDiff := flags.Bool("diff", false, "include differences")
+	var changes, revprops stringListFlag
+	flags.Var(&changes, "change", "changes")
+	flags.Var(&revprops, "with-revprop", "revision property")
 	var search svnutf.LogSearch
 	flags.Func("search", "match log fields against a glob", func(s string) error { return search.Add(s, false) })
 	flags.Func("search-and", "combine with the previous search pattern", func(s string) error { return search.Add(s, true) })
@@ -40,16 +46,74 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if len(changes) > 0 {
+		if *revision != "" {
+			return svn.ErrCLArgParsingError
+		}
+		ranges, err = parseChangeRanges(changes)
+		if err != nil {
+			return err
+		}
+		for i, r := range ranges {
+			if r.Start.Number < r.End.Number {
+				ranges[i].Start.Number++
+			} else {
+				ranges[i].End.Number++
+			}
+		}
+	}
+	for _, name := range revprops {
+		if !*xmlOutput || strings.Contains(name, "=") {
+			return svn.ErrCLArgParsingError
+		}
+	}
+	if !*showDiff && *depth != svn.DepthUnknown {
+		return svn.NewError(svn.ErrCLArgParsingError, "'depth' option requires 'diff' option")
+	}
+	if *showDiff && *xmlOutput {
+		return svn.ErrCLMutuallyExclusiveArgs
+	}
 	result := logXML{}
 	for _, target := range targets {
-		err := cmd.client.Log(ctx, target, client.LogOptions{Ranges: ranges, Limit: *limit, DiscoverChangedPaths: *verbose, StopOnCopy: *stopOnCopy}, func(entry *svn.LogEntry) error {
+		err := cmd.client.Log(ctx, target, client.LogOptions{Ranges: ranges, RevisionProperties: revprops, Limit: *limit, DiscoverChangedPaths: *verbose, StopOnCopy: *stopOnCopy}, func(entry *svn.LogEntry) error {
 			if !search.Match(entry, !*xmlOutput, *quiet) {
 				return nil
 			}
 			if *xmlOutput {
-				result.Entries = append(result.Entries, makeLogXMLEntry(entry, *verbose, *quiet))
+				item := makeLogXMLEntry(entry, *verbose, *quiet)
+				if len(revprops) > 0 {
+					if !slices.Contains(revprops, "svn:author") {
+						item.Author = ""
+					}
+					if !slices.Contains(revprops, "svn:date") {
+						item.Date = ""
+					}
+					if !slices.Contains(revprops, "svn:log") {
+						item.Message = nil
+					}
+					for _, name := range revprops {
+						switch name {
+						case "svn:author", "svn:date", "svn:log":
+							continue
+						}
+						if v, ok := entry.RevProps[name]; ok {
+							if item.Revprops == nil {
+								item.Revprops = &logProperties{}
+							}
+							text := string(v)
+							item.Revprops.Properties = append(item.Revprops.Properties, propertyXML{Name: name, Value: &text})
+						}
+					}
+				}
+				result.Entries = append(result.Entries, item)
 			} else {
 				printLog(cmd.stdout, entry, *verbose, *quiet)
+				if *showDiff && entry.Revision > 0 {
+					left := client.DiffTarget{Target: target, Revision: svn.Revision{Kind: svn.RevisionNumber, Number: entry.Revision - 1}}
+					right := left
+					right.Revision.Number++
+					return cmd.client.Diff(ctx, left, right, cmd.stdout, client.DiffOptions{Depth: *depth})
+				}
 			}
 			return nil
 		})
@@ -106,6 +170,11 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 
 func (cmd *command) diff(ctx context.Context, args []string) error {
 	flags := newFlagSet("diff", cmd.stderr)
+	depth := depthFlag(flags, svn.DepthInfinity)
+	old := flags.String("old", "", "old source")
+	newer := flags.String("new", "", "new source")
+	var changes stringListFlag
+	flags.Var(&changes, "change", "change number")
 	xmlOutput := flags.Bool("xml", false, "output summary in XML")
 	summarize := flags.Bool("summarize", false, "show only changed paths")
 	flags.BoolVar(summarize, "summarise", false, "show only changed paths")
@@ -120,14 +189,47 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 		targets = []string{"."}
 	}
 	leftRevision, rightRevision, err := parseDiffRevisions(*revision)
+	if *old != "" {
+		leftRevision, rightRevision, err = parseRevisionRange(*revision)
+	}
 	if err != nil {
 		return err
+	}
+	if len(changes) > 0 {
+		ranges, err := parseChangeRanges(changes)
+		if err != nil {
+			return err
+		}
+		if *revision != "" || len(ranges) != 1 || *old != "" {
+			return svn.ErrCLArgParsingError
+		}
+		leftRevision, rightRevision = ranges[0].Start, ranges[0].End
+	}
+	if *newer != "" && *old == "" {
+		return svn.ErrCLArgParsingError
+	}
+	explicitNew := *newer != ""
+	if *old != "" && *newer == "" {
+		*newer = *old
 	}
 	result := diffSummaryXML{}
 	for _, target := range targets {
 		left := client.DiffTarget{Target: target, Revision: leftRevision}
 		right := client.DiffTarget{Target: target, Revision: rightRevision}
-		options := client.DiffOptions{Depth: svn.DepthInfinity, Git: *git}
+		if *old != "" {
+			if isURL(target) || filepath.IsAbs(target) {
+				return svn.ErrCLArgParsingError
+			}
+			left, err = client.DiffSource(*old, target, left.Revision, explicitNew)
+			if err != nil {
+				return err
+			}
+			right, err = client.DiffSource(*newer, target, right.Revision, true)
+			if err != nil {
+				return err
+			}
+		}
+		options := client.DiffOptions{Depth: *depth, Git: *git}
 		if *summarize || *xmlOutput {
 			err := cmd.client.DiffSummarize(ctx, left, right, options, func(summary client.DiffSummary) error {
 				if *xmlOutput {
@@ -146,104 +248,6 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 			}
 		} else if err := cmd.client.Diff(ctx, left, right, cmd.stdout, options); err != nil {
 			return err
-		}
-	}
-	if *xmlOutput {
-		return writeXML(cmd.stdout, result)
-	}
-	return nil
-}
-
-func (cmd *command) proplist(ctx context.Context, args []string) error {
-	flags := newFlagSet("proplist", cmd.stderr)
-	quiet := flags.Bool("quiet", false, "omit property headings")
-	xmlOutput := flags.Bool("xml", false, "output in XML")
-	verbose := flags.Bool("verbose", false, "show property values")
-	flags.BoolVar(verbose, "v", false, "show property values")
-	revision := flags.String("revision", "", "operative revision")
-	flags.StringVar(revision, "r", "", "operative revision")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	targets := flags.Args()
-	if len(targets) == 0 {
-		targets = []string{"."}
-	}
-	parsedRevision, err := parseRevision(*revision)
-	if err != nil {
-		return err
-	}
-	result := propertiesXML{}
-	for _, target := range targets {
-		properties, err := cmd.client.PropList(ctx, target, client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: parsedRevision}})
-		if err != nil {
-			return err
-		}
-		names := sortedPropertyNames(properties)
-		if *xmlOutput {
-			xmlTarget := propertiesXMLTarget{Path: target}
-			for _, name := range names {
-				property := propertyXML{Name: name}
-				if *verbose {
-					value := string(properties[name])
-					property.Value = &value
-				}
-				xmlTarget.Properties = append(xmlTarget.Properties, property)
-			}
-			result.Targets = append(result.Targets, xmlTarget)
-		} else {
-			if !*quiet {
-				fmt.Fprintf(cmd.stdout, "Properties on '%s':\n", target)
-			}
-			for _, name := range names {
-				fmt.Fprintf(cmd.stdout, "  %s\n", name)
-				if *verbose {
-					fmt.Fprintf(cmd.stdout, "    %s\n", properties[name])
-				}
-			}
-		}
-	}
-	if *xmlOutput {
-		return writeXML(cmd.stdout, result)
-	}
-	return nil
-}
-
-func (cmd *command) propget(ctx context.Context, args []string) error {
-	flags := newFlagSet("propget", cmd.stderr)
-	xmlOutput := flags.Bool("xml", false, "output in XML")
-	revision := flags.String("revision", "", "operative revision")
-	flags.StringVar(revision, "r", "", "operative revision")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	if flags.NArg() < 2 {
-		return fmt.Errorf("propget requires a property name and target")
-	}
-	parsedRevision, err := parseRevision(*revision)
-	if err != nil {
-		return err
-	}
-	name := flags.Arg(0)
-	result := propertiesXML{}
-	for _, target := range flags.Args()[1:] {
-		value, found, err := cmd.client.PropGet(ctx, target, name, client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: parsedRevision}})
-		if err != nil {
-			return err
-		}
-		if !found {
-			return fmt.Errorf("property %q not found on %s", name, target)
-		}
-		if *xmlOutput {
-			text := string(value)
-			result.Targets = append(result.Targets, propertiesXMLTarget{Path: target, Properties: []propertyXML{{Name: name, Value: &text}}})
-		} else {
-			if _, err := cmd.stdout.Write(value); err != nil {
-				return err
-			}
-			if len(value) == 0 || value[len(value)-1] != '\n' {
-				fmt.Fprintln(cmd.stdout)
-			}
 		}
 	}
 	if *xmlOutput {
@@ -309,12 +313,17 @@ type logXML struct {
 	Entries []logXMLEntry `xml:"logentry"`
 }
 
+type logProperties struct {
+	Properties []propertyXML `xml:"property"`
+}
+
 type logXMLEntry struct {
-	Revision svn.Revnum   `xml:"revision,attr"`
-	Author   string       `xml:"author,omitempty"`
-	Date     string       `xml:"date,omitempty"`
-	Paths    []logXMLPath `xml:"paths>path,omitempty"`
-	Message  *string      `xml:"msg,omitempty"`
+	Revision svn.Revnum     `xml:"revision,attr"`
+	Author   string         `xml:"author,omitempty"`
+	Date     string         `xml:"date,omitempty"`
+	Paths    []logXMLPath   `xml:"paths>path,omitempty"`
+	Message  *string        `xml:"msg,omitempty"`
+	Revprops *logProperties `xml:"revprops,omitempty"`
 }
 
 type logXMLPath struct {
@@ -423,8 +432,9 @@ func propsItem(changed bool) string {
 }
 
 type propertiesXML struct {
-	XMLName xml.Name              `xml:"properties"`
-	Targets []propertiesXMLTarget `xml:"target"`
+	XMLName  xml.Name              `xml:"properties"`
+	Targets  []propertiesXMLTarget `xml:"target"`
+	Revision *revisionXML          `xml:"revprops,omitempty"`
 }
 
 type propertiesXMLTarget struct {

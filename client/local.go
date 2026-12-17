@@ -82,13 +82,23 @@ func (client *Client) Move(ctx context.Context, sourcePath, destinationPath stri
 }
 
 func (client *Client) SetProperty(ctx context.Context, targetPath, name string, value []byte, force bool) error {
-	err := withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.SetProperty(ctx, targetPath, name, value, force) })
-	if err == nil {
-		action := notify.ActionPropertyModified
+	action := notify.ActionPropertyModified
+	err := withDatabase(ctx, targetPath, func(db *wc.Database) error {
 		if value == nil {
+			_, found, err := db.PropGet(ctx, targetPath, name, wc.PropertiesWorking)
+			if err != nil {
+				return err
+			}
+			if !found {
+				action = notify.ActionPropertyDeletedNonexistent
+				return nil
+			}
 			action = notify.ActionPropertyDeleted
 		}
-		client.notify(notify.Notify{Action: action, Path: targetPath})
+		return db.SetProperty(ctx, targetPath, name, value, force)
+	})
+	if err == nil {
+		client.notify(notify.Notify{Action: action, Path: targetPath, PropertyName: name})
 	}
 	return err
 }

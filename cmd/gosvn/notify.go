@@ -77,12 +77,16 @@ func (cmd *command) notify(event notify.Notify) {
 		fmt.Fprintln(cmd.stdout, "Committing transaction...")
 	case notify.ActionCommitCompleted:
 		fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", event.Revision)
-	case notify.ActionPropertyAdded:
-		fmt.Fprintf(cmd.stdout, "property 'added' set on '%s'\n", event.Path)
-	case notify.ActionPropertyModified:
-		fmt.Fprintf(cmd.stdout, "property modified on '%s'\n", event.Path)
+	case notify.ActionPropertyAdded, notify.ActionPropertyModified:
+		fmt.Fprintf(cmd.stdout, "property '%s' set on '%s'\n", event.PropertyName, event.Path)
+	case notify.ActionPropertyDeletedNonexistent:
+		fmt.Fprintf(cmd.stdout, "Attempting to delete nonexistent property '%s' on '%s'\n", event.PropertyName, event.Path)
 	case notify.ActionPropertyDeleted:
-		fmt.Fprintf(cmd.stdout, "property deleted from '%s'\n", event.Path)
+		fmt.Fprintf(cmd.stdout, "property '%s' deleted from '%s'.\n", event.PropertyName, event.Path)
+	case notify.ActionRevisionPropertySet:
+		fmt.Fprintf(cmd.stdout, "property '%s' set on repository revision %d\n", event.PropertyName, event.Revision)
+	case notify.ActionRevisionPropertyDeleted:
+		fmt.Fprintf(cmd.stdout, "property '%s' deleted from repository revision %d\n", event.PropertyName, event.Revision)
 	case notify.ActionLocked:
 		if event.Lock != nil {
 			fmt.Fprintf(cmd.stdout, "'%s' locked by user '%s'.\n", event.Path, event.Lock.Owner)

@@ -103,9 +103,9 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 	case "diff", "di":
 		return cmd.diff(ctx, args[1:])
 	case "proplist", "plist", "pl":
-		return cmd.proplist(ctx, args[1:])
+		return cmd.readProps(ctx, args[1:], false)
 	case "propget", "pget", "pg":
-		return cmd.propget(ctx, args[1:])
+		return cmd.readProps(ctx, args[1:], true)
 	case "checkout", "co":
 		return cmd.checkout(ctx, args[1:])
 	case "update", "up":
@@ -144,6 +144,12 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 		return cmd.export(ctx, args[1:])
 	case "import":
 		return cmd.importPath(ctx, args[1:])
+	case "mergeinfo":
+		return cmd.mergeinfo(ctx, args[1:])
+	case "relocate":
+		return cmd.relocate(ctx, args[1:])
+	case "propedit", "pedit", "pe":
+		return cmd.propedit(ctx, args[1:])
 	case "merge":
 		return cmd.merge(ctx, args[1:])
 	case "changelist", "cl":
@@ -155,7 +161,7 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 
 func (cmd *command) usage() {
 	fmt.Fprintln(cmd.stdout, "usage: gosvn <subcommand> [options] [args]")
-	fmt.Fprintln(cmd.stdout, "subcommands: add, blame, cat, changelist, checkout, cleanup, commit, copy, delete, diff, export, import, info, list, lock, log, merge, mkdir, move, propdel, propget, proplist, propset, resolve, revert, status, switch, unlock, update, upgrade, help, version")
+	fmt.Fprintln(cmd.stdout, "subcommands: add, blame, cat, changelist, checkout, cleanup, commit, copy, delete, diff, export, import, info, list, lock, log, merge, mergeinfo, mkdir, move, relocate, propedit, propdel, propget, proplist, propset, resolve, revert, status, switch, unlock, update, upgrade, help, version")
 }
 
 func canonicalCommand(name string) string {
@@ -163,7 +169,7 @@ func canonicalCommand(name string) string {
 		"co": "checkout", "up": "update", "sw": "switch", "ci": "commit",
 		"del": "delete", "remove": "delete", "rm": "delete", "cp": "copy",
 		"mv": "move", "rename": "move", "ren": "move", "pset": "propset", "ps": "propset",
-		"pdel": "propdel", "pd": "propdel", "cl": "changelist",
+		"pe": "propedit", "pedit": "propedit", "pdel": "propdel", "pd": "propdel", "cl": "changelist",
 		"ls": "list", "stat": "status", "st": "status", "praise": "blame", "annotate": "blame",
 		"di": "diff", "plist": "proplist", "pl": "proplist", "pget": "propget", "pg": "propget",
 	}
@@ -182,7 +188,7 @@ func (cmd *command) commandHelp(name string) error {
 		"add": true, "blame": true, "cat": true, "changelist": true, "checkout": true,
 		"cleanup": true, "commit": true, "copy": true, "delete": true, "diff": true,
 		"export": true, "import": true, "info": true, "list": true, "lock": true,
-		"log": true, "merge": true, "mkdir": true, "move": true, "propdel": true,
+		"log": true, "mergeinfo": true, "relocate": true, "propedit": true, "merge": true, "mkdir": true, "move": true, "propdel": true,
 		"propget": true, "proplist": true, "propset": true, "resolve": true, "revert": true,
 		"status": true, "switch": true, "unlock": true, "update": true, "upgrade": true,
 	}
@@ -195,6 +201,9 @@ func (cmd *command) commandHelp(name string) error {
 
 func (cmd *command) info(ctx context.Context, args []string) error {
 	flags := newFlagSet("info", cmd.stderr)
+	depth := depthFlag(flags, svn.DepthEmpty)
+	item := flags.String("show-item", "", "information field")
+	raw := flags.Bool("no-newline", false, "omit newline")
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	revision := flags.String("revision", "", "operative revision")
 	flags.StringVar(revision, "r", "", "operative revision")
@@ -205,26 +214,122 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 	if len(targets) == 0 {
 		targets = []string{"."}
 	}
+	multiple := len(targets) > 1 || *depth > svn.DepthEmpty
+	if *raw && (*item == "" || multiple) || *xmlOutput && *item != "" {
+		return svn.ErrCLArgParsingError
+	}
 	entries := make([]infoXMLEntry, 0, len(targets))
 	for _, target := range targets {
 		parsedRevision, err := parseRevision(*revision)
 		if err != nil {
 			return err
 		}
-		info, err := cmd.client.Info(ctx, target, client.InfoOptions{Revision: parsedRevision})
+		err = cmd.client.WalkTargets(ctx, target, parsedRevision, *depth, func(target string) error {
+			var info *client.Info
+			var err error
+			if *item != "" && !isURL(target) && *revision == "" {
+				info, err = cmd.client.WorkingInfo(ctx, target)
+			} else {
+				info, err = cmd.client.Info(ctx, target, client.InfoOptions{Revision: parsedRevision})
+			}
+			if err != nil {
+				return err
+			}
+			if *item != "" {
+				if *item == "repos-size" && (info.Kind != svn.NodeFile || info.Size < 0 && multiple) {
+					return nil
+				}
+				v, err := infoItem(ctx, info, *item)
+				if err != nil {
+					return err
+				}
+				if multiple {
+					fmt.Fprintf(cmd.stdout, "%-10s %s\n", v, displayPath(target))
+				} else {
+					fmt.Fprint(cmd.stdout, v)
+					if !*raw {
+						fmt.Fprintln(cmd.stdout)
+					}
+				}
+			} else if *xmlOutput {
+				entries = append(entries, makeInfoXMLEntry(info))
+			} else {
+				printInfo(cmd.stdout, info)
+			}
+			return nil
+		})
 		if err != nil {
 			return err
-		}
-		if *xmlOutput {
-			entries = append(entries, makeInfoXMLEntry(info))
-		} else {
-			printInfo(cmd.stdout, info)
 		}
 	}
 	if *xmlOutput {
 		return writeXML(cmd.stdout, infoXML{Entries: entries})
 	}
 	return nil
+}
+
+func infoItem(ctx context.Context, i *client.Info, item string) (string, error) {
+	switch item {
+	case "kind":
+		return i.Kind.String(), nil
+	case "url":
+		return i.URL, nil
+	case "relative-url":
+		return "^/" + strings.TrimPrefix(strings.TrimPrefix(i.URL, i.RepositoryRoot), "/"), nil
+	case "repos-root-url":
+		return i.RepositoryRoot, nil
+	case "repos-uuid":
+		return i.RepositoryUUID, nil
+	case "repos-size":
+		if i.Size < 0 {
+			return "", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("can't show in-repository size of working copy file '%s'", displayPath(i.Path)))
+		}
+		if i.Kind == svn.NodeFile {
+			return fmt.Sprint(i.Size), nil
+		}
+	case "revision":
+		if !i.Revision.IsValid() {
+			return "", nil
+		}
+		return fmt.Sprint(i.Revision), nil
+	case "last-changed-revision":
+		if !i.ChangedRevision.IsValid() {
+			return "", nil
+		}
+		return fmt.Sprint(i.ChangedRevision), nil
+	case "last-changed-date":
+		return svn.FormatDate(i.ChangedDate), nil
+	case "last-changed-author":
+		return i.ChangedAuthor, nil
+	case "schedule", "depth", "changelist", "wc-root", "wc-format", "wc-compatible-version":
+		w := i.WorkingCopy
+		if w == nil {
+			return "", nil
+		}
+		switch item {
+		case "schedule":
+			return string(w.Schedule), nil
+		case "depth":
+			return w.Depth.String(), nil
+		case "changelist":
+			return w.Changelist, nil
+		}
+		db, err := wc.Open(ctx, w.Path, wc.Options{})
+		if err != nil {
+			return "", err
+		}
+		defer db.Close()
+		if item == "wc-root" {
+			return db.RootPath(), nil
+		}
+		if item == "wc-compatible-version" && db.Format() == 31 {
+			return "1.8", nil
+		}
+		return fmt.Sprint(db.Format()), nil
+	default:
+		return "", fmt.Errorf("invalid --show-item value %q", item)
+	}
+	return "", nil
 }
 
 func (cmd *command) cat(ctx context.Context, args []string) error {
@@ -263,10 +368,8 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	verbose := flags.Bool("verbose", false, "show detailed information")
 	flags.BoolVar(verbose, "v", false, "show detailed information")
-	recursive := flags.Bool("recursive", false, "descend recursively")
-	flags.BoolVar(recursive, "R", false, "descend recursively")
 	revision := flags.String("revision", "", "operative revision")
-	flags.StringVar(revision, "r", "", "operative revision")
+	depth := depthFlag(flags, svn.DepthImmediates)
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -278,14 +381,11 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	depth := svn.DepthImmediates
-	if *recursive {
-		depth = svn.DepthInfinity
-	}
+
 	result := listXML{}
 	for _, target := range targets {
 		list := listXMLList{Path: target}
-		err := cmd.client.List(ctx, target, client.ListOptions{Patterns: patterns, InfoOptions: client.InfoOptions{Revision: parsedRevision}, Depth: depth}, func(entry client.ListEntry) error {
+		err := cmd.client.List(ctx, target, client.ListOptions{Patterns: patterns, InfoOptions: client.InfoOptions{Revision: parsedRevision}, Depth: *depth}, func(entry client.ListEntry) error {
 			if *xmlOutput {
 				list.Entries = append(list.Entries, makeListXMLEntry(entry))
 			} else if *verbose {
@@ -308,6 +408,7 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 
 func (cmd *command) status(ctx context.Context, args []string) error {
 	flags := newFlagSet("status", cmd.stderr)
+	depth := depthFlag(flags, svn.DepthInfinity)
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	verbose := flags.Bool("verbose", false, "show revision information")
 	flags.BoolVar(verbose, "v", false, "show revision information")
@@ -336,7 +437,7 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 			return err
 		}
 		var statuses []*wc.Status
-		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: *verbose, ShowUpdates: *updates}, func(status *wc.Status) error {
+		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{Depth: *depth, Verbose: *verbose, ShowUpdates: *updates}, func(status *wc.Status) error {
 			copy := *status
 			rel, err := filepath.Rel(targetAbs, status.Path)
 			if err != nil {
@@ -375,6 +476,21 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	return nil
 }
 
+func depthFlag(flags *flag.FlagSet, depth svn.Depth) *svn.Depth {
+	flags.Func("depth", "operation depth", func(value string) error {
+		d, err := svn.ParseDepth(value)
+		if err != nil {
+			return err
+		}
+		if d < svn.DepthEmpty {
+			return fmt.Errorf("invalid depth %q", value)
+		}
+		depth = d
+		return nil
+	})
+	return &depth
+}
+
 func newFlagSet(name string, output io.Writer) *flag.FlagSet {
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
 	flags.SetOutput(output)
@@ -389,9 +505,8 @@ func parseRevision(value string) (svn.Revision, error) {
 }
 
 func errorCode(err error) int {
-	var svnError *svn.Error
-	if errors.As(err, &svnError) {
-		return int(svnError.Code)
+	if code, ok := svn.ErrorCode(err); ok {
+		return int(code)
 	}
 	return int(svn.ErrBase)
 }

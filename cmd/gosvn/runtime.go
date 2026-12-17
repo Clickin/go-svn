@@ -137,7 +137,29 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 			}
 		}
 	}
-	if command != "log" && command != "status" && command != "proplist" && slices.Contains(flags, "--quiet") {
+	depthSet := false
+	for i, f := range flags {
+		switch f {
+		case "--recursive":
+			flags[i] = "--depth=infinity"
+		case "--non-recursive":
+			depth := "files"
+			switch command {
+			case "status":
+				depth = "immediates"
+			case "add", "commit", "revert":
+				depth = "empty"
+			}
+			flags[i] = "--depth=" + depth
+		}
+		if strings.HasPrefix(flags[i], "--depth=") {
+			if depthSet {
+				return options, nil, svn.NewError(svn.ErrCLArgParsingError, "Multiple depth options not allowed")
+			}
+			depthSet = true
+		}
+	}
+	if command != "log" && command != "mergeinfo" && command != "status" && command != "proplist" && slices.Contains(flags, "--quiet") {
 		options.quiet = true
 		flags = slices.DeleteFunc(flags, func(f string) bool { return f == "--quiet" })
 	}

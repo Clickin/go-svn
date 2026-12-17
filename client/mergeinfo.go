@@ -8,8 +8,57 @@ import (
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/wc"
 )
+
+type MergeSummary struct {
+	SourcePath, TargetPath                         string
+	SourceRevision, TargetRevision, Ancestor, Base svn.Revnum
+	Reintegrate                                    bool
+}
+
+func (client *Client) MergeSummary(ctx context.Context, source, target string) (MergeSummary, error) {
+	var s MergeSummary
+	a, err := client.resolveTarget(ctx, source, InfoOptions{})
+	if err != nil {
+		return s, err
+	}
+	defer a.close()
+	b, err := client.resolveTarget(ctx, target, InfoOptions{})
+	if err != nil {
+		return s, err
+	}
+	defer b.close()
+	if a.repositoryRoot != b.repositoryRoot {
+		return s, svn.ErrClientUnrelatedResources
+	}
+	s.Ancestor, err = youngestCommonLocation(ctx, a, b)
+	if err != nil {
+		return s, err
+	}
+	if !s.Ancestor.IsValid() {
+		return s, svn.ErrClientUnrelatedResources
+	}
+	s.SourcePath = strings.TrimPrefix(a.url, a.repositoryRoot+"/")
+	s.TargetPath = strings.TrimPrefix(b.url, b.repositoryRoot+"/")
+	s.SourceRevision, s.TargetRevision = a.revision, b.revision
+	s.Base = s.Ancestor
+	for _, reverse := range []bool{false, true} {
+		if reverse {
+			source, target = target, source
+		}
+		merged, err := client.MergeinfoRevisions(ctx, source, target, svn.Revision{}, true, s.Ancestor+1, svn.InvalidRevnum)
+		if err != nil {
+			return s, err
+		}
+		if len(merged) > 0 && merged[len(merged)-1] > s.Base {
+			s.Base = merged[len(merged)-1]
+			s.Reintegrate = reverse
+		}
+	}
+	return s, nil
+}
 
 type WCMergeinfo struct {
 	Mergeinfo mergeinfo.Mergeinfo

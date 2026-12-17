@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"net/url"
 	"os"
@@ -85,6 +86,10 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 
 func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error {
 	flags := newFlagSet("switch", cmd.stderr)
+	ignore := flags.Bool("ignore-ancestry", false, "allow unrelated targets")
+	relocate := flags.Bool("relocate", false, "relocate working copy")
+	setDepth := flags.String("set-depth", "", "sticky depth")
+	accept := flags.String("accept", "postpone", "conflict choice")
 	revision := flags.String("revision", "", "revision")
 	flags.StringVar(revision, "r", "", "revision")
 	depthValue := flags.String("depth", "unknown", "update depth")
@@ -92,6 +97,12 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 	force := flags.Bool("force", false, "force obstructions")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *relocate {
+		if *ignore || *force || *revision != "" || *setDepth != "" || *depthValue != "unknown" {
+			return svn.ErrCLArgParsingError
+		}
+		return cmd.relocateTargets(ctx, flags.Args(), *ignoreExternals)
 	}
 	if flags.NArg() < 1 || flags.NArg() > 2 {
 		return fmt.Errorf("switch requires a URL and optional working-copy path")
@@ -104,11 +115,12 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 	if err != nil {
 		return err
 	}
-	depth, err := svn.ParseDepth(*depthValue)
+	options, err := updateOptions(*depthValue, *setDepth, *accept)
 	if err != nil {
 		return err
 	}
-	updated, err := cmd.client.Switch(ctx, target, flags.Arg(0), rev, wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force})
+	options.IgnoreAncestry, options.IgnoreExternals, options.Force = *ignore, *ignoreExternals, *force
+	updated, err := cmd.client.Switch(ctx, target, flags.Arg(0), rev, options)
 	if err == nil {
 		fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", updated)
 	}
@@ -117,6 +129,7 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 
 func (cmd *command) commit(ctx context.Context, args []string) error {
 	flags := newFlagSet("commit", cmd.stderr)
+	revprops := commitProperties(flags)
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
 	messageFile := flags.String("file", "", "read log message from file")
@@ -137,7 +150,7 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = cmd.client.CommitTargets(ctx, defaultTargets(flags.Args()), wc.CommitOptions{RevisionProperties: svn.Props{props.Log: []byte(logMessage)}, Depth: depth, KeepLocks: *keepLocks, IncludeExternals: *includeExternals, Changelists: changelists})
+	_, err = cmd.client.CommitTargets(ctx, defaultTargets(flags.Args()), wc.CommitOptions{RevisionProperties: revprops(logMessage), Depth: depth, KeepLocks: *keepLocks, IncludeExternals: *includeExternals, Changelists: changelists})
 	return err
 }
 
@@ -169,6 +182,7 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 	flags := newFlagSet("delete", cmd.stderr)
 	force := flags.Bool("force", false, "force")
 	keepLocal := flags.Bool("keep-local", false, "keep local files")
+	revprops := commitProperties(flags)
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
 	if err := flags.Parse(args); err != nil {
@@ -186,7 +200,7 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		info, err := cmd.client.DeleteURL(ctx, root, paths, revision, svn.Props{props.Log: []byte(logMessage)})
+		info, err := cmd.client.DeleteURL(ctx, root, paths, revision, revprops(logMessage))
 		if err == nil {
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 		}
@@ -204,6 +218,7 @@ func (cmd *command) copy(ctx context.Context, args []string) error {
 	flags := newFlagSet("copy", cmd.stderr)
 	revisionValue := flags.String("revision", "", "copy revision")
 	flags.StringVar(revisionValue, "r", "", "copy revision")
+	revprops := commitProperties(flags)
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
 	pinExternals := flags.Bool("pin-externals", false, "pin externals")
@@ -234,7 +249,7 @@ func (cmd *command) copy(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		commit, err := cmd.client.CopyURLWithOptions(ctx, root, flags.Arg(0), destination, revision, info.Kind, client.CopyURLOptions{RevisionProperties: svn.Props{props.Log: []byte(logMessage)}, PinExternals: *pinExternals})
+		commit, err := cmd.client.CopyURLWithOptions(ctx, root, flags.Arg(0), destination, revision, info.Kind, client.CopyURLOptions{RevisionProperties: revprops(logMessage), PinExternals: *pinExternals})
 		if err == nil {
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
 		}
@@ -253,6 +268,7 @@ func (cmd *command) copy(ctx context.Context, args []string) error {
 func (cmd *command) move(ctx context.Context, args []string) error {
 	flags := newFlagSet("move", cmd.stderr)
 	force := flags.Bool("force", false, "force")
+	revprops := commitProperties(flags)
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
 	if err := flags.Parse(args); err != nil {
@@ -274,7 +290,7 @@ func (cmd *command) move(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		commit, err := cmd.client.MoveURL(ctx, root, flags.Arg(0), destination, info.Revision, info.Kind, svn.Props{props.Log: []byte(logMessage)})
+		commit, err := cmd.client.MoveURL(ctx, root, flags.Arg(0), destination, info.Revision, info.Kind, revprops(logMessage))
 		if err == nil {
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
 		}
@@ -286,6 +302,7 @@ func (cmd *command) move(ctx context.Context, args []string) error {
 func (cmd *command) mkdir(ctx context.Context, args []string) error {
 	flags := newFlagSet("mkdir", cmd.stderr)
 	parents := flags.Bool("parents", false, "create parents")
+	revprops := commitProperties(flags)
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
 	if err := flags.Parse(args); err != nil {
@@ -303,7 +320,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		info, err := cmd.client.MkdirURL(ctx, root, paths, *parents, svn.Props{props.Log: []byte(logMessage)})
+		info, err := cmd.client.MkdirURL(ctx, root, paths, *parents, revprops(logMessage))
 		if err == nil {
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 		}
@@ -311,45 +328,6 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 	}
 	for _, target := range flags.Args() {
 		if err := cmd.client.Mkdir(ctx, target, *parents); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (cmd *command) propset(ctx context.Context, args []string, remove bool) error {
-	flags := newFlagSet("propset", cmd.stderr)
-	force := flags.Bool("force", false, "force")
-	file := flags.String("file", "", "read value from file")
-	flags.StringVar(file, "F", "", "read value from file")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-	minimum := 2
-	if !remove {
-		minimum = 3
-	}
-	if flags.NArg() < minimum {
-		return fmt.Errorf("property name, value, and target required")
-	}
-	name := flags.Arg(0)
-	var value []byte
-	var targets []string
-	if remove {
-		targets = flags.Args()[1:]
-	} else {
-		value = []byte(flags.Arg(1))
-		targets = flags.Args()[2:]
-		if *file != "" {
-			var err error
-			value, err = os.ReadFile(*file)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	for _, target := range targets {
-		if err := cmd.client.SetProperty(ctx, target, name, value, *force); err != nil {
 			return err
 		}
 	}
@@ -471,6 +449,7 @@ func (cmd *command) unlock(ctx context.Context, args []string) error {
 
 func (cmd *command) export(ctx context.Context, args []string) error {
 	flags := newFlagSet("export", cmd.stderr)
+	depth := depthFlag(flags, svn.DepthInfinity)
 	revision := flags.String("revision", "", "revision")
 	flags.StringVar(revision, "r", "", "revision")
 	force := flags.Bool("force", false, "overwrite")
@@ -485,7 +464,7 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	rev, err := cmd.client.Export(ctx, flags.Arg(0), flags.Arg(1), client.ExportOptions{InfoOptions: client.InfoOptions{Revision: parsed}, Force: *force, IgnoreExternals: *ignoreExternals})
+	rev, err := cmd.client.Export(ctx, flags.Arg(0), flags.Arg(1), client.ExportOptions{Depth: depth, InfoOptions: client.InfoOptions{Revision: parsed}, Force: *force, IgnoreExternals: *ignoreExternals})
 	if err == nil {
 		fmt.Fprintf(cmd.stdout, "Exported revision %d.\n", rev)
 	}
@@ -494,6 +473,8 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 
 func (cmd *command) importPath(ctx context.Context, args []string) error {
 	flags := newFlagSet("import", cmd.stderr)
+	depth := depthFlag(flags, svn.DepthInfinity)
+	revprops := commitProperties(flags)
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
 	parents := flags.Bool("parents", false, "create parents")
@@ -512,7 +493,7 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	info, err := cmd.client.Import(ctx, flags.Arg(0), root, destination, client.ImportOptions{RevisionProperties: svn.Props{props.Log: []byte(logMessage)}, Depth: svn.DepthInfinity, Parents: *parents, NoIgnore: *noIgnore})
+	info, err := cmd.client.Import(ctx, flags.Arg(0), root, destination, client.ImportOptions{RevisionProperties: revprops(logMessage), Depth: *depth, Parents: *parents, NoIgnore: *noIgnore})
 	if err == nil {
 		fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 	}
@@ -521,6 +502,9 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 
 func (cmd *command) merge(ctx context.Context, args []string) error {
 	flags := newFlagSet("merge", cmd.stderr)
+	mixed := flags.Bool("allow-mixed-revisions", false, "allow mixed revisions")
+	reintegrate := flags.Bool("reintegrate", false, "reintegrate branch")
+	depth := depthFlag(flags, svn.DepthUnknown)
 	revision := flags.String("revision", "", "revision range")
 	flags.StringVar(revision, "r", "", "revision range")
 	changes := stringListFlag{}
@@ -554,7 +538,13 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	options := client.MergeOptions{Ranges: ranges, Depth: svn.DepthInfinity, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
+	if *reintegrate && (len(ranges) > 0 || *ignoreAncestry || *recordOnly || *depth != svn.DepthUnknown || *force || flags.NArg() == 3 || *mixed) {
+		return svn.NewError(svn.ErrCLArgParsingError, "--reintegrate requires a single source without ranges or conflicting options")
+	}
+	if *depth == svn.DepthUnknown {
+		*depth = svn.DepthInfinity
+	}
+	options := client.MergeOptions{Ranges: ranges, Depth: *depth, AllowMixedRevisions: *mixed, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
 	if flags.NArg() == 3 {
 		left := client.DiffTarget{Target: flags.Arg(0)}
 		right := client.DiffTarget{Target: flags.Arg(1)}
@@ -564,11 +554,15 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	if flags.NArg() == 2 {
 		target = flags.Arg(1)
 	}
+	if *reintegrate {
+		return cmd.client.Reintegrate(ctx, flags.Arg(0), target, options)
+	}
 	return cmd.client.Merge(ctx, flags.Arg(0), target, options)
 }
 
 func (cmd *command) changelist(ctx context.Context, args []string) error {
 	flags := newFlagSet("changelist", cmd.stderr)
+	depth := depthFlag(flags, svn.DepthEmpty)
 	remove := flags.Bool("remove", false, "remove changelist")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -587,7 +581,7 @@ func (cmd *command) changelist(ctx context.Context, args []string) error {
 		targets = flags.Args()[1:]
 	}
 	for _, target := range targets {
-		if err := cmd.client.SetChangelist(ctx, target, name); err != nil {
+		if err := cmd.client.WalkTargets(ctx, target, svn.Revision{}, *depth, func(p string) error { return cmd.client.SetChangelist(ctx, p, name) }); err != nil {
 			return err
 		}
 	}
@@ -597,17 +591,31 @@ func (cmd *command) changelist(ctx context.Context, args []string) error {
 func parseChangeRanges(values []string) ([]svn.RevisionRange, error) {
 	var ranges []svn.RevisionRange
 	for _, value := range values {
-		for _, item := range strings.Split(value, ",") {
-			number, err := strconv.ParseInt(strings.TrimSpace(item), 10, 64)
-			if err != nil || number == 0 {
-				return nil, fmt.Errorf("invalid change number %q", item)
+		items := strings.Fields(strings.ReplaceAll(value, ",", " "))
+		if len(items) == 0 {
+			return nil, svn.ErrCLArgParsingError
+		}
+		for _, item := range items {
+			item = strings.TrimLeft(item, "r")
+			reverse := strings.HasPrefix(item, "-")
+			first, last, span := strings.Cut(strings.TrimPrefix(item, "-"), "-")
+			a, err := strconv.ParseInt(strings.TrimLeft(first, "r"), 10, 64)
+			if err != nil || a <= 0 || reverse && span {
+				return nil, svn.ErrCLArgParsingError
 			}
-			if number > 0 {
-				ranges = append(ranges, svn.RevisionRange{Start: svn.Revision{Kind: svn.RevisionNumber, Number: svn.Revnum(number - 1)}, End: svn.Revision{Kind: svn.RevisionNumber, Number: svn.Revnum(number)}})
+			b := a
+			if span {
+				b, err = strconv.ParseInt(strings.TrimLeft(last, "r"), 10, 64)
+				if err != nil || b <= 0 {
+					return nil, svn.ErrCLArgParsingError
+				}
+			}
+			if reverse || a > b {
+				b--
 			} else {
-				number = -number
-				ranges = append(ranges, svn.RevisionRange{Start: svn.Revision{Kind: svn.RevisionNumber, Number: svn.Revnum(number)}, End: svn.Revision{Kind: svn.RevisionNumber, Number: svn.Revnum(number - 1)}})
+				a--
 			}
+			ranges = append(ranges, svn.RevisionRange{Start: svn.Revision{Kind: svn.RevisionNumber, Number: svn.Revnum(a)}, End: svn.Revision{Kind: svn.RevisionNumber, Number: svn.Revnum(b)}})
 		}
 	}
 	return ranges, nil
@@ -731,6 +739,22 @@ func (cmd *command) repositoryTargets(ctx context.Context, values []string) (str
 		paths = append(paths, itemPath)
 	}
 	return root, paths, revision, nil
+}
+
+func commitProperties(flags *flag.FlagSet) func(string) svn.Props {
+	p := svn.Props{}
+	flags.Func("with-revprop", "revision property NAME[=VALUE]", func(s string) error {
+		name, v, _ := strings.Cut(s, "=")
+		if !props.ValidPropertyName(name) {
+			return invalidPropertyName(name)
+		}
+		if name == props.Log || name == props.Date || name == "svn:author" {
+			return fmt.Errorf("invalid commit revision property %q", name)
+		}
+		p[name] = []byte(v)
+		return nil
+	})
+	return func(log string) svn.Props { p[props.Log] = []byte(log); return p }
 }
 
 func (cmd *command) logMessage(value, filename string) (string, error) {

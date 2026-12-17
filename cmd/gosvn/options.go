@@ -8,6 +8,9 @@ import (
 // svn/svn.c: svn_cl__options and svn_cl__cmd_table_main. An allowed
 // option still needs a binding in the command's FlagSet to be implemented.
 var acceptedOptions = map[string]string{
+	"propedit":   "revision revprop force editor-cmd encoding message file with-revprop",
+	"mergeinfo":  "revision recursive depth show-revs log quiet verbose incremental",
+	"relocate":   "ignore-externals",
 	"add":        "targets non-recursive depth quiet force no-ignore auto-props no-auto-props parents",
 	"blame":      "revision verbose use-merge-history incremental xml extensions force",
 	"cat":        "revision ignore-keywords",

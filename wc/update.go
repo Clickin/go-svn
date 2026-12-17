@@ -108,7 +108,7 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	if switchURL == "" {
 		reporter, err = session.DoUpdate(ctx, revision, options.switchTarget, options.Depth, false, false, editor)
 	} else {
-		reporter, err = session.DoSwitch(ctx, revision, options.switchTarget, options.Depth, switchURL, false, false, editor)
+		reporter, err = session.DoSwitch(ctx, revision, options.switchTarget, options.Depth, switchURL, false, options.IgnoreAncestry, editor)
 	}
 	if err != nil {
 		_ = editor.AbortEdit(ctx)

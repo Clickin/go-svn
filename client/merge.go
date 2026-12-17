@@ -30,6 +30,39 @@ type MergeOptions struct {
 	Notify              notify.Func
 }
 
+// Reintegrate compares the last synchronized target state with the source tip.
+func (client *Client) Reintegrate(ctx context.Context, source, target string, options MergeOptions) error {
+	summary, err := client.MergeSummary(ctx, source, target)
+	if err != nil {
+		return err
+	}
+	if summary.Base > summary.Ancestor {
+		if !summary.Reintegrate {
+			return svn.ErrClientNotReadyToMerge
+		}
+		gaps, err := client.MergeinfoRevisions(ctx, target, source, svn.Revision{}, false, summary.Ancestor+1, summary.Base)
+		if err != nil {
+			return err
+		}
+		if len(gaps) > 0 {
+			return svn.ErrClientNotReadyToMerge
+		}
+	}
+	_, err = client.Status(ctx, target, svn.Revision{}, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *wc.Status) error {
+		if s.Switched || s.Conflicted || s.NodeStatus == wc.StatusAdded || s.PropertyStatus == wc.StatusModified || s.Revision.IsValid() && (s.NodeStatus != wc.StatusNormal || s.Revision != summary.TargetRevision) {
+			return svn.ErrClientNotReadyToMerge
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	left := DiffTarget{Target: target, Revision: numericRevision(summary.Base)}
+	right := DiffTarget{Target: source, Revision: numericRevision(summary.SourceRevision)}
+	options.Depth = svn.DepthInfinity
+	return client.MergeTwoSources(ctx, left, right, target, options)
+}
+
 func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarget, targetPath string, options MergeOptions) error {
 	options.Notify = client.combineNotify(options.Notify)
 	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
@@ -194,7 +227,7 @@ func youngestCommonLocation(ctx context.Context, source, target *resolvedTarget)
 
 func requireSingleRevision(ctx context.Context, database *wc.Database, targetPath string, depth svn.Depth) error {
 	var revision svn.Revnum = svn.InvalidRevnum
-	return database.Status(ctx, targetPath, wc.StatusOptions{Depth: depth}, func(status *wc.Status) error {
+	return database.Status(ctx, targetPath, wc.StatusOptions{Depth: depth, Verbose: true}, func(status *wc.Status) error {
 		if !status.Revision.IsValid() {
 			return nil
 		}

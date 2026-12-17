@@ -39,13 +39,14 @@ const (
 )
 
 type Notify struct {
-	Action   Action
-	Path     string
-	Kind     svn.NodeKind
-	Revision svn.Revnum
-	Error    error
-	MimeType string
-	Lock     *svn.Lock
+	Action       Action
+	Path         string
+	Kind         svn.NodeKind
+	Revision     svn.Revnum
+	Error        error
+	PropertyName string
+	MimeType     string
+	Lock         *svn.Lock
 }
 
 type Func func(Notify)

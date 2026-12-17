@@ -27,6 +27,7 @@ type UpdateOptions struct {
 	SetDepth        *svn.Depth
 	Parents         bool
 	IgnoreExternals bool
+	IgnoreAncestry  bool
 	Force           bool
 	Accept          ConflictChoice
 	SwitchURL       string

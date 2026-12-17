@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -206,6 +207,20 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 	return result, nil
 }
 
+// WorkingInfo reads local metadata without requiring repository access.
+func (client *Client) WorkingInfo(ctx context.Context, target string) (*Info, error) {
+	db, err := wc.Open(ctx, target, wc.Options{})
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	w, err := db.Info(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	return &Info{Path: w.Path, URL: w.URL, RepositoryRoot: w.RepositoryRoot, RepositoryUUID: w.RepositoryUUID, Kind: w.Kind, Revision: w.Revision, Size: -1, ChangedRevision: w.ChangedRevision, ChangedDate: w.ChangedDate, ChangedAuthor: w.ChangedAuthor, Lock: w.Lock, WorkingCopy: w}, nil
+}
+
 func (client *Client) Info(ctx context.Context, targetValue string, options InfoOptions) (*Info, error) {
 	target, err := client.resolveTarget(ctx, targetValue, options)
 	if err != nil {
@@ -257,6 +272,39 @@ func joinRepositoryURL(root, repositoryPath string) string {
 		return strings.TrimSuffix(root, "/")
 	}
 	return strings.TrimSuffix(root, "/") + "/" + name
+}
+
+// DiffSource resolves an explicit old/new source and optional relative child.
+func DiffSource(value, child string, revision svn.Revision, working bool) (DiffTarget, error) {
+	base, peg, err := splitPegTarget(value)
+	if err != nil {
+		return DiffTarget{}, err
+	}
+	remote := targetIsURL(base, runtime.GOOS)
+	if peg.Kind != svn.RevisionUnspecified {
+		revision = peg
+	}
+	if revision.Kind == svn.RevisionUnspecified {
+		switch {
+		case remote:
+			revision.Kind = svn.RevisionHead
+		case working:
+			revision.Kind = svn.RevisionWorking
+		default:
+			revision.Kind = svn.RevisionBase
+		}
+	}
+	if child != "." {
+		if remote {
+			base = joinRepositoryURL(base, filepath.ToSlash(child))
+		} else {
+			base = filepath.Join(base, child)
+		}
+	}
+	if peg.Kind != svn.RevisionUnspecified {
+		base += "@" + peg.String()
+	}
+	return DiffTarget{Target: base, Revision: revision}, nil
 }
 
 func numericRevision(revision svn.Revnum) svn.Revision {

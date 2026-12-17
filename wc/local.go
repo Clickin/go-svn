@@ -378,6 +378,9 @@ func (database *Database) SetProperty(ctx context.Context, targetPath, name stri
 		}
 	}
 	properties := info.WorkingProperties.Clone()
+	if properties == nil {
+		properties = svn.Props{}
+	}
 	if value == nil {
 		delete(properties, name)
 	} else {

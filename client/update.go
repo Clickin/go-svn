@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -63,6 +65,39 @@ func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, 
 	previous, err := database.Externals(ctx)
 	if err != nil {
 		return svn.InvalidRevnum, err
+	}
+	if strings.HasPrefix(switchURL, "^/") {
+		switchURL = database.RepositoryRoot() + switchURL[1:]
+	}
+	if !options.IgnoreAncestry || strings.Contains(switchURL, "@") {
+
+		from, err := client.resolveTarget(ctx, targetPath, InfoOptions{})
+		if err != nil {
+			return svn.InvalidRevnum, err
+		}
+		defer from.close()
+		var opts InfoOptions
+		if revision.IsValid() {
+			opts.Revision = numericRevision(revision)
+		}
+		to, err := client.resolveTarget(ctx, switchURL, opts)
+		if err != nil {
+			return svn.InvalidRevnum, err
+		}
+		defer to.close()
+		if from.repositoryRoot != to.repositoryRoot {
+			return svn.InvalidRevnum, svn.ErrRAReposRootURLMismatch
+		}
+		if !options.IgnoreAncestry {
+			common, err := youngestCommonLocation(ctx, from, to)
+			if err != nil {
+				return svn.InvalidRevnum, err
+			}
+			if !common.IsValid() {
+				return svn.InvalidRevnum, svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("'%s' shares no common ancestry with '%s'", switchURL, targetPath))
+			}
+		}
+		revision, switchURL = to.revision, to.url
 	}
 	updated, err := database.Switch(ctx, session, targetPath, switchURL, revision, options)
 	if err == nil && !options.IgnoreExternals {

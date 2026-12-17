@@ -18,6 +18,7 @@ import (
 )
 
 type ExportOptions struct {
+	Depth *svn.Depth // nil exports the full tree.
 	InfoOptions
 	Force           bool
 	IgnoreKeywords  bool
@@ -43,7 +44,7 @@ func (client *Client) Export(ctx context.Context, source, destination string, op
 				excluded[filepath.Clean(filepath.FromSlash(external.LocalPath))] = true
 			}
 		}
-		return target.revision, exportWorkingTree(target.workingInfo.Path, destination, options.Force, excluded)
+		return target.revision, exportWorkingTree(target.workingInfo.Path, destination, options.Force, excluded, options.Depth)
 	}
 	kind, err := target.session.CheckPath(ctx, target.path, target.revision)
 	if err != nil {
@@ -69,11 +70,14 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 			return err
 		}
 		for _, entry := range entries {
+			if !exportChild(options.Depth, name != "", entry.Kind == svn.NodeDir) {
+				continue
+			}
 			if err := client.exportRepositoryNode(ctx, target, path.Join(name, entry.Path), filepath.Join(destination, filepath.FromSlash(entry.Path)), entry.Kind, options, visited); err != nil {
 				return err
 			}
 		}
-		if !options.IgnoreExternals && len(properties[props.Externals]) != 0 {
+		if (options.Depth == nil || *options.Depth == svn.DepthInfinity) && !options.IgnoreExternals && len(properties[props.Externals]) != 0 {
 			definitions, err := wc.ParseExternals(string(properties[props.Externals]))
 			if err != nil {
 				return err
@@ -176,7 +180,14 @@ func makeExportDirectory(destination string, force bool) error {
 	return os.Mkdir(destination, 0o755)
 }
 
-func exportWorkingTree(source, destination string, force bool, excluded map[string]bool) error {
+func exportChild(depth *svn.Depth, nested, dir bool) bool {
+	if depth == nil || *depth == svn.DepthInfinity || *depth == svn.DepthUnknown {
+		return true
+	}
+	return !nested && (*depth == svn.DepthImmediates || *depth == svn.DepthFiles && !dir)
+}
+
+func exportWorkingTree(source, destination string, force bool, excluded map[string]bool, depth *svn.Depth) error {
 	stat, err := os.Lstat(source)
 	if err != nil {
 		return err
@@ -194,6 +205,12 @@ func exportWorkingTree(source, destination string, force bool, excluded map[stri
 		relative, err := filepath.Rel(source, name)
 		if err != nil || relative == "." {
 			return err
+		}
+		if !exportChild(depth, filepath.Dir(relative) != ".", entry.IsDir()) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if entry.IsDir() && entry.Name() == ".svn" {
 			return filepath.SkipDir
