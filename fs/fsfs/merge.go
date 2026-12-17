@@ -23,7 +23,8 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 		for localPath, localChange := range transaction.changes {
 			for upstreamPath, upstreamChange := range upstream {
 				if changesConflict(localPath, localChange, upstreamPath, upstreamChange) {
-					return fmt.Errorf("%w: conflict at %s", svn.ErrFSConflict, conflictPath(localPath, upstreamPath))
+					// libsvn_fs_fs/tree.c:1716.
+					return svn.NewError(svn.ErrFSConflict, fmt.Sprintf("Conflict at '%s'", conflictPath(localPath, upstreamPath)))
 				}
 			}
 		}

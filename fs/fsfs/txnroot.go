@@ -66,6 +66,38 @@ func (root *TxnRoot) CheckPath(ctx context.Context, nodePath string) (svn.NodeKi
 	return node.kind, nil
 }
 
+// NodeCreatedRevision mirrors svn_fs_node_created_rev for a working resource:
+// mutable nodes have no revision yet (mod_dav_svn/repos.c:1930-1976).
+func (root *TxnRoot) NodeCreatedRevision(ctx context.Context, nodePath string) (svn.Revnum, error) {
+	root.transaction.mu.Lock()
+	defer root.transaction.mu.Unlock()
+	node, _, err := root.require(ctx, nodePath)
+	if err != nil || node.dirty {
+		return svn.InvalidRevnum, err
+	}
+	return node.baseNode.ID.Revision, nil
+}
+
+// BaseNodeUnchanged compares full node-revision IDs, not just the common
+// ancestor's node ID (libsvn_fs_fs/tree.c:1385-1467, mod_dav_svn/repos.c:1997-2048).
+func (root *TxnRoot) BaseNodeUnchanged(ctx context.Context, p string, rev svn.Revnum) (bool, error) {
+	t := root.transaction
+	id := func(r svn.Revnum) (ID, error) {
+		base, e := t.filesystem.RevisionRoot(ctx, r)
+		if e != nil {
+			return ID{}, e
+		}
+		n, e := base.(*Root).NodeRevisionAt(ctx, p)
+		return n.ID, e
+	}
+	a, e := id(t.BaseRevision())
+	if e != nil {
+		return false, e
+	}
+	b, e := id(rev)
+	return a == b, e
+}
+
 func (root *TxnRoot) NodeProps(ctx context.Context, nodePath string) (svn.Props, error) {
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()

@@ -104,6 +104,11 @@ func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, erro
 }
 
 func (transaction *Transaction) ChangeProperty(ctx context.Context, name string, value []byte) error {
+	// libsvn_fs/fs-loader.c:941-946,976-1001. Only FS flags may preserve a client date.
+	switch name {
+	case "svn:check-ood", "svn:check-locks", "svn:client-date":
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("Attempt to modify internal transaction property '%s'", name))
+	}
 	if name == "" {
 		return fmt.Errorf("%w: empty transaction property name", svn.ErrIncorrectParams)
 	}

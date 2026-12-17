@@ -1,43 +1,17 @@
 package svnproto
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
-
-// libsvn_repos/fs-wrap.c: svn_repos__validate_prop.
-func validateWriteProp(name string, value []byte) error {
-	if name == "" || strings.ContainsRune(name, 0) {
-		return svn.ErrIncorrectParams
-	}
-	if value == nil || !strings.HasPrefix(name, "svn:") {
-		return nil
-	}
-	if strings.HasPrefix(name, "svn:wc:") || strings.HasPrefix(name, "svn:entry:") {
-		return svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("Storage of non-regular property '%s' is disallowed through the repository interface, and could indicate a bug in your client", name))
-	}
-	if !utf8.Valid(value) {
-		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("Cannot accept '%s' property because it is not encoded in UTF-8", name))
-	}
-	if bytes.IndexByte(value, '\r') >= 0 {
-		return svn.Wrap(svn.ErrBadPropertyValue, "Invalid property value", svn.NewError(svn.ErrBadPropertyValueEol, fmt.Sprintf("Cannot accept non-LF line endings in '%s' property", name)))
-	}
-	if name == "svn:date" {
-		if _, err := svn.ParseDate(string(value)); err != nil {
-			return svn.Wrap(svn.ErrBadPropertyValue, "", err)
-		}
-	}
-	return nil
-}
 
 // svnserve/serve.c (1.15.0): change_rev_prop, change_rev_prop2, do_change_rev_prop.
 func changeRevProp(atomic bool) func(*connection, context.Context, []rasvn.Item) error {
@@ -60,7 +34,7 @@ func changeRevProp(atomic bool) func(*connection, context.Context, []rasvn.Item)
 		if err := c.mustHaveAccess(ctx, "", true, false); err != nil {
 			return err
 		}
-		if err := validateWriteProp(name, value); err != nil {
+		if err := repos.ValidateWriteProp(name, value); err != nil {
 			return c.failure(err)
 		}
 		if err := c.session.ChangeRevProp(ctx, rev, name, value, previous, dontCare); err != nil {
@@ -98,7 +72,7 @@ func commitTokens(items []rasvn.Item) (map[string]string, error) {
 // serve.c: commit. The table replaces (rather than supplements) the legacy log.
 func commitProps(log string, items []rasvn.Item) (svn.Props, error) {
 	if items == nil {
-		return svn.Props{"svn:log": []byte(log)}, validateWriteProp("svn:log", []byte(log))
+		return svn.Props{"svn:log": []byte(log)}, repos.ValidateWriteProp("svn:log", []byte(log))
 	}
 	props := make(svn.Props, len(items))
 	for _, item := range items {
@@ -113,7 +87,7 @@ func commitProps(log string, items []rasvn.Item) (svn.Props, error) {
 		// SetUser supplies the author. Transaction-only properties must not
 		// become revision properties in the local editor.
 		if name != "svn:author" && !strings.HasPrefix(name, "svn:txn-") {
-			if err := validateWriteProp(name, value); err != nil {
+			if err := repos.ValidateWriteProp(name, value); err != nil {
 				return nil, err
 			}
 			props[name] = value
@@ -229,11 +203,6 @@ func (e commitEditor) AbortEdit(ctx context.Context) error {
 func (e *commitEditor) CloseEdit(ctx context.Context) error {
 	err := e.Editor.CloseEdit(ctx)
 	e.closeFailed = err != nil
-	if errors.Is(err, svn.ErrFSConflict) {
-		if path, ok := strings.CutPrefix(err.Error(), svn.ErrFSConflict.Error()+": conflict at "); ok {
-			return svn.NewError(svn.ErrFSConflict, fmt.Sprintf("Conflict at '%s'", path))
-		}
-	}
 	return err
 }
 
@@ -296,13 +265,13 @@ func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum)
 	return editError(d.DirEditor.DeleteEntry(ctx, name, rev), "")
 }
 func (d commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
-	if err := validateWriteProp(name, value); err != nil {
+	if err := repos.ValidateWriteProp(name, value); err != nil {
 		return err
 	}
 	return editError(d.DirEditor.ChangeProp(ctx, name, value), "Directory ")
 }
 func (f commitFileEditor) ChangeProp(ctx context.Context, name string, value []byte) error {
-	if err := validateWriteProp(name, value); err != nil {
+	if err := repos.ValidateWriteProp(name, value); err != nil {
 		return err
 	}
 	return editError(f.FileEditor.ChangeProp(ctx, name, value), "File ")
