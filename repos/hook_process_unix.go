@@ -3,12 +3,14 @@
 package repos
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"syscall"
 )
 
-func configureHookProcess(cmd *exec.Cmd) {
+func hookCommand(ctx context.Context, path string, args []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -17,4 +19,5 @@ func configureHookProcess(cmd *exec.Cmd) {
 		}
 		return err
 	}
+	return cmd
 }

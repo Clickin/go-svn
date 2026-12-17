@@ -81,14 +81,13 @@ func (repository *Repository) RunHook(ctx context.Context, name string, argument
 		}
 		return "", nil
 	}
-	command := exec.CommandContext(ctx, hookPath, arguments...)
+	command := hookCommand(ctx, hookPath, arguments)
 	command.Env, err = repository.hookEnvironment(name)
 	if err != nil {
 		return "", err
 	}
 	command.Stdin = bytes.NewReader(stdin)
 	command.WaitDelay = time.Second
-	configureHookProcess(command)
 	var stdout, stderr hookOutput
 	// hooks.c:228 only collects stdout for pre-lock.
 	if name == "pre-lock" {
