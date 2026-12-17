@@ -31,7 +31,10 @@ func TestAuthRoundTripperBasicCachesByOrigin(t *testing.T) {
 	defer server.Close()
 
 	var prompted atomic.Int32
-	baton := &auth.Baton{Prompt: auth.Prompt{Simple: func(context.Context, string, string, bool) (*auth.Credentials, error) {
+	baton := &auth.Baton{Prompt: auth.Prompt{Simple: func(_ context.Context, realm, _ string, _ bool) (*auth.Credentials, error) {
+		if realm != "<"+server.URL+"> repository" {
+			t.Errorf("DAV realm = %q", realm)
+		}
 		prompted.Add(1)
 		return &auth.Credentials{Username: "user", Password: "pass"}, nil
 	}}}

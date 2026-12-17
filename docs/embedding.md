@@ -28,6 +28,15 @@ embedding passwords in repository URLs. Interactive applications can provide
 prompt callbacks; services should use bounded, non-interactive providers and
 fail when credentials are unavailable.
 
+For `svn://`, providers now receive Apache's `<svn://host:port> server realm`
+(including port 3690 when omitted) instead of the bare server realm. Use
+`auth.NewDiskProvider(filepath.Join(configDir, "auth"))` for Apache's plaintext
+`svn.simple` cache. There is no fallback to unscoped entries. The realm on
+returned credentials is also set to the scoped value before saving.
+For compatibility, `Prompt.Simple` and `Prompt.AllowPlaintext` still receive
+the **bare** server realm, unlike Apache's scoped prompts. Do not use that
+argument alone as a cache key. DAV and tunnel authentication are unchanged.
+
 ## Concurrency and cancellation
 
 Treat a repository session and writable working-copy database as operation

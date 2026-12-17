@@ -15,7 +15,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-func (conn *connection) runSASL(ctx context.Context, mechanisms []string, realm string) error {
+func (conn *connection) runSASL(ctx context.Context, mechanisms []string, serverRealm string) error {
 	available := make(map[string]bool, len(mechanisms))
 	for _, mechanism := range mechanisms {
 		available[mechanism] = true
@@ -27,7 +27,20 @@ func (conn *connection) runSASL(ctx context.Context, mechanisms []string, realm 
 	if available["EXTERNAL"] && conn.secure {
 		return conn.exchangeSASL("EXTERNAL", encodeSASL(conn.username), nil)
 	}
-	credentials, err := conn.credentials(ctx, realm)
+	// Scope provider lookups and saves, but keep custom prompts on the raw realm.
+	baton := conn.callbacks.Auth
+	if prompt := baton.Prompt.Simple; prompt != nil {
+		baton.Prompt.Simple = func(ctx context.Context, _ string, username string, maySave bool) (*auth.Credentials, error) {
+			return prompt(ctx, serverRealm, username, maySave)
+		}
+	}
+	if allow := baton.Prompt.AllowPlaintext; allow != nil {
+		baton.Prompt.AllowPlaintext = func(ctx context.Context, _ string) (bool, error) {
+			return allow(ctx, serverRealm)
+		}
+	}
+	realm := conn.realmPrefix + serverRealm
+	credentials, err := conn.credentials(ctx, &baton, realm)
 	if err != nil {
 		return err
 	}
@@ -51,7 +64,7 @@ func (conn *connection) runSASL(ctx context.Context, mechanisms []string, realm 
 			return exchangeErr
 		}
 		rejected = append(rejected, credentials)
-		credentials, err = conn.callbacks.Auth.GetCredentialsAfter(ctx, auth.Simple, realm, credentials.Username, rejected...)
+		credentials, err = baton.GetCredentialsAfter(ctx, auth.Simple, realm, credentials.Username, rejected...)
 		if err != nil {
 			return err
 		}
@@ -59,11 +72,11 @@ func (conn *connection) runSASL(ctx context.Context, mechanisms []string, realm 
 	}
 }
 
-func (conn *connection) credentials(ctx context.Context, realm string) (*auth.Credentials, error) {
+func (conn *connection) credentials(ctx context.Context, baton *auth.Baton, realm string) (*auth.Credentials, error) {
 	if conn.username != "" && conn.password != "" {
 		return &auth.Credentials{Kind: auth.Simple, Realm: realm, Username: conn.username, Password: conn.password}, nil
 	}
-	credentials, err := conn.callbacks.Auth.GetCredentials(ctx, auth.Simple, realm, conn.username)
+	credentials, err := baton.GetCredentials(ctx, auth.Simple, realm, conn.username)
 	if err != nil {
 		return nil, err
 	}

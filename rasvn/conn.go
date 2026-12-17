@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,15 +23,16 @@ var clientCapabilities = []string{
 }
 
 type connection struct {
-	stream    io.ReadWriteCloser
-	reader    *Reader
-	writer    *Writer
-	callbacks *ra.Callbacks
-	username  string
-	password  string
-	secure    bool
-	mu        sync.Mutex
-	closed    bool
+	stream      io.ReadWriteCloser
+	reader      *Reader
+	writer      *Writer
+	callbacks   *ra.Callbacks
+	username    string
+	password    string
+	realmPrefix string
+	secure      bool
+	mu          sync.Mutex
+	closed      bool
 }
 
 type handshakeInfo struct {
@@ -39,11 +41,17 @@ type handshakeInfo struct {
 	capabilities  map[string]bool
 }
 
-func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (*connection, error) {
-	host := parsed.Host
-	if parsed.Port() == "" {
-		host = net.JoinHostPort(parsed.Hostname(), "3690")
+func svnEndpoint(parsed *url.URL) (address, realmPrefix string) {
+	port := strings.TrimLeft(parsed.Port(), "0")
+	if port == "" {
+		port = "3690"
 	}
+	host := parsed.Hostname()
+	return net.JoinHostPort(host, port), "<svn://" + host + ":" + port + "> "
+}
+
+func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (*connection, error) {
+	host, prefix := svnEndpoint(parsed)
 	stream, err := (&net.Dialer{}).DialContext(ctx, "tcp", host)
 	if err != nil {
 		return nil, err
@@ -53,7 +61,9 @@ func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callback
 		username = parsed.User.Username()
 		password, _ = parsed.User.Password()
 	}
-	return newConnection(stream, callbacks, username, password, false), nil
+	conn := newConnection(stream, callbacks, username, password, false)
+	conn.realmPrefix = prefix
+	return conn, nil
 }
 
 func newConnection(stream io.ReadWriteCloser, callbacks *ra.Callbacks, username, password string, secure bool) *connection {

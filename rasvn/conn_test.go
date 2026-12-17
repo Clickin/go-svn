@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"net/url"
 	"runtime"
 	"testing"
 	"time"
@@ -14,6 +15,16 @@ import (
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/ra"
 )
+
+func TestSVNEndpoint(t *testing.T) {
+	for _, host := range []string{"host", "host:3690", "host:03690"} {
+		u := &url.URL{Host: host, User: url.UserPassword("alice", "secret"), Path: "/repo"}
+		address, prefix := svnEndpoint(u)
+		if address != "host:3690" || prefix != "<svn://host:3690> " {
+			t.Error("wrong default endpoint or realm")
+		}
+	}
+}
 
 func TestAnonymousHandshake(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
