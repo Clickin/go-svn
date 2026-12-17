@@ -1,0 +1,481 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+type diffWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (w diffWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := w.w.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+// libsvn_client/diff.c:725-980. The report session is busy during callbacks;
+// use the other resolved session at the repository root for pinned base reads.
+func repositoryDiff(ctx context.Context, a, b *resolvedTarget, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
+	root := a.repositoryRoot
+	rel, ok := svnpath.URISkipAncestor(root, a.url)
+	if !ok || !svnpath.URIIsAncestor(root, b.url) {
+		return svn.ErrRAIllegalURL
+	}
+	id, err := a.session.UUID(ctx)
+	if err != nil {
+		return err
+	}
+	other, err := b.session.UUID(ctx)
+	if err != nil {
+		return err
+	}
+	if id != other {
+		return svn.ErrRAIllegalURL
+	}
+	kind, err := a.session.CheckPath(ctx, "", a.revision)
+	if err != nil {
+		return err
+	}
+	right, err := b.session.CheckPath(ctx, "", b.revision)
+	if err != nil {
+		return err
+	}
+	if kind == svn.NodeNone && right == svn.NodeNone {
+		return svn.ErrFSNotFound
+	}
+	reverse := right == svn.NodeNone
+	if reverse {
+		a, b = b, a
+	}
+	if err := b.session.Reparent(ctx, root); err != nil {
+		return err
+	}
+	e := &diffEditor{base: b.session, anchor: rel, r1: a.revision, r2: b.revision, out: diffWriter{ctx, out}, options: o, summary: summary, text: summary == nil && !o.PropertiesOnly, files: make(map[*os.File]bool)}
+	defer e.cleanup()
+	e.reverse = reverse
+	if reverse {
+		e.r1, e.r2 = e.r2, e.r1
+	}
+	e.directory = kind != svn.NodeFile && right != svn.NodeFile
+	if a.workingInfo != nil {
+		e.display = a.workingInfo.Path
+	}
+	if b.workingInfo != nil {
+		e.display = b.workingInfo.Path
+	}
+	if !e.directory || kind == svn.NodeNone || right == svn.NodeNone {
+		parent, target := svnpath.URISplit(a.url)
+		e.target = target
+		e.anchor, _ = svnpath.URISkipAncestor(root, parent)
+		if err := a.session.Reparent(ctx, parent); err != nil {
+			return err
+		}
+	}
+	if !e.directory {
+		e.gitBase = e.anchor
+	}
+	e.labels(a.url, b.url)
+	report, err := a.session.DoDiff(ctx, b.revision, e.target, o.Depth, !o.Git && !o.ShowCopiesAsAdds, e.text, b.url, delta.Cancel(ctx, e))
+	if err != nil {
+		return err
+	}
+	if err := report.SetPath(ctx, "", a.revision, svn.DepthInfinity, false, ""); err != nil {
+		_ = report.AbortReport(ctx)
+		return err
+	}
+	if err := report.FinishReport(ctx); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+type diffEditor struct {
+	wc                               *wcDiff
+	base                             ra.Session
+	reverse, directory               bool
+	gitBase, leftSuffix, rightSuffix string
+	anchor, target, display          string
+	r1, r2                           svn.Revnum
+	out                              io.Writer
+	options                          DiffOptions
+	summary                          func(DiffSummary) error
+	text                             bool
+	files                            map[*os.File]bool
+}
+
+// libsvn_client/diff_patch.c:191-239. Keep escapes in URL label suffixes.
+func (e *diffEditor) labels(left, right string) {
+	common := svnpath.URILongestAncestor(left, right)
+	suffix := func(u string) string {
+		rel, _ := svnpath.URISkipAncestor(common, u)
+		if rel == "" {
+			return ""
+		}
+		return "\t(.../" + svnpath.URIEncode(rel) + ")"
+	}
+	e.leftSuffix, e.rightSuffix = suffix(left), suffix(right)
+	if e.reverse {
+		e.leftSuffix, e.rightSuffix = e.rightSuffix, e.leftSuffix
+	}
+}
+
+func (e *diffEditor) temp() (*os.File, error) {
+	f, err := os.CreateTemp("", "svn-diff-*")
+	if err == nil {
+		e.files[f] = true
+	}
+	return f, err
+}
+func (e *diffEditor) release(f *os.File) {
+	if f != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+		delete(e.files, f)
+	}
+}
+func (e *diffEditor) cleanup() {
+	for f := range e.files {
+		e.release(f)
+	}
+}
+func (e *diffEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
+func (e *diffEditor) CloseEdit(ctx context.Context) error {
+	if e.wc != nil {
+		if err := e.localChildren(ctx, ""); err != nil {
+			return err
+		}
+		return e.localNode(ctx, "")
+	}
+	return ctx.Err()
+}
+func (e *diffEditor) AbortEdit(context.Context) error { e.cleanup(); return nil }
+func (e *diffEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, error) {
+	return &diffDir{diffItem: diffItem{e: e}}, nil
+}
+
+// libsvn_client/repos_diff.c:319,509,620,879-1063. A file open alone does
+// not signal a text change; a delta with no windows does.
+type diffItem struct {
+	e        *diffEditor
+	name     string
+	added    bool
+	changes  svn.Props
+	copyFrom *delta.CopySource
+}
+type diffDir struct{ diffItem }
+type diffFile struct {
+	diffItem
+	changed        bool
+	source, result *os.File
+	props          svn.Props
+}
+
+func (d *diffDir) OpenDirectory(_ context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
+	return &diffDir{diffItem{e: d.e, name: name}}, nil
+}
+func (d *diffDir) AddDirectory(_ context.Context, name string, c *delta.CopySource) (delta.DirEditor, error) {
+	return &diffDir{diffItem{e: d.e, name: name, added: true, copyFrom: c}}, nil
+}
+func (d *diffDir) OpenFile(_ context.Context, name string, _ svn.Revnum) (delta.FileEditor, error) {
+	return &diffFile{diffItem: diffItem{e: d.e, name: name}}, nil
+}
+func (d *diffDir) AddFile(_ context.Context, name string, c *delta.CopySource) (delta.FileEditor, error) {
+	return &diffFile{diffItem: diffItem{e: d.e, name: name, added: true, copyFrom: c}}, nil
+}
+func (d *diffDir) AbsentFile(context.Context, string) error      { return nil }
+func (d *diffDir) AbsentDirectory(context.Context, string) error { return nil }
+func (n *diffItem) ChangeProp(_ context.Context, key string, v []byte) error {
+	if svn.IsRegularProp(key) {
+		if n.changes == nil {
+			n.changes = make(svn.Props)
+		}
+		n.changes[key] = bytes.Clone(v)
+	}
+	return nil
+}
+func (n *diffItem) basePath() (string, svn.Revnum) {
+	if n.copyFrom != nil {
+		return strings.TrimPrefix(n.copyFrom.Path, "/"), n.copyFrom.Rev
+	}
+	return path.Join(n.e.anchor, n.name), n.e.r1
+}
+func (n *diffItem) finish(ctx context.Context, kind svn.NodeKind, p svn.Props, old, next []byte, changed bool) error {
+	if n.e.wc == nil && !n.added && !changed && len(n.changes) == 0 {
+		return nil
+	}
+	before := diffNode{kind: kind, properties: regularProps(p), content: old}
+	after := diffNode{kind: kind, content: next, properties: make(svn.Props)}
+	for k, v := range before.properties {
+		after.properties[k] = v
+	}
+	for k, v := range n.changes {
+		if v == nil {
+			delete(after.properties, k)
+		} else {
+			after.properties[k] = v
+		}
+	}
+	if n.added {
+		before = diffNode{}
+	}
+	if n.e.wc != nil {
+		after.incomingText = changed
+		return n.e.compareWorking(ctx, n.name, after, false)
+	}
+	return n.e.emit(ctx, n.name, before, after, changed)
+}
+func (d *diffDir) Close(ctx context.Context) error {
+	if d.e.wc != nil {
+		if err := d.e.localChildren(ctx, d.name); err != nil {
+			return err
+		}
+		if d.name == "" && d.e.target != "" {
+			return nil
+		}
+		var p svn.Props
+		if !d.added {
+			var err error
+			p, err = d.e.wc.base(ctx, d.name, nil)
+			if err != nil {
+				return err
+			}
+		}
+		return d.finish(ctx, svn.NodeDir, p, nil, nil, false)
+	}
+	if d.name == "" && d.e.target != "" {
+		return nil
+	}
+	var p svn.Props
+	if d.copyFrom != nil || !d.added && len(d.changes) > 0 {
+		name, r := d.basePath()
+		_, _, props, err := d.e.base.GetDir(ctx, name, r, 0)
+		if err != nil {
+			return err
+		}
+		p = props
+	}
+	return d.finish(ctx, svn.NodeDir, p, nil, nil, false)
+}
+func (f *diffFile) load(ctx context.Context, w io.Writer) error {
+	if f.added && f.copyFrom == nil {
+		return nil
+	}
+	if f.e.wc != nil {
+		var err error
+		f.props, err = f.e.wc.base(ctx, f.name, w)
+		return err
+	}
+	name, r := f.basePath()
+	_, p, err := f.e.base.GetFile(ctx, name, r, w, true)
+	f.props = p
+	return err
+}
+func (f *diffFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
+	f.changed = true
+	if !f.e.text {
+		return delta.WindowHandlerFunc(func(*delta.Window) error { return ctx.Err() }), nil
+	}
+	var err error
+	f.source, err = f.e.temp()
+	if err != nil {
+		return nil, err
+	}
+	digest := md5.New()
+	if err = f.load(ctx, diffWriter{ctx, io.MultiWriter(f.source, digest)}); err != nil {
+		return nil, err
+	}
+	size, err := f.source.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, err
+	}
+	if base != nil && !base.Equal(svn.Checksum{Kind: svn.ChecksumMD5, Digest: digest.Sum(nil)}) {
+		return nil, svn.ErrChecksumMismatch
+	}
+	f.result, err = f.e.temp()
+	if err != nil {
+		return nil, err
+	}
+	return delta.WindowHandlerFunc(func(w *delta.Window) error {
+		if w == nil || ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if w.SourceOffset < 0 || w.SourceLength < 0 || w.SourceOffset > size-int64(w.SourceLength) {
+			return svn.ErrSvndiffCorruptWindow
+		}
+		view := make([]byte, w.SourceLength)
+		if _, err := f.source.ReadAt(view, w.SourceOffset); err != nil {
+			return err
+		}
+		data, err := delta.ApplyWindow(view, *w)
+		if err != nil {
+			return err
+		}
+		_, err = f.result.Write(data)
+		return err
+	}), nil
+}
+func readDiffFile(file *os.File, sum *svn.Checksum) ([]byte, error) {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return nil, err
+	}
+	if sum != nil && !svn.Sum(sum.Kind, data).Equal(*sum) {
+		return nil, svn.ErrChecksumMismatch
+	}
+	return data, nil
+}
+func (f *diffFile) Close(ctx context.Context, sum *svn.Checksum) error {
+	defer f.e.release(f.source)
+	defer f.e.release(f.result)
+	var old, next []byte
+	if f.result != nil {
+		var err error
+		old, err = readDiffFile(f.source, nil)
+		if err != nil {
+			return err
+		}
+		next, err = readDiffFile(f.result, sum)
+		if err != nil {
+			return err
+		}
+	} else if f.e.wc != nil || len(f.changes) > 0 || f.copyFrom != nil {
+		var buf bytes.Buffer
+		var w io.Writer
+		if (f.e.wc != nil || f.copyFrom != nil) && f.e.text {
+			w = &buf
+		}
+		if err := f.load(ctx, w); err != nil {
+			return err
+		}
+		next = buf.Bytes()
+	}
+	return f.finish(ctx, svn.NodeFile, f.props, old, next, f.changed)
+}
+func (d *diffDir) DeleteEntry(ctx context.Context, name string, _ svn.Revnum) error {
+	if d.e.wc != nil {
+		d.e.wc.deleted[name] = true
+		return nil
+	}
+	kind, err := d.e.base.CheckPath(ctx, path.Join(d.e.anchor, name), d.e.r1)
+	if err != nil {
+		return err
+	}
+	depth := d.e.options.Depth
+	if name != d.e.target && depth == svn.DepthImmediates {
+		depth = svn.DepthEmpty
+	}
+	return d.e.deleted(ctx, name, kind, depth)
+}
+func (e *diffEditor) deleted(ctx context.Context, name string, kind svn.NodeKind, depth svn.Depth) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	src := path.Join(e.anchor, name)
+	node := diffNode{kind: kind}
+	switch kind {
+	case svn.NodeFile:
+		if e.summary == nil {
+			var buf bytes.Buffer
+			var w io.Writer
+			if e.text && !e.options.NoDiffDeleted {
+				w = diffWriter{ctx, &buf}
+			}
+			_, props, err := e.base.GetFile(ctx, src, e.r1, w, true)
+			if err != nil {
+				return err
+			}
+			node.content = buf.Bytes()
+			node.properties = regularProps(props)
+		}
+	case svn.NodeDir:
+		entries, _, p, err := e.base.GetDir(ctx, src, e.r1, svn.DirentKind)
+		if err != nil {
+			return err
+		}
+		node.properties = regularProps(p)
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+		if depth > svn.DepthEmpty {
+			for _, entry := range entries {
+				if depth == svn.DepthFiles && entry.Kind != svn.NodeFile {
+					continue
+				}
+				sub := depth
+				if sub != svn.DepthInfinity {
+					sub = svn.DepthEmpty
+				}
+				if err := e.deleted(ctx, path.Join(name, entry.Path), entry.Kind, sub); err != nil {
+					return err
+				}
+			}
+		}
+	default:
+		return nil
+	}
+	return e.emit(ctx, name, node, diffNode{}, true)
+}
+func (e *diffEditor) emit(ctx context.Context, name string, a, b diffNode, changed bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.reverse {
+		a, b = b, a
+	}
+	if e.directory && e.target != "" {
+		name = strings.TrimPrefix(strings.TrimPrefix(name, e.target), "/")
+	}
+	if name == "" {
+		name = "."
+	}
+	display := name
+	if e.display != "" {
+		display = e.display
+		if e.directory {
+			display = filepath.Join(display, filepath.FromSlash(name))
+		}
+	}
+	status := byte('M')
+	kind := b.kind
+	if a.kind == svn.NodeNone {
+		status = 'A'
+	} else if b.kind == svn.NodeNone {
+		status = 'D'
+		kind = a.kind
+	}
+	if e.summary != nil {
+		props := status == 'M' && !equalProps(a.properties, b.properties)
+		if status == 'M' && !changed && !props {
+			return nil
+		}
+		return e.summary(DiffSummary{Path: display, Kind: kind, NodeStatus: status, TextModified: changed || status != 'M', PropertiesChanged: props})
+	}
+	a.displayPath, b.displayPath = display, display
+	a.labelSuffix, b.labelSuffix = e.leftSuffix, e.rightSuffix
+	if e.gitBase != "" {
+		a.repositoryPath = path.Join(e.gitBase, name)
+		b.repositoryPath = a.repositoryPath
+	}
+	return emitDiffNode(ctx, e.out, name, a, b, e.r1, e.r2, e.options, nil)
+}

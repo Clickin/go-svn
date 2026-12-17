@@ -11,6 +11,7 @@ func TestMerge(t *testing.T) {
 		conflict   bool
 	}{
 		{name: "separate edits", base: "a\nb\nc\n", mine: "A\nb\nc\n", theirs: "a\nb\nC\n", want: "A\nb\nC\n"},
+		{name: "Apache merge swap with local deletion", base: "a\nb\nc\nd\n", mine: "a\nc\nd\n", theirs: "b\na\nc\nd\n", want: "b\na\nc\nd\n"},
 		{name: "same edit", base: "a\n", mine: "b\n", theirs: "b\n", want: "b\n"},
 		{name: "conflict", base: "a\n", mine: "mine\n", theirs: "theirs\n", want: "<<<<<<< .mine\nmine\n||||||| .r1\na\n=======\ntheirs\n>>>>>>> .r2\n", conflict: true},
 	}

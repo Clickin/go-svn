@@ -197,7 +197,7 @@ func (session *Session) reportResource(ctx context.Context) (string, error) {
 }
 
 func (session *Session) legacyVCC(ctx context.Context) (string, error) {
-	responses, err := session.propfind(ctx, session.url, "0")
+	ancestor, responses, err := session.legacyAncestor(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -205,7 +205,7 @@ func (session *Session) legacyVCC(ctx context.Context) (string, error) {
 	if !ok {
 		return "", malformed("version-controlled configuration is missing")
 	}
-	return resolveURL(session.url, vcc)
+	return resolveURL(ancestor, vcc)
 }
 
 func (session *Session) legacyRevisionResources(ctx context.Context, revision svn.Revnum) (string, string, svn.Revnum, error) {

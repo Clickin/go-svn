@@ -46,8 +46,23 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 	return session, corrected, nil
 }
 
+// libsvn_ra_serf/util.c: discover_vcc walks up from paths missing at HEAD.
+func (session *Session) legacyAncestor(ctx context.Context) (string, []propResponse, error) {
+	u, err := url.Parse(session.url)
+	if err != nil {
+		return "", nil, err
+	}
+	for {
+		responses, err := session.propfind(ctx, u.String(), "0")
+		if !errors.Is(err, svn.ErrFSNotFound) || path.Clean(u.Path) == "/" || u.Path == "" {
+			return u.String(), responses, err
+		}
+		u.Path = path.Dir(path.Clean(u.Path))
+		u.RawPath = ""
+	}
+}
 func (session *Session) completeLegacyIdentity(ctx context.Context) error {
-	responses, err := session.propfind(ctx, session.url, "0")
+	ancestor, responses, err := session.legacyAncestor(ctx)
 	if err != nil {
 		return err
 	}
@@ -61,7 +76,7 @@ func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 		}
 	}
 	if value, ok := findProperty(properties, nsDAVSVN, "baseline-relative-path"); ok {
-		parsed, parseErr := url.Parse(session.url)
+		parsed, parseErr := url.Parse(ancestor)
 		if parseErr != nil {
 			return parseErr
 		}

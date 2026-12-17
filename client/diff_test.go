@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
@@ -29,13 +30,39 @@ func (w *failingDiffWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// Apache tests/cmdline/patch_tests.py:5782-5810.
+func TestBinaryPatch(t *testing.T) {
+	old := []byte("This is the file 'iota'.\n")
+	next := append(bytes.Clone(old), []byte("\x00\x82\x83\x84\x85\x86\x87nsomething\nelse\xff")...)
+	var out bytes.Buffer
+	if err := writeBinaryPatch(context.Background(), &out, old, next); err != nil {
+		t.Fatal(err)
+	}
+	const want = "GIT binary patch\nliteral 48\nzc$^E#$ShU>qLPeMg|y6^R0Z|S{E|d<JuZf(=9bpB_PpZ!+|-hc%)E52)STkf{{Wp*\nB5)uFa\n\nliteral 25\nec$^E#$ShU>qLPeMg|y6^R0Z|S{E|d<JuU!m{s;*G\n"
+	if out.String() != want {
+		t.Fatalf("%q", out.String())
+	}
+	for i := range len(want) {
+		w := &failingDiffWriter{remaining: i}
+		if err := writeBinaryPatch(context.Background(), w, old, next); !errors.Is(err, io.ErrUnexpectedEOF) || w.retried {
+			t.Fatalf("offset %d: %v", i, err)
+		}
+	}
+}
+
+func TestEmptyPropertyMembership(t *testing.T) {
+	if equalProps(svn.Props{"a": {}}, svn.Props{"b": {}}) {
+		t.Fatal("different empty properties considered equal")
+	}
+}
+
 func TestDiffWriteError(t *testing.T) {
 	right := map[string]diffNode{
 		"a": {kind: svn.NodeFile, content: []byte("line\n")},
 		"b": {kind: svn.NodeFile, content: []byte{0, 1}, properties: svn.Props{"svn:mime-type": []byte("application/octet-stream")}},
 	}
 	var patch bytes.Buffer
-	if err := emitDiff(&patch, nil, right, 0, 1, DiffOptions{}, nil); err != nil {
+	if err := emitDiff(context.Background(), &patch, nil, right, 0, 1, DiffOptions{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, section := range []string{"Index:", "@@", "Cannot display", "Property changes", "Added:", "##"} {
@@ -44,7 +71,7 @@ func TestDiffWriteError(t *testing.T) {
 			t.Fatalf("missing %s", section)
 		}
 		w := &failingDiffWriter{remaining: offset + 1}
-		if err := emitDiff(w, nil, right, 0, 1, DiffOptions{}, nil); !errors.Is(err, io.ErrUnexpectedEOF) || w.retried {
+		if err := emitDiff(context.Background(), w, nil, right, 0, 1, DiffOptions{}, nil); !errors.Is(err, io.ErrUnexpectedEOF) || w.retried {
 			t.Errorf("%s: got %v, retried=%v, want first write error", section, err, w.retried)
 		}
 	}
@@ -58,7 +85,7 @@ func TestEmitDiffLabelsAbsentSidesAsNonexistent(t *testing.T) {
 		"added": {kind: svn.NodeFile, content: []byte("new\n")},
 	}
 	var output bytes.Buffer
-	if err := emitDiff(&output, left, right, 1, 2, DiffOptions{}, nil); err != nil {
+	if err := emitDiff(context.Background(), &output, left, right, 1, 2, DiffOptions{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, expected := range []string{
@@ -79,7 +106,7 @@ func TestEmitGitDiffAndPatchCompatible(t *testing.T) {
 		},
 	}
 	var output bytes.Buffer
-	if err := emitDiff(&output, nil, right, 1, svn.InvalidRevnum, DiffOptions{Git: true}, nil); err != nil {
+	if err := emitDiff(context.Background(), &output, nil, right, 1, svn.InvalidRevnum, DiffOptions{Git: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, expected := range []string{
@@ -95,7 +122,7 @@ func TestEmitGitDiffAndPatchCompatible(t *testing.T) {
 	left := map[string]diffNode{".": {kind: svn.NodeDir}}
 	right = map[string]diffNode{".": {kind: svn.NodeDir, properties: svn.Props{"custom:p": []byte("value")}}}
 	output.Reset()
-	if err := emitDiff(&output, left, right, 1, 2, DiffOptions{PatchCompatible: true}, nil); err != nil {
+	if err := emitDiff(context.Background(), &output, left, right, 1, 2, DiffOptions{PatchCompatible: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if output.Len() != 0 {
