@@ -991,7 +991,7 @@ func TestSwitchPersistsRepositoryPath(t *testing.T) {
 		t.Fatalf("svnadmin create: %v\n%s", err, output)
 	}
 	repositoryURL := fileURL(t, repository)
-	for _, branch := range []string{"trunk", "branch"} {
+	for _, branch := range []string{"trunk", "b one"} {
 		seed := filepath.Join(root, branch)
 		if err := os.Mkdir(seed, 0o755); err != nil {
 			t.Fatal(err)
@@ -1014,14 +1014,14 @@ func TestSwitchPersistsRepositoryPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	if _, err := database.Switch(context.Background(), session, working, repositoryURL+"/branch", svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+	if _, err := database.Switch(context.Background(), session, working, repositoryURL+"/b%20one", svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(working, "name")); err != nil || string(contents) != "branch\n" {
+	if contents, err := os.ReadFile(filepath.Join(working, "name")); err != nil || string(contents) != "b one\n" {
 		t.Fatalf("switched contents = %q, error = %v", contents, err)
 	}
 	output, err := exec.Command(svnTool, "info", "--show-item", "url", working).CombinedOutput()
-	if err != nil || string(output) != repositoryURL+"/branch\n" {
+	if err != nil || string(output) != repositoryURL+"/b%20one\n" {
 		t.Fatalf("switched URL: %v\n%s", err, output)
 	}
 }

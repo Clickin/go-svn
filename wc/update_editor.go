@@ -18,6 +18,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/diff3"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
@@ -111,7 +112,11 @@ func NewUpdateEditor(ctx context.Context, database *Database, anchorPath string,
 	}
 	repositoryBase := database.repositoryPathForAnchor(anchor)
 	if options.SwitchURL != "" {
-		repositoryBase = strings.TrimPrefix(sessionPath(database.repository.Root, options.SwitchURL), "/")
+		var ok bool
+		repositoryBase, ok = svnpath.URISkipAncestor(database.repository.Root, options.SwitchURL)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", svn.ErrWCInvalidSwitch, options.SwitchURL)
+		}
 	}
 	if _, err := database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return nil, err
@@ -226,8 +231,12 @@ func (editor *updateEditor) copySourceNode(ctx context.Context, source *delta.Co
 		return nil, nil
 	}
 	repositoryPath := source.Path
-	if strings.HasPrefix(repositoryPath, editor.database.repository.Root) {
-		repositoryPath = sessionPath(editor.database.repository.Root, repositoryPath)
+	if svnpath.IsURL(repositoryPath) {
+		var ok bool
+		repositoryPath, ok = svnpath.URISkipAncestor(editor.database.repository.Root, repositoryPath)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", svn.ErrRAIllegalURL, source.Path)
+		}
 	}
 	repositoryPath = strings.TrimPrefix(repositoryPath, "/")
 	if cached, ok := editor.copySources[copySourceKey(repositoryPath, source.Rev)]; ok {
@@ -251,20 +260,12 @@ func (editor *updateEditor) copySourceNode(ctx context.Context, source *delta.Co
 	return row, nil
 }
 
-func (editor *updateEditor) copySourceRepositoryPath(source *delta.CopySource) string {
-	repositoryPath := source.Path
-	if strings.HasPrefix(repositoryPath, editor.database.repository.Root) {
-		repositoryPath = sessionPath(editor.database.repository.Root, repositoryPath)
-	}
-	return strings.TrimPrefix(repositoryPath, "/")
-}
-
 func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editorPath string, source *delta.CopySource) (*nodeRow, error) {
 	root, err := editor.copySourceNode(ctx, source)
 	if err != nil || root == nil || root.kind != svn.NodeDir.String() || root.depth != svn.DepthInfinity.String() {
 		return nil, err
 	}
-	sourcePath := editor.copySourceRepositoryPath(source)
+	sourcePath := root.reposPath
 	byPath := make(map[string]nodeRow)
 	rows, err := editor.database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE
 		WHERE wc_id=? AND (repos_path=? OR repos_path LIKE ? ESCAPE '#') ORDER BY repos_path`, editor.database.wcID, sourcePath, descendantPattern(sourcePath))

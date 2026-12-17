@@ -10,6 +10,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func Checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options UpdateOptions) (*Database, error) {
@@ -31,9 +32,13 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 	if err != nil {
 		return nil, err
 	}
+	reposPath, ok := svnpath.URISkipAncestor(root, session.URL())
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", svn.ErrRAIllegalURL, session.URL())
+	}
 	// Matches libsvn_client/checkout.c: initialize_area seeds the incomplete root at pathrev->rev.
 	database, err := Create(ctx, destination, CreateOptions{
-		RepositoryRoot: root, RepositoryUUID: uuid, RepositoryPath: strings.TrimPrefix(sessionPath(root, session.URL()), "/"),
+		RepositoryRoot: root, RepositoryUUID: uuid, RepositoryPath: reposPath,
 		Revision: revision, Depth: options.Depth,
 	})
 	if err != nil {
@@ -210,11 +215,4 @@ func (database *Database) pruneDepth(ctx context.Context, target string, depth s
 		}
 	}
 	return nil
-}
-
-func sessionPath(root, current string) string {
-	if len(current) <= len(root) {
-		return ""
-	}
-	return current[len(root)+1:]
 }
