@@ -91,13 +91,18 @@ func TestStaleDeleteWire(t *testing.T) {
 func TestChangeRevPropWire(t *testing.T) {
 	s := newServer(t)
 	ctx := t.Context()
-	testutil.InstallAcceptingHook(t, filepath.Join(s.Locator.Root, "repo"), "pre-revprop-change")
 	var out bytes.Buffer
 	c := connection{reader: rasvn.NewReader(strings.NewReader(hello + "( EXTERNAL ( ) ) ")), writer: rasvn.NewWriter(&out), tunnelUser: "alice"}
 	if err := c.handshake(ctx, s); err != nil {
 		t.Fatal(err)
 	}
 	defer c.session.Close()
+	out.Reset()
+	c.reader = rasvn.NewReader(strings.NewReader("( change-rev-prop2 ( 0 1:p ( 0: ) ( true ) ) ) "))
+	if err := c.commands(ctx); err != nil || !strings.Contains(out.String(), "165006") {
+		t.Fatalf("missing pre-hook: %v %s", err, out.String())
+	}
+	testutil.InstallAcceptingHook(t, filepath.Join(s.Locator.Root, "repo"), "pre-revprop-change")
 	for _, tc := range []struct {
 		wire    string
 		present bool

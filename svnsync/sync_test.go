@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/inmem"
+	"github.com/otuschhoff/go-svn/ra/ralocal"
+	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -64,6 +67,51 @@ func prop(t *testing.T, s ra.Session, r svn.Revnum, k string) string {
 		return "<absent>"
 	}
 	return string(v)
+}
+
+func privateDestination(t *testing.T, repo *repos.Repository) ra.Session {
+	t.Helper()
+	s, err := ralocal.NewSession(repo.WithRevpropHooks(false, false), repo.URL(), repo.URL())
+	check(t, err)
+	t.Cleanup(func() { s.Close() })
+	s.SetUser("mirror")
+	return s
+}
+
+func TestHooklessMirror(t *testing.T) {
+	t.Setenv("PATH", "")
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "dst"), repos.CreateOptions{})
+	check(t, err)
+	m := mirror(t)
+	m.Destination = privateDestination(t, repo)
+	check(t, m.Init(ctx, false))
+	interrupted, cancel := context.WithCancel(ctx)
+	defer cancel()
+	m.Notify = func(msg string) {
+		if msg == "Committed revision 1.\n" {
+			cancel()
+		}
+	}
+	if err := m.Sync(interrupted); !errors.Is(err, context.Canceled) || prop(t, m.Destination, 0, copying) != "1" || prop(t, m.Destination, 0, lock) != "<absent>" {
+		t.Fatal("interruption or lock cleanup failed", err)
+	}
+	m = Mirror{Source: m.Source, Destination: privateDestination(t, repo)}
+	check(t, m.Sync(ctx))
+	if prop(t, m.Destination, 0, last) != "2" || prop(t, m.Destination, 1, "custom") != "\xff" {
+		t.Fatal("incomplete recovery")
+	}
+	check(t, m.Source.ChangeRevProp(ctx, 1, "custom", []byte{}, nil, true))
+	check(t, m.CopyRevProps(ctx, 0, svn.InvalidRevnum))
+	if prop(t, m.Destination, 1, "custom") != "" || prop(t, m.Destination, 0, lock) != "<absent>" {
+		t.Fatal("copy or lock cleanup failed")
+	}
+	ordinary, _, err := ra.Open(ctx, repo.URL(), nil)
+	check(t, err)
+	defer ordinary.Close()
+	if err := ordinary.ChangeRevProp(ctx, 0, lock, []byte("other"), nil, false); !errors.Is(err, svn.ErrReposDisabledFeature) {
+		t.Fatalf("file URL inherited hook settings: %v", err)
+	}
 }
 
 func TestMirror(t *testing.T) {

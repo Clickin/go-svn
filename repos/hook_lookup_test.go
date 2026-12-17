@@ -54,6 +54,19 @@ func TestRevisionPropHooks(t *testing.T) {
 	if err := change(nil); !errors.Is(err, svn.ErrReposDisabledFeature) || err.Error() != disabled {
 		t.Fatalf("missing hook: %v", err)
 	}
+	private := repo.WithRevpropHooks(false, false)
+	for _, view := range []*Repository{repo, private} {
+		if err := view.ChangeRevisionProp(ctx, 0, "svn:log", []byte("bad\r"), nil, true); !errors.Is(err, svn.ErrBadPropertyValue) {
+			t.Fatalf("validation before hooks: %v", err)
+		}
+	}
+	const date = "2020-01-01T00:00:00.000000Z\n"
+	if err := private.ChangeRevisionProp(ctx, 0, "svn:date", []byte(date), nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := private.ChangeRevisionProp(ctx, 0, "svn:date", []byte("badZ"), nil, true); !errors.Is(err, svn.ErrBadPropertyValue) {
+		t.Fatalf("invalid date: %v", err)
+	}
 	const pre = "pre-revprop-change"
 	if runtime.GOOS == "windows" {
 		writeHook(t, repo.Path(), pre+".bat", "@echo denied >&2\r\n@exit 1\r\n")
@@ -63,7 +76,30 @@ func TestRevisionPropHooks(t *testing.T) {
 	if err := change(nil); !errors.Is(err, svn.ErrReposHookFailure) || !strings.Contains(err.Error(), "denied") {
 		t.Fatalf("veto: %v", err)
 	}
+	if err := private.ChangeRevisionProp(ctx, 0, "other", []byte{}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	postOnly := private.WithRevpropHooks(false, true)
+	if err := postOnly.ChangeRevisionProp(ctx, 0, "other", nil, nil, false); !errors.Is(err, svn.ErrFSPropBasevalueMismatch) {
+		t.Fatalf("empty property matched absent: %v", err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("post hook disabled or stale: %v", err)
+	}
+	if err := postOnly.ChangeRevisionProp(ctx, 0, "other", nil, []byte{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatalf("expected post hook: %v", err)
+	}
+	preOnly := private.WithRevpropHooks(true, false)
+	if err := preOnly.ChangeRevisionProp(ctx, 0, "other", []byte("x"), nil, false); !errors.Is(err, svn.ErrReposHookFailure) {
+		t.Fatalf("expected veto: %v", err)
+	}
 	testutil.InstallAcceptingHook(t, repo.Path(), pre)
+	if err := preOnly.ChangeRevisionProp(ctx, 0, "other", []byte("x"), nil, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := change([]byte("wrong")); !errors.Is(err, svn.ErrFSPropBasevalueMismatch) {
 		t.Fatalf("stale property: %v", err)
 	}
@@ -74,7 +110,7 @@ func TestRevisionPropHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	props, err := repo.RevisionProps(ctx, 0)
-	if err != nil || string(props["test:p"]) != "new" {
+	if err != nil || string(props["test:p"]) != "new" || string(props["svn:date"]) != date {
 		t.Fatalf("properties = %v, error = %v", props, err)
 	}
 	if _, err := os.Stat(marker); err != nil {

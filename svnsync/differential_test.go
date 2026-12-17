@@ -15,11 +15,12 @@ import (
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	"github.com/otuschhoff/go-svn/ra"
-	_ "github.com/otuschhoff/go-svn/ra/ralocal"
 	_ "github.com/otuschhoff/go-svn/radav"
 	_ "github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
@@ -135,7 +136,9 @@ func TestDifferential(t *testing.T) {
 						dst := filepath.Join(t.TempDir(), client)
 						command(t, nil, "svnadmin", "create", dst)
 						command(t, nil, "svnadmin", "setuuid", dst, uuid)
-						check(t, os.WriteFile(filepath.Join(dst, "hooks/pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0755))
+						if client == "apache" || lane != "file" {
+							testutil.InstallAcceptingHook(t, dst, "pre-revprop-change")
+						}
 						return dst
 					}
 					oracle, dst := create("apache"), create("go")
@@ -153,7 +156,14 @@ func TestDifferential(t *testing.T) {
 					}
 					apache("init")
 					apache("sync")
-					m := Mirror{Source: session(t, src, cb), Destination: session(t, fileURL(t, dst), nil), SourcePropEncoding: encoding}
+					m := Mirror{Source: session(t, src, cb), SourcePropEncoding: encoding}
+					if lane == "file" {
+						repo, err := repos.Open(t.Context(), dst)
+						check(t, err)
+						m.Destination = privateDestination(t, repo)
+					} else {
+						m.Destination = session(t, fileURL(t, dst), nil)
+					}
 					check(t, m.Init(t.Context(), false))
 					if name == "copies.dump" { // Interrupt after committing r1, before its revprops/checkpoint.
 						ctx, cancel := context.WithCancel(t.Context())

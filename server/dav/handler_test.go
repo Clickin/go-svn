@@ -61,6 +61,17 @@ func runReads(t *testing.T, u string) {
 		LatestTime: time.Date(2020, 1, 5, 0, 0, 0, 0, time.UTC), RevProp: "svn:log", RevValue: "delete executable"})
 }
 
+func TestRevpropRequiresHook(t *testing.T) {
+	h := Handler{ParentPath: fixture(t)}
+	const patch = `<D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:set><D:prop><C:test>value</C:test></D:prop></D:set></D:propertyupdate>`
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("PROPPATCH", "/basic/!svn/rev/4?use-pre-revprop-change-hook=false", strings.NewReader(patch))
+	h.ServeHTTP(w, req)
+	if !strings.Contains(w.Body.String(), "pre-revprop-change") {
+		t.Fatalf("missing pre-hook: %d %s", w.Code, w.Body)
+	}
+}
+
 func TestCacheControl(t *testing.T) {
 	h := Handler{ParentPath: fixture(t)}
 	for p, want := range map[string]string{"/trunk/?p=2": "max-age=0", "/!svn/rvr/2/trunk/": "max-age=0", "/trunk/README.txt?p=2": "max-age=604800"} {
