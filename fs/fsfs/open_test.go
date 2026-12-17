@@ -113,11 +113,7 @@ func TestReadTreesInFixtureFormats(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantKind := svn.NodeUnknown
-			if number >= 4 {
-				wantKind = svn.NodeFile
-			}
-			if change, ok := changes["/trunk/run.sh"]; !ok || change.Kind != "delete" || change.NodeKind != wantKind {
+			if change, ok := changes["/trunk/run.sh"]; !ok || change.Kind != "delete" || change.NodeKind != svn.NodeFile {
 				t.Fatalf("changes=%v", changes)
 			}
 		})
