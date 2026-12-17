@@ -27,6 +27,14 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 	if kind == fsapi.ChangeAdd {
 		copyPath, rev = node.copyFromPath, node.copyFromRev
 	}
+	nextCopy := t.nextCopy
+	nodes := ancestors
+	if kind != fsapi.ChangeDelete {
+		nodes = append(nodes, node)
+	}
+	if err := t.assignCopyIDs(ctx, nodes); err != nil {
+		return err
+	}
 	changed := node
 	root.recordChange(name, kind, node.kind, text, props, copyPath, rev)
 	update := !node.dirty || kind != fsapi.ChangeModify
@@ -57,7 +65,7 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 		}
 		node = parent
 	}
-	if kind == fsapi.ChangeAdd || text {
+	if kind == fsapi.ChangeAdd || text || nextCopy != t.nextCopy {
 		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0666); err != nil {
 			return err
 		}
