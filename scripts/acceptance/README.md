@@ -18,6 +18,23 @@ The Docker build copies the read-only source and builds the CLI (including ra_se
 
 `httpd.sh` uses the 1.15.0 `davautocheck.sh` location generator with Debian httpd 2.4. HTTPv2 and HTTPv1 refer to Subversion's DAV protocols (`SVNAdvertiseV2Protocol on/off`), not HTTP/2. Basic auth uses `htpasswd -s` (`{SHA}` plus base64 SHA-1), readable with Go's standard library. These unsalted hashes are **only for the suite's public test credentials**, not for deployment.
 
+## Native Windows (phase 1)
+
+This lane compares Apache svnserve with gosvnserve only. Use a disposable Windows account or VM: unlike Docker, the native tests and their hooks run directly on the host. Use Go 1.26.x and Python 3.12. From the repository root in PowerShell, download, verify and extract the VisualSVN x64 binaries and Apache 1.15.0 sources using the [workflow's archive step](../../.github/workflows/acceptance-windows.yml) in a temporary directory, then point `--src` and `--bin` at the extracted directories:
+
+```powershell
+$env:CGO_ENABLED = '0'
+$env:PYTHONUTF8 = '1'
+$work = 'C:\svn-test'  # directory used for the archive step
+go build -o "$work\gosvnserve.exe" ./cmd/gosvnserve
+python -B scripts/acceptance/run_windows.py --src "$work\subversion-1.15.0" `
+  --bin "$work\visualsvn\bin" --go "$work\gosvnserve.exe" --out "$work\results"
+```
+
+Append suite stems to select a subset, or `--shard 1 --shards 8` to reproduce a CI shard. Omit `--go` to check Apache suite completion alone. CI runs all 62 suites on manual dispatch or pushes to `server-CI-win-**`, uploading logs and comparison tables per shard. Each server gets a fresh cmdline copy and loopback port. The same pristine imports, listing fix and status checks apply as on Linux; Windows-specific Apache skips are respected.
+
+The binary distribution lacks `entries-dump`, `lock-helper`, `wc-lock-tester`, `wc-incomplete-tester`, `atomic-ra-revprop-change`, `svnauthz` and `svnauthz-validate`. Tests that invoke them can fail on **both** servers. See `Missing executable:` in the logs for direct invocations; `svnauthz` is also called from transaction hooks. No failures are converted to skips or filtered from the comparison. Matching statuses do not establish coverage beyond the missing helper call.
+
 ## 1.15.0 baseline
 
 All 62 suites (2,007 tests per server) on Linux with httpd 2.4.72 and serf 1.3.10:

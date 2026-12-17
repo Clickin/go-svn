@@ -78,7 +78,7 @@ def main():
                 for helper in missing:
                     print(server, status, f'{s}#{n}', Path(helper).name)
                 if status == 'FAIL' and not missing:
-                    print(server, 'FAIL', f'{s}#{n}', block[-1200:])
+                    print(server, 'FAIL', f'{s}#{n}', block[-4000:])
         print(server, counts)
     if options.go:
         return report(out, sorted(suites), data)
