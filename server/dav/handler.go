@@ -29,14 +29,18 @@ import (
 
 // Handler serves exactly one of ParentPath and RootPath. Configure before use.
 type Handler struct {
-	ParentPath string                     // SVNParentPath: the first URL component names a repository.
-	RootPath   string                     // SVNPath: serve this repository directly.
-	MountPath  string                     // Decoded URL prefix, e.g. /svn; empty for the server root.
-	User       func(*http.Request) string // Authenticated identity supplied by middleware; nil means anonymous.
-	AuthzFile  string                     // AuthzSVNAccessFile, reloaded for each request; empty allows all access.
-	IndexXSLT  string                     // SVNIndexXSLT stylesheet URI; empty serves HTML directory listings.
-	DisableV2  bool                       // Advertise only HTTPv1 discovery resources.
-	Logger     *slog.Logger               // Optional diagnostics; requests and credentials are not logged.
+	ParentPath        string                     // SVNParentPath: the first URL component names a repository.
+	RootPath          string                     // SVNPath: serve this repository directly.
+	MountPath         string                     // Decoded URL prefix, e.g. /svn; empty for the server root.
+	User              func(*http.Request) string // Authenticated identity supplied by middleware; nil means anonymous.
+	AuthzFile         string                     // AuthzSVNAccessFile, reloaded for each request; empty allows all access.
+	Access            *AccessPolicy              // Optional Basic policy, instead of User.
+	ListParentPath    bool                       // Serve a collection of repositories at the parent URL.
+	HideSignature     bool                       // ServerSignature Off.
+	DenyRecursiveRoot bool                       // DontDoThat [recursive-actions] / = deny.
+	IndexXSLT         string                     // SVNIndexXSLT stylesheet URI; empty serves HTML directory listings.
+	DisableV2         bool                       // Advertise only HTTPv1 discovery resources.
+	Logger            *slog.Logger               // Optional diagnostics; requests and credentials are not logged.
 }
 
 const (
@@ -50,17 +54,18 @@ type resource struct {
 }
 type request struct {
 	*ralocal.Session
-	repository       *repos.Repository
-	rules            *authz.Authz
-	txn              fs.Txn
-	tree             fs.TxnRoot
-	ctx              context.Context
-	r                *http.Request
-	w                http.ResponseWriter
-	root, repo, uuid string
-	indexXSLT        string
-	v2, started      bool
-	youngest         svn.Revnum
+	repository                       *repos.Repository
+	rules                            *authz.Authz
+	txn                              fs.Txn
+	tree                             fs.TxnRoot
+	ctx                              context.Context
+	r                                *http.Request
+	w                                http.ResponseWriter
+	root, repo, uuid                 string
+	indexXSLT, authzUser             string
+	hideSignature, denyRecursiveRoot bool
+	v2, started                      bool
+	youngest                         svn.Revnum
 	resource
 }
 
@@ -143,7 +148,7 @@ type httpError int
 
 func (s httpError) Error() string { return http.StatusText(int(s)) }
 
-func sendHTML(w http.ResponseWriter, r *http.Request, status int, extra string) {
+func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, extra string) {
 	w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
 	w.WriteHeader(status)
 	if r.Method == "HEAD" {
@@ -151,23 +156,28 @@ func sendHTML(w http.ResponseWriter, r *http.Request, status int, extra string) 
 	}
 	message := http.StatusText(status)
 	detail := map[int]string{
+		401: "This server could not verify that you\nare authorized to access the document\nrequested.  Either you supplied the wrong\ncredentials (e.g., bad password), or your\nbrowser doesn't understand how to supply\nthe credentials required.",
 		400: "Your browser sent a request that this server could not understand.<br />\n" + extra,
 		403: "You don't have permission to access this resource.",
 		404: "The requested URL was not found on this server.",
 		405: "The requested method " + r.Method + " is not allowed for this URL.",
 		412: "The precondition on the request for this URL evaluated to false.",
 		423: "The requested resource is currently locked.\nThe lock must be released or proper identification\ngiven before the method can be applied.",
+		500: "The server encountered an internal error or\nmisconfiguration and was unable to complete\nyour request.</p>\n<p>Please contact the server administrator at \n [no address given] to inform them of the time this error occurred,\n and the actions you performed just before this error.</p>\n<p>More information about this error may be available\nin the server error log.",
 		501: r.Method + " not supported for current URL.<br />\n",
 	}[status]
+	separator := "<hr>\n"
+	if h.HideSignature {
+		separator = ""
+	}
 	fmt.Fprintf(w, `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
 <html><head>
 <title>%d %s</title>
 </head><body>
 <h1>%s</h1>
 <p>%s</p>
-<hr>
-</body></html>
-`, status, message, message, detail)
+%s</body></html>
+`, status, message, message, detail, separator)
 }
 
 // ServeHTTP opens a separate authenticated RA session for each request.
@@ -176,7 +186,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// retries a DELETE with a lock-token-list body after a 400.
 	for _, v := range r.Header.Values("If") {
 		if len("If: ")+len(v) > 8190 {
-			sendHTML(w, r, 400, "Size of a request header field exceeds server limit.")
+			h.sendHTML(w, r, 400, "Size of a request header field exceeds server limit.")
 			return
 		}
 	}
@@ -203,6 +213,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.ParentPath != "" {
+		if p == "" && h.ListParentPath {
+			h.parentIndex(w, r)
+			return
+		}
 		name, p, _ = strings.Cut(p, "/")
 		if !filepath.IsLocal(name) || name == "." || strings.Contains(name, `\`) {
 			http.NotFound(w, r)
@@ -214,6 +228,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	repo, e := repos.Open(ctx, dir)
 	if e != nil {
+		if h.Access != nil {
+			if _, ok := h.login(w, r, false); !ok {
+				return
+			}
+		}
+		if strings.HasPrefix(h.AuthzFile, "^/") {
+			if h.Access != nil && h.Access.Verify != nil {
+				w.Header().Set("WWW-Authenticate", basicRealm)
+			}
+			h.sendHTML(w, r, 403, "")
+			return
+		}
 		// mod_dav_svn/repos.c:2475-2487: sanitize storage errors.
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			sendError(w, 404, 2, "Could not find the requested SVN filesystem")
@@ -230,12 +256,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.Close()
-	user := ""
-	if h.User != nil {
-		user = h.User(r)
-	}
-	s.SetUser(user)
-	q := &request{Session: s, repository: repo.WithUser(user), ctx: ctx, r: r, w: w, root: root, repo: name, indexXSLT: h.IndexXSLT, v2: !h.DisableV2}
+	q := &request{Session: s, repository: repo, hideSignature: h.HideSignature, denyRecursiveRoot: h.DenyRecursiveRoot, ctx: ctx, r: r, w: w, root: root, repo: name, indexXSLT: h.IndexXSLT, v2: !h.DisableV2}
 	q.youngest, e = s.LatestRevision(ctx)
 	if e == nil {
 		q.uuid, e = s.UUID(ctx)
@@ -248,8 +269,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		q.resource, e = parseResource(p, label, q.youngest)
 	}
-	if e == nil && h.AuthzFile != "" {
-		e = q.authorize(h.AuthzFile, user)
+	if e == nil && !q.authorize(h) {
+		return
 	}
 	if e == nil && q.id != "" {
 		if !q.v2 {
@@ -324,14 +345,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// mod_dav delegates these errors to httpd. Omit its server signature.
 		if htmlStatus, ok := e.(httpError); ok {
-			sendHTML(w, r, int(htmlStatus), "")
+			h.sendHTML(w, r, int(htmlStatus), "")
 			return
 		}
 		if r.Method == "LOCK" && (code == svn.ErrFSPathAlreadyLocked || code == svn.ErrFSNotFile || code == svn.ErrFSOutOfDate) {
 			message = e.Error()
 		}
 		if code == svn.ErrFSPathAlreadyLocked && r.Method != "LOCK" || status == 403 || code == svn.ErrFSNoSuchTransaction || code == svn.ErrFSNotFound && r.Method != "REPORT" && !copyTargetMissing {
-			sendHTML(w, r, status, "")
+			h.sendHTML(w, r, status, "")
 			return
 		}
 		if code == svn.ErrUnsupportedFeature {
@@ -359,27 +380,7 @@ func sendError(w http.ResponseWriter, status int, code svn.Code, message string)
 %s
 </m:human-readable></D:error>`, davxml.DAV, davxml.SVN, code, escape(message))
 }
-func (q *request) authorize(file, user string) error {
-	f, e := os.Open(file)
-	if e != nil {
-		return e
-	}
-	defer f.Close()
-	db, e := authz.Parse(f, nil)
-	if e != nil {
-		return svn.ErrAuthzUnreadable
-	}
-	q.rules = db
-	q.SetAuthz(func(_ context.Context, p string, write, recursive bool) (bool, error) {
-		need := authz.Read
-		if recursive {
-			need |= authz.Recursive
-		}
-		if write {
-			need |= authz.Write
-		}
-		return db.Check(q.repo, p, user, need), nil
-	})
+func (q *request) requestAllowed() bool {
 	p := "/" + q.name
 	switch q.kind {
 	case "vcc", "me", "bln", "rev", "txn", "vtxn":
@@ -396,10 +397,7 @@ func (q *request) authorize(file, user string) error {
 	case "MERGE":
 		p = ""
 	}
-	if !db.Check(q.repo, p, user, need) {
-		return svn.ErrAuthzUnreadable
-	}
-	return nil
+	return q.allowed(p, need)
 }
 
 // Once streaming has begun the only safe error response is to abort the

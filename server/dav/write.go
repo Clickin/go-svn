@@ -32,7 +32,7 @@ func (q *request) writing() bool {
 	return false
 }
 func (q *request) allowed(p string, need authz.Access) bool {
-	return q.rules == nil || q.rules.Check(q.repo, p, q.repository.Username(), need)
+	return q.rules == nil || q.rules.Check(q.repo, p, q.authzUser, need)
 }
 
 // activity.c:50-68,188-222; repos.c:2364-2370. The alias must work across processes.

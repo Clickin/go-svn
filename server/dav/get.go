@@ -7,7 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
+	"path/filepath"
+
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/authz"
 	"strconv"
 	"strings"
 
@@ -103,6 +108,72 @@ const indexDTD = `<!DOCTYPE svn [
 ]>
 `
 
+// mod_dav_svn/repos.c:2231-2252,3718-3771. Check each child as a GET.
+func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
+	user := ""
+	if h.Access != nil {
+		var ok bool
+		user, ok = h.login(w, r, true)
+		if !ok {
+			return
+		}
+	} else if h.User != nil {
+		user = h.User(r)
+	}
+	if r.Method != "GET" && r.Method != "HEAD" {
+		w.Header().Set("Allow", "GET,HEAD")
+		h.sendHTML(w, r, 405, "")
+		return
+	}
+	if !strings.HasSuffix(r.URL.Path, "/") {
+		redirectDir(w, r)
+		return
+	}
+	dirs, err := os.ReadDir(h.ParentPath)
+	if err != nil {
+		h.sendHTML(w, r, 500, "")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+	if r.Method == "HEAD" {
+		return
+	}
+	fmt.Fprint(w, "<html><head><title>Collection of Repositories</title></head>\n<body>\n <h2>Collection of Repositories</h2>\n <ul>\n")
+	for _, d := range dirs {
+		dir := filepath.Join(h.ParentPath, d.Name())
+		if info, e := os.Stat(dir); e != nil || !info.IsDir() {
+			continue
+		}
+		if h.AuthzFile != "" && !h.Access.member(user) {
+			q := request{ctx: r.Context(), youngest: svn.InvalidRevnum}
+			if strings.HasPrefix(h.AuthzFile, "^/") {
+				q.repository, err = repos.Open(q.ctx, dir)
+				if err != nil {
+					continue
+				}
+			}
+			rules, e := q.loadRules(h.AuthzFile)
+			if e != nil || !rules.Check(d.Name(), "/", h.Access.username(user), authz.Read) {
+				continue
+			}
+		}
+		fmt.Fprintf(w, "  <li><a href=\"%s/\">%s/</a></li>\n", escape(uri(d.Name())), escape(d.Name()))
+	}
+	fmt.Fprint(w, " </ul>\n</body></html>")
+}
+
+func redirectDir(w http.ResponseWriter, r *http.Request) {
+	target := *r.URL
+	target.Path += "/"
+	target.RawPath = ""
+	target.Scheme = "http"
+	if r.TLS != nil {
+		target.Scheme = "https"
+	}
+	target.Host = r.Host
+	http.Redirect(w, r, target.String(), http.StatusMovedPermanently)
+}
+
 // repos.c: set_headers, deliver and deliver_directory.
 func (q *request) get() error {
 	switch q.kind {
@@ -167,10 +238,7 @@ func (q *request) get() error {
 	var b bytes.Buffer
 	if d.Kind == svn.NodeDir {
 		if !strings.HasSuffix(q.r.URL.Path, "/") {
-			target := *q.r.URL
-			target.Path += "/"
-			target.RawPath = ""
-			http.Redirect(q.w, q.r, target.RequestURI(), http.StatusMovedPermanently)
+			redirectDir(q.w, q.r)
 			return nil
 		}
 		title := fmt.Sprintf("%s - Revision %d: /%s", escape(q.repo), q.rev, escape(q.name))
@@ -218,6 +286,8 @@ func (q *request) get() error {
 		}
 		if xmlListing {
 			b.WriteString("  </index>\n</svn>\n")
+		} else if q.hideSignature {
+			b.WriteString(" </ul>\n</body></html>")
 		} else {
 			b.WriteString(" </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version 1.15.0 (r1937767).</em>\n</body></html>")
 		}

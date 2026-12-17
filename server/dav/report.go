@@ -43,6 +43,35 @@ func (x *report) rev(k string) svn.Revnum {
 	}
 	return -1
 }
+
+// mod_dontdothat.c:195-292,335-375,441-549. Only recursive=no exempts
+// an update; depth does not. Replay checks the request URI instead.
+func (q *request) blocked(x *report) bool {
+	switch x.XMLName.Local {
+	case "replay-report":
+		return q.name == ""
+	case "update-report":
+		denied := false
+		for _, item := range x.Items {
+			value := strings.TrimSpace(item.Text)
+			switch item.XMLName.Local {
+			case "recursive":
+				if value == "no" {
+					return false
+				}
+			case "src-path", "dst-path":
+				p, err := q.relative(value)
+				a, e := parseResource(p, "", q.youngest)
+				if err != nil || e != nil || a.name == "" {
+					denied = true
+				}
+			}
+		}
+		return denied
+	}
+	return false
+}
+
 func (q *request) report() error {
 	if q.kind == "" || q.kind == "rvr" || q.kind == "bc" || q.kind == "ver" {
 		k, e := q.resourceKind()
@@ -54,7 +83,16 @@ func (q *request) report() error {
 		}
 	}
 	x := report{values: map[string][]string{}, revs: map[string]svn.Revnum{}}
-	if q.decode(&x) != nil || x.XMLName.Space != davxml.SVN {
+	if q.decode(&x) != nil {
+		if q.denyRecursiveRoot {
+			return httpError(403)
+		}
+		return svn.ErrIncorrectParams
+	}
+	if q.denyRecursiveRoot && q.blocked(&x) {
+		return httpError(403)
+	}
+	if x.XMLName.Space != davxml.SVN {
 		return svn.ErrIncorrectParams
 	}
 	for _, i := range x.Items {

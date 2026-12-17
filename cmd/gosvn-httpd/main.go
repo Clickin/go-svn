@@ -2,9 +2,6 @@
 package main
 
 import (
-	"crypto/sha1"
-	"crypto/subtle"
-	"encoding/base64"
 	"flag"
 	"log"
 	"net/http"
@@ -15,6 +12,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/server/dav"
+	"github.com/otuschhoff/go-svn/server/userdb"
 )
 
 func main() {
@@ -27,13 +25,14 @@ func main() {
 	flag.BoolVar(&h.DisableV2, "disable-v2", false, "advertise HTTPv1 only")
 	file := flag.String("password-file", "", "htpasswd {SHA} file for Basic authentication")
 	require := flag.Bool("require-user", false, "require Basic authentication for reads as well as writes")
+	config := flag.String("locations", "", "JSON location and redirect configuration (see cmd/gosvn-httpd/README.md)")
 	var locations []string
 	flag.Func("location", "repeatable /mount=parent:DIR or /mount=repo:DIR", func(s string) error { locations = append(locations, s); return nil })
 	flag.Parse()
 	if *require && *file == "" {
 		log.Fatal("--require-user needs --password-file")
 	}
-	if h.ParentPath != "" && h.RootPath != "" || len(locations) == 0 && h.ParentPath == "" && h.RootPath == "" {
+	if h.ParentPath != "" && h.RootPath != "" || *config == "" && len(locations) == 0 && h.ParentPath == "" && h.RootPath == "" {
 		log.Fatal("specify exactly one of --parent-path and --root-path")
 	}
 	var passwords string
@@ -51,24 +50,23 @@ func main() {
 		return &loc
 	}
 	var handler http.Handler
-	if len(locations) == 0 {
+	if len(locations) == 0 && *config == "" {
 		handler = wrap(h)
 	} else {
 		mux := http.NewServeMux()
-		mount := func(loc dav.Handler) {
-			prefix := strings.TrimSuffix(loc.MountPath, "/")
+		mount := func(prefix string, next http.Handler) {
+			prefix = strings.TrimSuffix(prefix, "/")
 			if prefix != "" && (!strings.HasPrefix(prefix, "/") || path.Clean(prefix) != prefix) {
 				log.Fatalf("invalid mount %q", prefix)
 			}
 			pattern := (&url.URL{Path: prefix}).EscapedPath()
-			next := wrap(loc)
 			if pattern != "" {
 				mux.Handle(pattern, next)
 			}
 			mux.Handle(pattern+"/", next)
 		}
 		if h.RootPath != "" || h.ParentPath != "" {
-			mount(h)
+			mount(h.MountPath, wrap(h))
 		}
 		for _, spec := range locations {
 			loc := h
@@ -83,9 +81,12 @@ func main() {
 			} else {
 				loc.ParentPath = dir
 			}
-			mount(loc)
+			mount(prefix, wrap(loc))
 		}
 		handler = mux
+		if *config != "" {
+			handler = configure(*config, h, passwords, mount, mux)
+		}
 	}
 	s := http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	log.Fatal(s.ListenAndServe())
@@ -104,16 +105,7 @@ func (w challenge) WriteHeader(n int) {
 }
 
 func basic(h dav.Handler, data string, require bool) http.Handler {
-	users := map[string][]byte{}
-	for line := range strings.Lines(data) {
-		name, value, ok := strings.Cut(strings.TrimSpace(line), ":{SHA}")
-		if !ok || name == "" {
-			continue
-		}
-		if sum, e := base64.StdEncoding.DecodeString(value); e == nil && len(sum) == sha1.Size {
-			users[name] = sum
-		}
-	}
+	verify := userdb.SHAFile(data)
 	h.User = func(r *http.Request) string { user, _, _ := r.BasicAuth(); return user }
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Keep anonymous reads, but require a known author for commits when
@@ -127,8 +119,7 @@ func basic(h dav.Handler, data string, require bool) http.Handler {
 			}
 		}
 		name, password, ok := r.BasicAuth()
-		sum := sha1.Sum([]byte(password))
-		if !ok || subtle.ConstantTimeCompare(sum[:], users[name]) != 1 {
+		if !ok || !verify(name, password) {
 			w.Header().Set("WWW-Authenticate", realm)
 			w.WriteHeader(401)
 			return

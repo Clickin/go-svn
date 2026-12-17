@@ -25,11 +25,11 @@ All 62 suites (2,007 tests per server) on Linux with httpd 2.4.72 and serf 1.3.1
 | Server | PASS | SKIP | XFAIL | FAIL / XPASS |
 | --- | ---: | ---: | ---: | ---: |
 | Apache svnserve | 1,834 | 108 | 65 | 0 |
-| gosvnserve | 1,824 | 108 | 65 | 10 / 0 |
+| gosvnserve | 1,830 | 108 | 65 | 4 / 0 |
 | Apache DAV HTTPv2 | 1,863 | 78 | 66 | 0 |
-| gosvn-httpd | 1,829 | 78 | 66 | 34 / 0 |
+| gosvn-httpd | 1,859 | 78 | 66 | 4 / 0 |
 
-Against their respective Apache references, the default lane has 10 PASS → FAIL changes and `--go-dav` has 34. Both exit 1. The latter includes httpd-specific locations and redirects absent from the Go plug-in.
+Against their respective Apache references, the default and `--go-dav` lanes both exit 1 with the same four PASS → FAIL changes: svnadmin #14, #39, #46 and #48 (legacy FSFS compatibility).
 
 `--dav-v2` exits 1 with these 37 changes from Apache svnserve. These are observations, not an allowlist.
 
@@ -47,9 +47,11 @@ Against their respective Apache references, the default lane has 10 PASS → FAI
 `GO_DAV_CMD` must name an executable file for the Linux image's architecture (a wrapper is fine). It is copied into the results directory and launched in the private cmdline directory as:
 
 ```text
-/out/go-dav --listen 127.0.0.1:PORT --parent-path /.../svn-test-work/repositories --mount-path /svn-test-work/repositories --location /svn-test-work/local_tmp/repos=repo:/.../svn-test-work/local_tmp/repos --location /svn-test-work/local_tmp/trojan=repo:/.../svn-test-work/local_tmp/trojan --authz-file /.../svn-test-work/authz --password-file /.../users --require-user
+/out/go-dav --listen 127.0.0.1:PORT --parent-path /.../svn-test-work/repositories --mount-path /svn-test-work/repositories --location /svn-test-work/local_tmp/repos=repo:/.../svn-test-work/local_tmp/repos --location /svn-test-work/local_tmp/trojan=repo:/.../svn-test-work/local_tmp/trojan --authz-file /.../svn-test-work/authz --password-file /.../users --require-user --locations /.../locations.json
 ```
 
-Serve `<mount-path>/<repo>` from the parent path. `--mount-path` is the decoded URL prefix, independent of the filesystem path; it defaults to the server root. The suite creates repositories and rewrites authz **after** startup. The password file is ready at launch. `--require-user` matches `Require valid-user`, including the initial OPTIONS before parallel LOCK requests. Stay in the foreground, accept TCP connections within five seconds (no stdout handshake), and exit on SIGTERM. Repeat `--location /prefix=repo:DIR` (SVNPath) or `--location /prefix=parent:DIR` (SVNParentPath) to share authentication and authz across mounts, as in `subversion/tests/cmdline/davautocheck.sh:582-635`. The separate authz-test-work authentication variants are not configured.
+Serve `<mount-path>/<repo>` from the parent path. `--mount-path` is the decoded URL prefix, independent of the filesystem path; it defaults to the server root. The suite creates repositories and rewrites authz **after** startup. The password file is ready at launch. `--require-user` matches `Require valid-user`, including the initial OPTIONS before parallel LOCK requests. Stay in the foreground, accept TCP connections within five seconds (no stdout handshake), and exit on SIGTERM. Repeat `--location /prefix=repo:DIR` (SVNPath) or `--location /prefix=parent:DIR` (SVNParentPath) to share authentication and authz across mounts, as in `subversion/tests/cmdline/davautocheck.sh:582-635`.
+
+`run.py:dav_command` also writes a per-suite [JSON locations file](../../cmd/gosvn-httpd/README.md) for `--locations`. Its `Locations` array specifies `Prefix`, `Mode`, and (for DAV) `Parent`, with optional `AuthzFile`, `Lowercase`, `GroupFile`/`Group`, `Header`/`Value`, `ListParentPath` and `DenyRecursiveRoot`. `Redirects` entries specify `From`, `To` and `Status`. These implement the non-DAV OPTIONS endpoint, recursive root protection, authz variants (including `^/authz`), and 301/302 redirects from `davautocheck.sh:573-581,611-619,636-747`. The NoAuthWhenAnonymousAllowed test remains an upstream XFAIL on httpd 2.4.
 
 **Setup exception:** Apache normally imports the pristine Greek and Trojan trees over the selected transport before test 1. Without `commit`, this aborts every file. The runner sends those fixture imports to `file://` in both disposable copies. It does not redirect any test commits. Some tests only exercise the client or use local admin tools. A pass is not necessarily evidence that a particular server operation ran.
