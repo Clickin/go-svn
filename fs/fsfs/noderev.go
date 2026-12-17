@@ -42,7 +42,7 @@ type NodeRevision struct {
 func parseNodeRevision(data []byte) (NodeRevision, error) {
 	fields := make(map[string]string)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 4096), 16*1024*1024)
+	scanner.Buffer(make([]byte, min(len(data), 4096)), 16*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {

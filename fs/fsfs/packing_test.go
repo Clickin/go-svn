@@ -52,6 +52,9 @@ func TestExternalPack(t *testing.T) {
 	if _, e = f.RevisionRoot(ctx, 1); e != nil {
 		t.Error(e)
 	}
+	if err := f.Verify(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
 	manifest := filepath.Join(f.path, "db", "revprops", "0.pack", "manifest")
 	// Apache 1.15 invalidates its local cache, not a revprop-generation file.
 	if out, err := exec.Command("svnadmin", "setrevprop", f.path, "-r2", "oracle", os.DevNull).CombinedOutput(); err != nil {

@@ -22,7 +22,9 @@ type FS struct {
 	uuidMu         sync.RWMutex
 	uuid           string
 	instanceID     string
-	indexCache     *logicalIndexCache
+	headers        readCache[string, *l2pHeader]
+	pages          readCache[pageKey, []int64]
+	directories    readCache[dirKey, map[string]directoryEntry]
 }
 
 func init() {
@@ -86,7 +88,11 @@ func Open(ctx context.Context, path string) (*FS, error) {
 	if len(uuidLines) == 0 {
 		return nil, fmt.Errorf("%w: repository UUID is missing", svn.ErrFSCorrupt)
 	}
-	filesystem := &FS{path: absolute, format: format, config: configuration, uuid: uuidLines[0], indexCache: newLogicalIndexCache(8)}
+	filesystem := &FS{path: absolute, format: format, config: configuration, uuid: uuidLines[0]}
+	// libsvn_fs_fs/caching.c:442,681: separate directory and index caches.
+	filesystem.headers.budget = 4 << 20
+	filesystem.pages.budget = 8 << 20
+	filesystem.directories.budget = 16 << 20
 	filesystem.minUnpackedRev.Store(minimum)
 	if len(uuidLines) > 1 {
 		filesystem.instanceID = uuidLines[1]
