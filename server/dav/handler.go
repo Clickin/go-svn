@@ -86,8 +86,10 @@ func mappedType(name string) string {
 	typ, _, _ := strings.Cut(mime.TypeByExtension(ext), ";")
 	return typ
 }
+func hasControl(s string) bool { return strings.IndexFunc(s, unicode.IsControl) >= 0 }
+
 func valid(s string) bool {
-	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0 && (s == "" || path.Clean(s) == s && s != "." && s != ".." && !strings.HasPrefix(s, "../"))
+	return utf8.ValidString(s) && !hasControl(s) && (s == "" || path.Clean(s) == s && s != "." && s != ".." && !strings.HasPrefix(s, "../"))
 }
 func revision(s string) (svn.Revnum, error) {
 	n, e := strconv.ParseUint(s, 10, 63)
@@ -180,8 +182,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	mount := strings.TrimSuffix(h.MountPath, "/")
 	p := strings.TrimSuffix(r.URL.Path, "/")
-	if !valid(p) || p != mount && !strings.HasPrefix(p, mount+"/") || strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
+	if p != mount && !strings.HasPrefix(p, mount+"/") || strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
 		http.NotFound(w, r)
+		return
+	}
+	if !valid(p) {
+		// mod_dav_svn/repos.c:2931,4133. COPY validates Destination in target.
+		if (r.Method == "MKCOL" || r.Method == "PUT") && hasControl(p) {
+			sendError(w, 400, svn.ErrFSPathSyntax, "Request specifies an invalid path.")
+		} else {
+			http.NotFound(w, r)
+		}
 		return
 	}
 	p = strings.TrimPrefix(strings.TrimPrefix(p, mount), "/")
@@ -328,6 +339,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if code == svn.ErrFSNoSuchRevision {
 			message = fmt.Sprintf("No such revision %d", q.rev)
+		}
+		if r.Method == "COPY" && code == svn.ErrFSPathSyntax {
+			status, message = 400, "Request specifies an invalid path."
 		}
 		if r.Method == "REPORT" {
 			if public, ok := e.(*svn.Error); ok && (code == svn.ErrFSPathSyntax || code == svn.ErrFSNotFile || code == svn.ErrFSNotFound) {

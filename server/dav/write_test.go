@@ -13,6 +13,23 @@ import (
 	"github.com/otuschhoff/go-svn/repos"
 )
 
+func TestControlInTarget(t *testing.T) {
+	h := Handler{ParentPath: fixture(t)}
+	const target = "/basic/!svn/txr/4-0/tab%09name"
+	for method, want := range map[string]int{"MKCOL": 400, "PUT": 400, "COPY": 400, "GET": 404, "PROPFIND": 404} {
+		r := httptest.NewRequest(method, target, nil)
+		if method == "COPY" {
+			r = httptest.NewRequest(method, "/basic/!svn/rvr/4/trunk", nil)
+			r.Header.Set("Destination", target)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want || want == 400 && !strings.Contains(w.Body.String(), `errcode="160005"`) {
+			t.Errorf("%s: %d %s, want %d", method, w.Code, w.Body, want)
+		}
+	}
+}
+
 func TestTxnPropNames(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "repo")
 	if _, err := repos.Create(t.Context(), dir, repos.CreateOptions{}); err != nil {

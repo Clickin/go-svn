@@ -151,7 +151,8 @@ func (q *request) get() error {
 		return e
 	}
 	h.Set("Cache-Control", "max-age=0")
-	if q.kind != "" || n != "" {
+	// mod_dav_svn/repos.c:3199-3217: listings include dynamic, authz-filtered data.
+	if d.Kind == svn.NodeFile && (q.kind != "" || n != "") {
 		h.Set("Cache-Control", "max-age=604800")
 	}
 	if q.kind == "" && !d.Time.IsZero() {

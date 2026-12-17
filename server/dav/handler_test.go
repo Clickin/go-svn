@@ -61,6 +61,17 @@ func runReads(t *testing.T, u string) {
 		LatestTime: time.Date(2020, 1, 5, 0, 0, 0, 0, time.UTC), RevProp: "svn:log", RevValue: "delete executable"})
 }
 
+func TestCacheControl(t *testing.T) {
+	h := Handler{ParentPath: fixture(t)}
+	for p, want := range map[string]string{"/trunk/?p=2": "max-age=0", "/!svn/rvr/2/trunk/": "max-age=0", "/trunk/README.txt?p=2": "max-age=604800"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", "/basic"+p, nil))
+		if got := w.Header().Get("Cache-Control"); got != want {
+			t.Errorf("%s: %q, want %q", p, got, want)
+		}
+	}
+}
+
 func TestGET(t *testing.T) {
 	h := Handler{ParentPath: fixture(t)}
 	for _, tc := range []struct {
@@ -100,6 +111,29 @@ func TestGET(t *testing.T) {
 		if _, e = delta.Apply(strings.NewReader("go-svn fixture\n"), &got, stream, nil); e != nil || got.String() != "go-svn fixture\nsecond line\n" {
 			t.Fatalf("%s: %q %v", v, got.String(), e)
 		}
+	}
+}
+
+func TestPropfindLayout(t *testing.T) {
+	h := Handler{ParentPath: fixture(t)}
+	r := httptest.NewRequest("PROPFIND", "/basic/!svn/rvr/1", strings.NewReader(`<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>`))
+	r.Header.Set("Depth", "0")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	const want = declaration + `<D:multistatus xmlns:D="DAV:" xmlns:ns0="DAV:">
+<D:response xmlns:lp1="DAV:" xmlns:lp2="http://subversion.tigris.org/xmlns/dav/">
+<D:href>/basic/!svn/rvr/1/</D:href>
+<D:propstat>
+<D:prop>
+<lp1:resourcetype><D:collection/></lp1:resourcetype>
+</D:prop>
+<D:status>HTTP/1.1 200 OK</D:status>
+</D:propstat>
+</D:response>
+</D:multistatus>
+`
+	if got := w.Body.String(); got != want {
+		t.Errorf("PROPFIND: %s", got)
 	}
 }
 

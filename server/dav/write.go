@@ -164,6 +164,10 @@ func (q *request) target(raw string) (resource, error) {
 	if e != nil || u.Host != "" && !strings.EqualFold(u.Host, q.r.Host) || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
 		return resource{}, svn.ErrIncorrectParams
 	}
+	// mod_dav_svn/repos.c:4215 validates the COPY destination, not the source.
+	if q.r.Method == "COPY" && hasControl(u.Path) {
+		return resource{}, svn.ErrFSPathSyntax
+	}
 	p, e := q.relative(raw)
 	if e != nil {
 		return resource{}, e

@@ -91,7 +91,11 @@ func (q *request) propfind() error {
 		q.w.Header().Set("Vary", davxml.Label)
 	}
 	var b bytes.Buffer
-	b.WriteString(declaration + `<D:multistatus xmlns:D="` + davxml.DAV + `" xmlns:S="` + davxml.SVNProp + `" xmlns:C="` + davxml.Custom + `" xmlns:V="` + davxml.DAVSVN + `">`)
+	b.WriteString(declaration + `<D:multistatus xmlns:D="DAV:"`)
+	if f.Prop != nil && slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName.Space == davxml.DAVSVN }) {
+		b.WriteString(` xmlns:ns1="` + davxml.DAVSVN + `"`)
+	}
+	b.WriteString(` xmlns:ns0="DAV:">` + "\n")
 	children, e := q.response(&b, &f, q.name)
 	if e != nil {
 		return e
@@ -178,10 +182,18 @@ func safePropTag(local string) bool {
 	return err == nil && ok && start.Name.Local == name
 }
 
-// liveprops.c and deadprops.c. Keep duplicate getcontenttype values for
-// allprop: httpd also contributes the MIME mapping of the public resource.
+// mod_dav_svn/liveprops.c:87-115, between mod_dav's resource type and lock properties.
+var liveOrder = [...]string{
+	"resourcetype", "getcontentlength", "getcontenttype", "getetag", "creationdate", "getlastmodified",
+	"baseline-collection", "checked-in", "version-controlled-configuration", "version-name", "creator-displayname",
+	"baseline-relative-path", "md5-checksum", "repository-uuid", "deadprop-count", "sha1-checksum",
+	"supportedlock", "lockdiscovery",
+}
+
+// Keep duplicate getcontenttype values for allprop: httpd also contributes the public MIME mapping.
 func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent, error) {
 	var ok, missing strings.Builder
+	var ordered [len(liveOrder)]string
 	seen := map[xml.Name]bool{}
 	add := func(ns, key, attrs, value string) {
 		n := xml.Name{Space: ns, Local: key}
@@ -189,12 +201,26 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 		if f.Prop != nil && !slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName == n }) {
 			return
 		}
-		tag := map[string]string{davxml.DAV: "D:", davxml.DAVSVN: "V:", davxml.SVNProp: "S:", davxml.Custom: "C:"}[ns] + key
+		prefix := map[string]string{davxml.DAV: "lp1:", davxml.DAVSVN: "lp2:", davxml.SVNProp: "S:", davxml.Custom: "C:"}[ns]
+		if ns == davxml.DAV && (key == "supportedlock" || key == "lockdiscovery") {
+			prefix = "D:"
+		}
+		tag := prefix + key
 		if f.Names != nil {
 			value = ""
 			attrs = ""
 		}
-		fmt.Fprintf(&ok, "<%s%s>%s</%s>", tag, attrs, value, tag)
+		line := "<" + tag + attrs + "/>\n"
+		if value != "" {
+			line = "<" + tag + attrs + ">" + value + "</" + tag + ">\n"
+		}
+		if ns == davxml.DAV || ns == davxml.DAVSVN {
+			if i := slices.Index(liveOrder[:], key); i >= 0 {
+				ordered[i] += line
+				return
+			}
+		}
+		ok.WriteString(line)
 	}
 	live := func(k, v string) { add(davxml.DAV, k, "", v) }
 	vendor := func(k, v string) { add(davxml.DAVSVN, k, "", v) }
@@ -360,7 +386,7 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 		if q.tree != nil {
 			live("getetag", "")
 		} else {
-			live("getetag", escape(etag(d, name)))
+			live("getetag", strings.ReplaceAll(escape(etag(d, name)), "&#34;", `"`))
 		}
 		live("version-name", fmt.Sprint(d.CreatedRev))
 		if d.Size >= 0 && q.tree == nil {
@@ -417,20 +443,41 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 			live("getcontenttype", typ)
 		}
 	}
+	b.WriteString("<D:response")
+	if f.Prop == nil || ok.Len() > 0 {
+		b.WriteString(` xmlns:S="` + davxml.SVNProp + `" xmlns:C="` + davxml.Custom + `" xmlns:V="` + davxml.DAVSVN + `"`)
+	}
+	if ordered != [len(liveOrder)]string{} {
+		b.WriteString(` xmlns:lp1="DAV:" xmlns:lp2="` + davxml.DAVSVN + `"`)
+		for _, line := range ordered {
+			ok.WriteString(line)
+		}
+	}
 	if f.Prop != nil {
+		spaces := make(map[string]int)
 		for _, el := range f.Prop.Items {
 			n := el.XMLName
 			if !seen[n] {
-				fmt.Fprintf(&missing, `<%s xmlns="%s"/>`, n.Local, escape(n.Space))
+				if n.Space == "" {
+					fmt.Fprintf(&missing, "<%s/>\n", n.Local)
+					continue
+				}
+				i, found := spaces[n.Space]
+				if !found {
+					i = len(spaces)
+					spaces[n.Space] = i
+					fmt.Fprintf(b, ` xmlns:g%d="%s"`, i, escape(n.Space))
+				}
+				fmt.Fprintf(&missing, "<g%d:%s/>\n", i, n.Local)
 			}
 		}
 	}
-	b.WriteString("<D:response>" + href(u))
+	b.WriteString(">\n" + href(u) + "\n")
 	for _, s := range []struct{ props, status string }{{ok.String(), "200 OK"}, {missing.String(), "404 Not Found"}} {
 		if s.props != "" {
-			fmt.Fprintf(b, "<D:propstat><D:prop>%s</D:prop><D:status>HTTP/1.1 %s</D:status></D:propstat>", s.props, s.status)
+			fmt.Fprintf(b, "<D:propstat>\n<D:prop>\n%s</D:prop>\n<D:status>HTTP/1.1 %s</D:status>\n</D:propstat>\n", s.props, s.status)
 		}
 	}
-	b.WriteString("</D:response>")
+	b.WriteString("</D:response>\n")
 	return children, nil
 }
