@@ -52,6 +52,37 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 	}
 	var result *svn.Lock
 	err = filesystem.withDBLock(ctx, "write-lock", func() error {
+		// libsvn_fs_fs/lock.c:715-814: check HEAD under the same write lock as publication.
+		target, check := fsaccess.GetLockTarget(ctx)
+		if check {
+			head, err := filesystem.YoungestRevision(ctx)
+			if err != nil {
+				return err
+			}
+			root, err := filesystem.RevisionRoot(ctx, head)
+			if err != nil {
+				return err
+			}
+			kind, err := root.CheckPath(ctx, canonical)
+			if err != nil {
+				return err
+			}
+			if kind != svn.NodeFile {
+				return svn.ErrFSNotFile
+			}
+			if target.Revision > head {
+				return svn.ErrFSNoSuchRevision
+			}
+			if target.Revision.IsValid() {
+				created, err := root.NodeCreatedRevision(ctx, canonical)
+				if err != nil {
+					return err
+				}
+				if created > target.Revision {
+					return svn.ErrFSOutOfDate
+				}
+			}
+		}
 		existing, err := filesystem.GetLock(ctx, canonical)
 		if err != nil {
 			return err
@@ -59,7 +90,7 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 		if existing != nil && !steal {
 			return fmt.Errorf("%w: %s", svn.ErrFSPathAlreadyLocked, canonical)
 		}
-		result = &svn.Lock{Path: canonical, Token: token, Owner: owner, Comment: comment, CreationDate: time.Now().UTC(), ExpirationDate: expiration}
+		result = &svn.Lock{Path: canonical, Token: token, Owner: owner, Comment: comment, IsDAVComment: target.DAVComment, CreationDate: time.Now().UTC(), ExpirationDate: expiration}
 		values := svn.Props{
 			"path":           []byte(result.Path),
 			"token":          []byte(result.Token),
@@ -67,6 +98,9 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 			"comment":        []byte(result.Comment),
 			"is_dav_comment": []byte("0"),
 			"creation_date":  []byte(svn.FormatDate(result.CreationDate)),
+		}
+		if target.DAVComment {
+			values["is_dav_comment"] = []byte("1")
 		}
 		if !expiration.IsZero() {
 			values["expiration_date"] = []byte(svn.FormatDate(expiration.UTC()))

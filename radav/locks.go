@@ -57,10 +57,10 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 	body.WriteString(`</lockinfo>`)
 	headers := http.Header{"Content-Type": []string{contentXML}, "Timeout": []string{"Infinite"}}
 	if revision.IsValid() {
-		headers.Set("X-SVN-Version-Name", strconv.FormatInt(int64(revision), 10))
+		headers.Set(davxml.VersionName, strconv.FormatInt(int64(revision), 10))
 	}
 	if steal {
-		headers.Set("X-SVN-Options", "lock-steal")
+		headers.Set(davxml.Options, "lock-steal")
 	}
 	response, err := session.transport.request(ctx, "LOCK", appendURLPath(session.url, name), []byte(body.String()), headers)
 	if err != nil {
@@ -134,9 +134,9 @@ func (session *Session) unlockPath(ctx context.Context, name, token string, brea
 	if token == "" {
 		return fmt.Errorf("%w: empty lock token for %s", svn.ErrRANotLocked, name)
 	}
-	headers := http.Header{"Lock-Token": []string{"<" + strings.Trim(token, "<>") + ">"}}
+	headers := http.Header{davxml.LockToken: []string{"<" + strings.Trim(token, "<>") + ">"}}
 	if breakLock {
-		headers.Set("X-SVN-Options", "lock-break")
+		headers.Set(davxml.Options, "lock-break")
 	}
 	response, err := session.transport.request(ctx, "UNLOCK", appendURLPath(session.url, name), nil, headers)
 	if err != nil {

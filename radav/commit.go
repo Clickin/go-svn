@@ -205,7 +205,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 	body := editor.mergeBody()
 	headers := http.Header{"Content-Type": []string{contentXML}}
 	if !editor.keepLocks && len(editor.lockTokens) > 0 {
-		headers.Set("X-SVN-Options", "release-locks")
+		headers.Set(davxml.Options, "release-locks")
 	}
 	response, err := editor.session.transport.request(ctx, "MERGE", editor.session.url, body, headers)
 	if err != nil {
@@ -557,12 +557,12 @@ func (editor *commitEditor) copySourceURL(ctx context.Context, source *delta.Cop
 func (editor *commitEditor) mutationHeaders(name string, revision svn.Revnum) http.Header {
 	headers := make(http.Header)
 	if revision.IsValid() {
-		headers.Set("X-SVN-Version-Name", strconv.FormatInt(int64(revision), 10))
+		headers.Set(davxml.VersionName, strconv.FormatInt(int64(revision), 10))
 	}
 	if token := editor.lockTokens[name]; token != "" && !editor.deleted[name] {
 		headers.Set("If", "<"+appendURLPath(editor.session.url, name)+"> (<"+token+">)")
 		if editor.keepLocks {
-			headers.Set("X-SVN-Options", "keep-locks")
+			headers.Set(davxml.Options, "keep-locks")
 		}
 	}
 	return headers

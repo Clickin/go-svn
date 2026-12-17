@@ -10,6 +10,21 @@ import (
 )
 
 type userKey struct{}
+type lockKey struct{}
+
+// LockTarget carries DAV lock metadata through the repository hooks to FSFS.
+type LockTarget struct {
+	Revision   svn.Revnum
+	DAVComment bool
+}
+
+func WithLockTarget(ctx context.Context, t LockTarget) context.Context {
+	return context.WithValue(ctx, lockKey{}, t)
+}
+func GetLockTarget(ctx context.Context) (LockTarget, bool) {
+	t, ok := ctx.Value(lockKey{}).(LockTarget)
+	return t, ok
+}
 
 func NewLockToken() string {
 	var value [16]byte
