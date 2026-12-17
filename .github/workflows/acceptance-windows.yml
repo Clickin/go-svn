@@ -1,0 +1,55 @@
+name: Windows acceptance
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['server-CI-win-**']
+
+permissions:
+  contents: read
+
+jobs:
+  svnserve:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      CGO_ENABLED: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v5
+        with:
+          path: archives
+          key: svn-windows-1.15.0-x64
+      - name: Verify and extract Subversion 1.15.0
+        run: |
+          New-Item -ItemType Directory -Force archives | Out-Null
+          function Download($url, $file, $algorithm, $digest) {
+            if (!(Test-Path $file)) { curl.exe -fLsS --retry 3 $url -o $file }
+            if ((Get-FileHash $file -Algorithm $algorithm).Hash -ne $digest) { throw "Bad digest: $file" }
+          }
+          Download https://www.visualsvn.com/files/Apache-Subversion-1.15.0-x64.zip archives/svn.zip SHA256 98bb798dd6c70cc875b9bdacd600594351cf88f0a39a831a5055df061c871bb5
+          Download https://archive.apache.org/dist/subversion/subversion-1.15.0.tar.gz archives/src.tar.gz SHA512 cd75df45c549682e94037d3a49a521096960ca4b2b83ecd698938960f242533f87c82fac466ca2e937f46812ee52aa6214483cc0d3f7920dfc83826e3ce6219f
+          Expand-Archive archives/svn.zip visualsvn
+          tar -xzf archives/src.tar.gz subversion-1.15.0/subversion/tests/cmdline
+      - run: go build -o gosvnserve.exe ./cmd/gosvnserve
+      - name: Run suites
+        run: >-
+          python -B scripts/acceptance/run_windows.py --src subversion-1.15.0
+          --bin visualsvn/bin --out results
+          --shard ${{ matrix.shard }} --shards ${{ strategy.job-total }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: svnserve-${{ matrix.shard }}
+          path: results
