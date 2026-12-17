@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
@@ -21,7 +22,7 @@ func (q *request) writing() bool {
 	switch q.r.Method {
 	case "POST":
 		return q.kind == "me"
-	case "MERGE":
+	case "MERGE", "LOCK", "UNLOCK":
 		return q.kind == ""
 	case "PROPPATCH":
 		return q.id != "" || q.kind == "rev"
@@ -229,7 +230,8 @@ func (q *request) writeRequest() error {
 			return e
 		}
 	}
-	if e = q.checkLocks(p, q.r.Method == "DELETE"); e != nil {
+	lock, e := q.checkLocks(p, q.r.Method == "DELETE")
+	if e != nil {
 		return e
 	}
 	switch q.r.Method {
@@ -255,6 +257,12 @@ func (q *request) writeRequest() error {
 		if e = q.tree.Delete(q.ctx, p); e != nil {
 			return e
 		}
+		// mod_dav_svn/lock.c:885-935: DELETE releases a direct lock before MERGE.
+		if lock != nil && !strings.Contains(q.r.Header.Get(davxml.Options), "keep-locks") {
+			if e = q.repository.Unlock(q.ctx, p, lock.Token, false); e != nil {
+				return e
+			}
+		}
 		q.w.WriteHeader(204)
 	case "PROPPATCH":
 		if kind == svn.NodeNone {
@@ -279,7 +287,7 @@ func (q *request) createdRev(p string) (svn.Revnum, error) {
 // repos.c:1919-2052,4337-4378. Mutable directories still need the
 // base-node comparison when their children were edited first (issue 4480).
 func (q *request) checkVersion(p string, kind svn.NodeKind) error {
-	s := q.r.Header.Get("X-SVN-Version-Name")
+	s := q.r.Header.Get(davxml.VersionName)
 	if s == "" || s == "-1" {
 		return nil
 	}
@@ -351,6 +359,15 @@ func (q *request) copyResource() error {
 	if kind == svn.NodeNone {
 		return svn.ErrFSNotFound
 	}
+	if kind == svn.NodeFile {
+		l, err := q.GetLock(q.ctx, src.name)
+		if err != nil {
+			return err
+		}
+		if l != nil {
+			q.lockHeaders(l)
+		}
+	}
 	if src.name == "" && q.rules != nil {
 		root, _, e := q.repository.Root(q.ctx, src.rev)
 		if e != nil {
@@ -383,7 +400,7 @@ func (q *request) copyResource() error {
 		q.w.WriteHeader(412)
 		return nil
 	}
-	if e = q.checkLocks(p, true); e != nil {
+	if _, e = q.checkLocks(p, true); e != nil {
 		return e
 	}
 	if old != svn.NodeNone {

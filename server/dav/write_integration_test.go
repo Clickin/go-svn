@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -20,6 +21,9 @@ import (
 )
 
 func TestCLICommit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX hooks")
+	}
 	root := loadDumps(t)
 	u := startCLI(t, root, false) + "basic"
 	dir := t.TempDir()
@@ -44,6 +48,9 @@ func TestCLICommit(t *testing.T) {
 	}
 }
 func TestApacheCommit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX hooks")
+	}
 	roots := []string{loadDumps(t), loadDumps(t)}
 	if err := filepath.Walk(roots[0], func(p string, i os.FileInfo, e error) error {
 		if e != nil {
@@ -98,6 +105,15 @@ func TestApacheCommit(t *testing.T) {
 				t.Fatal(e)
 			}
 			hdr := http.Header{}
+			if v := resp.Header.Get("Lock-Token"); v != "" {
+				token = strings.Trim(v, "<>")
+				hdr.Set("Lock-Token", strings.ReplaceAll(v, token, "TOKEN"))
+			}
+			for _, key := range []string{davxml.LockOwner, davxml.CreationDate} {
+				if v := resp.Header.Get(key); v != "" {
+					hdr.Set(key, date.ReplaceAllString(v, "DATE"))
+				}
+			}
 			for _, key := range []string{"SVN-Txn-Name", "SVN-VTxn-Name", "X-SVN-Result-Fulltext-MD5", "Location"} {
 				if v := resp.Header.Get(key); v != "" {
 					hdr.Set(key, strings.ReplaceAll(v, base, "@"))
@@ -122,6 +138,10 @@ func TestApacheCommit(t *testing.T) {
 					t.Fatal(e, string(data))
 				}
 				x.body = strings.ReplaceAll(date.ReplaceAllString(doc.canonical(), "DATE"), token, "TOKEN")
+				// The one-hour timeout is reported in whole seconds remaining after the hook.
+				if method == "LOCK" {
+					x.body = strings.Replace(x.body, "Second-3599", "Second-3600", 1)
+				}
 			}
 			if i == 0 {
 				want = append(want, x)
@@ -185,6 +205,68 @@ func TestApacheCommit(t *testing.T) {
 		out, e = exec.Command("svn", "info", "--xml", "file://"+repo+"/trunk/README.txt").Output()
 		if e != nil || bytes.Contains(out, []byte("<lock>")) {
 			t.Fatalf("release-locks: %v %s", e, out)
+		}
+		do("REPORT", "/!svn/rvr/2/missing", `<S:log-report xmlns:S="svn:"><S:start-revision>2</S:start-revision><S:end-revision>0</S:end-revision><S:path/></S:log-report>`)
+		do("REPORT", "/!svn/rvr/2/trunk/run.sh", `<S:get-locations xmlns:S="svn:"><S:peg-revision>2</S:peg-revision><S:location-revision>4</S:location-revision><S:path/></S:get-locations>`)
+		do("OPTIONS", "/trunk/README.txt/file", "")
+		do("PROPFIND", "/trunk/README.txt/file", `<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/></D:prop></D:propfind>`, "Depth", "0")
+		const file = "/trunk/README.txt"
+		const lock = `<D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype><D:owner>a &amp; b</D:owner></D:lockinfo>`
+		do("REPORT", file, `<S:replay-report xmlns:S="svn:"><S:revision>2</S:revision><S:low-water-mark>0</S:low-water-mark></S:replay-report>`)
+		do("REPORT", "/!svn/rev/4", `<S:replay-report xmlns:S="svn:"><S:include-path>trunk</S:include-path><S:low-water-mark>0</S:low-water-mark></S:replay-report>`)
+		do("REPORT", "/!svn/rvr/2/trunk", `<S:file-revs-report xmlns:S="svn:"><S:start-revision>0</S:start-revision><S:end-revision>2</S:end-revision><S:path/></S:file-revs-report>`)
+		do("REPORT", "/!svn/rev/3", `<S:replay-report xmlns:S="svn:"><S:low-water-mark>0</S:low-water-mark><S:send-deltas>0</S:send-deltas></S:replay-report>`)
+		do("REPORT", "/!svn/rev/3", `<S:replay-report xmlns:S="svn:"><S:low-water-mark>0</S:low-water-mark><S:send-deltas>2</S:send-deltas></S:replay-report>`)
+		do("LOCK", "/trunk", lock)
+		do("LOCK", "/tags", lock)
+		do("LOCK", "/missing", lock)
+		do("LOCK", file, lock, "X-SVN-Version-Name", "1")
+		do("LOCK", file, lock, "X-SVN-Version-Name", "99")
+		do("LOCK", file, "")
+		do("LOCK", file, lock, "X-SVN-Version-Name", "bad")
+		do("LOCK", file, lock, "Depth", "0")
+		do("LOCK", file, lock)
+		do("LOCK", file, lock, "X-SVN-Options", "lock-steal")
+		do("LOCK", file, "", "If", "(<#>)")
+		for _, target := range []string{file, "/trunk"} {
+			do("POST", "/!svn/me", "(create-txn)", "Content-Type", post)
+			do("DELETE", tx+target, "", "If", "<@/trunk/README.txt> (<#>)")
+			do("PROPFIND", file, `<D:propfind xmlns:D="DAV:"><D:prop><D:lockdiscovery/></D:prop></D:propfind>`, "Depth", "0")
+			if target == file {
+				do("PUT", tx+file, "new")
+			} else {
+				do("MKCOL", tx+target, "", "If", "<@/trunk/README.txt> (<#>)")
+				do("PUT", tx+file, "new")
+			}
+			do("DELETE", "/!svn/txn/$", "")
+			do("LOCK", file, lock, "X-SVN-Options", "lock-steal")
+		}
+		do("UNLOCK", file, "", "Lock-Token", "<#>", "If", "(<opaquelocktoken:wrong>)")
+		do("LOCK", file, lock, "X-SVN-Options", "lock-steal")
+		do("UNLOCK", file, "")
+		do("UNLOCK", file, "", "Lock-Token", "<opaquelocktoken:00000000-0000-0000-0000-000000000001>")
+		do("UNLOCK", file, "", "Lock-Token", "<opaquelocktoken:wrong>")
+		do("UNLOCK", file, "", "Lock-Token", "<#>", "X-SVN-Options", "lock-break")
+		do("UNLOCK", file, "", "Lock-Token", "<#>")
+		do("LOCK", file, strings.ReplaceAll(lock, "a &amp; b", "<D:href>http://a/test</D:href>"), "User-Agent", "test", "Timeout", "Second-3600")
+		do("LOCK", file, "", "If", "(<#>)", "User-Agent", "test")
+		do("UNLOCK", file, "", "Lock-Token", "<#>")
+		do("LOCK", file, strings.ReplaceAll(lock, "exclusive", "shared"))
+		do("LOCK", file, lock, "Depth", "1")
+		do("LOCK", file, lock, "If", strings.Repeat("(<opaquelocktoken:wrong>) ", 350))
+		for _, hook := range []string{"pre-lock", "post-lock", "pre-unlock", "post-unlock"} {
+			name := filepath.Join(repo, "hooks", hook)
+			if e = os.WriteFile(name, []byte("#!/bin/sh\necho rejected >&2\nexit 1\n"), 0755); e != nil {
+				t.Fatal(e)
+			}
+			if strings.HasSuffix(hook, "-lock") {
+				do("LOCK", file, lock)
+			} else {
+				do("UNLOCK", file, "", "Lock-Token", "<#>")
+			}
+			if e = os.WriteFile(name, []byte("#!/bin/sh\nexit 0\n"), 0755); e != nil {
+				t.Fatal(e)
+			}
 		}
 		if e = os.WriteFile(filepath.Join(repo, "hooks/post-commit"), []byte("#!/bin/sh\necho warning >&2\nexit 1\n"), 0755); e != nil {
 			t.Fatal(e)

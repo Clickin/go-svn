@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
@@ -69,16 +70,16 @@ func (q *request) tokens(p string, list lockList) (map[string]string, error) {
 	}
 	return tokens, nil
 }
-func (q *request) checkLocks(p string, recursive bool) error {
+func (q *request) checkLocks(p string, recursive bool) (*svn.Lock, error) {
 	var list lockList
 	if q.r.Method == "DELETE" && q.r.ContentLength != 0 {
 		if e := q.decode(&list); e != nil {
-			return e
+			return nil, e
 		}
 	}
 	tokens, e := q.tokens(p, list)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	depth := svn.DepthEmpty
 	if recursive {
@@ -86,17 +87,32 @@ func (q *request) checkLocks(p string, recursive bool) error {
 	}
 	locks, e := q.repository.GetLocks(q.ctx, p, depth)
 	if e != nil {
-		return e
+		return nil, e
+	}
+	// ra_serf/merge.c:311-334 keeps commit-relative paths for DELETE.
+	// FSFS verifies descendants by token, not path (lock.c:622).
+	var submitted map[string]bool
+	if len(list.Locks) > 0 {
+		submitted = make(map[string]bool, len(tokens))
+		for _, token := range tokens {
+			submitted[token] = true
+		}
 	}
 	for name, l := range locks {
-		if tokens[name] != l.Token {
-			return svn.ErrFSPathAlreadyLocked
+		if tokens[name] != l.Token && !(name != p && submitted[l.Token]) {
+			if name != p {
+				return nil, svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("Cannot verify lock on path '%s'; no matching lock-token available", name))
+			}
+			return nil, svn.ErrFSPathAlreadyLocked
 		}
 		if e = fsaccess.CheckOwner(fsaccess.WithUser(q.ctx, q.repository.Username()), l); e != nil {
-			return e
+			return nil, e
 		}
 	}
-	return nil
+	if locks[p] != nil {
+		q.lockHeaders(locks[p])
+	}
+	return locks[p], nil
 }
 
 // version.c:1458-1626. Lock release runs through repositories after publication.
@@ -134,7 +150,7 @@ func (q *request) merge() error {
 	if a.kind == "vtxn" {
 		_ = os.Remove(q.activity(a.id))
 	}
-	options := q.r.Header.Get("X-SVN-Options")
+	options := q.r.Header.Get(davxml.Options)
 	if strings.Contains(options, "release-locks") && len(tokens) > 0 {
 		_ = q.repository.UnlockMany(q.ctx, "/", tokens, false, nil)
 	}

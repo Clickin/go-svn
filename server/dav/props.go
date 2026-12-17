@@ -12,7 +12,6 @@ import (
 	"path"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/server/authz"
@@ -111,6 +110,9 @@ func (q *request) propfind() error {
 
 func (q *request) node(name string) (*svn.Dirent, svn.Props, svn.Revnum, error) {
 	d, e := q.Stat(q.ctx, name, q.rev)
+	if code, _ := svn.ErrorCode(e); code == svn.ErrFSNotDirectory {
+		return nil, nil, -1, svn.ErrFSNotFound
+	}
 	if e != nil {
 		return nil, nil, -1, e
 	}
@@ -121,6 +123,20 @@ func (q *request) node(name string) (*svn.Dirent, svn.Props, svn.Revnum, error) 
 	return d, props, stable, e
 }
 
+// mod_dav_svn/util.c:960-1001 drops control characters in unsafe author names.
+func (q *request) author(s string) string {
+	if strings.HasPrefix(q.r.UserAgent(), "SVN/") {
+		if _, enc := davxml.EncodeValue([]byte(s)); enc != "" {
+			s = strings.Map(func(r rune) rune {
+				if r < 32 || r == 127 {
+					return -1
+				}
+				return r
+			}, s)
+		}
+	}
+	return escape(s)
+}
 func etag(d *svn.Dirent, name string) string {
 	weak := ""
 	if d.Kind == svn.NodeDir {
@@ -184,6 +200,8 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 	vendor := func(k, v string) { add(davxml.DAVSVN, k, "", v) }
 	var props svn.Props
 	var children []svn.Dirent
+	var lockXML string
+	wantsLock := f.Prop == nil || slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName == (xml.Name{Space: davxml.DAV, Local: "lockdiscovery"}) })
 	var e error
 	u := q.root + "/!svn/" + q.kind
 	bln := fmt.Sprintf("%s/!svn/bln/%d", q.root, q.rev)
@@ -246,6 +264,19 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 			props, e = q.tree.NodeProps(q.ctx, p)
 		} else {
 			d, props, stable, e = q.node(name)
+			// lock.c:590-640: a deleted path can retain its lock after --no-unlock.
+			if e == svn.ErrFSNotFound && q.kind == "" && wantsLock {
+				l, err := q.GetLock(q.ctx, name)
+				if err != nil {
+					return nil, err
+				}
+				if l != nil {
+					q.lockHeaders(l)
+					lockXML = activeLock(l, "0")
+					u = q.root + "/" + publicURI(name)
+					break
+				}
+			}
 		}
 		if e != nil {
 			return nil, e
@@ -363,31 +394,21 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 			}
 		}
 		if author != "" {
-			live("creator-displayname", escape(author))
+			live("creator-displayname", q.author(author))
 		}
 	}
 	vendor("repository-uuid", escape(q.uuid))
 	if !collection {
 		live("supportedlock", "<D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry>")
 	}
-	var lockXML string
-	if d != nil && d.Kind == svn.NodeFile && (f.Prop == nil || slices.ContainsFunc(f.Prop.Items, func(i element) bool { return i.XMLName == (xml.Name{Space: davxml.DAV, Local: "lockdiscovery"}) })) {
+	if d != nil && d.Kind == svn.NodeFile && wantsLock {
 		lock, err := q.GetLock(q.ctx, name)
 		if err != nil {
 			return nil, err
 		}
 		if lock != nil {
-			q.w.Header().Set(davxml.CreationDate, svn.FormatDate(lock.CreationDate))
-			q.w.Header().Set(davxml.LockOwner, lock.Owner)
-			timeout := "Infinite"
-			if !lock.ExpirationDate.IsZero() {
-				timeout = fmt.Sprintf("Second-%d", max(0, int(time.Until(lock.ExpirationDate).Seconds())))
-			}
-			owner := ""
-			if lock.Comment != "" {
-				owner = "<D:owner>" + escape(lock.Comment) + "</D:owner>"
-			}
-			lockXML = "<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>" + owner + "<D:timeout>" + timeout + "</D:timeout><D:locktoken>" + href(lock.Token) + "</D:locktoken></D:activelock>"
+			q.lockHeaders(lock)
+			lockXML = activeLock(lock, "0")
 		}
 	}
 	live("lockdiscovery", lockXML)

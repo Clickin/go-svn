@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,6 +44,15 @@ func (x *report) rev(k string) svn.Revnum {
 	return -1
 }
 func (q *request) report() error {
+	if q.kind == "" || q.kind == "rvr" || q.kind == "bc" || q.kind == "ver" {
+		k, e := q.resourceKind()
+		if e != nil {
+			return e
+		}
+		if k == svn.NodeNone {
+			return httpError(404)
+		}
+	}
 	x := report{values: map[string][]string{}, revs: map[string]svn.Revnum{}}
 	if q.decode(&x) != nil || x.XMLName.Space != davxml.SVN {
 		return svn.ErrIncorrectParams
@@ -58,7 +68,11 @@ func (q *request) report() error {
 			if !valid(v) {
 				return svn.ErrIncorrectParams
 			}
-		case "revision", "peg-revision", "start-revision", "end-revision", "target-revision":
+		case "low-water-mark", "revision", "peg-revision", "start-revision", "end-revision", "target-revision":
+			// reports/get-location-segments.c:145-174 uses -1 for the default revision.
+			if x.XMLName.Local == "get-location-segments" && strings.TrimSpace(v) == "-1" {
+				continue
+			}
 			n, e := revision(strings.TrimSpace(v))
 			if e != nil {
 				return e
@@ -86,7 +100,11 @@ func (q *request) report() error {
 		}
 	}
 	b := bufio.NewWriterSize(q, 32<<10)
-	if name == "update-report" {
+	if name == "replay-report" {
+		if e := q.replay(b, &x); e != nil {
+			return e
+		}
+	} else if name == "update-report" {
 		if e := q.update(b, &x); e != nil {
 			return e
 		}
@@ -151,6 +169,9 @@ func (q *request) history(b *bufio.Writer, x *report) error {
 		}
 		m, e := q.GetLocations(ctx, p, peg, revs)
 		if e != nil {
+			if code, _ := svn.ErrorCode(e); code == svn.ErrFSNotFound && len(revs) > 0 {
+				return svn.NewError(code, fmt.Sprintf("File not found: revision %d, path '%s'", max(peg, slices.Max(revs)), path.Join("/", q.name, p)))
+			}
 			return e
 		}
 		for _, r := range slices.Sorted(maps.Keys(m)) {
@@ -159,7 +180,7 @@ func (q *request) history(b *bufio.Writer, x *report) error {
 	case "get-location-segments":
 		return q.GetLocationSegments(ctx, p, peg, start, end, func(s ra.LocationSegment) error {
 			b.WriteString("<S:location-segment")
-			if s.Path != "" || p == "" {
+			if s.Path != "" || p == "" && q.name == "" {
 				fmt.Fprintf(b, ` path="%s"`, escape(strings.TrimPrefix(s.Path, "/")))
 			}
 			fmt.Fprintf(b, ` range-start="%d" range-end="%d"/>`, s.RangeStart, s.RangeEnd)
@@ -219,7 +240,7 @@ func (q *request) history(b *bufio.Writer, x *report) error {
 	case "list-report":
 		return q.list(b, x)
 	case "file-revs-report":
-		return q.GetFileRevs(ctx, p, start, end, x.has("include-merged-revisions"), func(_ context.Context, f ra.FileRevision) error {
+		err := q.GetFileRevs(ctx, p, start, end, x.has("include-merged-revisions"), func(_ context.Context, f ra.FileRevision) error {
 			fmt.Fprintf(b, `<S:file-rev path="%s" rev="%d">`, escape(f.Path), f.Revision)
 			for _, k := range slices.Sorted(maps.Keys(f.RevProps)) {
 				prop(b, "rev-prop", k, f.RevProps[k])
@@ -257,6 +278,14 @@ func (q *request) history(b *bufio.Writer, x *report) error {
 			b.WriteString("</S:file-rev>")
 			return nil
 		})
+		// libsvn_repos/rev_hunt.c:1136-1140,1519-1524.
+		if code, _ := svn.ErrorCode(err); code == svn.ErrFSNotFile {
+			if !end.IsValid() {
+				end = q.youngest
+			}
+			return svn.NewError(code, fmt.Sprintf("'%s' is not a file in revision %d", path.Join("/", q.name, p), max(start, end)))
+		}
+		return err
 	default:
 		return svn.ErrUnsupportedFeature
 	}
@@ -357,7 +386,7 @@ func (q *request) list(b *bufio.Writer, x *report) error {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(b, "<D:creator-displayname>%s</D:creator-displayname>", escape(string(author)))
+			fmt.Fprintf(b, "<D:creator-displayname>%s</D:creator-displayname>", q.author(string(author)))
 		}
 		b.WriteString("</S:item>")
 		return nil

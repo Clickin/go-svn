@@ -1,4 +1,4 @@
-// Package dav serves Subversion HTTPv1 reads and HTTPv2 reads and commits.
+// Package dav serves Subversion HTTPv1 and HTTPv2 reads, locks and HTTPv2 commits.
 package dav
 
 import (
@@ -87,7 +87,7 @@ func mappedType(name string) string {
 	return typ
 }
 func valid(s string) bool {
-	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0 && !strings.Contains(s, `\`) && (s == "" || path.Clean(s) == s && s != "." && s != ".." && !strings.HasPrefix(s, "../"))
+	return utf8.ValidString(s) && strings.IndexFunc(s, unicode.IsControl) < 0 && (s == "" || path.Clean(s) == s && s != "." && s != ".." && !strings.HasPrefix(s, "../"))
 }
 func revision(s string) (svn.Revnum, error) {
 	n, e := strconv.ParseUint(s, 10, 63)
@@ -137,8 +137,47 @@ func parseResource(p, label string, head svn.Revnum) (resource, error) {
 	return a, nil
 }
 
+type httpError int
+
+func (s httpError) Error() string { return http.StatusText(int(s)) }
+
+func sendHTML(w http.ResponseWriter, r *http.Request, status int, extra string) {
+	w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
+	w.WriteHeader(status)
+	if r.Method == "HEAD" {
+		return
+	}
+	message := http.StatusText(status)
+	detail := map[int]string{
+		400: "Your browser sent a request that this server could not understand.<br />\n" + extra,
+		403: "You don't have permission to access this resource.",
+		404: "The requested URL was not found on this server.",
+		405: "The requested method " + r.Method + " is not allowed for this URL.",
+		412: "The precondition on the request for this URL evaluated to false.",
+		423: "The requested resource is currently locked.\nThe lock must be released or proper identification\ngiven before the method can be applied.",
+		501: r.Method + " not supported for current URL.<br />\n",
+	}[status]
+	fmt.Fprintf(w, `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head>
+<title>%d %s</title>
+</head><body>
+<h1>%s</h1>
+<p>%s</p>
+<hr>
+</body></html>
+`, status, message, message, detail)
+}
+
 // ServeHTTP opens a separate authenticated RA session for each request.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// httpd.h:197-198 LimitRequestFieldSize; ra_serf/commit.c:1450-1468
+	// retries a DELETE with a lock-token-list body after a 400.
+	for _, v := range r.Header.Values("If") {
+		if len("If: ")+len(v) > 8190 {
+			sendHTML(w, r, 400, "Size of a request header field exceeds server limit.")
+			return
+		}
+	}
 	mount := strings.TrimSuffix(h.MountPath, "/")
 	p := strings.TrimSuffix(r.URL.Path, "/")
 	if !valid(p) || p != mount && !strings.HasPrefix(p, mount+"/") || strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
@@ -154,7 +193,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.ParentPath != "" {
 		name, p, _ = strings.Cut(p, "/")
-		if !filepath.IsLocal(name) || name == "." {
+		if !filepath.IsLocal(name) || name == "." || strings.Contains(name, `\`) {
 			http.NotFound(w, r)
 			return
 		}
@@ -164,7 +203,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	repo, e := repos.Open(ctx, dir)
 	if e != nil {
-		http.NotFound(w, r)
+		// mod_dav_svn/repos.c:2475-2487: sanitize storage errors.
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			sendError(w, 404, 2, "Could not find the requested SVN filesystem")
+		} else {
+			http.NotFound(w, r)
+		}
 		return
 	}
 	root := uri(mount)
@@ -207,6 +251,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "POST", "PUT", "DELETE", "COPY", "MKCOL", "MERGE", "PROPPATCH":
 			e = q.writeRequest()
+		case "LOCK", "UNLOCK":
+			e = q.lockRequest()
 		case "OPTIONS":
 			e = q.options(h.DisableV2)
 		case "PROPFIND":
@@ -251,7 +297,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		message := http.StatusText(status)
 		// mod_dav_svn/util.c:139-166. Only protocol and hook messages are public.
 		switch code {
-		case svn.ErrFSAlreadyExists, svn.ErrReposHookFailure, svn.ErrRAOutOfDate, svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrChecksumMismatch, svn.ErrFSConflict, svn.ErrReposDisabledFeature:
+		case svn.ErrReposPostUnlockHookFailed, svn.ErrFSAlreadyExists, svn.ErrReposHookFailure, svn.ErrRAOutOfDate, svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrChecksumMismatch, svn.ErrFSConflict, svn.ErrReposDisabledFeature:
 			message = e.Error()
 		}
 		if de, ok := e.(davError); ok {
@@ -266,36 +312,38 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			message = fmt.Sprintf("File not found: transaction '%s', path '/%s'", q.txn.Name(), q.name)
 		}
 		// mod_dav delegates these errors to httpd. Omit its server signature.
-		if code == svn.ErrFSPathAlreadyLocked || status == 403 || code == svn.ErrFSNoSuchTransaction || code == svn.ErrFSNotFound && r.Method != "REPORT" && !copyTargetMissing {
-			w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
-			w.WriteHeader(status)
-			if r.Method != "HEAD" {
-				detail := map[int]string{403: "You don't have permission to access this resource.", 404: "The requested URL was not found on this server.", 423: "The requested resource is currently locked.\nThe lock must be released or proper identification\ngiven before the method can be applied."}
-				fmt.Fprintf(w, `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
-<html><head>
-<title>%d %s</title>
-</head><body>
-<h1>%s</h1>
-<p>%s</p>
-<hr>
-</body></html>
-`, status, message, message, detail[status])
-			}
+		if htmlStatus, ok := e.(httpError); ok {
+			sendHTML(w, r, int(htmlStatus), "")
+			return
+		}
+		if r.Method == "LOCK" && (code == svn.ErrFSPathAlreadyLocked || code == svn.ErrFSNotFile || code == svn.ErrFSOutOfDate) {
+			message = e.Error()
+		}
+		if code == svn.ErrFSPathAlreadyLocked && r.Method != "LOCK" || status == 403 || code == svn.ErrFSNoSuchTransaction || code == svn.ErrFSNotFound && r.Method != "REPORT" && !copyTargetMissing {
+			sendHTML(w, r, status, "")
 			return
 		}
 		if code == svn.ErrUnsupportedFeature {
 			message = "The requested report is unknown"
 		}
-		w.Header().Set("Content-Type", xmlType)
-		w.WriteHeader(status)
 		if code == svn.ErrFSNoSuchRevision {
 			message = fmt.Sprintf("No such revision %d", q.rev)
 		}
-		// util.c:775-794. ra_serf's multistatus parser needs explicit prefixes.
-		fmt.Fprintf(w, declaration+`<D:error xmlns:D="%s" xmlns:m="http://apache.org/dav/xmlns" xmlns:C="%s"><C:error/><m:human-readable errcode="%d">
+		if r.Method == "REPORT" {
+			if public, ok := e.(*svn.Error); ok && (code == svn.ErrFSPathSyntax || code == svn.ErrFSNotFile || code == svn.ErrFSNotFound) {
+				message = public.Message
+			}
+		}
+		sendError(w, status, code, message)
+	}
+}
+func sendError(w http.ResponseWriter, status int, code svn.Code, message string) {
+	w.Header().Set("Content-Type", xmlType)
+	w.WriteHeader(status)
+	// util.c:775-794. ra_serf's multistatus parser needs explicit prefixes.
+	fmt.Fprintf(w, declaration+`<D:error xmlns:D="%s" xmlns:m="http://apache.org/dav/xmlns" xmlns:C="%s"><C:error/><m:human-readable errcode="%d">
 %s
 </m:human-readable></D:error>`, davxml.DAV, davxml.SVN, code, escape(message))
-	}
 }
 func (q *request) authorize(file, user string) error {
 	f, e := os.Open(file)
@@ -305,7 +353,7 @@ func (q *request) authorize(file, user string) error {
 	defer f.Close()
 	db, e := authz.Parse(f, nil)
 	if e != nil {
-		return e
+		return svn.ErrAuthzUnreadable
 	}
 	q.rules = db
 	q.SetAuthz(func(_ context.Context, p string, write, recursive bool) (bool, error) {
@@ -381,6 +429,15 @@ func (q *request) send(status int, typ string, b *bytes.Buffer) {
 	}
 }
 
+// mod_dav_svn/repos.c:88-114 treats a file in an intermediate component as missing.
+func (q *request) resourceKind() (svn.NodeKind, error) {
+	k, e := q.CheckPath(q.ctx, q.name, q.rev)
+	if code, _ := svn.ErrorCode(e); code == svn.ErrFSNotDirectory {
+		return svn.NodeNone, nil
+	}
+	return k, e
+}
+
 // version.c: get_vsn_options and get_option.
 func (q *request) options(v1 bool) error {
 	h := q.w.Header()
@@ -398,7 +455,7 @@ func (q *request) options(v1 bool) error {
 	switch q.kind {
 	case "", "rvr", "bc":
 		var err error
-		kind, err = q.CheckPath(q.ctx, q.name, q.rev)
+		kind, err = q.resourceKind()
 		if err != nil {
 			return err
 		}

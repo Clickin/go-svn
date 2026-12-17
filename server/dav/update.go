@@ -188,7 +188,10 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 		fmt.Fprintf(ed.b, ` copyfrom-path="%s" copyfrom-rev="%d"`, escape(copyfrom.Path), copyfrom.Rev)
 	}
 	_, created, e := q.NodeMetadata(q.ctx, full, ed.rev)
-	if e != nil {
+	// util.c:197-230: an update anchor can itself have been deleted.
+	if code, _ := svn.ErrorCode(e); p == "" && code == svn.ErrFSNotFound {
+		created = ed.rev
+	} else if e != nil {
 		return nil, e
 	}
 	if kind == "file" {
@@ -256,8 +259,11 @@ func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.Windo
 		return nil, nil
 	}
 	fmt.Fprintf(f.b, "<S:txdelta%s>", f.base)
-	enc := base64.NewEncoder(base64.StdEncoding, f.b)
-	w := delta.NewSvndiffWriter(enc, f.q.diffVersion(), -1)
+	return textDelta(f.b, f.q.diffVersion(), "</S:txdelta>"), nil
+}
+func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
+	enc := base64.NewEncoder(base64.StdEncoding, b)
+	w := delta.NewSvndiffWriter(enc, version, -1)
 	return delta.WindowHandlerFunc(func(win *delta.Window) error {
 		if win != nil {
 			return w.Window(win)
@@ -268,9 +274,9 @@ func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.Windo
 		if e := enc.Close(); e != nil {
 			return e
 		}
-		f.b.WriteString("</S:txdelta>")
-		return nil
-	}), nil
+		_, e := b.WriteString(end)
+		return e
+	})
 }
 func (f file) Close(_ context.Context, sum *svn.Checksum) error {
 	if !f.bulk && !f.added && f.changed {
