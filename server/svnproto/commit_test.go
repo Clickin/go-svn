@@ -20,7 +20,7 @@ func TestCommitProps(t *testing.T) {
 	}{
 		{nil, svn.Props{"svn:log": []byte("legacy")}},
 		{[]rasvn.Item{}, svn.Props{}},
-		{[]rasvn.Item{rasvn.List(str("svn:log"), str("table")), rasvn.List(str("empty"), str("")), rasvn.List(str("svn:author"), str("forged")), rasvn.List(str("svn:txn-user-agent"), str("agent"))}, svn.Props{"svn:log": []byte("table"), "empty": {}}},
+		{[]rasvn.Item{rasvn.List(str("svn:log"), str("table")), rasvn.List(str("empty"), str("")), rasvn.List(str("svn:author"), str("forged")), rasvn.List(str("svn:txn-user-agent"), str("agent")), rasvn.List(str("svn:txn-client-compat-version"), str("1.15"))}, svn.Props{"svn:log": []byte("table"), "empty": {}, "svn:txn-user-agent": []byte("agent"), "svn:txn-client-compat-version": []byte("1.15")}},
 	} {
 		got, err := commitProps("legacy", tc.items)
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
@@ -65,6 +65,26 @@ func TestCommitWire(t *testing.T) {
 	props, err := c.session.RevProps(ctx, 1)
 	if err != nil || string(props["svn:log"]) != "msg" {
 		t.Fatalf("%v: %v", props, err)
+	}
+}
+
+func TestStaleDeleteWire(t *testing.T) {
+	s := newServer(t)
+	ctx := t.Context()
+	input := hello + "( EXTERNAL ( ) ) " +
+		"( commit ( 0: ) ) ( open-root ( ( 0 ) 1:r ) ) ( add-dir ( 1:d 1:r 1:d ( ) ) ) ( close-dir ( 1:d ) ) ( close-dir ( 1:r ) ) ( close-edit ( ) ) " +
+		"( commit ( 0: ) ) ( open-root ( ( 1 ) 1:r ) ) ( delete-entry ( 1:d ( 0 ) 1:r ) ) ( abort-edit ( ) ) "
+	var out bytes.Buffer
+	c := connection{reader: rasvn.NewReader(strings.NewReader(input)), writer: rasvn.NewWriter(&out), tunnelUser: "alice"}
+	if err := c.handshake(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	defer c.session.Close()
+	if err := c.commands(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Directory '/d' is out of date") {
+		t.Fatal(out.String())
 	}
 }
 

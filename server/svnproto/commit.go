@@ -84,9 +84,8 @@ func commitProps(log string, items []rasvn.Item) (svn.Props, error) {
 		if err := rasvn.ParseTuple(item.List, "cs", &name, &value); err != nil {
 			return nil, err
 		}
-		// SetUser supplies the author. Transaction-only properties must not
-		// become revision properties in the local editor.
-		if name != "svn:author" && !strings.HasPrefix(name, "svn:txn-") {
+		// SetUser supplies the author. CommitTxn removes svn:txn-* after pre-commit.
+		if name != "svn:author" {
 			if err := repos.ValidateWriteProp(name, value); err != nil {
 				return nil, err
 			}
@@ -213,7 +212,18 @@ func editError(err error, kind string) error {
 		return nil
 	}
 	if errors.Is(err, svn.ErrFSOutOfDate) {
-		path := strings.TrimPrefix(err.Error(), svn.ErrFSOutOfDate.Error()+": ")
+		var path string
+		if stale, ok := errors.AsType[*repos.StaleNodeError](err); ok {
+			path = stale.Path
+			switch stale.Kind {
+			case svn.NodeDir:
+				kind = "Directory "
+			case svn.NodeFile:
+				kind = "File "
+			}
+		} else {
+			path = strings.TrimPrefix(err.Error(), svn.ErrFSOutOfDate.Error()+": ")
+		}
 		return svn.NewError(svn.ErrFSTxnOutOfDate, fmt.Sprintf("%s'%s' is out of date", kind, path))
 	}
 	if err == svn.ErrAuthzUnwritable || err == svn.ErrAuthzUnreadable {
