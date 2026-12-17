@@ -20,6 +20,8 @@ Grant the service account access to the executable, repository tree and configur
 
 ## Compatibility
 
+`svn list --search` lowercases names and patterns but does not normalize Unicode. Apache Subversion uses utf8proc to decompose characters and strip combining marks, so `cafe` matches `café` there but not here.
+
 References below are to Apache Subversion 1.15.0 `subversion/svnserve/` unless noted. Option names and modes follow `svnserve.c:239–425, 787–1134` (`svnserve__options`, `sub_main`). Use separate short flags and separate option arguments, or `--name=value`.
 
 | Options | Behavior |

@@ -722,7 +722,8 @@ func matches(patterns []string, name string) bool {
 		return true
 	}
 	// libsvn_repos/list.c: matches_any; libsvn_subr/utf8proc.c: svn_utf__fuzzy_glob_match.
-	// shortcut: case fold only; accent decomposition needs Unicode normalization tables.
+	// We lowercase only. Apache also decomposes Unicode and strips combining
+	// marks via utf8proc, so "cafe" matches "café" there but not here.
 	name = strings.ToLower(name)
 	for _, pattern := range patterns {
 		if matched, _ := path.Match(strings.ToLower(pattern), name); matched {
