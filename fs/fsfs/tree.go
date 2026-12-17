@@ -153,7 +153,11 @@ func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange
 	defer file.reader.Close()
 	var data []byte
 	if root.filesystem.format.Addressing == AddressingLogical {
-		data, err = file.itemData(root.revision, 1)
+		offset, err := file.itemOffset(root.revision, 1)
+		if err != nil {
+			return nil, err
+		}
+		return scanChanges(io.NewSectionReader(file.reader, offset, file.index.footer.l2pOffset-offset), nil)
 	} else {
 		_, offset, trailerErr := file.physicalTrailer()
 		if trailerErr != nil {
@@ -510,18 +514,23 @@ func (root *Root) findNode(ctx context.Context, nodePath string) (NodeRevision, 
 	return node, true, nil
 }
 
+type dirKey struct {
+	revision svn.Revnum
+	item     int64
+}
+
 func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[string]directoryEntry, error) {
 	if node.Kind != svn.NodeDir {
 		return nil, fmt.Errorf("%w: node is not a directory", svn.ErrFSNotDirectory)
 	}
-	root.directoryCacheMu.RLock()
-	entries := root.directoryCache[node.ID]
-	root.directoryCacheMu.RUnlock()
-	if entries != nil {
-		return entries, nil
-	}
 	if node.Text == nil {
-		return make(map[string]directoryEntry), nil
+		return nil, nil
+	}
+	// libsvn_fs_fs/cached_data.c:2829-2833: immutable directory representation.
+	key := dirKey{node.Text.Revision, node.Text.Item}
+	cache := &root.filesystem.directories
+	if entries, ok := cache.get(key); ok {
+		return entries, nil
 	}
 	var data bytes.Buffer
 	if err := root.filesystem.writeRepresentation(ctx, node.Text, &data); err != nil {
@@ -531,12 +540,7 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 	if err != nil {
 		return nil, err
 	}
-	root.directoryCacheMu.Lock()
-	if root.directoryCache == nil {
-		root.directoryCache = make(map[ID]map[string]directoryEntry)
-	}
-	root.directoryCache[node.ID] = entries
-	root.directoryCacheMu.Unlock()
+	cache.put(key, entries, 256+data.Len()+160*len(entries))
 	return entries, nil
 }
 

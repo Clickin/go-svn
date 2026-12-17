@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/fs"
@@ -16,11 +17,19 @@ func parseChanges(data []byte) (map[string]fs.PathChange, error) {
 }
 
 func readChanges(data []byte, root *TxnRoot) (map[string]fs.PathChange, error) {
+	return scanChanges(bytes.NewReader(data), root)
+}
+
+func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, error) {
 	result := make(map[string]fs.PathChange)
-	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 4096), 16*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
+		// low_level.c:313: a blank first line terminates the changes item.
+		if line == "" && root == nil {
+			break
+		}
 		if line == "" {
 			continue
 		}
