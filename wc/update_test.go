@@ -17,6 +17,62 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestEmptyUpdateBumpsBase(t *testing.T) {
+	ctx := t.Context()
+	repo := inmem.NewRepository("memory://bump", "uuid")
+	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
+		"dir":  inmem.Directory(map[string]*inmem.Node{"child": inmem.File(nil)}),
+		"file": inmem.File(nil), "gone": inmem.File(nil), "hidden": inmem.File(nil), "external": inmem.File(nil),
+		"sparse": inmem.Directory(map[string]*inmem.Node{"child": inmem.File(nil)}),
+	})})
+	session, err := repo.Open("memory://bump")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	root := filepath.Join(t.TempDir(), "wc")
+	db, err := Checkout(ctx, session, root, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.sql.Exec(`UPDATE NODES SET repos_path='branch/child' WHERE local_relpath='dir/child';
+        UPDATE NODES SET presence='not-present' WHERE local_relpath='gone';
+        UPDATE NODES SET presence='server-excluded' WHERE local_relpath='hidden';
+        UPDATE NODES SET presence='excluded' WHERE local_relpath='sparse';
+        UPDATE NODES SET file_external=1 WHERE local_relpath='external'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		depth                 svn.Depth
+		rev, file, dir, child svn.Revnum
+	}{
+		{svn.DepthFiles, 2, 2, 1, 1}, {svn.DepthImmediates, 3, 3, 3, 1}, {svn.DepthInfinity, 4, 4, 4, 4},
+	} {
+		ed, err := NewUpdateEditor(ctx, db, root, UpdateOptions{Depth: test.depth})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ed.SetTargetRevision(ctx, test.rev); err != nil {
+			t.Fatal(err)
+		}
+		if err := ed.CloseEdit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]svn.Revnum{"": test.rev, "file": test.file, "dir": test.dir, "dir/child": test.child, "external": 1, "sparse/child": 1} {
+			info, err := db.Info(ctx, filepath.Join(root, name))
+			if err != nil || info.Revision != want || name == "dir/child" && info.RepositoryPath != "branch/child" {
+				t.Fatalf("%s %q: want r%d, got %+v (%v)", test.depth, name, want, info, err)
+			}
+		}
+	}
+	for _, name := range []string{"gone", "hidden"} {
+		if _, err := db.Info(ctx, filepath.Join(root, name)); !errors.Is(err, svn.ErrWCPathNotFound) {
+			t.Fatalf("%s marker: %v", name, err)
+		}
+	}
+}
+
 func TestInMemorySparseCheckoutAndUpdate(t *testing.T) {
 	ctx := context.Background()
 	repository := inmem.NewRepository("memory://wc-update", "wc-update-uuid")

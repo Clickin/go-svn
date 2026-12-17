@@ -269,7 +269,11 @@ func canonicalWorking(info *Info, source io.Reader) ([]byte, error) {
 
 func commitPaths(nodes map[string]*commitNode) []string {
 	paths := make([]string, 0, len(nodes))
-	for relpath := range nodes {
+	for relpath, node := range nodes {
+		// Unchanged copy descendants need local promotion, not another editor operation.
+		if node.info.Copied && node.status.NodeStatus == StatusNormal && node.status.PropertyStatus == StatusNormal && copiedDirectoryAncestor(nodes, relpath) {
+			continue
+		}
 		if relpath != "" && !deletedAncestor(nodes, relpath) {
 			paths = append(paths, relpath)
 		}
@@ -297,7 +301,7 @@ func copiedDirectoryAncestor(nodes map[string]*commitNode, relpath string) bool 
 }
 
 func commitCopySource(database *Database, info *Info) *delta.CopySource {
-	if !info.Copied || info.CopyFromPath == "" || !info.CopyFromRevision.IsValid() {
+	if !info.Copied || !info.CopyFromRevision.IsValid() {
 		return nil
 	}
 	// libsvn_client/commit_util.c: add_committable builds the URL from a decoded relpath.

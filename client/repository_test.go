@@ -48,6 +48,79 @@ func commitRepositoryRoot(t *testing.T, c *client.Client, rootURL string) {
 	}
 }
 
+func TestCopyFromRepository(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "file"), []byte("original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	log := svn.Props{props.Log: []byte("copy")}
+	if _, err := c.Import(ctx, src, repo.URL(), "src", client.ImportOptions{Depth: svn.DepthInfinity, RevisionProperties: log}); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "wc")
+	if _, err := c.Checkout(ctx, repo.URL(), root, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.CopyURLToWC(ctx, repo.URL()+"/src", filepath.Join(root, "parent", "copy"), svn.Revision{}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Copy(ctx, repo.URL()+"/src/file@1", root); err != nil {
+		t.Fatal(err)
+	}
+	db, err := wc.Open(ctx, root, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"parent/copy/file", "file"} {
+		file := filepath.Join(root, name)
+		info, err := db.Info(ctx, file)
+		if err != nil || !info.Copied || info.CopyFromPath != "src/file" || info.CopyFromRevision != 1 {
+			t.Fatalf("%s: %+v %v", name, info, err)
+		}
+		if contents, err := os.ReadFile(file); err != nil || string(contents) != "original" {
+			t.Fatalf("%s: %q %v", name, contents, err)
+		}
+	}
+	child := filepath.Join(root, "parent", "copy", "file")
+	if err := db.Status(ctx, child, wc.StatusOptions{Verbose: true}, func(s *wc.Status) error {
+		if !s.Copied || s.NodeStatus != wc.StatusNormal {
+			t.Errorf("copied child = %+v", s)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if err := os.WriteFile(child, []byte("changed"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Commit(ctx, root, wc.CommitOptions{Depth: svn.DepthInfinity, RevisionProperties: log}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := c.Cat(ctx, repo.URL()+"/parent/copy/file", &out, client.CatOptions{}); err != nil || out.String() != "changed" {
+		t.Fatalf("committed %q: %v", out.String(), err)
+	}
+	if err := c.Copy(ctx, repo.URL()+"/src/file@1", filepath.Join(root, "old")); err != nil {
+		t.Fatal(err)
+	}
+	db, err = wc.Open(ctx, root, wc.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	info, err := db.Info(ctx, filepath.Join(root, "old"))
+	if err != nil || info.CopyFromRevision != 1 {
+		t.Fatalf("peg: %+v %v", info, err)
+	}
+}
+
 func TestCommitTargets(t *testing.T) {
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})

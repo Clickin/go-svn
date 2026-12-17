@@ -325,7 +325,10 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 	}
 	switch info.Schedule {
 	case ScheduleAdd:
-		status.NodeStatus, status.TextStatus = StatusAdded, StatusAdded
+		// libsvn_wc/status.c: only the operation root is an addition.
+		if !info.Copied || info.OperationDepth == relpathDepth(info.RelativePath) {
+			status.NodeStatus, status.TextStatus = StatusAdded, StatusAdded
+		}
 	case ScheduleDelete:
 		status.NodeStatus, status.TextStatus = StatusDeleted, StatusDeleted
 	case ScheduleReplace:

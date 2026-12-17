@@ -207,6 +207,7 @@ func (cmd *command) copy(ctx context.Context, args []string) error {
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
 	pinExternals := flags.Bool("pin-externals", false, "pin externals")
+	parents := flags.Bool("parents", false, "create parents")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -238,6 +239,13 @@ func (cmd *command) copy(ctx context.Context, args []string) error {
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
 		}
 		return err
+	}
+	if isURL(flags.Arg(0)) {
+		rev, err := parseRevision(*revisionValue)
+		if err != nil {
+			return err
+		}
+		return cmd.client.CopyURLToWC(ctx, flags.Arg(0), flags.Arg(1), rev, *parents)
 	}
 	return cmd.client.Copy(ctx, flags.Arg(0), flags.Arg(1))
 }

@@ -2,9 +2,12 @@ package client
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -33,11 +36,40 @@ func (client *Client) Delete(ctx context.Context, targetPath string, options wc.
 }
 
 func (client *Client) Copy(ctx context.Context, sourcePath, destinationPath string) error {
+	if svnpath.IsURL(sourcePath) && !svnpath.IsURL(destinationPath) {
+		return client.CopyURLToWC(ctx, sourcePath, destinationPath, svn.Revision{}, false)
+	}
 	err := withDatabase(ctx, sourcePath, func(database *wc.Database) error { return database.Copy(ctx, sourcePath, destinationPath) })
 	if err == nil {
 		client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: destinationPath})
 	}
 	return err
+}
+
+// CopyURLToWC schedules a repository snapshot for addition, defaulting to the source peg.
+func (client *Client) CopyURLToWC(ctx context.Context, source, destination string, revision svn.Revision, parents bool) error {
+	raw, peg, err := splitPegTarget(source)
+	if err != nil {
+		return err
+	}
+	if revision.Kind == svn.RevisionUnspecified {
+		revision = peg
+	}
+	target, err := client.resolveTarget(ctx, source, InfoOptions{Revision: revision})
+	if err != nil {
+		return err
+	}
+	defer target.close()
+	if stat, err := os.Lstat(destination); err == nil && stat.IsDir() {
+		name := svnpath.URIBasename(raw)
+		if !filepath.IsLocal(name) || name == "." || filepath.Base(name) != name {
+			return svn.ErrBadFilename
+		}
+		destination = filepath.Join(destination, name)
+	}
+	return withDatabase(ctx, filepath.Dir(destination), func(db *wc.Database) error {
+		return db.CopyFromRepository(ctx, target.session, destination, target.revision, parents, client.notify)
+	})
 }
 
 func (client *Client) Move(ctx context.Context, sourcePath, destinationPath string, force bool) error {

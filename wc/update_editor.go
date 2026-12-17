@@ -52,6 +52,7 @@ type updateEditor struct {
 	anchor           string
 	repositoryBase   string
 	repositoryTarget string
+	links            map[string]string
 	options          UpdateOptions
 	target           svn.Revnum
 	aborted          bool
@@ -153,6 +154,10 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 	if editor.aborted {
 		return fmt.Errorf("%w: update was aborted", svn.ErrCancelled)
 	}
+	if err := editor.bumpRevisions(ctx); err != nil {
+		editor.rollback()
+		return err
+	}
 	if err := editor.database.RunWorkQueue(ctx); err != nil {
 		editor.rollback()
 		return err
@@ -166,6 +171,42 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 		editor.options.Notify(notify.Notify{Action: notify.ActionUpdateCompleted, Path: editor.localPath(""), Revision: editor.target})
 	}
 	return nil
+}
+
+// Like libsvn_wc/wc_db.c:bump_node_revision, visit BASE even for an empty edit.
+func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
+	if !editor.target.IsValid() {
+		return nil
+	}
+	db := editor.database
+	target := editor.relpath(editor.repositoryTarget)
+	depth := editor.options.Depth
+	const tree = `WITH RECURSIVE tree(local_relpath, presence, level) AS (
+ SELECT local_relpath, presence, 0 FROM NODES_BASE WHERE wc_id=?1 AND local_relpath=?2
+ AND presence IN ('normal','incomplete')
+ UNION ALL
+ SELECT n.local_relpath,n.presence,t.level+1 FROM tree t JOIN NODES_BASE n
+ ON n.wc_id=?1 AND n.parent_relpath=t.local_relpath
+ WHERE t.presence IN ('normal','incomplete') AND COALESCE(n.file_external,0)=0
+ AND (?3='infinity' OR (t.level=0 AND (?3='immediates' OR (?3='files' AND n.kind!='dir'))))
+ ) `
+	args := []any{db.wcID, target, depth.String(), editor.target}
+	if _, err := db.sql.ExecContext(ctx, tree+`DELETE FROM NODES WHERE wc_id=?1 AND op_depth=0
+ AND (presence='not-present' OR (presence='server-excluded' AND revision IS NOT ?4))
+ AND local_relpath IN (SELECT local_relpath FROM tree)`, args...); err != nil {
+		return err
+	}
+	// A normal update follows links reported by Crawl; only switch rewrites their URLs.
+	var switchRoot any
+	if editor.options.SwitchURL != "" {
+		switchRoot = editor.repositoryBase
+	}
+	_, err := db.sql.ExecContext(ctx, tree+`UPDATE NODES SET revision=?4,
+ repos_path=CASE WHEN ?5 IS NULL THEN repos_path ELSE
+ trim(?5 || '/' || ltrim(substr(local_relpath,length(?2)+1),'/'),'/') END
+ WHERE wc_id=?1 AND op_depth=0 AND (revision IS NOT ?4 OR ?5 IS NOT NULL)
+ AND local_relpath IN (SELECT local_relpath FROM tree)`, append(args, switchRoot)...)
+	return err
 }
 
 func (editor *updateEditor) AbortEdit(context.Context) error {
@@ -187,7 +228,23 @@ func (editor *updateEditor) relpath(editorPath string) string {
 func (editor *updateEditor) localPath(editorPath string) string {
 	return filepath.Join(editor.database.wcRoot, filepath.FromSlash(editor.relpath(editorPath)))
 }
+func (editor *updateEditor) rememberLink(name string, info *Info) {
+	if editor.options.SwitchURL == "" && info.OperationDepth == 0 && info.RepositoryPath != editor.repositoryPath(name) {
+		if editor.links == nil {
+			editor.links = make(map[string]string)
+		}
+		editor.links[name] = info.RepositoryPath
+	}
+}
+
 func (editor *updateEditor) repositoryPath(editorPath string) string {
+	if len(editor.links) > 0 {
+		for p := editorPath; p != ""; p = svnpath.RelpathDirname(p) {
+			if base, ok := editor.links[p]; ok {
+				return svnpath.RelpathJoin(base, strings.TrimPrefix(editorPath, p))
+			}
+		}
+	}
 	if editor.options.SwitchURL != "" && editor.repositoryTarget != "" {
 		if editorPath == editor.repositoryTarget {
 			return editor.repositoryBase
@@ -497,6 +554,7 @@ func (directory *updateDirectory) OpenDirectory(ctx context.Context, name string
 	if err != nil {
 		return directory.AddDirectory(ctx, name, nil)
 	}
+	directory.editor.rememberLink(name, info)
 	if info.Conflict != nil && info.Conflict.Tree && info.OperationDepth > 0 {
 		base, err := directory.editor.database.readNode(ctx, "NODES_BASE", directory.editor.relpath(name))
 		if err != nil {
@@ -575,6 +633,7 @@ func (directory *updateDirectory) OpenFile(ctx context.Context, name string, _ s
 	if err != nil {
 		return directory.AddFile(ctx, name, nil)
 	}
+	directory.editor.rememberLink(name, info)
 	status, err := directory.editor.database.statusForInfo(ctx, info)
 	if err != nil {
 		return nil, err
