@@ -36,7 +36,9 @@ def dav_command(server, addr, home):
         work = home / 'cmdline/svn-test-work'
         return ['/out/go-dav', '--listen', addr, '--parent-path', work / 'repositories',
                 '--mount-path', '/svn-test-work/repositories',
-                '--authz-file', work / 'authz', '--password-file', users]
+                '--location', f'/svn-test-work/local_tmp/repos=repo:{work}/local_tmp/repos',
+                '--location', f'/svn-test-work/local_tmp/trojan=repo:{work}/local_tmp/trojan',
+                '--authz-file', work / 'authz', '--password-file', users, '--require-user']
     return ['sh', '/scripts/httpd.sh', addr, 'on' if server == 'dav-v2' else 'off']
 
 

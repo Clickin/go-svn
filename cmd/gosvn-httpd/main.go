@@ -8,7 +8,9 @@ import (
 	"flag"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -24,17 +26,66 @@ func main() {
 	flag.StringVar(&h.AuthzFile, "authz-file", "", "Subversion access rules")
 	flag.BoolVar(&h.DisableV2, "disable-v2", false, "advertise HTTPv1 only")
 	file := flag.String("password-file", "", "htpasswd {SHA} file for Basic authentication")
+	require := flag.Bool("require-user", false, "require Basic authentication for reads as well as writes")
+	var locations []string
+	flag.Func("location", "repeatable /mount=parent:DIR or /mount=repo:DIR", func(s string) error { locations = append(locations, s); return nil })
 	flag.Parse()
-	if (h.ParentPath == "") == (h.RootPath == "") {
+	if *require && *file == "" {
+		log.Fatal("--require-user needs --password-file")
+	}
+	if h.ParentPath != "" && h.RootPath != "" || len(locations) == 0 && h.ParentPath == "" && h.RootPath == "" {
 		log.Fatal("specify exactly one of --parent-path and --root-path")
 	}
-	var handler http.Handler = &h
+	var passwords string
 	if *file != "" {
 		data, e := os.ReadFile(*file)
 		if e != nil {
 			log.Fatal(e)
 		}
-		handler = basic(h, string(data))
+		passwords = string(data)
+	}
+	wrap := func(loc dav.Handler) http.Handler {
+		if *file != "" {
+			return basic(loc, passwords, *require)
+		}
+		return &loc
+	}
+	var handler http.Handler
+	if len(locations) == 0 {
+		handler = wrap(h)
+	} else {
+		mux := http.NewServeMux()
+		mount := func(loc dav.Handler) {
+			prefix := strings.TrimSuffix(loc.MountPath, "/")
+			if prefix != "" && (!strings.HasPrefix(prefix, "/") || path.Clean(prefix) != prefix) {
+				log.Fatalf("invalid mount %q", prefix)
+			}
+			pattern := (&url.URL{Path: prefix}).EscapedPath()
+			next := wrap(loc)
+			if pattern != "" {
+				mux.Handle(pattern, next)
+			}
+			mux.Handle(pattern+"/", next)
+		}
+		if h.RootPath != "" || h.ParentPath != "" {
+			mount(h)
+		}
+		for _, spec := range locations {
+			loc := h
+			prefix, target, _ := strings.Cut(spec, "=")
+			kind, dir, _ := strings.Cut(target, ":")
+			if prefix == "" || dir == "" || (kind != "repo" && kind != "parent") {
+				log.Fatalf("invalid location %q", spec)
+			}
+			loc.MountPath, loc.RootPath, loc.ParentPath = prefix, "", ""
+			if kind == "repo" {
+				loc.RootPath = dir
+			} else {
+				loc.ParentPath = dir
+			}
+			mount(loc)
+		}
+		handler = mux
 	}
 	s := http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 	log.Fatal(s.ListenAndServe())
@@ -52,7 +103,7 @@ func (w challenge) WriteHeader(n int) {
 	w.ResponseWriter.WriteHeader(n)
 }
 
-func basic(h dav.Handler, data string) http.Handler {
+func basic(h dav.Handler, data string, require bool) http.Handler {
 	users := map[string][]byte{}
 	for line := range strings.Lines(data) {
 		name, value, ok := strings.Cut(strings.TrimSpace(line), ":{SHA}")
@@ -67,9 +118,9 @@ func basic(h dav.Handler, data string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Keep anonymous reads, but require a known author for commits when
 		// a password file is configured (davautocheck.sh:605-609).
-		if r.Header.Get("Authorization") == "" {
+		if !require && r.Header.Get("Authorization") == "" {
 			switch r.Method {
-			case "POST", "PUT", "MKCOL", "DELETE", "COPY", "PROPPATCH", "MERGE":
+			case "POST", "PUT", "MKCOL", "DELETE", "COPY", "PROPPATCH", "MERGE", "LOCK", "UNLOCK":
 			default:
 				h.ServeHTTP(challenge{w}, r)
 				return

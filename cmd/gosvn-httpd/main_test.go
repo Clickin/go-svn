@@ -17,7 +17,7 @@ func TestBasic(t *testing.T) {
 		t.Fatal(e)
 	}
 	rules := filepath.Join(dir, "authz")
-	handler := basic(dav.Handler{RootPath: root, AuthzFile: rules}, "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n")
+	handler := basic(dav.Handler{RootPath: root, AuthzFile: rules}, "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n", false)
 	if e := os.WriteFile(rules, []byte("[/]\n* = rw\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
