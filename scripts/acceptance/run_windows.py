@@ -74,8 +74,11 @@ def main():
         for s in sorted(suites):
             for n, (status, _, block) in data[server, s].items():
                 counts[status] += 1
-                for helper in set(re.findall(r'^Missing executable: (.+)$', block, re.M)):
+                missing = set(re.findall(r'^Missing executable: (.+)$', block, re.M))
+                for helper in missing:
                     print(server, status, f'{s}#{n}', Path(helper).name)
+                if status == 'FAIL' and not missing:
+                    print(server, 'FAIL', f'{s}#{n}', block[-1200:])
         print(server, counts)
     if options.go:
         return report(out, sorted(suites), data)

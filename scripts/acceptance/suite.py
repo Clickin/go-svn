@@ -1,6 +1,7 @@
 import re
 import socket
 import subprocess
+import sys
 import time
 
 from report import results
@@ -12,18 +13,19 @@ def prepare(root):
     actions = root / 'svntest/actions.py'
     source = actions.read_text()
     assert source.count('dump_dir, repos_url)') == 1
-    actions.write_text(source.replace('dump_dir, repos_url)',
-                      "dump_dir, __import__('pathlib').Path(repos_dir).resolve().as_uri())"))
+    source = source.replace('dump_dir, repos_url)', 'dump_dir, Path(repos_dir).resolve().as_uri())')
+    actions.write_text(source.replace('import os, shutil', 'from pathlib import Path\nimport os, shutil', 1))
     # TestRunner.list() omits @Wimp tests even though run() executes them.
     main = root / 'svntest/main.py'
     source = main.read_text()
     omitted = 'else:\n          print(" %3d    %-5s  %s%s"'
     assert source.count(omitted) == 1
     # Windows FileNotFoundError omits the executable name.
-    source = source.replace('  p = subprocess.Popen(command,',
-                            '  if windows and not os.path.exists(command[0]):\n'
-                            '    print("Missing executable:", command[0], flush=True)\n'
-                            '  p = subprocess.Popen(command,')
+    if sys.platform == 'win32':
+        spawn = '  p = subprocess.Popen(command,'
+        assert source.count(spawn) == 1
+        source = source.replace(spawn, '  if not os.path.exists(command[0]):\n'
+                                '    print("Missing executable:", command[0], flush=True)\n' + spawn)
     main.write_text(source.replace(omitted, 'print(" %3d    %-5s  %s%s"'))
 
 

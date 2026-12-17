@@ -46,7 +46,7 @@ jobs:
       - name: Run suites
         run: >-
           python -B scripts/acceptance/run_windows.py --src subversion-1.15.0
-          --bin visualsvn/bin --out results
+          --bin visualsvn/bin --go gosvnserve.exe --out results
           --shard ${{ matrix.shard }} --shards ${{ strategy.job-total }}
       - uses: actions/upload-artifact@v7
         if: always()
