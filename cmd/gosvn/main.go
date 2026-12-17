@@ -26,11 +26,12 @@ import (
 const version = "0.1.0"
 
 type command struct {
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
-	client *client.Client
-	global globalOptions
+	stdin        io.Reader
+	stdout       io.Writer
+	stderr       io.Writer
+	client       *client.Client
+	global       globalOptions
+	commitDeltas int
 }
 
 func main() {
@@ -55,7 +56,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 1
 	}
 	cmd := &command{stdin: stdin, stdout: stdout, stderr: stderr, global: options}
-	callbacks.Notify = cmd.notify
+	if options.quiet && len(remaining) != 0 && remaining[0] != "version" {
+		cmd.stdout = io.Discard
+	} else {
+		callbacks.Notify = cmd.notify
+	}
 	cmd.client = client.New(callbacks)
 	if err := cmd.execute(ctx, remaining); err != nil {
 		fmt.Fprintf(stderr, "gosvn: E%06d: %v\n", errorCode(err), err)
@@ -77,7 +82,11 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 		cmd.usage()
 		return nil
 	case "version", "--version":
-		fmt.Fprintf(cmd.stdout, "gosvn, version %s\n", version)
+		if cmd.global.quiet {
+			fmt.Fprintln(cmd.stdout, version)
+		} else {
+			fmt.Fprintf(cmd.stdout, "gosvn, version %s\n", version)
+		}
 		return nil
 	case "info":
 		return cmd.info(ctx, args[1:])
@@ -302,6 +311,8 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	verbose := flags.Bool("verbose", false, "show revision information")
 	flags.BoolVar(verbose, "v", false, "show revision information")
+	updates := flags.Bool("show-updates", false, "contact the repository for updates")
+	revision := flags.String("revision", "", "revision to compare against")
 	quiet := flags.Bool("quiet", false, "show only locally modified items")
 	flags.BoolVar(quiet, "q", false, "show only locally modified items")
 	if err := flags.Parse(args); err != nil {
@@ -311,36 +322,49 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	if len(targets) == 0 {
 		targets = []string{"."}
 	}
+	rev, err := parseRevision(*revision)
+	if err != nil {
+		return err
+	}
+	if !*updates && *revision != "" {
+		return errors.New("--revision (-r) option valid only with --show-updates (-u) option")
+	}
 	result := statusXML{}
 	for _, target := range targets {
-		database, err := wc.Open(ctx, target, wc.Options{})
+		targetAbs, err := filepath.Abs(target)
 		if err != nil {
 			return err
 		}
 		var statuses []*wc.Status
-		err = database.Status(ctx, target, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: *verbose}, func(status *wc.Status) error {
+		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: *verbose, ShowUpdates: *updates}, func(status *wc.Status) error {
 			copy := *status
-			copy.Path = displayPath(copy.Path)
+			rel, err := filepath.Rel(targetAbs, status.Path)
+			if err != nil {
+				return err
+			}
+			copy.Path = filepath.Join(target, rel)
 			statuses = append(statuses, &copy)
 			return nil
 		})
-		closeErr := database.Close()
 		if err != nil {
 			return err
-		}
-		if closeErr != nil {
-			return closeErr
 		}
 		sort.Slice(statuses, func(i, j int) bool { return statuses[i].Path < statuses[j].Path })
 		targetXML := statusXMLTarget{Path: target}
 		for _, status := range statuses {
-			if *quiet && status.NodeStatus == wc.StatusUnversioned {
+			if *quiet && !status.Conflicted && (status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusNone || status.NodeStatus == wc.StatusExternal && !*verbose && status.RepositoryStatus == wc.StatusNone) {
 				continue
 			}
 			if *xmlOutput {
 				targetXML.Entries = append(targetXML.Entries, makeStatusXMLEntry(status))
-			} else if *verbose || status.NodeStatus != wc.StatusNormal || status.PropertyStatus != wc.StatusNormal {
-				printStatus(cmd.stdout, status, *verbose)
+			} else {
+				printStatus(cmd.stdout, status, *verbose, *updates)
+			}
+		}
+		if *updates {
+			targetXML.Against = &commitXML{Revision: against}
+			if !*xmlOutput {
+				fmt.Fprintf(cmd.stdout, "Status against revision: %6d\n", against)
 			}
 		}
 		result.Targets = append(result.Targets, targetXML)
@@ -483,36 +507,90 @@ type statusXML struct {
 type statusXMLTarget struct {
 	Path    string           `xml:"path,attr"`
 	Entries []statusXMLEntry `xml:"entry"`
+	Against *commitXML       `xml:"against,omitempty"`
 }
 
 type statusXMLEntry struct {
-	Path     string      `xml:"path,attr"`
-	WCStatus wcStatusXML `xml:"wc-status"`
+	Path        string       `xml:"path,attr"`
+	WCStatus    wcStatusXML  `xml:"wc-status"`
+	ReposStatus *wcStatusXML `xml:"repos-status,omitempty"`
+}
+
+type statusLockXML struct {
+	Token   string `xml:"token"`
+	Owner   string `xml:"owner"`
+	Comment string `xml:"comment,omitempty"`
+	Created string `xml:"created"`
+	Expires string `xml:"expires,omitempty"`
+}
+
+func statusLock(lock *svn.Lock) *statusLockXML {
+	if lock == nil {
+		return nil
+	}
+	return &statusLockXML{Token: lock.Token, Owner: lock.Owner, Comment: lock.Comment, Created: formatXMLTime(lock.CreationDate), Expires: formatXMLTime(lock.ExpirationDate)}
 }
 
 type wcStatusXML struct {
-	Item       string     `xml:"item,attr"`
-	Props      string     `xml:"props,attr"`
-	Revision   svn.Revnum `xml:"revision,attr,omitempty"`
-	Copied     bool       `xml:"copied,attr,omitempty"`
-	Switched   bool       `xml:"switched,attr,omitempty"`
-	Tree       bool       `xml:"tree-conflicted,attr,omitempty"`
-	Commit     *commitXML `xml:"commit,omitempty"`
-	Changelist string     `xml:"changelist,omitempty"`
+	Item       string         `xml:"item,attr"`
+	Props      string         `xml:"props,attr"`
+	Revision   *svn.Revnum    `xml:"revision,attr,omitempty"`
+	Copied     bool           `xml:"copied,attr,omitempty"`
+	Switched   bool           `xml:"switched,attr,omitempty"`
+	Tree       bool           `xml:"tree-conflicted,attr,omitempty"`
+	Commit     *commitXML     `xml:"commit,omitempty"`
+	Lock       *statusLockXML `xml:"lock,omitempty"`
+	Changelist string         `xml:"changelist,omitempty"`
 }
 
 func makeStatusXMLEntry(status *wc.Status) statusXMLEntry {
-	entry := statusXMLEntry{Path: status.Path, WCStatus: wcStatusXML{Item: string(status.NodeStatus), Props: string(status.PropertyStatus), Revision: status.Revision, Copied: status.Copied, Switched: status.Switched, Tree: status.TreeConflicted, Changelist: status.Changelist}}
-	if status.ChangedRevision.IsValid() {
+	entry := statusXMLEntry{Path: status.Path, WCStatus: wcStatusXML{Item: string(status.NodeStatus), Props: string(status.PropertyStatus), Copied: status.Copied, Switched: status.Switched, Tree: status.TreeConflicted, Changelist: status.Changelist}}
+	entry.WCStatus.Lock = statusLock(status.Lock)
+	if status.NodeStatus == wc.StatusDeleted || status.PropertyStatus == wc.StatusNormal && !status.HasProperties {
+		entry.WCStatus.Props = "none"
+	}
+	if status.NodeStatus != wc.StatusNone && status.NodeStatus != wc.StatusUnversioned && !status.Copied {
+		entry.WCStatus.Revision = &status.Revision
+	}
+	if status.RepositoryStatus != wc.StatusNone || status.RepositoryLock != nil {
+		item, props := status.RepositoryStatus, status.RepositoryPropertyStatus
+		if item == wc.StatusModified {
+			item = status.RepositoryTextStatus
+		}
+		if item == "" {
+			item = wc.StatusNone
+		}
+		if props == "" {
+			props = wc.StatusNone
+		}
+		entry.ReposStatus = &wcStatusXML{Item: string(item), Props: string(props), Lock: statusLock(status.RepositoryLock)}
+	}
+	if status.ChangedRevision.IsValid() && status.NodeStatus != wc.StatusUnversioned {
 		entry.WCStatus.Commit = &commitXML{Revision: status.ChangedRevision, Author: status.ChangedAuthor, Date: formatXMLTime(status.ChangedDate)}
 	}
 	return entry
 }
 
-func printStatus(output io.Writer, status *wc.Status, verbose bool) {
+func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 	line := []byte("       ")
 	line[0] = statusCode(status.NodeStatus)
-	line[1] = statusCode(status.PropertyStatus)
+	if status.NodeStatus != wc.StatusAdded {
+		line[1] = statusCode(status.PropertyStatus)
+	}
+	switch {
+	case updates && status.RepositoryLock != nil:
+		if status.Lock == nil {
+			line[5] = 'O'
+		} else if status.Lock.Token != status.RepositoryLock.Token {
+			line[5] = 'T'
+		} else {
+			line[5] = 'K'
+		}
+	case updates && status.Lock != nil:
+		line[5] = 'B'
+	case status.Lock != nil:
+		line[5] = 'K'
+	}
 	if status.WCInfoLocked {
 		line[2] = 'L'
 	}
@@ -525,10 +603,33 @@ func printStatus(output io.Writer, status *wc.Status, verbose bool) {
 	if status.Conflicted || status.TreeConflicted {
 		line[6] = 'C'
 	}
-	if verbose {
-		fmt.Fprintf(output, "%s %8d %8d %-12s %s\n", line, status.Revision, status.ChangedRevision, status.ChangedAuthor, status.Path)
-	} else {
+	if !verbose && !updates {
 		fmt.Fprintf(output, "%s %s\n", line, status.Path)
+		return
+	}
+	star := ' '
+	if status.RepositoryStatus != wc.StatusNone {
+		star = '*'
+	}
+	var working, changed, author string
+	switch status.NodeStatus {
+	case wc.StatusUnversioned, wc.StatusNone, wc.StatusExternal, wc.StatusIgnored:
+	default:
+		working, changed, author = fmt.Sprint(status.Revision), fmt.Sprint(status.ChangedRevision), status.ChangedAuthor
+		if status.Copied || !status.Revision.IsValid() {
+			working = "-"
+		}
+		if !status.ChangedRevision.IsValid() {
+			changed = " ? "
+		}
+		if author == "" {
+			author = " ? "
+		}
+	}
+	if verbose {
+		fmt.Fprintf(output, "%s %c %8s %8s %-12s %s\n", line, star, working, changed, author, status.Path)
+	} else {
+		fmt.Fprintf(output, "%s %c %8s   %s\n", line, star, working, status.Path)
 	}
 }
 

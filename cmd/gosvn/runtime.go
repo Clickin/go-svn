@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/term"
@@ -26,6 +27,7 @@ const (
 )
 
 type globalOptions struct {
+	quiet          bool
 	messageSet     bool
 	configDir      string
 	configOptions  []string
@@ -118,6 +120,7 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 	}
 	if len(operands) == 0 {
 		if versionRequested {
+			options.quiet = slices.Contains(flags, "--quiet")
 			return options, []string{"version"}, nil
 		}
 		return options, flags, nil
@@ -133,6 +136,10 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 				return options, nil, &optionError{command, name}
 			}
 		}
+	}
+	if command != "log" && command != "status" && command != "proplist" && slices.Contains(flags, "--quiet") {
+		options.quiet = true
+		flags = slices.DeleteFunc(flags, func(f string) bool { return f == "--quiet" })
 	}
 	if len(flags) > 0 || terminated {
 		flags = append(flags, "--")

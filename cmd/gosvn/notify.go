@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
 
@@ -45,16 +46,37 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionCommitAdded:
 		if event.Revision == 0 {
 			fmt.Fprintf(cmd.stdout, "A         %s\n", event.Path)
+		} else if !event.Revision.IsValid() {
+			if props.IsBinaryMIMEType(event.MimeType) {
+				fmt.Fprintf(cmd.stdout, "Adding  (bin)  %s\n", event.Path)
+			} else {
+				fmt.Fprintf(cmd.stdout, "Adding         %s\n", event.Path)
+			}
 		}
 	case notify.ActionCommitDeleted:
 		if event.Revision == 0 {
 			fmt.Fprintf(cmd.stdout, "D         %s\n", event.Path)
+		} else if !event.Revision.IsValid() {
+			fmt.Fprintf(cmd.stdout, "Deleting       %s\n", event.Path)
 		}
 	case notify.ActionCommitModified:
 		fmt.Fprintf(cmd.stdout, "Sending        %s\n", event.Path)
 	case notify.ActionCommitReplaced:
 		fmt.Fprintf(cmd.stdout, "Replacing      %s\n", event.Path)
 
+	case notify.ActionCommitPostfixTxdelta:
+		if !event.Revision.IsValid() {
+			cmd.commitDeltas++
+		}
+	case notify.ActionCommitFinalizing:
+		// The WC editor streams deltas inline; svn prints them after all nodes.
+		if cmd.commitDeltas > 0 {
+			fmt.Fprintf(cmd.stdout, "Transmitting file data %sdone\n", strings.Repeat(".", cmd.commitDeltas))
+			cmd.commitDeltas = 0
+		}
+		fmt.Fprintln(cmd.stdout, "Committing transaction...")
+	case notify.ActionCommitCompleted:
+		fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", event.Revision)
 	case notify.ActionPropertyAdded:
 		fmt.Fprintf(cmd.stdout, "property 'added' set on '%s'\n", event.Path)
 	case notify.ActionPropertyModified:

@@ -50,29 +50,32 @@ type StatusOptions struct {
 }
 
 type Status struct {
-	Path             string
-	RelativePath     string
-	Kind             svn.NodeKind
-	NodeStatus       StatusKind
-	TextStatus       StatusKind
-	PropertyStatus   StatusKind
-	Revision         svn.Revnum
-	ChangedRevision  svn.Revnum
-	ChangedDate      time.Time
-	ChangedAuthor    string
-	RepositoryPath   string
-	Copied           bool
-	Switched         bool
-	FileExternal     bool
-	MovedFrom        string
-	MovedTo          string
-	WCInfoLocked     bool
-	TreeConflicted   bool
-	Conflicted       bool
-	Changelist       string
-	Lock             *svn.Lock
-	RepositoryStatus StatusKind
-	RepositoryLock   *svn.Lock
+	Path                     string
+	RelativePath             string
+	Kind                     svn.NodeKind
+	NodeStatus               StatusKind
+	TextStatus               StatusKind
+	PropertyStatus           StatusKind
+	HasProperties            bool
+	Revision                 svn.Revnum
+	ChangedRevision          svn.Revnum
+	ChangedDate              time.Time
+	ChangedAuthor            string
+	RepositoryPath           string
+	Copied                   bool
+	Switched                 bool
+	FileExternal             bool
+	MovedFrom                string
+	MovedTo                  string
+	WCInfoLocked             bool
+	TreeConflicted           bool
+	Conflicted               bool
+	Changelist               string
+	Lock                     *svn.Lock
+	RepositoryStatus         StatusKind
+	RepositoryTextStatus     StatusKind
+	RepositoryPropertyStatus StatusKind
+	RepositoryLock           *svn.Lock
 }
 
 func (database *Database) Status(ctx context.Context, targetPath string, options StatusOptions, callback func(*Status) error) error {
@@ -130,7 +133,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	sort.Strings(paths)
 	for _, relpath := range paths {
 		status := statuses[relpath]
-		if !options.Verbose && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal && !status.WCInfoLocked && !status.Switched && status.Lock == nil {
+		if !options.Verbose && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal && !status.WCInfoLocked && !status.Switched && status.Lock == nil && status.RepositoryStatus == StatusNone && status.RepositoryLock == nil {
 			continue
 		}
 		if err := callback(status); err != nil {
@@ -146,14 +149,19 @@ func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRe
 	if options.Revision != nil {
 		revision = *options.Revision
 	}
-	reporter, err := options.Session.DoStatus(ctx, "", revision, options.Depth, editor)
+	target := ""
+	if status := statuses[targetRelpath]; status != nil && status.Kind != svn.NodeDir {
+		target = path.Base(targetRelpath)
+		editor.target = strings.TrimSuffix(targetRelpath, target)
+	}
+	reporter, err := options.Session.DoStatus(ctx, target, revision, options.Depth, editor)
 	if err != nil {
 		return err
 	}
 	if err := database.Crawl(ctx, targetPath, options.Depth, reporter); err != nil {
 		return err
 	}
-	locks, err := options.Session.GetLocks(ctx, "", options.Depth)
+	locks, err := options.Session.GetLocks(ctx, target, options.Depth)
 	if err != nil {
 		return err
 	}
@@ -190,16 +198,24 @@ type statusDir struct {
 }
 
 func (directory *statusDir) DeleteEntry(_ context.Context, name string, _ svn.Revnum) error {
-	directory.editor.mark(path.Join(directory.path, name), svn.NodeUnknown, StatusDeleted)
+	if err := validateEditorPath(name); err != nil {
+		return err
+	}
+	directory.editor.mark(name, svn.NodeUnknown, StatusDeleted)
 	return nil
 }
 func (directory *statusDir) AddDirectory(_ context.Context, name string, _ *delta.CopySource) (delta.DirEditor, error) {
-	name = path.Join(directory.path, name)
+	if err := validateEditorPath(name); err != nil {
+		return nil, err
+	}
 	directory.editor.mark(name, svn.NodeDir, StatusAdded)
 	return &statusDir{editor: directory.editor, path: name}, nil
 }
 func (directory *statusDir) OpenDirectory(_ context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
-	return &statusDir{editor: directory.editor, path: path.Join(directory.path, name)}, nil
+	if err := validateEditorPath(name); err != nil {
+		return nil, err
+	}
+	return &statusDir{editor: directory.editor, path: name}, nil
 }
 
 // Matches libsvn_wc/status.c: change_dir_prop and change_file_prop count only regular props.
@@ -207,17 +223,21 @@ func (directory *statusDir) ChangeProp(_ context.Context, name string, _ []byte)
 	if !svn.IsRegularProp(name) {
 		return nil
 	}
-	directory.editor.mark(directory.path, svn.NodeDir, StatusModified)
+	directory.editor.mark(directory.path, svn.NodeDir, StatusModified).RepositoryPropertyStatus = StatusModified
 	return nil
 }
 func (directory *statusDir) AbsentDirectory(context.Context, string) error { return nil }
 func (directory *statusDir) AddFile(_ context.Context, name string, _ *delta.CopySource) (delta.FileEditor, error) {
-	name = path.Join(directory.path, name)
+	if err := validateEditorPath(name); err != nil {
+		return nil, err
+	}
 	directory.editor.mark(name, svn.NodeFile, StatusAdded)
 	return &statusFile{editor: directory.editor, path: name}, nil
 }
 func (directory *statusDir) OpenFile(_ context.Context, name string, _ svn.Revnum) (delta.FileEditor, error) {
-	name = path.Join(directory.path, name)
+	if err := validateEditorPath(name); err != nil {
+		return nil, err
+	}
 	return &statusFile{editor: directory.editor, path: name}, nil
 }
 func (directory *statusDir) AbsentFile(context.Context, string) error { return nil }
@@ -229,31 +249,46 @@ type statusFile struct {
 }
 
 func (file *statusFile) ApplyTextDelta(context.Context, *svn.Checksum) (delta.WindowHandler, error) {
-	file.editor.mark(file.path, svn.NodeFile, StatusModified)
+	file.editor.mark(file.path, svn.NodeFile, StatusModified).RepositoryTextStatus = StatusModified
 	return delta.WindowHandlerFunc(func(*delta.Window) error { return nil }), nil
 }
 func (file *statusFile) ChangeProp(_ context.Context, name string, _ []byte) error {
 	if !svn.IsRegularProp(name) {
 		return nil
 	}
-	file.editor.mark(file.path, svn.NodeFile, StatusModified)
+	file.editor.mark(file.path, svn.NodeFile, StatusModified).RepositoryPropertyStatus = StatusModified
 	return nil
 }
 func (file *statusFile) Close(context.Context, *svn.Checksum) error { return nil }
 
-func (editor *statusEditor) mark(name string, kind svn.NodeKind, item StatusKind) {
+func (editor *statusEditor) mark(name string, kind svn.NodeKind, item StatusKind) *Status {
 	relpath := path.Join(editor.target, name)
+	if item == StatusAdded || item == StatusDeleted {
+		parent := ""
+		if i := strings.LastIndexByte(relpath, '/'); i >= 0 {
+			parent = relpath[:i]
+		}
+		if dir := editor.statuses[parent]; dir != nil {
+			dir.RepositoryTextStatus = StatusModified
+			if dir.RepositoryStatus == StatusNone {
+				dir.RepositoryStatus = StatusModified
+			}
+		}
+	}
 	status := editor.statuses[relpath]
 	if status == nil {
-		status = &Status{Path: filepath.Join(editor.root, filepath.FromSlash(relpath)), RelativePath: relpath, Kind: kind, NodeStatus: StatusNone, TextStatus: StatusNone, PropertyStatus: StatusNone, RepositoryStatus: StatusNone}
+		status = &Status{Path: filepath.Join(editor.root, filepath.FromSlash(relpath)), RelativePath: relpath, Kind: kind, Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum, NodeStatus: StatusNone, TextStatus: StatusNone, PropertyStatus: StatusNone, RepositoryStatus: StatusNone}
 		editor.statuses[relpath] = status
 	} else if status.Kind == svn.NodeUnknown && kind != svn.NodeUnknown {
 		status.Kind = kind
 	}
 	// Matches libsvn_wc/status.c: close_file/close_directory give adds precedence.
-	if item != StatusModified || status.RepositoryStatus != StatusAdded {
+	if item == StatusAdded && status.RepositoryStatus == StatusDeleted {
+		status.RepositoryStatus = StatusReplaced
+	} else if item != StatusModified || status.RepositoryStatus == StatusNone {
 		status.RepositoryStatus = item
 	}
+	return status
 }
 
 func (database *Database) versionedPaths(ctx context.Context, target string, depth svn.Depth) ([]string, error) {
@@ -302,6 +337,7 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 			status.NodeStatus = StatusConflicted
 		}
 	}
+	status.HasProperties = len(info.WorkingProperties) != 0
 	status.PropertyStatus = propertyStatus(info.BaseProperties, info.WorkingProperties)
 	if info.Schedule != ScheduleDelete && info.Presence != PresenceNotPresent && info.Presence != PresenceExcluded && info.Presence != PresenceServerExcluded {
 		filesystemStatus, err := database.filesystemStatus(ctx, info)

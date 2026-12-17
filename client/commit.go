@@ -39,6 +39,7 @@ func (client *Client) Commit(ctx context.Context, targetPath string, options wc.
 			}
 		}
 	}
+	options.Notify = client.combineNotify(options.Notify)
 	committed, err := database.Commit(ctx, session, targetPath, options)
 	if err != nil && externalCommit != nil && errors.Is(err, svn.ErrClientNoVersionedParent) {
 		return externalCommit, nil

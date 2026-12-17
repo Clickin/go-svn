@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
@@ -24,6 +25,7 @@ type CommitOptions struct {
 	KeepChangelists    bool
 	KeepLocks          bool
 	IncludeExternals   bool
+	Notify             notify.Func
 }
 
 type commitNode struct {
@@ -33,6 +35,12 @@ type commitNode struct {
 	base       []byte
 	working    []byte
 	properties svn.Props
+}
+
+func (node *commitNode) notify(fn notify.Func, action notify.Action) {
+	if fn != nil {
+		fn(notify.Notify{Action: action, Path: node.info.Path, Kind: node.info.Kind, Revision: svn.InvalidRevnum, MimeType: string(node.properties[props.MIMEType])})
+	}
 }
 
 func (database *Database) Commit(ctx context.Context, session ra.Session, targetPath string, options CommitOptions) (*ra.CommitInfo, error) {
@@ -77,6 +85,7 @@ func (database *Database) Commit(ctx context.Context, session ra.Session, target
 		return nil, err
 	}
 	if rootNode != nil {
+		rootNode.notify(options.Notify, notify.ActionCommitModified)
 		err = sendPropertyChanges(ctx, root.ChangeProp, rootNode.info.BaseProperties, rootNode.properties)
 	}
 	if err == nil {
@@ -101,7 +110,7 @@ func (database *Database) Commit(ctx context.Context, session ra.Session, target
 			err = delta.PathDriverRevisions(ctx, root, commitPaths(nodes), func(relpath string) svn.Revnum {
 				return directoryRevisions[relpath]
 			}, func(ctx context.Context, parent delta.DirEditor, relpath string) (delta.DirEditor, error) {
-				return database.driveCommitNode(ctx, parent, relpath, nodes)
+				return database.driveCommitNode(ctx, parent, relpath, nodes, options.Notify)
 			})
 		}
 	}
@@ -109,6 +118,9 @@ func (database *Database) Commit(ctx context.Context, session ra.Session, target
 		err = root.Close(ctx)
 	}
 	if err == nil {
+		if options.Notify != nil {
+			options.Notify(notify.Notify{Action: notify.ActionCommitFinalizing, Path: targetPath})
+		}
 		err = editor.CloseEdit(ctx)
 	} else {
 		_ = editor.AbortEdit(ctx)
@@ -118,6 +130,9 @@ func (database *Database) Commit(ctx context.Context, session ra.Session, target
 	}
 	if committed == nil {
 		return nil, fmt.Errorf("commit completed without revision information")
+	}
+	if options.Notify != nil {
+		options.Notify(notify.Notify{Action: notify.ActionCommitCompleted, Path: targetPath, Revision: committed.Revision})
 	}
 	if err := database.preparePostCommit(ctx, targetRelpath, nodes, rootNode, options); err != nil {
 		return committed, err
@@ -142,10 +157,21 @@ func (database *Database) Commit(ctx context.Context, session ra.Session, target
 	return committed, nil
 }
 
-func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirEditor, relpath string, nodes map[string]*commitNode) (delta.DirEditor, error) {
+func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirEditor, relpath string, nodes map[string]*commitNode, fn notify.Func) (delta.DirEditor, error) {
 	node := nodes[relpath]
-	if node.status.NodeStatus == StatusDeleted {
+	copiedAncestor := copiedDirectoryAncestor(nodes, relpath)
+	switch node.status.NodeStatus {
+	case StatusAdded:
+		if !copiedAncestor {
+			node.notify(fn, notify.ActionCommitAdded)
+		}
+	case StatusReplaced:
+		node.notify(fn, notify.ActionCommitReplaced)
+	case StatusDeleted:
+		node.notify(fn, notify.ActionCommitDeleted)
 		return nil, parent.DeleteEntry(ctx, relpath, node.info.Revision)
+	default:
+		node.notify(fn, notify.ActionCommitModified)
 	}
 	added := node.status.NodeStatus == StatusAdded || node.status.NodeStatus == StatusReplaced
 	if node.status.NodeStatus == StatusReplaced {
@@ -153,7 +179,6 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 			return nil, err
 		}
 	}
-	copiedAncestor := copiedDirectoryAncestor(nodes, relpath)
 	copySource := commitCopySource(database, node.info)
 	if node.info.Kind == svn.NodeDir {
 		var directory delta.DirEditor
@@ -182,6 +207,7 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 		return nil, err
 	}
 	if node.status.TextStatus == StatusModified || (added && copySource == nil) {
+		node.notify(fn, notify.ActionCommitPostfixTxdelta)
 		if err := sendTextDelta(ctx, file, node.base, node.working, !added || copySource != nil); err != nil {
 			return nil, err
 		}

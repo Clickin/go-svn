@@ -138,11 +138,10 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, target := range defaultTargets(flags.Args()) {
-		info, err := cmd.client.Commit(ctx, target, wc.CommitOptions{RevisionProperties: svn.Props{props.Log: []byte(logMessage)}, Depth: depth, KeepLocks: *keepLocks, IncludeExternals: *includeExternals, Changelists: changelists})
+		_, err := cmd.client.Commit(ctx, target, wc.CommitOptions{RevisionProperties: svn.Props{props.Log: []byte(logMessage)}, Depth: depth, KeepLocks: *keepLocks, IncludeExternals: *includeExternals, Changelists: changelists})
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 	}
 	return nil
 }

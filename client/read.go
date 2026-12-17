@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/internal/svnutf"
@@ -18,6 +19,53 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
+
+// Status returns the revision compared against, or InvalidRevnum for local status.
+func (client *Client) Status(ctx context.Context, target string, revision svn.Revision, options wc.StatusOptions, receive func(*wc.Status) error) (against svn.Revnum, err error) {
+	against = svn.InvalidRevnum
+	db, err := wc.Open(ctx, target, wc.Options{})
+	if err != nil {
+		return against, err
+	}
+	defer func() {
+		if closeErr := db.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+	if options.ShowUpdates {
+		info, err := db.Info(ctx, target)
+		if err != nil {
+			return against, err
+		}
+		if options.Session == nil {
+			anchor := info
+			if info.Kind != svn.NodeDir {
+				anchor, err = db.Info(ctx, filepath.Dir(info.Path))
+				if err != nil {
+					return against, err
+				}
+			}
+			options.Session, _, err = ra.Open(ctx, anchor.URL, client.Callbacks)
+			if err != nil {
+				return against, err
+			}
+			defer options.Session.Close()
+		}
+		if revision.Kind == svn.RevisionUnspecified {
+			revision.Kind = svn.RevisionHead
+		}
+		if options.Revision != nil {
+			against = *options.Revision
+		} else {
+			against, err = resolveWCRevision(ctx, options.Session, info, revision)
+			if err != nil {
+				return against, err
+			}
+			options.Revision = &against
+		}
+	}
+	return against, db.Status(ctx, target, options, receive)
+}
 
 type CatOptions struct {
 	InfoOptions

@@ -34,6 +34,8 @@ const (
 	ActionPropertyDeletedNonexistent
 	ActionRevisionPropertySet
 	ActionRevisionPropertyDeleted
+	ActionCommitFinalizing
+	ActionCommitCompleted
 )
 
 type Notify struct {

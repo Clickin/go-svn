@@ -47,7 +47,7 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 				return nil
 			}
 			if *xmlOutput {
-				result.Entries = append(result.Entries, makeLogXMLEntry(entry, *verbose))
+				result.Entries = append(result.Entries, makeLogXMLEntry(entry, *verbose, *quiet))
 			} else {
 				printLog(cmd.stdout, entry, *verbose, *quiet)
 			}
@@ -156,6 +156,7 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 
 func (cmd *command) proplist(ctx context.Context, args []string) error {
 	flags := newFlagSet("proplist", cmd.stderr)
+	quiet := flags.Bool("quiet", false, "omit property headings")
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	verbose := flags.Bool("verbose", false, "show property values")
 	flags.BoolVar(verbose, "v", false, "show property values")
@@ -191,7 +192,9 @@ func (cmd *command) proplist(ctx context.Context, args []string) error {
 			}
 			result.Targets = append(result.Targets, xmlTarget)
 		} else {
-			fmt.Fprintf(cmd.stdout, "Properties on '%s':\n", target)
+			if !*quiet {
+				fmt.Fprintf(cmd.stdout, "Properties on '%s':\n", target)
+			}
 			for _, name := range names {
 				fmt.Fprintf(cmd.stdout, "  %s\n", name)
 				if *verbose {
@@ -311,7 +314,7 @@ type logXMLEntry struct {
 	Author   string       `xml:"author,omitempty"`
 	Date     string       `xml:"date,omitempty"`
 	Paths    []logXMLPath `xml:"paths>path,omitempty"`
-	Message  string       `xml:"msg"`
+	Message  *string      `xml:"msg,omitempty"`
 }
 
 type logXMLPath struct {
@@ -324,8 +327,11 @@ type logXMLPath struct {
 	Path         string      `xml:",chardata"`
 }
 
-func makeLogXMLEntry(entry *svn.LogEntry, changedPaths bool) logXMLEntry {
-	result := logXMLEntry{Revision: entry.Revision, Author: entry.Author, Date: formatXMLTime(entry.Date), Message: entry.Message}
+func makeLogXMLEntry(entry *svn.LogEntry, changedPaths, quiet bool) logXMLEntry {
+	result := logXMLEntry{Revision: entry.Revision, Author: entry.Author, Date: formatXMLTime(entry.Date)}
+	if !quiet {
+		result.Message = &entry.Message
+	}
 	if changedPaths {
 		for _, change := range entry.ChangedPaths {
 			path := logXMLPath{Action: string(change.Action), Kind: change.NodeKind.String(), TextMods: tristateXML(change.TextModified), PropMods: tristateXML(change.PropsModified), CopyfromPath: change.CopyfromPath, Path: change.Path}
@@ -345,9 +351,12 @@ func printLog(output interface{ Write([]byte) (int, error) }, entry *svn.LogEntr
 	if entry.Message != "" {
 		lines = strings.Count(entry.Message, "\n") + 1
 	}
-	fmt.Fprintf(output, "r%d | %s | %s | %d line", entry.Revision, entry.Author, formatXMLTime(entry.Date), lines)
-	if lines != 1 {
-		fmt.Fprint(output, "s")
+	fmt.Fprintf(output, "r%d | %s | %s", entry.Revision, entry.Author, formatXMLTime(entry.Date))
+	if !quiet {
+		fmt.Fprintf(output, " | %d line", lines)
+		if lines != 1 {
+			fmt.Fprint(output, "s")
+		}
 	}
 	fmt.Fprintln(output)
 	if verbose && len(entry.ChangedPaths) != 0 {

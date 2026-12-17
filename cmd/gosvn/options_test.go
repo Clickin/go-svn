@@ -51,6 +51,72 @@ func TestDisplayWCPaths(t *testing.T) {
 	}
 }
 
+func TestCommitNotifications(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", repo.URL(), "wc")
+	t.Chdir("wc")
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(name, []byte("text"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", name)
+	}
+	if got := runCLI(t, "ci", "-madd"); got != "Adding         a\nAdding         b\nTransmitting file data ..done\nCommitting transaction...\nCommitted revision 1.\n" {
+		t.Fatal(got)
+	}
+	runCLI(t, "co", repo.URL(), "../stale")
+	if err := os.WriteFile("a", []byte("changed"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "rm", "b")
+	if got := runCLI(t, "ci", "-mchange"); got != "Sending        a\nDeleting       b\nTransmitting file data .done\nCommitting transaction...\nCommitted revision 2.\n" {
+		t.Fatal(got)
+	}
+	file := filepath.Join("..", "stale", "a")
+	if got := runCLI(t, "st", "-u", file); got != "        *        1   "+file+"\nStatus against revision:      2\n" {
+		t.Fatal(got)
+	}
+	if got := runCLI(t, "st", "-u", "--xml", "../stale"); !strings.Contains(got, `<repos-status item="deleted" props="none">`) || !strings.Contains(got, `<repos-status item="modified" props="none">`) {
+		t.Fatal(got)
+	}
+	runCLI(t, "up", "../stale")
+	runCLI(t, "ps", "key", "value", "a")
+	if got := runCLI(t, "ci", "-mprops"); got != "Sending        a\nCommitting transaction...\nCommitted revision 3.\n" {
+		t.Fatal(got)
+	}
+	if got := runCLI(t, "st", "-uv", "--xml", file); !strings.Contains(got, `<repos-status item="none" props="modified">`) {
+		t.Fatal(got)
+	}
+}
+
+func TestRemoteStatus(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "mkdir", repo.URL()+"/dir", "-mseed")
+	runCLI(t, "co", repo.URL(), "wc")
+	runCLI(t, "mkdir", repo.URL()+"/dir/sub", "-madd")
+	t.Chdir("wc")
+	if got := runCLI(t, "st", "-u"); !strings.Contains(got, "        *        1   dir\n") || !strings.Contains(got, "        *            "+filepath.Join("dir", "sub")+"\n") || !strings.HasSuffix(got, "Status against revision:      2\n") {
+		t.Fatal(got)
+	}
+	if got := runCLI(t, "st", "-uq"); strings.Contains(got, "sub") || !strings.Contains(got, "*") {
+		t.Fatal(got)
+	}
+	if got := runCLI(t, "st", "-uvq", "-r1"); strings.Contains(got, "*") || !strings.Contains(got, "Status against revision:      1") {
+		t.Fatal(got)
+	}
+	if got := runCLI(t, "st", "--show-updates", "--xml", "dir"); !strings.Contains(got, `<repos-status item="added" props="none">`) || !strings.Contains(got, `<against revision="2">`) {
+		t.Fatal(got)
+	}
+}
+
 func TestInterleavedOptions(t *testing.T) {
 	repo, err := repos.Create(context.Background(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -70,6 +136,35 @@ func TestInterleavedOptions(t *testing.T) {
 	}
 	if got := runCLI(t, "ls", repo.URL(), "-r1"); got != "one/\n" {
 		t.Fatal(got)
+	}
+}
+
+func TestQuiet(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"co", "-q", repo.URL(), "wc"}, {"mkdir", "wc/sub", "--quiet"},
+		{"ps", "key", "value", "wc/sub", "-q"}, {"ci", "wc", "-msecret", "--quiet"}, {"up", "wc", "-q"},
+	} {
+		if out := runCLI(t, args...); out != "" {
+			t.Errorf("%v: %q", args, out)
+		}
+	}
+	if out := runCLI(t, "pl", "-q", "wc/sub"); out != "  key\n" {
+		t.Fatal(out)
+	}
+	if out := runCLI(t, "log", "-q", "--xml", repo.URL()); strings.Contains(out, "<msg>") || !strings.Contains(out, "<logentry") {
+		t.Fatal(out)
+	}
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"add", "-q", "wc/missing"}, nil, &stdout, &stderr); code == 0 || stdout.Len() != 0 || stderr.Len() == 0 {
+		t.Fatalf("quiet failure: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if _, _, err := parseGlobalOptions([]string{"info", "-q"}); err == nil {
+		t.Fatal("info accepted -q")
 	}
 }
 
