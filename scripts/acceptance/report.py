@@ -25,7 +25,7 @@ def diagnose(block):
     cmd = block.rsplit('I: CMD: ', 1)[-1]
     missing = re.search(r"Unknown editor command '([^']+)'", cmd)
     error = re.search(r'^I: (\w+: E\d+: .+)$', cmd, re.M) or re.search(r'^[WE]: (.+)$', block, re.M)
-    client = ' '.join(cmd.removeprefix('/bin-svn/').split()[:2])
+    client = ' '.join(cmd.removeprefix('/bin-svn/').removeprefix('/tmp/bin-go/').split()[:2])
     if client == 'svn -m':
         try:
             client = 'svn ' + shlex.split(cmd.splitlines()[0])[3]

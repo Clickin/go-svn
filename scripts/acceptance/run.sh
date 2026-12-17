@@ -14,6 +14,10 @@ if [ "${1:-}" = --gosvnsync ]; then
     sync_mount="$out/svnsync:/bin-svn/svnsync:ro"
 fi
 case ${1:-} in
+    --go-client)
+        test -z "$sync_mount" || exit 2
+        GOOS=linux GOARCH=$(docker image inspect -f '{{.Architecture}}' "$image") CGO_ENABLED=0 \
+            go build -o "$out/svn" ./cmd/gosvn ;;
     --go-dav) cp "${GO_DAV_CMD:?set GO_DAV_CMD to a Linux executable}" "$out/go-dav" ;;
     --dav-v1|--dav-v2) ;;
     *) GOOS=linux GOARCH=$(docker image inspect -f '{{.Architecture}}' "$image") CGO_ENABLED=0 \

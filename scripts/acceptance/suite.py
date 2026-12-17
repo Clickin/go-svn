@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import re
 import socket
 import subprocess
@@ -7,7 +8,7 @@ import time
 from report import results
 
 
-def prepare(root):
+def prepare(root, go_client=False):
     # Bootstrap both pristine trees locally: otherwise missing commit aborts
     # the entire file before test 1. Test operations still use the selected transport.
     actions = root / 'svntest/actions.py'
@@ -18,6 +19,13 @@ def prepare(root):
     # TestRunner.list() omits @Wimp tests even though run() executes them.
     main = root / 'svntest/main.py'
     source = main.read_text()
+    if go_client:
+        setup = '      svntest.actions.setup_pristine_repositories()'
+        assert source.count(setup) == 1
+        # Only the two fixture imports need Apache; test imports use --bin.
+        source = source.replace(setup, "      test_client = svntest.main.svn_binary\n"
+                                "      svntest.main.svn_binary = '/bin-svn/svn'\n"
+                                + setup + "\n      svntest.main.svn_binary = test_client")
     omitted = 'else:\n          print(" %3d    %-5s  %s%s"'
     assert source.count(omitted) == 1
     # Windows FileNotFoundError omits the executable name.
@@ -32,20 +40,21 @@ def prepare(root):
 def execute(server, suite, root, port, cmd, args, env, log_path):
     listing = subprocess.check_output(args + ['--list'], cwd=root, env=env, text=True)
     expected = [int(n) for n in re.findall(r'^ *(\d+) +', listing, re.M)]
-    with log_path.open('wb') as log, subprocess.Popen(
-            cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT) as proc:
+    with log_path.open('wb') as log, (subprocess.Popen(
+            cmd, cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT) if cmd else nullcontext()) as proc:
         try:
-            for _ in range(100):
-                try:
-                    socket.create_connection(('127.0.0.1', port), 1).close()
-                    break
-                except ConnectionRefusedError:
-                    time.sleep(.05)
-            else:
-                raise RuntimeError(f'{server} not ready')
+            if proc:
+                for _ in range(100):
+                    try:
+                        socket.create_connection(('127.0.0.1', port), 1).close()
+                        break
+                    except ConnectionRefusedError:
+                        time.sleep(.05)
+                else:
+                    raise RuntimeError(f'{server} not ready')
             result = subprocess.run(args + ['--set-log-level=INFO', '--cleanup'], cwd=root,
                                     env=env, stdout=log, stderr=subprocess.STDOUT, timeout=1800)
-            if result.returncode not in (0, 1) or proc.poll() is not None:
+            if result.returncode not in (0, 1) or (proc and proc.poll() is not None):
                 raise RuntimeError(f'{server} {suite} aborted')
             rows = results(log_path, suite)
             if list(rows) != expected:
@@ -53,4 +62,5 @@ def execute(server, suite, root, port, cmd, args, env, log_path):
             print(server, suite, len(rows), 'tests', flush=True)
             return (server, suite), rows
         finally:
-            proc.terminate()
+            if proc:
+                proc.terminate()

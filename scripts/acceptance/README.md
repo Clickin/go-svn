@@ -18,6 +18,16 @@ The Docker build copies the read-only source and builds the CLI (including ra_se
 
 `httpd.sh` uses the 1.15.0 `davautocheck.sh` location generator with Debian httpd 2.4. HTTPv2 and HTTPv1 refer to Subversion's DAV protocols (`SVNAdvertiseV2Protocol on/off`), not HTTP/2. Basic auth uses `htpasswd -s` (`{SHA}` plus base64 SHA-1), readable with Go's standard library. These unsalted hashes are **only for the suite's public test credentials**, not for deployment.
 
+## Linux client comparison
+
+```sh
+scripts/acceptance/run.sh --go-client          # Apache svnserve
+scripts/acceptance/run.sh --go-client --dav    # Apache DAV HTTPv2
+scripts/acceptance/run.sh --go-client --local  # file://, no server
+```
+
+Append suite stems as above. These compare `apache-client.tsv` with `go-client.tsv` on the **same transport**, not two servers. The host builds `./cmd/gosvn` as Linux `svn` for the image architecture with CGO disabled. The Go lane's `--bin` links only `svn` to that build; all other binaries and test helpers stay Apache's. Do not combine with `--gosvnsync`. Both lanes use Apache for the two pristine fixture imports (see setup exception below), never for test checkouts or test imports. Status differences still exit 1. Inspect the first failed assertion in each log: a setup checkout mismatch can mask the operation named in the title. The server-oriented `classification` and `wire` guesses are not client diagnoses.
+
 ## AT-02 release gate
 
 Release only when the **same candidate commit** completes all 62 suites with **0 status differences** on each of Linux svnserve, Linux DAV, Windows svnserve and Windows DAV, each against its matching Apache server. No allowlist, including historical differences below. Missing results, failed jobs and subset runs do not qualify. The Apache-only `--dav-v1` and `--dav-v2` comparisons do not count.
