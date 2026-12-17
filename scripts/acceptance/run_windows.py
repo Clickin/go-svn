@@ -22,8 +22,9 @@ def httpd_command(addr, home, bins):
     end = source.index('__EOF__', source.index('/REDIRECT-TEMP-', start))
     fragment = 'cat <<__EOF__\n' + source[start:end] + '__EOF__\n'
     fragment = fragment.replace('$ABS_BUILDDIR/subversion/tests', '$ABS_BUILDDIR')
+    fragment = fragment.replace('cat >> "$HTTPD_CFG"', 'cat')
     path = home.as_posix()
-    env = dict(os.environ, HTTPD_CFG='/dev/stdout', ABS_BUILDDIR=path,
+    env = dict(os.environ, ABS_BUILDDIR=path,
                HTTPD_USERS=f'"{path}/users"', HTTPD_GROUPS=f'"{path}/groups"',
                HTTPD_DONTDOTHAT=path + '/dontdothat', ADVERTISE_V2_PROTOCOL='on',
                CACHE_REVPROPS_SETTING='off', BLOCK_READ_SETTING='off', SVN_PATH_AUTHZ_LINE='')
@@ -49,7 +50,7 @@ TypesConfig mime.types
 DavLockDB lock.db
 """ + locations)
     # Single-process mode: terminating the suite must also release all repo handles.
-    return [bins / 'httpd.exe', '-X', '-f', config]
+    return [bins / 'httpd.exe', '-X', '-d', home, '-f', config]
 
 
 def run(server, binary, script, bins, out, httpd_version):
@@ -124,7 +125,11 @@ def main():
     with ThreadPoolExecutor(2) as pool:
         jobs = [pool.submit(run, name, binary, scripts[s], bins, out, httpd_version)
                 for s in suites for name, binary in servers.items()]
-        data = dict(job.result() for job in jobs)
+        try:
+            data = dict(job.result() for job in jobs)
+        finally:
+            for job in jobs:
+                job.cancel()
     for server in servers:
         counts = Counter()
         for s in sorted(suites):
