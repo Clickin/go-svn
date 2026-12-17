@@ -152,11 +152,12 @@ type LogOptions struct {
 	Limit                int
 	DiscoverChangedPaths bool
 	StopOnCopy           bool
-	IncludeMerged        bool
-	RevisionProperties   []string
-	Search               []string
-	DiffOutput           io.Writer
-	DiffOptions          DiffOptions
+	// IncludeMerged delivers HasChildren groups terminated by svn.InvalidRevnum.
+	IncludeMerged      bool
+	RevisionProperties []string
+	Search             []string
+	DiffOutput         io.Writer
+	DiffOptions        DiffOptions
 }
 
 func (client *Client) Log(ctx context.Context, targetValue string, options LogOptions, callback func(*svn.LogEntry) error) error {
@@ -182,18 +183,36 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 		if err != nil {
 			return err
 		}
+		var parents []bool // Whether each open merge was delivered after search filtering.
 		err = target.session.Log(ctx, ra.LogOptions{
 			Paths: []string{target.path}, Start: start, End: end, DiscoverChangedPaths: options.DiscoverChangedPaths,
 			StrictNodeHistory: options.StopOnCopy, IncludeMerged: options.IncludeMerged, RevProps: options.RevisionProperties,
 		}, func(entry *svn.LogEntry) error {
-			// shortcut: drops merged-history nesting markers the RA layer now sends (svn_types.h:949-951); expose them when the client API gains nesting.
-			if !entry.Revision.IsValid() || !matchesLogSearch(entry, options.Search) {
+			depth := len(parents)
+			if depth == 0 && options.Limit > 0 && delivered >= options.Limit {
 				return nil
 			}
-			if options.Limit > 0 && delivered >= options.Limit {
+			if !entry.Revision.IsValid() {
+				if depth == 0 {
+					return nil
+				}
+				sent := parents[depth-1]
+				parents = parents[:depth-1]
+				if sent {
+					return callback(entry)
+				}
 				return nil
 			}
-			delivered++
+			match := matchesLogSearch(entry, options.Search)
+			if entry.HasChildren {
+				parents = append(parents, match)
+			}
+			if !match {
+				return nil
+			}
+			if depth == 0 {
+				delivered++
+			}
 			if err := callback(entry); err != nil {
 				return err
 			}
@@ -320,6 +339,10 @@ func (client *Client) Mergeinfo(ctx context.Context, targetValue string, revisio
 }
 
 func (client *Client) MergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum) ([]svn.Revnum, error) {
+	return client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, nil)
+}
+
+func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, partial map[svn.Revnum]bool) ([]svn.Revnum, error) {
 	source, err := client.resolveTarget(ctx, sourceValue, InfoOptions{Revision: revision})
 	if err != nil {
 		return nil, err
@@ -374,8 +397,13 @@ func (client *Client) MergeinfoRevisions(ctx context.Context, sourceValue, targe
 			if "/"+strings.Trim(mergeSource, "/") != sourcePath {
 				continue
 			}
-			for _, mergedRevision := range mergeinfo.ToRevs(ranges) {
-				merged[mergedRevision] = true
+			for _, span := range mergeinfo.Normalize(ranges) {
+				for rev := span.Start + 1; rev <= span.End; rev++ {
+					merged[rev] = true
+					if partial != nil && !span.Inheritable {
+						partial[rev] = true
+					}
+				}
 			}
 		}
 	}
@@ -392,13 +420,17 @@ func (client *Client) MergeinfoLog(ctx context.Context, sourceValue, targetValue
 	if callback == nil {
 		return fmt.Errorf("%w: nil mergeinfo log callback", svn.ErrIncorrectParams)
 	}
-	revisions, err := client.MergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end)
+	partial := make(map[svn.Revnum]bool)
+	revisions, err := client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, partial)
 	if err != nil {
 		return err
 	}
 	for index := len(revisions) - 1; index >= 0; index-- {
 		item := numericRevision(revisions[index])
-		if err := client.Log(ctx, sourceValue, LogOptions{InfoOptions: InfoOptions{Revision: item}, Ranges: []svn.RevisionRange{{Start: item, End: item}}, DiscoverChangedPaths: true}, callback); err != nil {
+		if err := client.Log(ctx, sourceValue, LogOptions{InfoOptions: InfoOptions{Revision: item}, Ranges: []svn.RevisionRange{{Start: item, End: item}}, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
+			entry.NonInheritable = partial[entry.Revision]
+			return callback(entry)
+		}); err != nil {
 			return err
 		}
 	}
