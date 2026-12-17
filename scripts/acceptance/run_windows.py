@@ -16,7 +16,8 @@ from suite import execute, prepare
 def run(server, binary, script, bins, out):
     suite = script.name.removesuffix('_tests.py')
     log = out / f'{server}-{suite}.log'
-    with tempfile.TemporaryDirectory() as tmp:
+    # Match svn's absolute paths even when TEMP contains an 8.3 alias (RUNNER~1).
+    with tempfile.TemporaryDirectory(dir=Path(tempfile.gettempdir()).resolve()) as tmp:
         root = Path(tmp) / 'cmdline'
         shutil.copytree(script.parent, root)
         prepare(root)
