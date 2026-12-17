@@ -1,8 +1,13 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package repos
 
-import "os/exec"
+import (
+	"context"
+	"os/exec"
+)
 
 // CommandContext kills the child; WaitDelay bounds inherited pipes.
-func configureHookProcess(*exec.Cmd) {}
+func hookCommand(ctx context.Context, path string, args []string) *exec.Cmd {
+	return exec.CommandContext(ctx, path, args...)
+}
