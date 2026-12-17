@@ -45,7 +45,8 @@ func TestHTTPv2CommitEditorRequestSequence(t *testing.T) {
 			writer.Header().Set("SVN-Rev-Stub", "/repo/!svn/rev")
 			writer.Header().Set("SVN-Txn-Root-Stub", "/repo/!svn/txr")
 			writer.Header().Set("SVN-Txn-Stub", "/repo/!svn/txn")
-			writer.Header().Set("SVN-Supported-Posts", "create-txn-with-props")
+			writer.Header().Add("SVN-Supported-Posts", "create-txn")
+			writer.Header().Add("SVN-Supported-Posts", "create-txn-with-props")
 			writer.Header().Set("DAV", "http://subversion.tigris.org/xmlns/dav/svn/svndiff2")
 		case http.MethodPost:
 			writer.Header().Set("SVN-Txn-Name", "1-1")
@@ -214,6 +215,10 @@ func TestCommitRollsBackTransactionWhenRevpropsFail(t *testing.T) {
 			writer.Header().Set("SVN-Txn-Name", "1-1")
 			writer.WriteHeader(http.StatusCreated)
 		case "PROPPATCH":
+			body, err := io.ReadAll(request.Body)
+			if err != nil || !strings.Contains(string(body), "<D:set>") || strings.Contains(string(body), "<D:remove>") {
+				t.Errorf("empty log must be set: %s (%v)", body, err)
+			}
 			writer.WriteHeader(http.StatusForbidden)
 		case http.MethodDelete:
 			deleted.Store(true)
@@ -222,7 +227,7 @@ func TestCommitRollsBackTransactionWhenRevpropsFail(t *testing.T) {
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
-	editor, err := session.GetCommitEditor(context.Background(), svn.Props{"svn:log": []byte("message")}, nil, false, nil)
+	editor, err := session.GetCommitEditor(context.Background(), svn.Props{"svn:log": []byte("")}, nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

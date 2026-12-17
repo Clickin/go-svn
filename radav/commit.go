@@ -831,7 +831,8 @@ func cloneDAVProps(properties svn.Props) svn.Props {
 	}
 	copy := make(svn.Props, len(properties))
 	for name, value := range properties {
-		copy[name] = append([]byte(nil), value...)
+		// A new transaction sets every supplied revprop; nil means remove in PROPPATCH.
+		copy[name] = append([]byte{}, value...)
 	}
 	return copy
 }
