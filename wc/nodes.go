@@ -183,7 +183,9 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		}
 		info.Checksum = &checksum
 	}
-	if metadata.reposPath != "" {
+	if metadata.reposPath == "" && metadata.reposID != 0 {
+		info.URL = database.repository.Root
+	} else if metadata.reposPath != "" {
 		baseURL, err := url.Parse(database.repository.Root)
 		if err != nil {
 			return nil, err

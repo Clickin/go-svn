@@ -19,6 +19,35 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+func TestCommitRepositoryRoot(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitRepositoryRoot(t, client.New(nil), repo.URL())
+}
+
+func commitRepositoryRoot(t *testing.T, c *client.Client, rootURL string) {
+	t.Helper()
+	ctx := t.Context()
+	wcPath := filepath.Join(t.TempDir(), "wc")
+	rev, err := c.Checkout(ctx, rootURL, wcPath, svn.InvalidRevnum, wc.UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(wcPath, "file")
+	if err := os.WriteFile(file, []byte("test"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Add(ctx, file, wc.AddOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := c.Commit(ctx, wcPath, wc.CommitOptions{Depth: svn.DepthInfinity, RevisionProperties: svn.Props{"svn:log": []byte("root")}}); err != nil || info == nil || info.Revision != rev+1 {
+		t.Fatalf("commit = %#v, %v", info, err)
+	}
+}
+
 func TestCopyURLPinsExternals(t *testing.T) {
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
