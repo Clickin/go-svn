@@ -2,6 +2,9 @@ package servers
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"net"
 	"net/http"
@@ -16,6 +19,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/repos"
 )
 
 type DockerOptions struct {
@@ -84,10 +88,21 @@ func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 			t.Fatal(err)
 		}
 	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	defer client.CloseIdleConnections()
 	scheme := "http"
 	if options.TLS {
 		scheme = "https"
-		writeTestCertificate(t, dir, "127.0.0.1")
+		cert, _ := writeTestCertificate(t, dir, "127.0.0.1")
+		pem, err := os.ReadFile(cert)
+		if err != nil {
+			t.Fatal(err)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			t.Fatal("invalid Docker test certificate")
+		}
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
 		write("tls.conf", []byte("SSLEngine On\nSSLCertificateFile /run/go-svn/options/server-cert.pem\nSSLCertificateKeyFile /run/go-svn/options/server-key.pem\n"))
 	}
 	var authzFile string
@@ -142,14 +157,18 @@ func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 
 	ctx, cancel := context.WithTimeout(context.Background(), options.StartupTimeout)
 	defer cancel()
-	for name, address := range map[string]string{
-		"svnserve": net.JoinHostPort("127.0.0.1", svnPort),
-		"httpd":    net.JoinHostPort("127.0.0.1", httpPort),
-	} {
-		if err := waitForAddress(ctx, address, name == "httpd" && !options.TLS); err != nil {
-			servers.Close()
-			t.Fatalf("wait for Docker %s: %v", name, err)
-		}
+	if err := waitForAddress(ctx, net.JoinHostPort("127.0.0.1", svnPort), nil, options); err != nil {
+		t.Fatalf("wait for Docker svnserve: %v", err)
+	}
+	// SVNParentPath itself returns 500 for OPTIONS. Replay fixtures start empty.
+	probe := "probe-" + rand.Text()
+	probePath := filepath.Join(repositoriesRoot, probe)
+	if _, err := repos.Create(ctx, probePath, repos.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(probePath)
+	if err := waitForAddress(ctx, servers.HTTPURL+probe, client, options); err != nil {
+		t.Fatalf("wait for Docker httpd: %v\n%s", err, servers.Output())
 	}
 	return servers
 }
@@ -185,19 +204,22 @@ func dockerComposePath(t testing.TB) string {
 	return path
 }
 
-func waitForAddress(ctx context.Context, address string, probeHTTP bool) error {
+func waitForAddress(ctx context.Context, address string, client *http.Client, options DockerOptions) error {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		// Docker may accept TCP connections before httpd is listening.
-		if probeHTTP {
-			req, err := http.NewRequestWithContext(ctx, http.MethodHead, "http://"+address+"/", nil)
+		if client != nil {
+			req, err := http.NewRequestWithContext(ctx, http.MethodOptions, address, nil)
 			if err != nil {
 				return err
 			}
-			if resp, err := http.DefaultClient.Do(req); err == nil {
+			req.SetBasicAuth(options.Username, options.Password)
+			if resp, err := client.Do(req); err == nil {
 				resp.Body.Close()
-				return nil
+				if resp.StatusCode == http.StatusOK && resp.Header.Get("DAV") != "" {
+					return nil
+				}
 			}
 		} else if conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address); err == nil {
 			conn.Close()

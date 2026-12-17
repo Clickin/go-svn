@@ -4,9 +4,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestOracleLocale(t *testing.T) {
+	SkipUnlessIntegration(t)
+	env := exec.Command("svn", "--version").Environ()
+	for _, want := range []string{"LC_ALL=C", "LANG=C"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("svn child environment missing %s", want)
+		}
+	}
+}
 
 func TestGoldenUpdateFlow(t *testing.T) {
 	original := *updateGoldens

@@ -45,6 +45,7 @@ func write(t *testing.T, name, data string) {
 func fixture(t *testing.T) string {
 	dir := t.TempDir()
 	t.Setenv("LC_ALL", "C")
+	t.Setenv("LANG", "C")
 	mustRun(t, dir, "svnadmin", "create", "repo")
 	write(t, dir+"/repo/conf/svnserve.conf", "[general]\nanon-access = none\nauth-access = write\npassword-db = passwd\n")
 	write(t, dir+"/repo/conf/passwd", "[users]\nalice = secret\n")

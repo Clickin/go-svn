@@ -1,10 +1,32 @@
 package servers
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestDockerDAVReadiness(t *testing.T) {
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("DAV", "1,2")
+		if r.Method != http.MethodOptions || r.URL.Path != "/svn/repo" || attempts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := waitForAddress(ctx, server.URL+"/svn/repo", server.Client(), DockerOptions{})
+	server.Close()
+	if err != nil || attempts < 2 {
+		t.Fatalf("DAV readiness after %d attempts: %v", attempts, err)
+	}
+}
 
 func TestDockerComposePath(t *testing.T) {
 	t.Setenv("GOSVN_DOCKER_COMPOSE", "")
