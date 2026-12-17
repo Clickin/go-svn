@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
@@ -96,6 +97,26 @@ func TestCloseEditFailureDoesNotWaitForAbort(t *testing.T) {
 	}
 	if err := <-serverDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReportEarlyServerFailure(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	conn := newConnection(client, nil, "", "", false)
+	go func() {
+		_, _ = NewReader(server).Decode()
+		w := NewWriter(server)
+		_ = writeTestItem(w, commandResponse("success", List(), String(nil)))
+		_ = writeTestItem(w, commandResponse("failure", List(Number(uint64(svn.ErrFSNoSuchRevision)), String([]byte("No such revision 2")), String(nil), Number(0))))
+	}()
+	conn.mu.Lock()
+	report := &reporter{conn: conn, editor: delta.Noop()}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := report.FinishReport(ctx); !errors.Is(err, svn.ErrFSNoSuchRevision) || ctx.Err() != nil {
+		t.Fatalf("finish: %v, context: %v", err, ctx.Err())
 	}
 }
 

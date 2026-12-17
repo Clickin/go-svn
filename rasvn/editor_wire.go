@@ -11,6 +11,11 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// A failure in place of editor commands is the report's final response.
+type peerFailure struct{ error }
+
+func (e peerFailure) Unwrap() error { return e.error }
+
 type editorDriver struct {
 	conn   interface{ write(Item) error }
 	editor delta.Editor
@@ -50,7 +55,7 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 			err = malformed("invalid editor command")
 		}
 		if err == nil && item.List[0].Word == "failure" {
-			err = decodeFailure(item.List[1].List)
+			err = peerFailure{decodeFailure(item.List[1].List)}
 		}
 		if err != nil {
 			driver.abortDeltas(err)
