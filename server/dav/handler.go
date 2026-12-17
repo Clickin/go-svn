@@ -1,4 +1,4 @@
-// Package dav serves read-only Subversion HTTPv1 and HTTPv2 requests.
+// Package dav serves Subversion HTTPv1 reads and HTTPv2 reads and commits.
 package dav
 
 import (
@@ -18,6 +18,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
@@ -32,7 +33,7 @@ type Handler struct {
 	RootPath   string                     // SVNPath: serve this repository directly.
 	MountPath  string                     // Decoded URL prefix, e.g. /svn; empty for the server root.
 	User       func(*http.Request) string // Authenticated identity supplied by middleware; nil means anonymous.
-	AuthzFile  string                     // AuthzSVNAccessFile, reloaded for each request; empty allows all reads.
+	AuthzFile  string                     // AuthzSVNAccessFile, reloaded for each request; empty allows all access.
 	IndexXSLT  string                     // SVNIndexXSLT stylesheet URI; empty serves HTML directory listings.
 	DisableV2  bool                       // Advertise only HTTPv1 discovery resources.
 	Logger     *slog.Logger               // Optional diagnostics; requests and credentials are not logged.
@@ -44,11 +45,15 @@ const (
 )
 
 type resource struct {
-	kind, name string
-	rev        svn.Revnum
+	kind, name, id string
+	rev            svn.Revnum
 }
 type request struct {
 	*ralocal.Session
+	repository       *repos.Repository
+	rules            *authz.Authz
+	txn              fs.Txn
+	tree             fs.TxnRoot
 	ctx              context.Context
 	r                *http.Request
 	w                http.ResponseWriter
@@ -102,6 +107,11 @@ func parseResource(p, label string, head svn.Revnum) (resource, error) {
 		switch a.kind {
 		case "vcc", "me":
 			if a.kind == "vcc" && rest != "default" || a.kind == "me" && rest != "" {
+				return a, svn.ErrFSNotFound
+			}
+		case "txn", "txr", "vtxn", "vtxr": // mod_dav_svn/repos.c:490-595.
+			a.id, a.name, _ = strings.Cut(rest, "/")
+			if a.id == "" || a.stub() && a.name != "" {
 				return a, svn.ErrFSNotFound
 			}
 		case "rev", "bln", "rvr", "bc", "ver":
@@ -170,7 +180,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		user = h.User(r)
 	}
 	s.SetUser(user)
-	q := &request{Session: s, ctx: ctx, r: r, w: w, root: root, repo: name, indexXSLT: h.IndexXSLT, v2: !h.DisableV2}
+	q := &request{Session: s, repository: repo.WithUser(user), ctx: ctx, r: r, w: w, root: root, repo: name, indexXSLT: h.IndexXSLT, v2: !h.DisableV2}
 	q.youngest, e = s.LatestRevision(ctx)
 	if e == nil {
 		q.uuid, e = s.UUID(ctx)
@@ -186,14 +196,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if e == nil && h.AuthzFile != "" {
 		e = q.authorize(h.AuthzFile, user)
 	}
+	if e == nil && q.id != "" {
+		if !q.v2 {
+			e = svn.ErrFSNotFound
+		} else {
+			e = q.openTxn()
+		}
+	}
 	if e == nil {
 		switch r.Method {
+		case "POST", "PUT", "DELETE", "COPY", "MKCOL", "MERGE", "PROPPATCH":
+			e = q.writeRequest()
 		case "OPTIONS":
 			e = q.options(h.DisableV2)
 		case "PROPFIND":
 			e = q.propfind()
 		case "GET", "HEAD":
-			e = q.get()
+			if q.id != "" {
+				e = svn.ErrFSNotFound
+			} else {
+				e = q.get()
+			}
 		case "REPORT":
 			e = q.report()
 		default:
@@ -208,9 +231,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		code, _ := svn.ErrorCode(e)
 		status := 500
 		switch code {
-		case svn.ErrAuthzUnreadable, svn.ErrAuthzRootUnreadable, svn.ErrRANotAuthorized:
+		case svn.ErrAuthzUnwritable, svn.ErrAuthzUnreadable, svn.ErrAuthzRootUnreadable, svn.ErrRANotAuthorized:
 			status = 403
-		case svn.ErrFSNotFound, svn.ErrFSNoSuchRevision:
+		case svn.ErrFSAlreadyExists:
+			status = 405
+		case svn.ErrRAOutOfDate, svn.ErrFSConflict:
+			status = 409
+		case svn.ErrFSLockOwnerMismatch, svn.ErrFSPathAlreadyLocked:
+			status = 423
+		case svn.ErrFSPropBasevalueMismatch:
+			status = 412
+		case svn.ErrFSNoSuchTransaction, svn.ErrFSMalformedTxnID, svn.ErrFSNotFound, svn.ErrFSNoSuchRevision:
 			status = 404
 		case svn.ErrUnsupportedFeature:
 			status = 501
@@ -218,26 +249,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status = 400
 		}
 		message := http.StatusText(status)
+		// mod_dav_svn/util.c:139-166. Only protocol and hook messages are public.
+		switch code {
+		case svn.ErrFSAlreadyExists, svn.ErrReposHookFailure, svn.ErrRAOutOfDate, svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrChecksumMismatch, svn.ErrFSConflict, svn.ErrReposDisabledFeature:
+			message = e.Error()
+		}
 		if de, ok := e.(davError); ok {
 			status, message, code = de.status, de.message, svn.ErrRADAVRequestFailed
 		}
 		if h.Logger != nil {
 			h.Logger.DebugContext(ctx, "DAV request failed", "status", status, "code", int(code))
 		}
-		// mod_dav delegates absent resources to httpd, unlike missing revisions.
-		if code == svn.ErrFSNotFound && r.Method != "REPORT" {
+		// repos.c:4243-4250: COPY errors identify the missing destination, not the source URI.
+		copyTargetMissing := code == svn.ErrFSNotFound && r.Method == "COPY" && q.tree != nil
+		if copyTargetMissing {
+			message = fmt.Sprintf("File not found: transaction '%s', path '/%s'", q.txn.Name(), q.name)
+		}
+		// mod_dav delegates these errors to httpd. Omit its server signature.
+		if code == svn.ErrFSPathAlreadyLocked || status == 403 || code == svn.ErrFSNoSuchTransaction || code == svn.ErrFSNotFound && r.Method != "REPORT" && !copyTargetMissing {
 			w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
-			w.WriteHeader(404)
+			w.WriteHeader(status)
 			if r.Method != "HEAD" {
-				fmt.Fprint(w, `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+				detail := map[int]string{403: "You don't have permission to access this resource.", 404: "The requested URL was not found on this server.", 423: "The requested resource is currently locked.\nThe lock must be released or proper identification\ngiven before the method can be applied."}
+				fmt.Fprintf(w, `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
 <html><head>
-<title>404 Not Found</title>
+<title>%d %s</title>
 </head><body>
-<h1>Not Found</h1>
-<p>The requested URL was not found on this server.</p>
+<h1>%s</h1>
+<p>%s</p>
 <hr>
 </body></html>
-`)
+`, status, message, message, detail[status])
 			}
 			return
 		}
@@ -249,12 +291,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if code == svn.ErrFSNoSuchRevision {
 			message = fmt.Sprintf("No such revision %d", q.rev)
 		}
-		body := davxml.Error{XMLName: xml.Name{Space: davxml.DAV, Local: "error"}}
-		body.Human.Namespace = "http://apache.org/dav/xmlns"
-		body.Human.Code = strconv.Itoa(int(code))
-		body.Human.Text = "\n" + message + "\n"
-		io.WriteString(w, declaration)
-		_ = xml.NewEncoder(w).Encode(body)
+		// util.c:775-794. ra_serf's multistatus parser needs explicit prefixes.
+		fmt.Fprintf(w, declaration+`<D:error xmlns:D="%s" xmlns:m="http://apache.org/dav/xmlns" xmlns:C="%s"><C:error/><m:human-readable errcode="%d">
+%s
+</m:human-readable></D:error>`, davxml.DAV, davxml.SVN, code, escape(message))
 	}
 }
 func (q *request) authorize(file, user string) error {
@@ -267,19 +307,34 @@ func (q *request) authorize(file, user string) error {
 	if e != nil {
 		return e
 	}
+	q.rules = db
 	q.SetAuthz(func(_ context.Context, p string, write, recursive bool) (bool, error) {
 		need := authz.Read
 		if recursive {
 			need |= authz.Recursive
 		}
-		return !write && db.Check(q.repo, p, user, need), nil
+		if write {
+			need |= authz.Write
+		}
+		return db.Check(q.repo, p, user, need), nil
 	})
 	p := "/" + q.name
 	switch q.kind {
-	case "vcc", "me", "bln", "rev":
+	case "vcc", "me", "bln", "rev", "txn", "vtxn":
 		p = ""
 	}
-	if !db.Check(q.repo, p, user, authz.Read) {
+	// mod_authz_svn.c:596-672,799-816. MERGE needs write access somewhere.
+	need := authz.Read
+	if q.writing() {
+		need = authz.Write
+	}
+	switch q.r.Method {
+	case "COPY", "DELETE":
+		need |= authz.Recursive
+	case "MERGE":
+		p = ""
+	}
+	if !db.Check(q.repo, p, user, need) {
 		return svn.ErrAuthzUnreadable
 	}
 	return nil

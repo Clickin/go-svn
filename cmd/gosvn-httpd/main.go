@@ -65,9 +65,15 @@ func basic(h dav.Handler, data string) http.Handler {
 	}
 	h.User = func(r *http.Request) string { user, _, _ := r.BasicAuth(); return user }
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Keep anonymous reads, but require a known author for commits when
+		// a password file is configured (davautocheck.sh:605-609).
 		if r.Header.Get("Authorization") == "" {
-			h.ServeHTTP(challenge{w}, r)
-			return
+			switch r.Method {
+			case "POST", "PUT", "MKCOL", "DELETE", "COPY", "PROPPATCH", "MERGE":
+			default:
+				h.ServeHTTP(challenge{w}, r)
+				return
+			}
 		}
 		name, password, ok := r.BasicAuth()
 		sum := sha1.Sum([]byte(password))

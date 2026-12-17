@@ -1,0 +1,190 @@
+package dav
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"maps"
+	"os"
+	"path"
+	"slices"
+	"strings"
+
+	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/fsaccess"
+	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/authz"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+type lockList struct {
+	Locks []struct {
+		Path  string `xml:"lock-path"`
+		Token string `xml:"lock-token"`
+	} `xml:"lock"`
+}
+
+// version.c:1250-1390; repos.c:4380-4399. SVN sends tagged If lists on
+// edits, and paths relative to the request target in the MERGE/DELETE body.
+func (q *request) tokens(p string, list lockList) (map[string]string, error) {
+	tokens := map[string]string{}
+	for _, l := range list.Locks {
+		if !valid(l.Path) || strings.HasPrefix(l.Path, "/") {
+			return nil, svn.ErrIncorrectParams
+		}
+		tokens[path.Join(p, l.Path)] = strings.TrimSpace(l.Token)
+	}
+	s := strings.TrimSpace(strings.Join(q.r.Header.Values("If"), " "))
+	for s != "" {
+		name := p
+		if strings.HasPrefix(s, "<") {
+			tag, rest, ok := strings.Cut(s[1:], ">")
+			if !ok {
+				return nil, svn.ErrIncorrectParams
+			}
+			a, e := q.target(tag)
+			if e != nil {
+				return nil, e
+			}
+			name = "/" + a.name
+			s = strings.TrimSpace(rest)
+		}
+		if !strings.HasPrefix(s, "(") {
+			return nil, svn.ErrIncorrectParams
+		}
+		condition, rest, ok := strings.Cut(s[1:], ")")
+		condition = strings.TrimSpace(condition)
+		if !ok || len(condition) < 3 || condition[0] != '<' || condition[len(condition)-1] != '>' {
+			return nil, svn.ErrIncorrectParams
+		}
+		tokens[name] = condition[1 : len(condition)-1]
+		s = strings.TrimSpace(rest)
+	}
+	for name, t := range tokens {
+		if strings.ContainsAny(t, "\r\n\x00|<>") || !q.allowed(name, authz.Write) {
+			return nil, svn.ErrAuthzUnwritable
+		}
+	}
+	return tokens, nil
+}
+func (q *request) checkLocks(p string, recursive bool) error {
+	var list lockList
+	if q.r.Method == "DELETE" && q.r.ContentLength != 0 {
+		if e := q.decode(&list); e != nil {
+			return e
+		}
+	}
+	tokens, e := q.tokens(p, list)
+	if e != nil {
+		return e
+	}
+	depth := svn.DepthEmpty
+	if recursive {
+		depth = svn.DepthInfinity
+	}
+	locks, e := q.repository.GetLocks(q.ctx, p, depth)
+	if e != nil {
+		return e
+	}
+	for name, l := range locks {
+		if tokens[name] != l.Token {
+			return svn.ErrFSPathAlreadyLocked
+		}
+		if e = fsaccess.CheckOwner(fsaccess.WithUser(q.ctx, q.repository.Username()), l); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+
+// version.c:1458-1626. Lock release runs through repositories after publication.
+func (q *request) merge() error {
+	var m struct {
+		XMLName xml.Name `xml:"DAV: merge"`
+		Source  struct {
+			Href string `xml:"DAV: href"`
+		} `xml:"DAV: source"`
+		List lockList `xml:"lock-token-list"`
+	}
+	if e := q.decode(&m); e != nil {
+		return e
+	}
+	a, e := q.target(strings.TrimSpace(m.Source.Href))
+	if e != nil {
+		return e
+	}
+	if !a.stub() {
+		return davError{405, "MERGE can only be performed using an activity or transaction resource as the source"}
+	}
+	tokens, e := q.tokens("/"+q.name, m.List)
+	if e != nil {
+		return e
+	}
+	q.resource = a
+	if e = q.openTxn(); e != nil {
+		return e
+	}
+	info, e := q.repository.CommitTxn(q.ctx, q.txn, repos.CommitOptions{LockTokens: tokens, KeepLocks: true})
+	if e != nil {
+		return e
+	}
+	q.ctx = context.WithoutCancel(q.ctx)
+	if a.kind == "vtxn" {
+		_ = os.Remove(q.activity(a.id))
+	}
+	options := q.r.Header.Get("X-SVN-Options")
+	if strings.Contains(options, "release-locks") && len(tokens) > 0 {
+		_ = q.repository.UnlockMany(q.ctx, "/", tokens, false, nil)
+	}
+	q.mergeResponse(info, strings.Contains(options, "no-merge-response"))
+	return nil
+}
+
+// merge.c:78-207,254-396. The first response identifies the VCC, not a node.
+func (q *request) mergeResponse(info *ra.CommitInfo, brief bool) {
+	var b bytes.Buffer
+	b.WriteString(declaration + `<D:merge-response xmlns:D="DAV:" xmlns:S="svn:"><D:updated-set><D:response>` + href(q.root+"/!svn/vcc/default") + `<D:propstat><D:prop><D:resourcetype><D:baseline/></D:resourcetype>`)
+	if info.PostCommitError != "" {
+		b.WriteString("<S:post-commit-err>" + escape(info.PostCommitError) + "</S:post-commit-err>")
+	}
+	fmt.Fprintf(&b, "<D:version-name>%d</D:version-name>", info.Revision)
+	if !info.Date.IsZero() {
+		b.WriteString("<D:creationdate>" + svn.FormatDate(info.Date) + "</D:creationdate>")
+	}
+	if info.Author != "" {
+		b.WriteString("<D:creator-displayname>" + escape(info.Author) + "</D:creator-displayname>")
+	}
+	const end = `</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
+	b.WriteString(end)
+	if !brief {
+		root, _, e := q.repository.Root(q.ctx, info.Revision)
+		if e == nil {
+			changes, _ := root.PathsChanged(q.ctx)
+			sent := map[string]bool{}
+			send := func(p string, dir bool) {
+				if sent[p] || !q.allowed(p, authz.Read) {
+					return
+				}
+				sent[p] = true
+				typ := ""
+				if dir {
+					typ = "<D:collection/>"
+				}
+				b.WriteString("<D:response>" + href(q.root+uri(p)) + "<D:propstat><D:prop><D:resourcetype>" + typ + "</D:resourcetype><D:checked-in>" + href(fmt.Sprintf("%s/!svn/ver/%d%s", q.root, info.Revision, uri(p))) + "</D:checked-in>" + end)
+			}
+			for _, p := range slices.Sorted(maps.Keys(changes)) {
+				c := changes[p]
+				if c.Kind != fs.ChangeDelete {
+					send(p, c.NodeKind == svn.NodeDir)
+				}
+				if c.Kind != fs.ChangeModify {
+					send(path.Dir(p), true)
+				}
+			}
+		}
+	}
+	b.WriteString(`</D:updated-set></D:merge-response>`)
+	q.send(200, xmlType, &b)
+}

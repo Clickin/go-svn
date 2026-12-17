@@ -18,6 +18,21 @@ func TestBasic(t *testing.T) {
 	}
 	rules := filepath.Join(dir, "authz")
 	handler := basic(dav.Handler{RootPath: root, AuthzFile: rules}, "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n")
+	if e := os.WriteFile(rules, []byte("[/]\n* = rw\n"), 0600); e != nil {
+		t.Fatal(e)
+	}
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest("POST", "/!svn/me", nil))
+	if w.Code != 401 || w.Header().Get("WWW-Authenticate") != realm {
+		t.Fatalf("anonymous commit: %d %v", w.Code, w.Header())
+	}
+	for _, method := range []string{"MKACTIVITY", "CHECKOUT"} {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequest(method, "/", nil))
+		if w.Code != 405 {
+			t.Fatalf("%s: %d", method, w.Code)
+		}
+	}
 	for _, tc := range []struct {
 		rules, user, password string
 		status                int

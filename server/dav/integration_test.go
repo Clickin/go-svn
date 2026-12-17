@@ -255,7 +255,7 @@ func TestApacheDAV(t *testing.T) {
 	}
 }
 
-func cli(t *testing.T, root, oracle string, v1 bool) {
+func startCLI(t *testing.T, root string, v1 bool) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "gosvn-httpd")
 	if out, e := exec.Command("go", "build", "-o", bin, "../../cmd/gosvn-httpd").CombinedOutput(); e != nil {
@@ -271,14 +271,14 @@ func cli(t *testing.T, root, oracle string, v1 bool) {
 	if e = os.WriteFile(users, []byte("fixture:{SHA}Uc/zwfC8WfYYfnBAzBKk6bHsp6o=\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	if e = os.WriteFile(rules, []byte("[/]\nfixture = r\n"), 0600); e != nil {
+	if e = os.WriteFile(rules, []byte("[/]\nfixture = rw\n"), 0600); e != nil {
 		t.Fatal(e)
 	}
 	cmd := exec.Command(bin, "--listen", addr, "--parent-path", root, "--authz-file", rules, "--password-file", users, fmt.Sprintf("--disable-v2=%t", v1))
 	if e = cmd.Start(); e != nil {
 		t.Fatal(e)
 	}
-	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
 	for range 100 {
 		c, e := net.DialTimeout("tcp", addr, time.Second)
 		if e == nil {
@@ -287,6 +287,12 @@ func cli(t *testing.T, root, oracle string, v1 bool) {
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
+	return "http://" + addr + "/"
+}
+
+func cli(t *testing.T, root, oracle string, v1 bool) {
+	t.Helper()
+	baseURL := startCLI(t, root, v1)
 	run := func(base string) []string {
 		dir := t.TempDir()
 		var outputs []string
@@ -329,7 +335,7 @@ func cli(t *testing.T, root, oracle string, v1 bool) {
 		}
 		return outputs
 	}
-	want, got := run(oracle), run("http://"+addr+"/")
+	want, got := run(oracle), run(baseURL)
 	for i := range want {
 		if want[i] != got[i] {
 			t.Errorf("Apache: %s\nGo: %s", want[i], got[i])

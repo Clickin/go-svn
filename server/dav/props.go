@@ -2,6 +2,8 @@ package dav
 
 import (
 	"bytes"
+	"crypto/md5"
+	"crypto/sha1"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -13,13 +15,19 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/radav/davxml"
+	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+type byteCount int64
+
+func (n *byteCount) Write(b []byte) (int, error) { *n += byteCount(len(b)); return len(b), nil }
 
 type element struct {
 	XMLName xml.Name
 	Text    string     `xml:",chardata"`
 	Attrs   []xml.Attr `xml:",any,attr"`
+	Old     *element   `xml:"old-value"`
 }
 
 func (x element) attr(name string) string {
@@ -39,6 +47,22 @@ type find struct {
 	} `xml:"DAV: prop"`
 }
 
+func (q *request) decodeProperties(v any) error {
+	// httpd's default LimitXMLRequestBody bounds the tag repair buffer.
+	const limit = 1_000_000
+	body, err := io.ReadAll(io.LimitReader(q.r.Body, limit+1))
+	if err != nil {
+		return svn.ErrIncorrectParams
+	}
+	if len(body) > limit {
+		q.w.WriteHeader(http.StatusRequestEntityTooLarge)
+		q.started = true
+		return nil
+	}
+
+	return decodeXML(davxml.PropertyDecoder(body), v)
+}
+
 func (q *request) propfind() error {
 	depth := q.r.Header.Get(davxml.Depth)
 	switch depth {
@@ -49,19 +73,12 @@ func (q *request) propfind() error {
 	default:
 		return svn.ErrIncorrectParams
 	}
-	// httpd's default LimitXMLRequestBody bounds the tag repair buffer.
-	const limit = 1_000_000
-	body, err := io.ReadAll(io.LimitReader(q.r.Body, limit+1))
-	if err != nil {
-		return svn.ErrIncorrectParams
-	}
-	if len(body) > limit {
-		q.w.WriteHeader(http.StatusRequestEntityTooLarge)
-		return nil
-	}
 	var f find
-	if e := decodeXML(davxml.PropertyDecoder(body), &f); e != nil && e != io.EOF {
+	if e := q.decodeProperties(&f); e != nil && e != io.EOF {
 		return e
+	}
+	if q.started {
+		return nil
 	}
 	if f.Prop != nil {
 		for i := range f.Prop.Items {
@@ -136,6 +153,15 @@ func encoded(v []byte, prefix string) (string, string) {
 	return "", text
 }
 
+// posts/create_txn.c:84-99 accepts skel keys verbatim. deadprops.c:404-444,654-676
+// prints them directly as tags. Preserve Apache's extra colons but never emit markup.
+func safePropTag(local string) bool {
+	name := strings.ReplaceAll(local, ":", "_")
+	token, err := xml.NewDecoder(strings.NewReader("<" + name + "/>")).RawToken()
+	start, ok := token.(xml.StartElement)
+	return err == nil && ok && start.Name.Local == name
+}
+
 // liveprops.c and deadprops.c. Keep duplicate getcontenttype values for
 // allprop: httpd also contributes the MIME mapping of the public resource.
 func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent, error) {
@@ -165,6 +191,17 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 	var date, author string
 	collection := false
 	switch q.kind {
+	// deadprops.c:120-156 and liveprops.c:365-405,628-700.
+	case "txn", "vtxn":
+		u += "/" + publicURI(q.id)
+		props, e = q.txn.Properties(q.ctx)
+		if e != nil {
+			return nil, e
+		}
+		// libsvn_fs/fs-loader.c:964-972: don't expose private transaction flags.
+		delete(props, "svn:check-ood")
+		delete(props, "svn:check-locks")
+		delete(props, "svn:client-date")
 	case "vcc", "me":
 		if q.kind == "vcc" {
 			u += "/default"
@@ -182,7 +219,34 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 		live("version-name", fmt.Sprint(q.rev))
 	default:
 		var stable svn.Revnum
-		d, props, stable, e = q.node(name)
+		if q.tree != nil {
+			p := "/" + name
+			kind, err := q.tree.CheckPath(q.ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			if kind == svn.NodeNone {
+				return nil, svn.ErrFSNotFound
+			}
+			cr, err := q.createdRev(p)
+			if err != nil {
+				return nil, err
+			}
+			d = &svn.Dirent{Kind: kind, CreatedRev: cr, Size: -1}
+			if kind == svn.NodeFile {
+				md, sha := md5.New(), sha1.New()
+				var n byteCount
+				if err = q.tree.FileContents(q.ctx, p, io.MultiWriter(md, sha, &n)); err != nil {
+					return nil, err
+				}
+				d.Size = int64(n)
+				vendor("md5-checksum", fmt.Sprintf("%x", md.Sum(nil)))
+				vendor("sha1-checksum", fmt.Sprintf("%x", sha.Sum(nil)))
+			}
+			props, e = q.tree.NodeProps(q.ctx, p)
+		} else {
+			d, props, stable, e = q.node(name)
+		}
 		if e != nil {
 			return nil, e
 		}
@@ -192,7 +256,17 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 				delete(props, k)
 			}
 		}
-		if q.kind == "" {
+		if q.tree != nil {
+			u += "/" + publicURI(q.id)
+			author = "###error###"
+			if d.CreatedRev.IsValid() {
+				rp, err := q.RevProps(q.ctx, d.CreatedRev)
+				if err != nil {
+					return nil, err
+				}
+				date, author = string(rp["svn:date"]), string(rp["svn:author"])
+			}
+		} else if q.kind == "" {
 			u = q.root
 		} else {
 			u += fmt.Sprintf("/%d", q.rev)
@@ -201,7 +275,19 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 		collection = d.Kind == svn.NodeDir && q.kind != "ver"
 		if collection {
 			if name == q.name && q.r.Header.Get(davxml.Depth) == "1" {
-				children, _, _, e = q.GetDir(q.ctx, name, q.rev, svn.DirentKind)
+				if q.tree != nil {
+					entries, err := q.tree.DirEntries(q.ctx, "/"+name)
+					if err != nil {
+						return nil, err
+					}
+					for _, entry := range entries {
+						if q.allowed(path.Join("/", name, entry.Name), authz.Read) {
+							children = append(children, svn.Dirent{Path: entry.Name})
+						}
+					}
+				} else {
+					children, _, _, e = q.GetDir(q.ctx, name, q.rev, svn.DirentKind)
+				}
 				if e != nil {
 					return nil, e
 				}
@@ -229,7 +315,7 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 		if q.kind == "ver" {
 			u = bln
 			d.Kind = svn.NodeFile
-		} else {
+		} else if q.tree == nil {
 			live("checked-in", href(fmt.Sprintf("%s/!svn/ver/%d/%s", q.root, stable, uri(name))))
 			live("version-controlled-configuration", href(q.root+"/!svn/vcc/default"))
 			vendor("baseline-relative-path", escape(name))
@@ -240,9 +326,13 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 				vendor("deadprop-count", "0")
 			}
 		}
-		live("getetag", escape(etag(d, name)))
+		if q.tree != nil {
+			live("getetag", "")
+		} else {
+			live("getetag", escape(etag(d, name)))
+		}
 		live("version-name", fmt.Sprint(d.CreatedRev))
-		if d.Size >= 0 {
+		if d.Size >= 0 && q.tree == nil {
 			for _, kind := range []svn.ChecksumKind{svn.ChecksumMD5, svn.ChecksumSHA1} {
 				sum, e := q.FileChecksum(q.ctx, name, q.rev, kind)
 				if e != nil {
@@ -256,10 +346,13 @@ func (q *request) response(b *bytes.Buffer, f *find, name string) ([]svn.Dirent,
 	}
 	for _, k := range slices.Sorted(maps.Keys(props)) {
 		wire := davxml.WireName(k)
+		if !safePropTag(wire.Local) {
+			continue
+		}
 		a, v := encoded(props[k], "V:")
 		add(wire.Space, wire.Local, a, v)
 	}
-	if d != nil || props != nil {
+	if d != nil || props != nil && !q.stub() {
 		if d == nil {
 			date, author = string(props["svn:date"]), string(props["svn:author"])
 		}
