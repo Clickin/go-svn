@@ -202,11 +202,11 @@ func (session *Session) GetLock(ctx context.Context, path string) (*svn.Lock, er
 
 func (session *Session) GetFile(ctx context.Context, path string, revision svn.Revnum, destination io.Writer, wantProps bool) (resultRevision svn.Revnum, resultProps svn.Props, resultErr error) {
 	resultRevision = svn.InvalidRevnum
-	if destination == nil {
-		destination = io.Discard
-	}
+	wantContents := destination != nil
 	checksum := md5.New()
-	destination = io.MultiWriter(destination, checksum)
+	if wantContents {
+		destination = io.MultiWriter(destination, checksum)
+	}
 	err := session.conn.streamCommand(ctx, "get-file", func() error {
 		items, err := session.conn.readResponse()
 		if err != nil {
@@ -223,7 +223,7 @@ func (session *Session) GetFile(ctx context.Context, path string, revision svn.R
 		}
 		resultRevision = svn.Revnum(items[1].Number)
 		resultProps, err = parseProps(items[2].List)
-		if err != nil {
+		if err != nil || !wantContents {
 			return err
 		}
 		for {
@@ -248,7 +248,7 @@ func (session *Session) GetFile(ctx context.Context, path string, revision svn.R
 			return fmt.Errorf("%w: expected MD5 %s, got %x", svn.ErrChecksumMismatch, expectedChecksum, checksum.Sum(nil))
 		}
 		return nil
-	}, String([]byte(path)), optionalRevision(revision), Word(boolWord(wantProps)), Word("true"))
+	}, String([]byte(path)), optionalRevision(revision), Word(boolWord(wantProps)), Word(boolWord(wantContents)))
 	return resultRevision, resultProps, err
 }
 

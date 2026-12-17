@@ -126,7 +126,7 @@ func (reporter *updateReporter) FinishReport(ctx context.Context) error {
 		return err
 	}
 	err = reporter.session.report(ctx, reportURL, body, func(decoder *xml.Decoder) error {
-		return reporter.session.driveEditor(ctx, decoder, reporter.editor, false)
+		return reporter.session.driveEditor(ctx, decoder, reporter.editor, false, reporter.textDeltas)
 	})
 	if err != nil {
 		if abortErr := reporter.editor.AbortEdit(ctx); abortErr != nil {
@@ -211,7 +211,7 @@ func (reporter *updateReporter) requestBody() []byte {
 	return []byte(body.String())
 }
 
-func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor, explicitClose bool) error {
+func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor, explicitClose, textDeltas bool) error {
 	var stack []editorNode
 	var skelta bool
 	rootOpened, reportEnded := false, false
@@ -440,7 +440,15 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 			case "open-file", "add-file":
 				node := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
-				if node.fetchFile {
+				if node.fetchFile && !textDeltas {
+					h, err := node.file.ApplyTextDelta(ctx, nil)
+					if err != nil {
+						return err
+					}
+					if err := h.Close(); err != nil {
+						return err
+					}
+				} else if node.fetchFile {
 					if err := session.fetchDelta(ctx, node.file, node.checkedIn, node.deltaBase, node.baseChecksum); err != nil {
 						return err
 					}

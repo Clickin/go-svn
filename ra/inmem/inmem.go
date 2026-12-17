@@ -419,12 +419,17 @@ func (session *Session) DoSwitch(_ context.Context, revision svn.Revnum, target 
 func (session *Session) DoStatus(_ context.Context, target string, revision svn.Revnum, depth svn.Depth, editor delta.Editor) (ra.Reporter, error) {
 	return session.newReporter(revision, target, join(session.base, target), depth, editor, false)
 }
-func (session *Session) DoDiff(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, _ bool, _ bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
+func (session *Session) DoDiff(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, _ bool, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.repository.rootURL, versusURL)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, versusURL)
 	}
-	return session.newReporter(revision, target, source, depth, editor, true)
+	r, err := session.newReporter(revision, target, source, depth, editor, true)
+	if err != nil {
+		return nil, err
+	}
+	r.skipText = !textDeltas
+	return r, nil
 }
 
 func (session *Session) GetCommitEditor(_ context.Context, props svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
@@ -523,7 +528,7 @@ func (session *Session) Replay(ctx context.Context, revision, _ svn.Revnum, _ bo
 	if err := editor.SetTargetRevision(ctx, revision); err != nil {
 		return err
 	}
-	return driveDiff(ctx, editor, previous.Root, current.Root, revision)
+	return driveDiff(ctx, editor, previous.Root, current.Root, revision, true)
 }
 func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Revnum, send bool, begin func(svn.Revnum, svn.Props) (delta.Editor, error), finish func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	for revision := start; revision <= end; revision++ {
@@ -577,6 +582,7 @@ type report struct {
 	editor         delta.Editor
 	depth          svn.Depth
 	explicitSource bool
+	skipText       bool
 	entries        map[string]reportEntry
 	done           bool
 }
@@ -588,7 +594,7 @@ type reportEntry struct {
 	empty, deleted bool
 }
 
-func (session *Session) newReporter(revision svn.Revnum, target, source string, depth svn.Depth, editor delta.Editor, explicitSource bool) (ra.Reporter, error) {
+func (session *Session) newReporter(revision svn.Revnum, target, source string, depth svn.Depth, editor delta.Editor, explicitSource bool) (*report, error) {
 	if editor == nil {
 		return nil, fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
 	}
@@ -697,7 +703,7 @@ func (report *report) FinishReport(ctx context.Context) error {
 		target = Directory(targetChildren)
 		editor = delta.DepthFilter(report.editor, report.depth, name)
 	}
-	return driveDiff(ctx, editor, base, target, report.revision)
+	return driveDiff(ctx, editor, base, target, report.revision, !report.skipText)
 }
 
 func limitNodeDepth(node *Node, depth svn.Depth) *Node {
@@ -732,7 +738,7 @@ func (report *report) AbortReport(context.Context) error {
 	return nil
 }
 
-func driveDiff(ctx context.Context, editor delta.Editor, old, current *Node, revision svn.Revnum) error {
+func driveDiff(ctx context.Context, editor delta.Editor, old, current *Node, revision svn.Revnum, text bool) error {
 	if err := editor.SetTargetRevision(ctx, revision); err != nil {
 		return err
 	}
@@ -743,7 +749,7 @@ func driveDiff(ctx context.Context, editor delta.Editor, old, current *Node, rev
 	if err := changeProps(ctx, root.ChangeProp, propsOf(old), propsOf(current)); err != nil {
 		return err
 	}
-	if err := diffDir(ctx, root, old, current, "", revision); err != nil {
+	if err := diffDir(ctx, root, old, current, "", revision, text); err != nil {
 		_ = editor.AbortEdit(ctx)
 		return err
 	}
@@ -752,7 +758,7 @@ func driveDiff(ctx context.Context, editor delta.Editor, old, current *Node, rev
 	}
 	return editor.CloseEdit(ctx)
 }
-func diffDir(ctx context.Context, output delta.DirEditor, old, current *Node, prefix string, revision svn.Revnum) error {
+func diffDir(ctx context.Context, output delta.DirEditor, old, current *Node, prefix string, revision svn.Revnum, text bool) error {
 	if old == nil {
 		old = Directory()
 	}
@@ -789,7 +795,7 @@ func diffDir(ctx context.Context, output delta.DirEditor, old, current *Node, pr
 			if err := changeProps(ctx, child.ChangeProp, propsOf(before), next.Props); err != nil {
 				return err
 			}
-			if err := diffDir(ctx, child, before, next, childPath, revision); err != nil {
+			if err := diffDir(ctx, child, before, next, childPath, revision, text); err != nil {
 				return err
 			}
 			if err := child.Close(ctx); err != nil {
@@ -814,7 +820,10 @@ func diffDir(ctx context.Context, output delta.DirEditor, old, current *Node, pr
 				if err != nil {
 					return err
 				}
-				windows := fullDelta(next.Content)
+				windows := delta.Windows()
+				if text {
+					windows = fullDelta(next.Content)
+				}
 				for {
 					window, err := windows.NextWindow()
 					if err == io.EOF {
@@ -849,8 +858,13 @@ func changeProps(ctx context.Context, change func(context.Context, string, []byt
 		names[name] = true
 	}
 	for name := range names {
-		if !bytes.Equal(old[name], current[name]) {
-			if err := change(ctx, name, current[name]); err != nil {
+		a, ok := old[name]
+		b, exists := current[name]
+		if ok != exists || !bytes.Equal(a, b) {
+			if exists && b == nil {
+				b = []byte{}
+			}
+			if err := change(ctx, name, b); err != nil {
 				return err
 			}
 		}

@@ -116,6 +116,81 @@ func TestDiffMatchesReference(t *testing.T) {
 	}
 }
 
+func TestURLWorkingDiff(t *testing.T) {
+	ctx := t.Context()
+	tool := testutil.RequireTool(t, "svn", "GOSVN_SVN")
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	for i, actions := range [][]client.Action{
+		{{Kind: client.ActionMkdir, Path: "trunk"}, {Kind: client.ActionPut, Path: "trunk/local", Content: []byte("base\n")}, {Kind: client.ActionPut, Path: "trunk/both", Content: []byte("base\n")}, {Kind: client.ActionPut, Path: "trunk/same", Content: []byte("base\n")}, {Kind: client.ActionPut, Path: "trunk/delete", Content: []byte("base\n")}},
+		{{Kind: client.ActionPut, Path: "trunk/added", Content: []byte("added")}, {Kind: client.ActionPut, Path: "trunk/both", Content: []byte("remote\n")}, {Kind: client.ActionPut, Path: "trunk/same", Content: []byte("same\n")}, {Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "p", PropertyValue: []byte("v")}},
+	} {
+		if _, err := c.Mucc(ctx, repo.URL(), actions, client.MuccOptions{BaseRevision: svn.Revnum(i), RevisionProperties: svn.Props{"svn:log": []byte("edit")}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := repo.URL() + "/trunk"
+	work := filepath.Join(t.TempDir(), "wc")
+	if _, err := c.Checkout(ctx, root, work, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"local", "same", "both"} {
+		if err := os.WriteFile(filepath.Join(work, n), []byte(n+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Delete(ctx, filepath.Join(work, "delete"), wc.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Copy(ctx, filepath.Join(work, "local"), filepath.Join(work, "copy")); err != nil {
+		t.Fatal(err)
+	}
+	compare := func(sub string, reverse, git bool) {
+		t.Helper()
+		a := client.DiffTarget{Target: root + sub + "@2", Revision: numericClientRevision(2)}
+		b := client.DiffTarget{Target: work + sub, Revision: svn.Revision{Kind: svn.RevisionWorking}}
+		if reverse {
+			a, b = b, a
+		}
+		var got bytes.Buffer
+		if err := c.Diff(ctx, a, b, &got, client.DiffOptions{Depth: svn.DepthInfinity, Git: git}); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"diff", "--old", a.Target, "--new", b.Target}
+		if git {
+			args = append(args, "--git")
+		}
+		cmd := exec.Command(tool, args...)
+		cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+		want, err := cmd.CombinedOutput()
+		if err != nil || !bytes.Equal(got.Bytes(), want) {
+			t.Errorf("%v: got:\n%s\nsvn (%v):\n%s", args, got.Bytes(), err, want)
+		}
+	}
+	compare("", false, false)
+	compare("", true, false)
+	compare("/both", false, false)
+	compare("", false, true)
+	run := func(args ...string) {
+		t.Helper()
+		if data, err := exec.Command(tool, args...).CombinedOutput(); err != nil {
+			t.Fatalf("%v %v %s", args, err, data)
+		}
+	}
+	work = filepath.Join(t.TempDir(), "mixed")
+	run("checkout", "-q", root+"@1", work)
+	run("update", "-q", "-r2", work+"/both")
+	compare("", false, false)
+	run("switch", "--ignore-ancestry", root+"/both@2", work+"/local")
+	compare("", false, false)
+	work = filepath.Join(t.TempDir(), "sparse")
+	run("checkout", "-q", "--depth", "empty", root+"@1", work)
+	compare("", false, false)
+}
+
 func TestWorkingCopyDiffMatchesReference(t *testing.T) {
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})

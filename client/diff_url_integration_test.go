@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
+	_ "github.com/otuschhoff/go-svn/radav"
 	_ "github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -49,11 +51,25 @@ func TestURLDiff(t *testing.T) {
 	}
 	tool := testutil.RequireTool(t, "svn", "GOSVN_SVN")
 	opts := client.DiffOptions{Depth: svn.DepthInfinity}
-	for _, transport := range []string{"file", "svn", "authenticated"} {
+	for _, transport := range []string{"file", "svn", "authenticated", "dav", "dav-bulk"} {
 		t.Run(transport, func(t *testing.T) {
 			root := repo.URL()
 			instance := c
-			if transport != "file" {
+			if strings.HasPrefix(transport, "dav") && os.Getenv("GOSVN_DOCKER") == "1" {
+				server := servers.StartDockerServers(t, filepath.Dir(repo.Path()), servers.DockerOptions{DisableV2: transport == "dav"})
+				defer server.Close()
+				root = strings.TrimSuffix(server.HTTPURL, "/") + "/repo"
+				instance = client.New(protocolClientCallbacks(server.Username, server.Password))
+			} else if strings.HasPrefix(transport, "dav") {
+				bulk := servers.BulkUpdatesOff
+				if transport == "dav-bulk" {
+					bulk = servers.BulkUpdatesOn
+				}
+				server := servers.StartHTTPD(t, filepath.Dir(repo.Path()), servers.HTTPDOptions{Auth: servers.HTTPAuthBasic, BulkUpdates: bulk})
+				defer server.Close()
+				root = strings.TrimSuffix(server.URL, "/") + "/repo"
+				instance = client.New(protocolClientCallbacks(server.Username, server.Password))
+			} else if transport != "file" {
 				access := servers.AccessRead
 				if transport == "authenticated" {
 					access = servers.AccessNone
@@ -72,7 +88,7 @@ func TestURLDiff(t *testing.T) {
 			t.Run("summary", func(t *testing.T) {
 				var paths []string
 				err := instance.DiffSummarize(ctx, left, right, opts, func(s client.DiffSummary) error { paths = append(paths, s.Path); return nil })
-				if err != nil || !equalStrings(paths, []string{"binary", "dir", "dir/é@#%", "empty"}) {
+				if err != nil || !equalStrings(paths, []string{"binary", "dir/é@#%", "dir", "empty"}) {
 					t.Fatalf("paths=%q err=%v", paths, err)
 				}
 			})
@@ -91,6 +107,42 @@ func TestURLDiff(t *testing.T) {
 					}
 				}
 			})
+			for _, tc := range []struct {
+				name, path string
+				from, to   svn.Revnum
+				depth      svn.Depth
+				git        bool
+			}{
+				{"git", "", 0, 1, svn.DepthInfinity, true},
+				{"files", "", 0, 1, svn.DepthFiles, false},
+				{"immediates", "", 0, 1, svn.DepthImmediates, false},
+				{"empty", "", 0, 1, svn.DepthEmpty, false},
+				{"gone", "/dir", 2, 3, svn.DepthInfinity, false},
+				{"restore", "/dir", 3, 2, svn.DepthInfinity, false},
+				{"historical", "/dir/é@%23%25", 1, 2, svn.DepthInfinity, true},
+				{"rename", "/empty", 1, 2, svn.DepthInfinity, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					a, b := target(tc.path, tc.from), target(tc.path, tc.to)
+					if tc.name == "rename" {
+						b = target("/dir/é@%23%25", 2)
+					}
+					var got bytes.Buffer
+					if err := instance.Diff(ctx, a, b, &got, client.DiffOptions{Depth: tc.depth, Git: tc.git}); err != nil {
+						t.Fatal(err)
+					}
+					args := []string{"diff", "--depth", tc.depth.String(), "--old", repo.URL() + a.Target[len(root):], "--new", repo.URL() + b.Target[len(root):]}
+					if tc.git {
+						args = append(args, "--git")
+					}
+					cmd := exec.Command(tool, args...)
+					cmd.Env = append(cmd.Environ(), "LC_ALL=en_US.UTF-8")
+					want, err := cmd.CombinedOutput()
+					if err != nil || !bytes.Equal(got.Bytes(), want) {
+						t.Errorf("got:\n%s\nsvn diff (%v):\n%s", got.Bytes(), err, want)
+					}
+				})
+			}
 			canceled, cancel := context.WithCancel(ctx)
 			cancel()
 			var out bytes.Buffer

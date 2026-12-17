@@ -89,7 +89,11 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 			next = output.Bytes()
 		}
 		origin := int(revision.Revision)
-		origins = internaldiff.CarryOrigins(current, next, origins, origin, options.DiffOptions)
+		var matchErr error
+		origins, matchErr = internaldiff.CarryOriginsContext(ctx, current, next, origins, origin, options.DiffOptions)
+		if matchErr != nil {
+			return matchErr
+		}
 		current = append(current[:0], next...)
 		entry := blameRevision{revision: revision.Revision, author: string(revision.RevProps["svn:author"]), merged: revision.Merged}
 		if value := string(revision.RevProps["svn:date"]); value != "" {
