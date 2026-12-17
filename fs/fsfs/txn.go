@@ -33,6 +33,9 @@ type Transaction struct {
 	nextCopy   int64
 	changeSize int64
 
+	legacyIDs     map[string]string
+	legacyChanges os.FileInfo // Pre-1.5 transaction names can be reused.
+
 	syncCurrentDir func(string) error // test override for the sync after renaming current
 }
 
@@ -46,6 +49,13 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 	}
 	if base < 0 || base > youngest {
 		return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, base)
+	}
+	if filesystem.format.Number < 3 {
+		t := &Transaction{filesystem: filesystem, base: base}
+		if err := t.create(ctx); err != nil {
+			return nil, err
+		}
+		return t, nil
 	}
 	var transaction *Transaction
 	err = filesystem.withDBLock(ctx, "txn-current-lock", func() error {
@@ -125,7 +135,7 @@ func (transaction *Transaction) Abort(ctx context.Context) error {
 	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
-	return removeIfExists(transaction.protorevPath() + "-lock")
+	return transaction.finishRemoval()
 }
 
 func (transaction *Transaction) create(ctx context.Context) error {
@@ -137,8 +147,26 @@ func (transaction *Transaction) create(ctx context.Context) error {
 	node := newTxnNode(revisionRoot, "/", revisionRoot.root)
 	transaction.root = &TxnRoot{transaction: transaction, node: node}
 	transaction.changes = make(map[string]fsapi.PathChange)
-	directory := transaction.directory()
-	if err := os.Mkdir(directory, 0o777); err != nil {
+	if transaction.filesystem.format.Number < 3 {
+		// transaction.c:1093: mkdir reserves a decimal suffix, not a base-36 sequence.
+		for i := 1; ; i++ {
+			if i > 99999 {
+				return svn.ErrIOUniqueNamesExhausted
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			transaction.name = fmt.Sprintf("%d-%d", transaction.base, i)
+			err := os.Mkdir(transaction.directory(), 0o777)
+			if os.IsExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			break
+		}
+	} else if err := os.Mkdir(transaction.directory(), 0o777); err != nil {
 		return err
 	}
 	properties := svn.Props{"svn:date": []byte(svn.FormatDate(time.Now().UTC()))}
@@ -152,6 +180,13 @@ func (transaction *Transaction) create(ctx context.Context) error {
 		"next-ids": []byte("0 0\n\x00"),
 	} {
 		if err := os.WriteFile(transaction.path(name), data, 0o666); err != nil {
+			_ = transaction.remove()
+			return err
+		}
+	}
+	if transaction.filesystem.format.Number < 3 {
+		transaction.legacyChanges, err = os.Stat(transaction.path("changes"))
+		if err != nil {
 			_ = transaction.remove()
 			return err
 		}
@@ -176,17 +211,37 @@ func (transaction *Transaction) withLock(ctx context.Context, action func() erro
 	defer transaction.mu.Unlock()
 	defer transaction.closeRepCache()
 	// transaction.c:303-353: fail rather than wait for another writer.
-	return transaction.filesystem.withRepoLock(ctx, filepath.Join("txn-protorevs", transaction.name+".rev-lock"), true, action)
+	return transaction.filesystem.withRepoLock(ctx, transaction.protoRelative()+"-lock", true, func() error {
+		if transaction.legacyChanges != nil {
+			if _, err := transaction.statChanges(); err != nil {
+				return err
+			}
+		}
+		return action()
+	})
 }
 
 func (transaction *Transaction) remove() error {
-	if err := transaction.removeData(); err != nil {
-		return err
+	if transaction.filesystem.format.Number >= 3 {
+		if err := transaction.removeData(); err != nil {
+			return err
+		}
+	}
+	return transaction.finishRemoval()
+}
+
+func (transaction *Transaction) finishRemoval() error {
+	if transaction.filesystem.format.Number < 3 {
+		return os.RemoveAll(transaction.directory())
 	}
 	return removeIfExists(transaction.protorevPath() + "-lock")
 }
 
 func (transaction *Transaction) removeData() error {
+	if transaction.filesystem.format.Number < 3 {
+		// Invalidate under lock; Windows needs rev-lock closed before removing the directory.
+		return os.Remove(transaction.path("changes"))
+	}
 	var result error
 	for _, name := range []string{transaction.directory(), transaction.protorevPath()} {
 		if err := os.RemoveAll(name); err != nil && !errors.Is(err, os.ErrNotExist) && result == nil {
@@ -213,7 +268,14 @@ func (transaction *Transaction) path(name string) string {
 }
 
 func (transaction *Transaction) protorevPath() string {
-	return filepath.Join(transaction.filesystem.path, "db", "txn-protorevs", transaction.name+".rev")
+	return filepath.Join(transaction.filesystem.path, "db", transaction.protoRelative())
+}
+
+func (transaction *Transaction) protoRelative() string {
+	if transaction.filesystem.format.Number < 3 {
+		return filepath.Join("transactions", transaction.name+".txn", "rev")
+	}
+	return filepath.Join("txn-protorevs", transaction.name+".rev")
 }
 
 func writeHashAtomic(name string, properties svn.Props) error {

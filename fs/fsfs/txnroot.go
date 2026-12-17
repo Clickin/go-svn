@@ -159,7 +159,7 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 			child.children = make(map[string]*txnNode)
 		}
 		parent.children[name] = child
-		return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeAdd, true, false)
+		return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeAdd, kind == svn.NodeFile || root.transaction.filesystem.format.Number >= 4, false)
 	})
 }
 
@@ -459,7 +459,7 @@ func (t *Transaction) assignCopyIDs(ctx context.Context, nodes []*txnNode) error
 		}
 		branch = copyRoot.ID.Node == base.ID.Node
 	}
-	parentCopy := parent.copyID(svn.InvalidRevnum)
+	parentCopy := parent.copyID()
 	if err := t.assignCopyIDs(ctx, nodes[:len(nodes)-1]); err != nil {
 		return err
 	}
@@ -469,7 +469,7 @@ func (t *Transaction) assignCopyIDs(ctx context.Context, nodes []*txnNode) error
 	}
 	switch {
 	case !child.copyFromRev.IsValid() && (!branch || base.ID.Copy == "0" || base.ID.Copy == parentCopy):
-		child.mutableCopy = parent.copyID(svn.InvalidRevnum)
+		child.mutableCopy = parent.copyID()
 	case child.copyFromRev.IsValid() || child.createdPath != base.CreatedPath:
 		child.mutableCopy = "_" + strconv.FormatInt(t.nextCopy, 36)
 		t.nextCopy++
@@ -479,13 +479,10 @@ func (t *Transaction) assignCopyIDs(ctx context.Context, nodes []*txnNode) error
 	return nil
 }
 
-func (node *txnNode) copyID(rev svn.Revnum) string {
+func (node *txnNode) copyID() string {
 	id := node.mutableCopy
 	if id == "" {
 		id = node.baseNode.ID.Copy
-	}
-	if rev.IsValid() && strings.HasPrefix(id, "_") {
-		return permanentIDPart(id, rev)
 	}
 	return id
 }
@@ -521,7 +518,7 @@ func (node *txnNode) loadProperties(ctx context.Context) error {
 func (root *TxnRoot) recordChange(nodePath string, kind fsapi.ChangeKind, nodeKind svn.NodeKind, text, properties bool, copyPath string, copyRevision svn.Revnum) {
 	change := fsapi.PathChange{Path: nodePath, Kind: kind, NodeKind: nodeKind, TextModified: text, PropsModified: properties, CopyFromPath: copyPath, CopyFromRev: copyRevision}
 	changes := root.transaction.changes
-	if kind == fsapi.ChangeDelete && nodeKind == svn.NodeDir {
+	if kind == fsapi.ChangeDelete && nodeKind != svn.NodeFile {
 		for p := range changes {
 			if strings.HasPrefix(p, nodePath+"/") {
 				delete(changes, p)

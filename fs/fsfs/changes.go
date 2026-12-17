@@ -12,6 +12,34 @@ import (
 )
 
 // Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): read_change.
+// low_level.c:636-639: both change lists use the same format gates.
+func (t *Transaction) writeChange(data *bytes.Buffer, id string, change fs.PathChange) {
+	format := t.filesystem.format.Number
+	fmt.Fprintf(data, "%s %s", id, change.Kind)
+	if format >= 4 {
+		fmt.Fprintf(data, "-%s", change.NodeKind.String())
+	}
+	fmt.Fprintf(data, " %t %t", change.TextModified, change.PropsModified)
+	if format >= 7 {
+		data.WriteString(" false")
+	}
+	fmt.Fprintf(data, " %s\n", change.Path)
+	if change.CopyFromRev.IsValid() && change.CopyFromPath != "" {
+		fmt.Fprintf(data, "%d %s", change.CopyFromRev, change.CopyFromPath)
+	}
+	data.WriteByte('\n')
+}
+
+// transaction.c:3423 writes the folded transaction IDs, including deleted nodes.
+func (t *Transaction) rememberLegacyID(path, id string) {
+	if t.filesystem.format.Number < 4 {
+		if t.legacyIDs == nil {
+			t.legacyIDs = make(map[string]string)
+		}
+		t.legacyIDs[path] = id
+	}
+}
+
 func parseChanges(data []byte) (map[string]fs.PathChange, error) {
 	return readChanges(data, nil)
 }
@@ -83,6 +111,7 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 			delete(root.transaction.changes, name)
 			delete(root.deletions, name)
 		} else {
+			root.transaction.rememberLegacyID(name, fields[0])
 			root.recordChange(name, change.Kind, kind, change.TextModified, change.PropsModified, change.CopyFromPath, change.CopyFromRev)
 		}
 	}
