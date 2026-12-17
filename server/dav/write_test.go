@@ -4,11 +4,11 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/conformance"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
@@ -57,9 +57,7 @@ func TestDAVWrites(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = os.WriteFile(filepath.Join(dir, "hooks/pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0755); e != nil {
-		t.Fatal(e)
-	}
+	testutil.InstallAcceptingHook(t, dir, "pre-revprop-change")
 	s := httptest.NewServer(&Handler{RootPath: dir, MountPath: "/repo", User: func(*http.Request) string { return "fixture" }})
 	defer s.Close()
 	u := s.URL + "/repo"
