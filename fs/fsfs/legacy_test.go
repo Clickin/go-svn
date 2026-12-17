@@ -64,6 +64,44 @@ func TestLegacyAllocation(t *testing.T) {
 	}
 }
 
+func TestLegacyChangedPathKinds(t *testing.T) {
+	ctx := t.Context()
+	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: 3})
+	txnOK(t, err)
+	for base := svn.Revnum(0); base < 2; base++ {
+		txn, err := f.BeginTxn(ctx, base)
+		txnOK(t, err)
+		root, err := txn.Root(ctx)
+		txnOK(t, err)
+		want := map[string]svn.NodeKind{"/A/f": svn.NodeFile, "/A/d": svn.NodeDir}
+		if base == 0 {
+			want["/A"] = svn.NodeDir
+			txnOK(t, root.MakeDir(ctx, "/A"))
+			txnOK(t, root.MakeFile(ctx, "/A/f"))
+			txnOK(t, root.MakeDir(ctx, "/A/d"))
+		} else {
+			// log_tests.py:2185-2201 deletes children of both the original and the new copy.
+			txnOK(t, root.Copy(ctx, 1, "/A", "/B"))
+			want["/B"], want["/B/f"], want["/B/d"] = svn.NodeDir, svn.NodeFile, svn.NodeDir
+			for _, dir := range []string{"/A", "/B"} {
+				txnOK(t, root.Delete(ctx, dir+"/f"))
+				txnOK(t, root.Delete(ctx, dir+"/d"))
+			}
+		}
+		rev, err := txn.Commit(ctx, nil, false)
+		txnOK(t, err)
+		committed, err := f.RevisionRoot(ctx, rev)
+		txnOK(t, err)
+		changes, err := committed.PathsChanged(ctx)
+		txnOK(t, err)
+		for name, kind := range want {
+			if got := changes[name].NodeKind; got != kind {
+				t.Errorf("r%d %s: got %v, want %v", rev, name, got, kind)
+			}
+		}
+	}
+}
+
 func TestLegacyWrites(t *testing.T) {
 	for _, tool := range []string{"svnadmin", "svnmucc", "svnlook"} {
 		if _, err := exec.LookPath(tool); err != nil {
