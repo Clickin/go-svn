@@ -144,7 +144,11 @@ func hookFailure(name string, code int, stderr string) error {
 }
 
 func (repository *Repository) hookEnvironment(hookName string) ([]string, error) {
-	environment := []string{}
+	// A nil Cmd.Env inherits the parent environment, as APR does on Windows.
+	var environment []string
+	if runtime.GOOS != "windows" {
+		environment = []string{}
+	}
 	path := repository.hooksEnv
 	if path == "" {
 		path = filepath.Join(repository.path, "conf", "hooks-env")
