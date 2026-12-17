@@ -1,8 +1,8 @@
-package authz
+package apr
 
 // Ported from Apache APR 1.7.x strings/apr_fnmatch.c: apr_fnmatch (flags=0).
 // Match bytes, including leading dots. Retry only the latest star.
-func aprMatch(pattern, name string) bool {
+func Match(pattern, name string) bool {
 	p, i, star, retry := 0, 0, -1, 0
 	for i < len(name) {
 		if p < len(pattern) {

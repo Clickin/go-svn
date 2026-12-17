@@ -4,6 +4,8 @@ import (
 	"path"
 	"slices"
 	"strings"
+
+	"github.com/otuschhoff/go-svn/internal/apr"
 )
 
 // Access specifies required permissions. Write implies Read; Recursive also
@@ -277,7 +279,7 @@ func (t *filteredTree) lookup(path string, need access, recurse bool) bool {
 			}
 			next.matchPrefixes(n.prefixes, part)
 			for _, p := range n.complex {
-				if aprMatch(p.pattern, part) {
+				if apr.Match(p.pattern, part) {
 					next.add(p)
 				}
 			}

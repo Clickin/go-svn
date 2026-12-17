@@ -377,18 +377,3 @@ func responsePath(href string) string {
 	}
 	return strings.TrimSuffix(parsed.Path, "/")
 }
-
-func matches(patterns []string, name string) bool {
-	if len(patterns) == 0 {
-		return true
-	}
-	for _, pattern := range patterns {
-		if matched, _ := path.Match(pattern, name); matched {
-			return true
-		}
-		if matched, _ := path.Match(pattern, path.Base(name)); matched {
-			return true
-		}
-	}
-	return false
-}

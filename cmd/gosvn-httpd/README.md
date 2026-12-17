@@ -38,7 +38,3 @@ Except for anonymous and plain, modes require `--password-file` (htpasswd `{SHA}
 Optional booleans: `Lowercase` folds ASCII for SVN rules only, `ListParentPath` enables a filtered parent index, and `DenyRecursiveRoot` implements mod_dontdothat's `[recursive-actions] / = deny` for update and replay REPORTs.
 
 Redirects run in order before authentication. `From` and `To` are literal decoded path prefixes, not regular expressions. The first match replaces the prefix, preserving the suffix and query, with status 301 or 302. This represents the anchored `prefix(.*)$` rules in Subversion 1.15.0's `davautocheck.sh:746-747`.
-
-## Compatibility
-
-`svn list --search` lowercases names and patterns but does not normalize Unicode. Apache Subversion uses utf8proc to decompose characters and strip combining marks, so `cafe` matches `café` there but not here.

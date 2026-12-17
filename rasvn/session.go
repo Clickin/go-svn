@@ -382,7 +382,7 @@ func (session *Session) List(ctx context.Context, path string, revision svn.Revn
 		patternItems = append(patternItems, String([]byte(pattern)))
 	}
 	parameters := []Item{String([]byte(path)), optionalRevision(revision), Word(depth.String()), List(direntFieldItems(fields)...)}
-	if len(patternItems) > 0 {
+	if patterns != nil {
 		parameters = append(parameters, List(patternItems...))
 	}
 	return session.conn.streamCommand(ctx, "list", func() error {

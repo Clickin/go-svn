@@ -3,6 +3,8 @@ package authz
 import (
 	"strings"
 	"testing"
+
+	"github.com/otuschhoff/go-svn/internal/apr"
 )
 
 // Ported from subversion/tests/libsvn_repos/authz-test.c (1.15.0): test_global_rights
@@ -150,7 +152,7 @@ func TestAPRMatch(t *testing.T) {
 		{`[\]]`, "]", true}, {"[ab?", "[abc", true}, {`a\`, `a\`, true}, {`\*?`, "*a", true},
 		{"?", "é", false}, {"??", "é", true}, {"*a*b?", ".aabz", true}, {"a*b", "aB", false},
 	} {
-		if aprMatch(tc.pattern, tc.name) != tc.want {
+		if apr.Match(tc.pattern, tc.name) != tc.want {
 			t.Errorf("%q vs %q want %t", tc.pattern, tc.name, tc.want)
 		}
 	}
