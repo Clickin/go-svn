@@ -46,7 +46,6 @@ type txnNode struct {
 	copyFromRev     svn.Revnum
 	temporaryID     string
 	mutableCopy     string
-	inheritFrom     *txnNode
 }
 
 func newTxnNode(root *Root, nodePath string, node NodeRevision) *txnNode {
@@ -155,7 +154,6 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 		temporaryID := "_" + strconv.FormatInt(root.transaction.nextNode, 36)
 		root.transaction.nextNode++
 		child := &txnNode{kind: kind, createdPath: cleaned, basePath: cleaned, newNode: true, propsReady: true, properties: make(svn.Props), copyFromRev: svn.InvalidRevnum, temporaryID: temporaryID}
-		child.inheritFrom = parent.copyBranch()
 		if kind == svn.NodeDir {
 			child.childrenReady = true
 			child.children = make(map[string]*txnNode)
@@ -216,9 +214,7 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 		copyNode.createdPath = cleaned
 		copyNode.copyFromPath = sourcePath
 		copyNode.copyFromRev = sourceRevision
-		copyNode.mutableCopy = "_" + strconv.FormatInt(root.transaction.nextCopy, 36)
-		root.transaction.nextCopy++
-		copyNode.dirty = true
+		copyNode.baseNode.CopyRootRev, copyNode.baseNode.CopyRootPath = svn.InvalidRevnum, cleaned
 		parent.children[name] = copyNode
 		return root.persist(ctx, append(ancestors, parent), copyNode, fsapi.ChangeAdd, false, false)
 	})
@@ -437,25 +433,56 @@ func (node *txnNode) loadChildren(ctx context.Context) error {
 func (node *txnNode) immutableChild(name string, child NodeRevision) *txnNode {
 	n := newTxnNode(node.base, path.Join(node.basePath, name), child)
 	n.createdPath = path.Join(node.createdPath, name)
-	// Ordinary descendants inherit the branch when made mutable (tree.c:720-795).
-	if child.ID.Copy == "0" || child.CopyRootPath != child.CreatedPath {
-		n.inheritFrom = node.copyBranch()
-	}
 	return n
 }
 
-func (node *txnNode) copyBranch() *txnNode {
-	if node.inheritFrom != nil {
-		return node.inheritFrom
+// libsvn_fs_fs/tree.c:720-795,1205-1250. Compare IDs before cloning
+// ancestors, but reserve new IDs in parent-to-child order.
+func (t *Transaction) assignCopyIDs(ctx context.Context, nodes []*txnNode) error {
+	if len(nodes) < 2 {
+		return nil
 	}
-	return node
+	child, parent := nodes[len(nodes)-1], nodes[len(nodes)-2]
+	if child.dirty {
+		return nil
+	}
+	base := &child.baseNode
+	branch := child.copyFromRev.IsValid()
+	if !branch && !child.newNode {
+		root, err := t.filesystem.RevisionRoot(ctx, base.CopyRootRev)
+		if err != nil {
+			return err
+		}
+		copyRoot, err := root.(*Root).nodeAt(ctx, base.CopyRootPath)
+		if err != nil {
+			return err
+		}
+		branch = copyRoot.ID.Node == base.ID.Node
+	}
+	parentCopy := parent.copyID(svn.InvalidRevnum)
+	if err := t.assignCopyIDs(ctx, nodes[:len(nodes)-1]); err != nil {
+		return err
+	}
+	// Copyroot follows node ancestry independently of the copy ID.
+	if !branch {
+		base.CopyRootRev, base.CopyRootPath = parent.baseNode.CopyRootRev, parent.baseNode.CopyRootPath
+	}
+	switch {
+	case !child.copyFromRev.IsValid() && (!branch || base.ID.Copy == "0" || base.ID.Copy == parentCopy):
+		child.mutableCopy = parent.copyID(svn.InvalidRevnum)
+	case child.copyFromRev.IsValid() || child.createdPath != base.CreatedPath:
+		child.mutableCopy = "_" + strconv.FormatInt(t.nextCopy, 36)
+		t.nextCopy++
+	default:
+		child.mutableCopy = base.ID.Copy
+	}
+	return nil
 }
 
 func (node *txnNode) copyID(rev svn.Revnum) string {
-	branch := node.copyBranch()
-	id := branch.mutableCopy
+	id := node.mutableCopy
 	if id == "" {
-		id = branch.baseNode.ID.Copy
+		id = node.baseNode.ID.Copy
 	}
 	if rev.IsValid() && strings.HasPrefix(id, "_") {
 		return permanentIDPart(id, rev)
@@ -467,12 +494,10 @@ func (node *txnNode) copyID(rev svn.Revnum) string {
 func (node *txnNode) writeCopyHeaders(record *bytes.Buffer, rev svn.Revnum) {
 	if node.copyFromRev.IsValid() {
 		fmt.Fprintf(record, "copyfrom: %d %s\n", node.copyFromRev, node.copyFromPath)
+		return // An explicit copy is its own implicit copyroot.
 	}
-	branch := node.copyBranch()
-	rootRev, rootPath := branch.baseNode.CopyRootRev, branch.baseNode.CopyRootPath
-	if branch.copyFromRev.IsValid() {
-		rootRev, rootPath = rev, branch.createdPath
-	} else if !rootRev.IsValid() {
+	rootRev, rootPath := node.baseNode.CopyRootRev, node.baseNode.CopyRootPath
+	if !rootRev.IsValid() {
 		rootRev = rev
 	}
 	if rootRev != rev || rootPath != node.createdPath {

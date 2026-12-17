@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,6 +109,79 @@ func TestOpenTxn(t *testing.T) {
 			t.Fatalf("different dump: %s", dump)
 		}
 		want = dump
+	}
+}
+
+func TestOpenTxnNestedCopies(t *testing.T) {
+	ctx := t.Context()
+	type revision struct {
+		ids, dump string
+		raw       []byte
+	}
+	identity := regexp.MustCompile(`(?m)^(?:id|pred|cpath|copyroot|copyfrom): .*`)
+	build := func(mode string) [2]revision {
+		repo := filepath.Join(t.TempDir(), "repo")
+		txnTool(t, "svnadmin", "create", repo)
+		u := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(repo), "/")}).String()
+		commit := func(actions string) {
+			txnTool(t, "svnmucc", append([]string{"-U", u, "-m", "msg"}, strings.Fields(actions)...)...)
+		}
+		commit("mkdir a mkdir a/d")
+		// The two copies of /a/b share a node ID and copyroot, but need
+		// distinct copy IDs in r3 that survive an edit at their new paths in r4.
+		commit("cp 1 a a/b")
+		if mode == "apache" {
+			commit("cp 2 a x cp 2 a x/y propset k w x/y/b/d propset k v x/b/d")
+			commit("propset k w x/y/b propset k v x/b")
+		} else {
+			f, err := Open(ctx, repo)
+			txnOK(t, err)
+			for i, suffix := range []string{"/d", ""} {
+				tx, err := f.BeginTxn(ctx, svn.Revnum(2+i))
+				txnOK(t, err)
+				r, err := tx.Root(ctx)
+				txnOK(t, err)
+				step := func(err error) {
+					t.Helper()
+					txnOK(t, err)
+					if mode == "reopen" {
+						tx = reopen(t, repo, tx.Name())
+						r, err = tx.Root(ctx)
+						txnOK(t, err)
+					}
+				}
+				if i == 0 {
+					step(r.Copy(ctx, 2, "/a", "/x"))
+					step(r.Copy(ctx, 2, "/a", "/x/y"))
+				}
+				step(r.ChangeNodeProp(ctx, "/x/y/b"+suffix, "k", []byte("w")))
+				step(r.ChangeNodeProp(ctx, "/x/b"+suffix, "k", []byte("v")))
+				_, err = tx.Commit(ctx, nil, false)
+				txnOK(t, err)
+			}
+		}
+		txnTool(t, "svnadmin", "verify", repo)
+		var result [2]revision
+		for i, rev := range []string{"3", "4"} {
+			raw, err := os.ReadFile(filepath.Join(repo, "db/revs/0", rev))
+			txnOK(t, err)
+			ids := strings.Join(identity.FindAllString(string(raw), -1), "\n")
+			_, dump, found := strings.Cut(txnTool(t, "svnadmin", "dump", "-q", "--incremental", "-r", rev, repo), "Node-path:")
+			if !found || ids == "" {
+				t.Fatalf("%s r%s: missing dump or node records", mode, rev)
+			}
+			result[i] = revision{ids, dump, raw}
+		}
+		return result
+	}
+	apache, memory, reopened := build("apache"), build("memory"), build("reopen")
+	for i, want := range apache {
+		if got := memory[i]; got.ids != want.ids || got.dump != want.dump {
+			t.Errorf("r%d got:\n%s\n%s\nApache:\n%s\n%s", i+3, got.ids, got.dump, want.ids, want.dump)
+		}
+		if !bytes.Equal(memory[i].raw, reopened[i].raw) {
+			t.Errorf("r%d differs after reopen", i+3)
+		}
 	}
 }
 
