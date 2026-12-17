@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -29,9 +30,17 @@ func main() {
 	os.Exit(code)
 }
 
+// Apache prints some option diagnostics without a program-name prefix.
+type diagnostic string
+
+func (d diagnostic) Error() string { return string(d) }
+
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if err := serve(ctx, args, stdin, stdout, stderr); err != nil {
-		fmt.Fprintln(stderr, "gosvnserve:", err)
+		if _, ok := err.(diagnostic); !ok {
+			fmt.Fprint(stderr, "gosvnserve: ")
+		}
+		fmt.Fprintln(stderr, err)
 		return 1
 	}
 	return 0
@@ -60,6 +69,19 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		f.BoolVar(opt.v, opt.short, false, opt.desc)
 		f.BoolVar(opt.v, opt.long, false, opt.desc)
 	}
+	var service bool
+	serviceMode := ""
+	if runtime.GOOS == "windows" {
+		f.BoolFunc("service", "Windows service mode (Service Control Manager)", func(string) error {
+			// APR rejects even --service=true for a no-argument option.
+			if strings.Contains(args[len(args)-f.NArg()-1], "=") {
+				return flag.ErrHelp
+			}
+			service = true
+			return nil
+		})
+		serviceMode = " | --service"
+	}
 	root := f.String("root", "/", "repository root")
 	f.StringVar(root, "r", "/", "repository root")
 	f.BoolVar(&s.Locator.VirtualHost, "virtual-host", false, "include URL authority under root")
@@ -84,11 +106,22 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 	for _, name := range []string{"M", "memory-cache-size", "cache-txdeltas", "cache-fulltexts", "cache-revprops", "cache-nodeprops", "client-speed", "block-read", "min-threads"} {
 		f.String(name, "", "accepted for compatibility; ignored")
 	}
+	const usage = "Type 'gosvnserve --help' for usage."
 	if err := f.Parse(args); err != nil {
+		if i := len(args) - f.NArg() - 1; i >= 0 {
+			arg := args[i]
+			if arg == "--service" || strings.HasPrefix(arg, "--service=") {
+				reason := "invalid option"
+				if runtime.GOOS == "windows" {
+					reason = "erroneous argument"
+				}
+				return diagnostic("gosvnserve: " + reason + ": " + arg + "\n" + usage)
+			}
+		}
 		return err
 	}
 	if help {
-		fmt.Fprintln(stdout, "usage: gosvnserve [-d | -i | -t | -X] [options]")
+		fmt.Fprintf(stdout, "usage: gosvnserve [-d | -i | -t | -X%s] [options]\n", serviceMode)
 		f.SetOutput(stdout)
 		f.PrintDefaults()
 		return nil
@@ -104,7 +137,9 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 	f.Visit(func(fl *flag.Flag) {
 		switch fl.Name {
 		case "tunnel-user":
-			if !tunnel || *identity == "" {
+			if !tunnel {
+				optionErr = diagnostic("gosvnserve: E205000: Option --tunnel-user is only valid in tunnel mode")
+			} else if *identity == "" {
 				optionErr = errors.New("--tunnel-user requires -t and a nonempty username")
 			}
 		case "config-file", "pid-file", "log-file", "listen-host":
@@ -113,20 +148,26 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 			}
 		}
 	})
-	if optionErr != nil {
-		return optionErr
-	}
 	modes := 0
-	for _, mode := range []bool{daemon, inetd, tunnel, once} {
+	for _, mode := range []bool{daemon, inetd, tunnel, once, service} {
 		if mode {
 			modes++
 		}
 	}
-	if modes != 1 || f.NArg() != 0 {
-		return errors.New("specify exactly one of -d, -i, -t or -X and no positional arguments")
+	if f.NArg() != 0 {
+		return diagnostic(usage)
+	}
+	if modes != 1 {
+		if runtime.GOOS == "windows" {
+			return diagnostic("You must specify exactly one of -d, -i, -t, --service or -X.\n" + usage)
+		}
+		return diagnostic("You must specify exactly one of -d, -i, -t or -X.\n" + usage)
 	}
 	if threads && *single {
-		return errors.New("-T and --single-thread are mutually exclusive")
+		return diagnostic("You may only specify one of -T or --single-thread\n" + usage)
+	}
+	if optionErr != nil {
+		return optionErr
 	}
 	if s.HandshakeTimeout < 0 || s.IdleTimeout < 0 || s.WriteTimeout < 0 || s.MaxAuthAttempts < 0 {
 		return errors.New("timeouts and authentication attempt limit must not be negative")
@@ -191,18 +232,29 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 			return errors.New("unknown tunnel user")
 		}
 	}
+	open := func() (net.Listener, error) {
+		l, err := listen(ctx, *host, *port, ipv6)
+		if err != nil {
+			return nil, err
+		}
+		if *pid != "" {
+			if err := writePID(*pid); err != nil {
+				l.Close()
+				return nil, err
+			}
+		}
+		return l, nil
+	}
+	if service {
+		return runService(ctx, &s, open)
+	}
 	var l net.Listener
 	if daemon || once {
-		l, err = listen(ctx, *host, *port, ipv6)
+		l, err = open()
 		if err != nil {
 			return err
 		}
 		defer l.Close()
-		if *pid != "" {
-			if err := writePID(*pid); err != nil {
-				return err
-			}
-		}
 	} else if stdin == os.Stdin && stdout == os.Stdout {
 		in, out := pollable(os.Stdin), pollable(os.Stdout)
 		defer in.Close()

@@ -6,6 +6,16 @@ CGO_ENABLED=0 go build ./cmd/gosvnserve
 svn checkout svn://127.0.0.1/myrepo
 ```
 
+On Windows, from an elevated **cmd.exe**, register the executable with absolute paths (example paths contain no spaces):
+
+```bat
+sc.exe create svnserve binPath= "C:\bin\gosvnserve.exe --service -r C:\repos --listen-host 127.0.0.1" start= demand obj= "NT AUTHORITY\LocalService"
+sc.exe start svnserve
+sc.exe stop svnserve
+```
+
+Grant the service account access to the executable, repository tree and configured log files. Do not run `--service` directly from a console. SCM stop closes the listener (`svnserve.c:191–194,1143–1190,1290–1296`).
+
 `-d` **always stays in the foreground**. Use a process supervisor rather than expecting a fork. Specify `-r` and a listen address explicitly: the defaults are `/` and all IPv4 interfaces. As with svnserve, only put trusted repositories and symlinks under the root. `svn://` is not encrypted. For SSH, install a trusted server-side wrapper that runs `gosvnserve -t -r /srv/svn`; never let an untrusted caller choose `--tunnel-user`.
 
 ## Compatibility
@@ -27,7 +37,7 @@ References below are to Apache Subversion 1.15.0 `subversion/svnserve/` unless n
 | `-T/--threads`, `--single-thread`, `--max-threads` | Goroutines by default; limit active clients to one or to the configured maximum (default 256, minimum 1). |
 | `--min-threads`, `-M/--memory-cache-size`, `--cache-txdeltas`, `--cache-fulltexts`, `--cache-revprops`, `--cache-nodeprops`, `--block-read`, `--client-speed` | Accepted and ignored. No APR worker pool, Apache FS cache or network tuning. Apache spells the thread options `--min-threads` and `--max-threads`. |
 | `-q/--quiet`, `--version`, `-h/--help` | Quiet version/one-shot output, Go program version and usage. |
-| `--service` | Unsupported. Windows runs as a console application, not an SCM service (`winservice.c:39–48`). |
+| `--service` | Windows only. Run under the Service Control Manager (SCM), instead of any other mode. |
 
 These four optional limits extend Apache svnserve. The equivalent `svnproto.Server` fields are `HandshakeTimeout`, `IdleTimeout`, `WriteTimeout` and `MaxAuthAttempts`. Unlike Apache's disk-backed reporter, in-memory reports have a 64 MiB safety budget (128 bytes per entry plus target, path, URL and token lengths). Editor tuples allow 4096 items and 64 MiB of string data regardless of the wire limit.
 

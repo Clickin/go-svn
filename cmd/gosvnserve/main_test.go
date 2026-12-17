@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -21,8 +22,37 @@ func TestTimeoutFlags(t *testing.T) {
 	}
 }
 
+func TestServiceOption(t *testing.T) {
+	var out, stderr bytes.Buffer
+	windows := runtime.GOOS == "windows"
+	if run(t.Context(), []string{"--help"}, nil, &out, &stderr) != 0 || strings.Contains(out.String(), "--service") != windows {
+		t.Fatalf("usage: %s", &out)
+	}
+	want := "invalid option: --service\nType 'gosvnserve --help' for usage."
+	if windows {
+		want = "The --service flag is only valid if the process is started by the Service Control Manager."
+	}
+	if run(t.Context(), []string{"--service", "-r", t.TempDir()}, nil, io.Discard, &stderr) != 1 || stderr.String() != "gosvnserve: "+want+"\n" {
+		t.Fatalf("service: %q", stderr.String())
+	}
+	stderr.Reset()
+	reason := "invalid option"
+	if windows {
+		reason = "erroneous argument"
+	}
+	if run(t.Context(), []string{"--service=false"}, nil, io.Discard, &stderr) != 1 || stderr.String() != "gosvnserve: "+reason+": --service=false\nType 'gosvnserve --help' for usage.\n" {
+		t.Fatalf("argument: %q", stderr.String())
+	}
+	if windows {
+		stderr.Reset()
+		if run(t.Context(), []string{"--service", "-d"}, nil, io.Discard, &stderr) != 1 || stderr.String() != "You must specify exactly one of -d, -i, -t, --service or -X.\nType 'gosvnserve --help' for usage.\n" {
+			t.Fatalf("conflict: %s", &stderr)
+		}
+	}
+}
+
 func TestOptions(t *testing.T) {
-	for _, args := range [][]string{nil, {"-i", "-d"}, {"-i", "--tunnel-user", "alice"}, {"-t", "--tunnel-user="}, {"-i", "--config-file="}, {"-i", "--max-request-size", "-1"}, {"-i", "-T", "--single-thread"}, {"--service"}} {
+	for _, args := range [][]string{nil, {"-i", "-d"}, {"-i", "--tunnel-user", "alice"}, {"-t", "--tunnel-user="}, {"-i", "--config-file="}, {"-i", "--max-request-size", "-1"}, {"-i", "-T", "--single-thread"}} {
 		if run(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard) == 0 {
 			t.Errorf("accepted %v", args)
 		}
