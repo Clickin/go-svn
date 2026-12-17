@@ -73,7 +73,7 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	} else {
 		info.Youngest = svn.InvalidRevnum
 	}
-	for _, token := range strings.FieldsFunc(response.Header.Get(davxml.SupportedPosts), func(r rune) bool { return r == ',' || r == ' ' }) {
+	for _, token := range strings.FieldsFunc(strings.Join(response.Header.Values(davxml.SupportedPosts), ","), func(r rune) bool { return r == ',' || r == ' ' }) {
 		info.SupportedPosts[token] = true
 	}
 	for _, value := range response.Header.Values(davxml.DAVHeader) {
