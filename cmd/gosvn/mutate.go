@@ -613,6 +613,17 @@ func (cmd *command) resolve(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if choice == wc.ConflictMineConflict && cmd.client.Callbacks.Notify != nil {
+		fn := cmd.client.Callbacks.Notify
+		defer func() { cmd.client.Callbacks.Notify = fn }()
+		cmd.client.Callbacks.Notify = func(n notify.Notify) {
+			if n.Action == notify.ActionUpdateCompleted {
+				fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", n.Revision)
+				return
+			}
+			fn(n)
+		}
+	}
 	for _, target := range flags.Args() {
 		var victim string
 		err := cmd.client.ResolveConflicts(ctx, target, depth, func(_ context.Context, d client.ConflictDescription) (wc.ConflictChoice, error) {
@@ -884,6 +895,20 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	options := client.MergeOptions{IgnoreSpaceChange: x.IgnoreSpaceChange, IgnoreAllSpace: x.IgnoreAllSpace, IgnoreEOL: x.IgnoreEOL, Ranges: ranges, Depth: *depth, AllowMixedRevisions: *mixed, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
 	var summarize func()
 	options.Notify, summarize = cmd.conflictSummary()
+	input, _ := cmd.stdin.(*os.File)
+	if (cmd.global.forceInteractive || input != nil && term.IsTerminal(int(input.Fd()))) && !cmd.global.nonInteractive && !options.DryRun && !slices.ContainsFunc(args, func(arg string) bool { return arg == "--accept" || strings.HasPrefix(arg, "--accept=") }) {
+		interactive, err := cmd.client.Callbacks.Config.GetBool("miscellany", "interactive-conflicts", true)
+		if err != nil {
+			return err
+		}
+		options.FollowMove = func(missing, previous string) bool {
+			if !interactive {
+				return false
+			}
+			fmt.Fprintf(cmd.stderr, "Tree conflict on '%s':\nApplying incoming changes to '%s'.\n", missing, previous)
+			return true
+		}
+	}
 	options.Warn = func(err error) {
 		fmt.Fprintf(cmd.stderr, "%s: warning: E%06d: %s\n", diagnosticName(), errorCode(err), err)
 	}

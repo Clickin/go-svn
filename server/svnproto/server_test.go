@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server"
@@ -37,6 +38,30 @@ func configure(t *testing.T, s *Server, config, passwd string) {
 		if err := os.WriteFile(filepath.Join(s.Locator.Root, "repo", "conf", name), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestLockMissingHEAD(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const root = "svn://localhost/repo"
+	session, err := ralocal.NewSession(repo, root, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := connection{session: session, root: root}
+	err = repo.LockMany(ctx, "", map[string]svn.Revnum{"gone": 0}, "alice", "", false, func(name string, _ *svn.Lock, e error) error {
+		got := c.lockError(ctx, name, 0, errors.Join(e))
+		if !errors.Is(got, svn.ErrFSOutOfDate) || !strings.Contains(got.Error(), "Path '/gone' doesn't exist in HEAD revision") {
+			t.Fatalf("lock: %v", got)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

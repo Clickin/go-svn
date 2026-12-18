@@ -29,6 +29,9 @@ type ImportOptions struct {
 
 func (client *Client) Import(ctx context.Context, source, repositoryURL, destination string, options ImportOptions) (*ra.CommitInfo, error) {
 	stat, err := os.Lstat(source)
+	if os.IsNotExist(err) {
+		return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Can't stat '%s': %v", source, err))
+	}
 	if err != nil {
 		return nil, err
 	}

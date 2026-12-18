@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"path"
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -47,7 +46,8 @@ func (c *connection) historyError(ctx context.Context, err error, start, end svn
 		}
 		return readError(err, rev, "")
 	}
-	if !errors.Is(err, svn.ErrFSNotFound) && !errors.Is(err, svn.ErrFSNotFile) {
+	// FSFS nodeAt already formats the failing path and revision.
+	if !errors.Is(err, svn.ErrFSNotFile) {
 		return err
 	}
 	if !start.IsValid() || !end.IsValid() {
@@ -57,18 +57,11 @@ func (c *connection) historyError(ctx context.Context, err error, start, end svn
 		}
 		rev = max(rev, head)
 	}
-	if errors.Is(err, svn.ErrFSNotFile) {
-		full, e := c.fullPath(name)
-		if e != nil {
-			return e
-		}
-		return svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file in revision %d", full, rev))
+	full, e := c.fullPath(name)
+	if e != nil {
+		return e
 	}
-	// FSFS nodeAt carries the failing repository path, including for multi-target requests.
-	if e, ok := err.(*svn.Error); ok {
-		return readError(err, rev, path.Join("/", e.Message))
-	}
-	return err
+	return svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file in revision %d", full, rev))
 }
 
 func stringsFrom(items []rasvn.Item, paths bool) ([]string, error) {

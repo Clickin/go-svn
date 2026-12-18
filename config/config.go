@@ -6,12 +6,14 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
 
 type Config struct {
-	files map[string]*Document
+	directory string
+	files     map[string]*Document
 }
 
 type Document struct {
@@ -110,15 +112,31 @@ func New() *Config {
 	return &Config{files: map[string]*Document{"config": config, "servers": servers}}
 }
 
+func DefaultDirectory() (string, error) {
+	if runtime.GOOS == "windows" {
+		root, err := os.UserConfigDir()
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(root, "Subversion"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".subversion"), nil
+}
+
 func Load(configDir string) (*Config, error) {
 	if configDir == "" {
-		home, err := os.UserHomeDir()
+		var err error
+		configDir, err = DefaultDirectory()
 		if err != nil {
 			return nil, err
 		}
-		configDir = filepath.Join(home, ".subversion")
 	}
 	result := New()
+	result.directory = configDir
 	for _, name := range []string{"config", "servers"} {
 		file, err := os.Open(filepath.Join(configDir, name))
 		if os.IsNotExist(err) {
@@ -139,6 +157,9 @@ func Load(configDir string) (*Config, error) {
 	}
 	return result, nil
 }
+
+// Directory reports the directory passed to Load, or "" for in-memory config.
+func (config *Config) Directory() string { return config.directory }
 
 func (config *Config) File(name string) *Document { return config.files[normalize(name)] }
 
@@ -186,7 +207,10 @@ func (document *Document) Lookup(section, option string) (string, bool) {
 }
 
 func (config *Config) GetBool(section, option string, fallback bool) (bool, error) {
-	value := config.Get(section, option, "")
+	return ParseBool(config.Get(section, option, ""), fallback)
+}
+
+func ParseBool(value string, fallback bool) (bool, error) {
 	if value == "" {
 		return fallback, nil
 	}

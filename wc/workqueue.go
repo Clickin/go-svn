@@ -515,10 +515,14 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 	if target == "" {
 		target = database.wcRoot
 	}
+	info, err := database.Info(ctx, target)
+	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && info.Kind != svn.NodeDir {
+		return svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy directory", target))
+	}
+	if err != nil {
+		return err
+	}
 	if options.RemoveUnversioned || options.RemoveIgnored {
-		if _, err := database.Info(ctx, target); err != nil {
-			return err
-		}
 		lock, err := database.AcquireLock(ctx, target, -1)
 		if err != nil {
 			return err

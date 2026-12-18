@@ -11,9 +11,88 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
+
+func TestPassphrasePolicy(t *testing.T) {
+	cfg, err := config.Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, setting := range []string{"ask", "yes", "no"} {
+		if err := cfg.ApplyOverride("servers:global:store-ssl-client-cert-pp-plaintext=" + setting); err != nil {
+			t.Fatal(err)
+		}
+		b, err := (Baton{}).ForSession(cfg, "host")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = b.SaveCredentials(t.Context(), &Credentials{Kind: SSLClientCertPassword, Realm: setting, Password: "private"})
+		if (err == nil) != (setting == "yes") {
+			t.Fatal("unexpected passphrase storage", setting)
+		}
+	}
+}
+
+func TestSessionStoragePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		override      string
+		entry, secret bool
+	}{
+		{"", true, false},
+		{"servers:global:store-plaintext-passwords=yes", true, true},
+		{"servers:team:store-plaintext-passwords=no", true, false},
+		{"servers:team:store-passwords=no", true, false},
+		{"config:auth:store-passwords=no", true, false},
+		{"servers:team:store-auth-creds=no", false, false},
+		{"config:auth:store-auth-creds=no", false, false},
+	} {
+		t.Run(tc.override, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg, err := config.Load(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.override != "" {
+				for _, o := range []string{"config:auth:password-stores=", "servers:groups:team=*.example", "servers:global:store-plaintext-passwords=yes", tc.override} {
+					if err := cfg.ApplyOverride(o); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			password := "private"
+			b, err := (Baton{DefaultUsername: "alice", DefaultPassword: &password}).ForSession(cfg, "host.example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := b.GetCredentials(t.Context(), Simple, "realm", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.Accepted(t.Context(), c)
+			d := NewDiskProvider(filepath.Join(dir, "auth"))
+			entries, err := d.List(t.Context())
+			if err != nil || (len(entries) == 1) != tc.entry || tc.entry && (entries[0].HasPassword != tc.secret || entries[0].Username != "alice") {
+				t.Fatal("unexpected cache policy", err)
+			}
+			b.DefaultPassword = nil
+			b.NoAuthCache = true
+			if _, err := b.GetCredentials(t.Context(), Simple, "realm", ""); (err == nil) != tc.secret {
+				t.Fatal("cache read mismatch")
+			}
+			b.DefaultUsername = "bob"
+			if _, err := b.GetCredentials(t.Context(), Simple, "realm", ""); err == nil {
+				t.Fatal("used other user's secret")
+			}
+			b.Accepted(t.Context(), &Credentials{Kind: Username, Realm: "uuid", Username: "bob", MaySave: true})
+			if _, err := d.Get(t.Context(), Username, "uuid", ""); err == nil {
+				t.Fatal("no-auth-cache wrote credentials")
+			}
+		})
+	}
+}
 
 func TestDiskProviderRoundTrip(t *testing.T) {
 	directory := t.TempDir()
@@ -144,6 +223,12 @@ func TestBatonProviderPromptAndSavePolicy(t *testing.T) {
 	got, err := baton.GetCredentials(context.Background(), Simple, "realm", "alice")
 	if err != nil || got.Password != "secret" || promptCalls != 1 {
 		t.Fatalf("credentials = %#v, calls %d, error %v", got, promptCalls, err)
+	}
+	if _, err := provider.Get(t.Context(), Simple, "realm", "alice"); !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
+		t.Fatal("unverified password persisted")
+	}
+	if err := baton.SaveCredentials(t.Context(), got); err != nil {
+		t.Fatal(err)
 	}
 	got, err = baton.GetCredentials(context.Background(), Simple, "realm", "alice")
 	if err != nil || got.Password != "secret" || promptCalls != 1 {

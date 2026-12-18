@@ -29,12 +29,12 @@ func (conn *connection) runSASL(ctx context.Context, mechanisms []string, server
 	}
 	// Scope provider lookups and saves, but keep custom prompts on the raw realm.
 	baton := conn.callbacks.Auth
-	if prompt := baton.Prompt.Simple; prompt != nil {
+	if prompt := baton.Prompt.Simple; prompt != nil && !baton.ScopedPrompts {
 		baton.Prompt.Simple = func(ctx context.Context, _ string, username string, maySave bool) (*auth.Credentials, error) {
 			return prompt(ctx, serverRealm, username, maySave)
 		}
 	}
-	if allow := baton.Prompt.AllowPlaintext; allow != nil {
+	if allow := baton.Prompt.AllowPlaintext; allow != nil && !baton.ScopedPrompts {
 		baton.Prompt.AllowPlaintext = func(ctx context.Context, _ string) (bool, error) {
 			return allow(ctx, serverRealm)
 		}
@@ -60,6 +60,10 @@ func (conn *connection) runSASL(ctx context.Context, mechanisms []string, server
 		} else {
 			return fmt.Errorf("%w: server mechanisms %s", svn.ErrAuthnFailed, strings.Join(mechanisms, ", "))
 		}
+		if exchangeErr == nil {
+			baton.Accepted(ctx, credentials)
+			conn.authenticatedRealm = realm
+		}
 		if exchangeErr == nil || !errors.Is(exchangeErr, svn.ErrAuthnFailed) {
 			return exchangeErr
 		}
@@ -73,8 +77,8 @@ func (conn *connection) runSASL(ctx context.Context, mechanisms []string, server
 }
 
 func (conn *connection) credentials(ctx context.Context, baton *auth.Baton, realm string) (*auth.Credentials, error) {
-	if conn.username != "" && conn.password != "" {
-		return &auth.Credentials{Kind: auth.Simple, Realm: realm, Username: conn.username, Password: conn.password}, nil
+	if conn.username != "" && conn.password != "" && (conn.authenticatedRealm == "" || conn.authenticatedRealm == realm) {
+		return &auth.Credentials{Kind: auth.Simple, Realm: realm, Username: conn.username, Password: conn.password, MaySave: conn.authenticatedRealm == ""}, nil
 	}
 	credentials, err := baton.GetCredentials(ctx, auth.Simple, realm, conn.username)
 	if err != nil {

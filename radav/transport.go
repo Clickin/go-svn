@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -104,7 +105,7 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 	}
 	httpTransport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
 	if hasSSLTrustProvider(callbacks) {
-		verifier := &certificateVerifier{roots: roots, auth: &callbacks.Auth, accepted: make(map[string]bool)}
+		verifier := &certificateVerifier{host: host, roots: roots, auth: &callbacks.Auth, accepted: make(map[string]uint32)}
 		httpTransport.TLSClientConfig.InsecureSkipVerify = true
 		httpTransport.TLSClientConfig.VerifyConnection = verifier.verifyConnection
 		client.Transport = &trustRoundTripper{transport: httpTransport, verifier: verifier}
@@ -116,7 +117,7 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 }
 
 func hasHTTPAuthProvider(callbacks *ra.Callbacks) bool {
-	return callbacks != nil && (len(callbacks.Auth.Providers) > 0 || callbacks.Auth.Prompt.Simple != nil)
+	return callbacks != nil && (len(callbacks.Auth.Providers) > 0 || callbacks.Auth.Prompt.Simple != nil || callbacks.Auth.DefaultPassword != nil)
 }
 
 const (
@@ -124,7 +125,7 @@ const (
 	sslExpired
 	sslCNMismatch
 	sslUnknownCA
-	sslOther
+	sslOther = 0x40000000
 )
 
 type certificateTrustError struct {
@@ -138,10 +139,11 @@ func (err *certificateTrustError) Error() string { return err.cause.Error() }
 func (err *certificateTrustError) Unwrap() error { return err.cause }
 
 type certificateVerifier struct {
+	host     string
 	roots    *x509.CertPool
 	auth     *auth.Baton
 	mutex    sync.RWMutex
-	accepted map[string]bool
+	accepted map[string]uint32
 }
 
 type trustRoundTripper struct {
@@ -158,41 +160,74 @@ func (verifier *certificateVerifier) verifyConnection(state tls.ConnectionState)
 		return &certificateTrustError{cause: errors.New("TLS peer sent no certificate"), failures: sslOther, host: state.ServerName}
 	}
 	leaf := state.PeerCertificates[0]
+	if state.ServerName == "" {
+		state.ServerName = verifier.host
+	}
 	key := certificateKey(state.ServerName, leaf)
 	verifier.mutex.RLock()
 	accepted := verifier.accepted[key]
 	verifier.mutex.RUnlock()
-	if accepted {
-		return nil
-	}
 	intermediates := x509.NewCertPool()
 	for _, certificate := range state.PeerCertificates[1:] {
 		intermediates.AddCert(certificate)
 	}
-	_, err := leaf.Verify(x509.VerifyOptions{DNSName: state.ServerName, Roots: verifier.roots, Intermediates: intermediates})
-	if err == nil {
+	// Accepting an unknown CA must not also authorize a different hostname.
+	opts := x509.VerifyOptions{Roots: verifier.roots, Intermediates: intermediates}
+	var failures uint32
+	now := time.Now()
+	if now.Before(leaf.NotBefore) {
+		failures |= sslNotYetValid
+		opts.CurrentTime = leaf.NotBefore
+	}
+	if now.After(leaf.NotAfter) {
+		failures |= sslExpired
+		opts.CurrentTime = leaf.NotAfter
+	}
+	_, err := leaf.Verify(opts)
+	if err != nil {
+		failures |= certificateFailures(err)
+	}
+	if mismatch := leaf.VerifyHostname(state.ServerName); mismatch != nil {
+		failures |= sslCNMismatch
+		if err == nil {
+			err = mismatch
+		}
+	}
+	if failures&^accepted == 0 {
 		return nil
 	}
-	return &certificateTrustError{cause: err, certificate: leaf, failures: certificateFailures(err), host: state.ServerName}
+	if err == nil {
+		err = x509.CertificateInvalidError{Cert: leaf, Reason: x509.Expired}
+	}
+	return &certificateTrustError{cause: err, certificate: leaf, failures: failures, host: state.ServerName}
 }
 
 func (roundTripper *trustRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	// TLS omits SNI for IP literals. A redirected IP cannot use the original
+	// host's fallback name or trust exceptions.
+	if host := request.URL.Hostname(); request.URL.Scheme == "https" && host != roundTripper.verifier.host && net.ParseIP(host) != nil {
+		transport := roundTripper.transport.Clone()
+		transport.TLSClientConfig.InsecureSkipVerify = false
+		transport.TLSClientConfig.VerifyConnection = nil
+		transport.DisableKeepAlives = true
+		return transport.RoundTrip(request)
+	}
 	response, err := roundTripper.transport.RoundTrip(request)
 	var trustErr *certificateTrustError
 	if err == nil || !errors.As(err, &trustErr) || trustErr.certificate == nil {
 		return response, err
 	}
 	certificate := base64.StdEncoding.EncodeToString(trustErr.certificate.Raw)
-	realm := request.URL.Scheme + "://" + request.URL.Host
+	realm := serverRealm(request.URL)
 	credentials, credentialErr := roundTripper.credentials(request.Context(), realm, certificate, trustErr.failures)
 	if credentialErr != nil || credentials == nil || credentials.Failures&trustErr.failures != trustErr.failures {
 		return nil, fmt.Errorf("%w: %v", svn.ErrRASerfSSLCertUntrusted, err)
 	}
 	key := certificateKey(trustErr.host, trustErr.certificate)
 	roundTripper.verifier.mutex.Lock()
-	roundTripper.verifier.accepted[key] = true
+	roundTripper.verifier.accepted[key] = trustErr.failures
 	roundTripper.verifier.mutex.Unlock()
-	if credentials.MaySave {
+	if credentials.MaySave && trustErr.failures&sslOther == 0 {
 		credentials.Kind = auth.SSLServerTrust
 		credentials.Realm = realm
 		credentials.Certificate = certificate
@@ -211,7 +246,7 @@ func (roundTripper *trustRoundTripper) RoundTrip(request *http.Request) (*http.R
 func (roundTripper *trustRoundTripper) credentials(ctx context.Context, realm, certificate string, failures uint32) (*auth.Credentials, error) {
 	for _, provider := range roundTripper.verifier.auth.Providers {
 		credentials, err := provider.Get(ctx, auth.SSLServerTrust, realm, "")
-		if err == nil && credentials != nil && credentials.Certificate == certificate {
+		if err == nil && failures&sslOther == 0 && credentials != nil && credentials.Certificate == certificate && credentials.Failures&failures == failures {
 			return credentials, nil
 		}
 		if err != nil && !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
@@ -219,7 +254,7 @@ func (roundTripper *trustRoundTripper) credentials(ctx context.Context, realm, c
 		}
 	}
 	if prompt := roundTripper.verifier.auth.Prompt.SSLServerTrust; prompt != nil {
-		return prompt(ctx, realm, failures, certificate, roundTripper.verifier.auth.StorePasswords)
+		return prompt(ctx, realm, failures, certificate, !roundTripper.verifier.auth.NoAuthCache && failures&sslOther == 0)
 	}
 	return nil, svn.ErrAuthnCredsUnavailable
 }

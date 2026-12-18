@@ -8,11 +8,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
 func (db *Database) copyMovedBase(ctx context.Context, src, dst string, depth int, replace bool) error {
@@ -102,13 +104,14 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 	if src == "" || dst == "" || victim.Conflict.TreeAction != "edited" {
 		return svn.ErrClientConflictOptionNotApplicable
 	}
+	var events []notify.Notify
 	if breakMove {
 		_, err = db.sql.ExecContext(ctx, "UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND local_relpath=? AND moved_to=?", db.wcID, src, dst)
 		if err == nil {
 			_, err = db.sql.ExecContext(ctx, "UPDATE NODES SET moved_here=NULL WHERE wc_id=? AND op_depth=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", db.wcID, relpathDepth(dst), dst, descendantPattern(dst))
 		}
 	} else {
-		err = db.replayMovedUpdate(ctx, victim, dst)
+		err = db.replayMovedUpdate(ctx, victim, dst, func(n notify.Notify) { events = append(events, n) })
 	}
 	if err != nil {
 		return err
@@ -120,10 +123,20 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 		return err
 	}
 	committed = true
-	return db.RunWorkQueue(ctx)
+	if err := db.RunWorkQueue(ctx); err != nil {
+		return err
+	}
+	if !breakMove && db.callbacks != nil && db.callbacks.Notify != nil {
+		slices.SortStableFunc(events, func(a, b notify.Notify) int { return strings.Compare(a.Path, b.Path) })
+		for _, n := range events {
+			db.callbacks.Notify(n)
+		}
+		db.callbacks.Notify(notify.Notify{Action: notify.ActionUpdateCompleted, Revision: victim.Revision, Path: victim.MovedTo})
+	}
+	return nil
 }
 
-func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst string) error {
+func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst string, emit notify.Func) error {
 	src := victim.RelativePath
 	depth := relpathDepth(dst)
 	sources, err := db.versionedPaths(ctx, src, svn.DepthInfinity)
@@ -137,6 +150,15 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 	if len(sources) == 0 || sources[0] != src {
 		return svn.ErrClientConflictOptionNotApplicable
 	}
+	treeConflict := func(t, reason, action string, old, newKind svn.NodeKind) error {
+		left, right := victim.Conflict.Left, victim.Conflict.Right
+		suffix := strings.TrimPrefix(t, dst)
+		left.Path, right.Path = path.Join(left.Path, suffix), path.Join(right.Path, suffix)
+		left.Kind, right.Kind = old, newKind
+		record := skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(reason), skel.NewString(action))
+		emit(notify.Notify{Action: notify.ActionTreeConflict, Path: filepath.Join(db.wcRoot, t)})
+		return db.storeConflict(ctx, t, conflictSkeleton("update", left, right), record)
+	}
 	present := map[string]bool{}
 	for _, s := range sources {
 		t := dst + strings.TrimPrefix(s, src)
@@ -144,6 +166,10 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 		base, err := db.BaseInfo(ctx, filepath.Join(db.wcRoot, s))
 		if err != nil {
 			return err
+		}
+		if base.Presence == PresenceNotPresent {
+			delete(present, t)
+			continue
 		}
 		if base.Presence != PresenceNormal {
 			return svn.ErrClientConflictOptionNotApplicable
@@ -181,16 +207,44 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 			if t == dst {
 				return svn.ErrClientConflictOptionNotApplicable
 			}
-			if _, err := os.Lstat(local); !os.IsNotExist(err) {
-				return svn.ErrClientConflictOptionNotApplicable
+			if _, err := os.Lstat(local); err == nil {
+				if err := db.copyMovedBase(ctx, s, t, depth, true); err != nil {
+					return err
+				}
+				if err := treeConflict(t, "unversioned", "added", svn.NodeNone, base.Kind); err != nil {
+					return err
+				}
+				continue
+			} else if !os.IsNotExist(err) {
+				return err
 			}
 		} else if err != nil {
 			return err
+		} else if old.Conflict == nil && old.OperationDepth > layer && old.Schedule == ScheduleAdd {
+			if err := db.copyMovedBase(ctx, s, t, depth, true); err != nil {
+				return err
+			}
+			if err := treeConflict(t, "added", "added", svn.NodeNone, base.Kind); err != nil {
+				return err
+			}
+			continue
+		} else if old.Conflict == nil && old.OperationDepth == layer && old.Kind != base.Kind && !propsEqual(old.BaseProperties, old.WorkingProperties) {
+			if err := treeConflict(t, "edited", "replaced", old.Kind, base.Kind); err != nil {
+				return err
+			}
+			continue
 		} else if old.OperationDepth != layer || old.Conflict != nil || old.Kind != base.Kind || old.CopyFromPath != base.RepositoryPath || t == dst && old.MovedFrom != victim.Path {
 			return svn.ErrClientConflictOptionNotApplicable
 		}
 		text := base.Kind == svn.NodeFile && (add || base.Checksum == nil || old.Checksum == nil || !old.Checksum.Equal(*base.Checksum))
 		merged := ""
+		event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: filepath.Join(db.wcRoot, t), Kind: base.Kind}
+		if text {
+			event.ContentState = 'U'
+		}
+		if add {
+			event.Action = notify.ActionUpdateAdd
+		}
 		if !add && text {
 			if status, err := db.filesystemStatus(ctx, old); err != nil {
 				return err
@@ -210,6 +264,7 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 				if err != nil {
 					return err
 				}
+				event.ContentState = file.textState
 				if merged == "" {
 					text = false
 				}
@@ -218,14 +273,16 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 			}
 		}
 		if !add && !propsEqual(old.BaseProperties, base.BaseProperties) {
-			editor := updateEditor{database: db, target: base.Revision}
-			var state byte
-			if err := db.reconcileUpdateProperties(ctx, &editor, t, base.Kind, old.BaseProperties, old.WorkingProperties, base.BaseProperties, &state); err != nil {
+			editor := updateEditor{database: db, target: base.Revision, links: map[string]string{t: base.RepositoryPath}, original: map[string]nodeRow{t: {reposPath: old.CopyFromPath, revision: old.CopyFromRevision}}}
+			if err := db.reconcileUpdateProperties(ctx, &editor, t, base.Kind, old.BaseProperties, old.WorkingProperties, base.BaseProperties, &event.PropertyState); err != nil {
 				return err
 			}
 		}
 		if err := db.copyMovedBase(ctx, s, t, layer, true); err != nil {
 			return err
+		}
+		if add || event.ContentState != 0 || event.PropertyState != 0 {
+			emit(event)
 		}
 		if add || text {
 			work := DirectoryInstallWork(t)
@@ -254,7 +311,13 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 		if err != nil {
 			return err
 		}
-		if old.Kind != svn.NodeFile || old.OperationDepth != depth || old.Conflict != nil || !old.Copied || old.Checksum == nil {
+		if old.Conflict == nil && old.Schedule == ScheduleDelete && old.MovedTo != "" {
+			if err := treeConflict(t, "moved-away", "deleted", old.Kind, svn.NodeNone); err != nil {
+				return err
+			}
+			continue
+		}
+		if old.OperationDepth != depth || old.Conflict != nil || !old.Copied || old.Kind == svn.NodeFile && old.Checksum == nil {
 			return svn.ErrClientConflictOptionNotApplicable
 		}
 		status, err := db.filesystemStatus(ctx, old)
@@ -266,13 +329,12 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 			if _, err := db.sql.ExecContext(ctx, "UPDATE NODES SET op_depth=?,moved_here=NULL WHERE wc_id=? AND local_relpath=? AND op_depth=?", relpathDepth(t), db.wcID, t, depth); err != nil {
 				return err
 			}
-			editor := updateEditor{database: db, target: victim.Revision, original: map[string]nodeRow{t: {revision: old.Revision, reposPath: old.CopyFromPath}}}
-			if err := db.recordTreeConflict(ctx, &editor, t, old.Kind, "edited", "deleted"); err != nil {
+			if err := treeConflict(t, "edited", "deleted", old.Kind, svn.NodeNone); err != nil {
 				return err
 			}
 			continue
 		}
-		if status != StatusNormal {
+		if status != StatusNormal || old.Kind != svn.NodeFile {
 			return svn.ErrClientConflictOptionNotApplicable
 		}
 		if _, err := db.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=?", db.wcID, t, depth); err != nil {

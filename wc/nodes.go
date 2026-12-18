@@ -101,7 +101,7 @@ func (database *Database) InfoIncludingConflicts(ctx context.Context, targetPath
 		return nil, err
 	}
 	return &Info{Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel, Presence: PresenceNotPresent,
-		Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum, Kind: svn.NodeNone, Conflict: row.conflict}, nil
+		Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum, Kind: svn.NodeNone, Schedule: ScheduleNormal, Depth: svn.DepthUnknown, Conflict: row.conflict}, nil
 }
 
 // WalkInfo includes excluded nodes and tree-conflict victims without a NODES row.
@@ -109,6 +109,9 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 	root, err := database.InfoIncludingConflicts(ctx, target)
 	if err != nil {
 		return err
+	}
+	if root.Kind == svn.NodeUnknown && root.Presence == PresenceIncomplete {
+		return svn.NewError(svn.ErrNodeUnknownKind, fmt.Sprintf("'%s' has unrecognized node kind", target))
 	}
 	if err := visit(root); err != nil {
 		return err
@@ -165,6 +168,9 @@ func (database *Database) Info(ctx context.Context, targetPath string) (*Info, e
 		return nil, err
 	}
 	current, err := database.readNode(ctx, "NODES_CURRENT", relpath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", filepath.Join(database.wcRoot, relpath)))
+	}
 	if err != nil {
 		return nil, err
 	}

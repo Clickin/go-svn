@@ -115,6 +115,10 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 			parent = ""
 		}
 		depths[row.relpath] = nodeDepth
+		// A start-empty report must explicitly describe already populated children.
+		if row.presence == string(PresenceIncomplete) {
+			depths[row.relpath] = svn.DepthEmpty
+		}
 		parentReposPath := parentRepositoryPath(nodes, parent)
 		if row.relpath != "" && parentReposPath == "" {
 			if err := database.sql.QueryRowContext(ctx, `SELECT repos_path FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, database.wcID, parent).Scan(&parentReposPath); err != nil {

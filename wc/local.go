@@ -246,6 +246,9 @@ func (database *Database) Mkdir(ctx context.Context, targetPath string, parents 
 
 func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string, parents bool, fn notify.Func) error {
 	mode := os.FileMode(0o755)
+	if info, err := database.InfoIncludingConflicts(ctx, targetPath); err == nil && info.Conflict != nil && info.Conflict.Tree {
+		return database.Add(ctx, targetPath, AddOptions{})
+	}
 	var err error
 	if parents {
 		err = os.MkdirAll(targetPath, mode)
@@ -297,6 +300,9 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot copy path '%s' into its own child '%s'", sourcePath, destinationPath))
 	}
 	source, err := database.Info(ctx, sourcePath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
+	}
 	if err != nil {
 		return err
 	}
@@ -377,13 +383,41 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 		return err
 	}
 	rows.Close()
+	var partial error
 	for _, node := range nodes {
-		if node.presence == string(PresenceServerExcluded) {
-			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath))))
+		if node.presence != string(PresenceServerExcluded) && node.presence != string(PresenceIncomplete) {
+			continue
 		}
-		if node.presence == string(PresenceIncomplete) {
-			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", filepath.Join(database.wcRoot, node.relpath)))
+		victim := filepath.Join(database.wcRoot, node.relpath)
+		switch {
+		case node.presence == string(PresenceServerExcluded):
+			partial = svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", victim))
+		case node.kind == "unknown":
+			partial = svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("cannot handle node kind for '%s'", victim))
+		default:
+			partial = svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", victim))
 		}
+		if moving {
+			return partial
+		}
+		// copy.c creates each directory with incomplete placeholders before descending.
+		visited := nodes[:0]
+		for _, child := range nodes {
+			if child.relpath < node.relpath {
+				visited = append(visited, child)
+				continue
+			}
+			parent := svnpath.RelpathDirname(child.relpath)
+			if parent >= node.relpath {
+				continue
+			}
+			markers[filepath.Join(database.wcRoot, child.relpath)] = true
+			if child.opDepth == 0 || child.presence == string(PresenceIncomplete) {
+				visited = append(visited, nodeRow{relpath: child.relpath, kind: "unknown", presence: "incomplete", revision: svn.InvalidRevnum, changedRevision: svn.InvalidRevnum, translatedSize: -1})
+			}
+		}
+		nodes = visited
+		break
 	}
 	actual := make(map[string][]byte)
 	if dst != database {
@@ -484,7 +518,7 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 		if p, ok := origins[parent]; ok {
 			inherited := svnpath.RelpathJoin(p.reposPath, path.Base(relpath))
 			switch {
-			case node.presence == string(PresenceNotPresent) || node.presence == string(PresenceExcluded) || node.revision.IsValid() && node.revision == p.revision && node.reposPath == inherited && node.opDepth < relpathDepth(node.relpath):
+			case node.presence == string(PresenceIncomplete) || node.presence == string(PresenceNotPresent) || node.presence == string(PresenceExcluded) || node.revision.IsValid() && node.revision == p.revision && node.reposPath == inherited && node.opDepth < relpathDepth(node.relpath):
 				depth = p.opDepth
 			case node.opDepth == 0 && p.revision.IsValid() && node.revision.IsValid():
 				// Deleting a mixed-revision child must still hide the parent's snapshot.
@@ -557,7 +591,10 @@ WHERE wc_id=? AND moved_to LIKE ? ESCAPE '#' AND local_relpath NOT LIKE ? ESCAPE
 	if err := dst.repairTimestamps(ctx, dstAbs); err != nil {
 		return err
 	}
-	return dst.syncPristines(ctx)
+	if err := dst.syncPristines(ctx); err != nil {
+		return err
+	}
+	return partial
 }
 
 func (database *Database) Move(ctx context.Context, sourcePath, destinationPath string, force bool) error {
@@ -583,6 +620,9 @@ func (database *Database) MoveWithParents(ctx context.Context, sourcePath, desti
 	}
 	sourceInfo, err := database.Info(ctx, sourcePath)
 	if errors.Is(err, svn.ErrWCPathNotFound) {
+		if _, statErr := os.Lstat(sourcePath); os.IsNotExist(statErr) {
+			return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
+		}
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is not under version control", sourcePath))
 	}
 	if err != nil {
@@ -683,6 +723,9 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' is the root of a working copy and cannot be deleted", database.wcRoot))
 	}
 	info, err := database.InfoIncludingConflicts(ctx, targetPath)
+	if err == nil && info.Presence == PresenceNotPresent && info.Conflict != nil && info.Kind == svn.NodeNone {
+		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", info.Path))
+	}
 	if errors.Is(err, svn.ErrWCPathNotFound) {
 		if options.KeepLocal {
 			return nil

@@ -92,7 +92,7 @@ func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, le
 		}
 		markers.Children = append(markers.Children, skel.NewString(rel))
 	}
-	conflict := mergeConflict(left, right)
+	conflict := conflictSkeleton("merge", left, right)
 	if info.Conflict != nil && info.Conflict.Data != nil {
 		conflict = info.Conflict.Data
 	}
@@ -115,15 +115,15 @@ func (database *Database) RecordMergeTreeConflict(ctx context.Context, targetPat
 	if err != nil {
 		return err
 	}
-	return database.storeConflict(ctx, relpath, mergeConflict(left, right), skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(reason), skel.NewString(action)))
+	return database.storeConflict(ctx, relpath, conflictSkeleton("merge", left, right), skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(reason), skel.NewString(action)))
 }
 
-func mergeConflict(left, right ConflictVersion) *skel.Node {
+func conflictSkeleton(operation string, left, right ConflictVersion) *skel.Node {
 	version := func(v ConflictVersion) *skel.Node {
 		return skel.NewList(skel.NewString("subversion"), skel.NewString(v.Root), skel.NewString(v.UUID),
 			skel.NewString(v.Path), skel.NewString(strconv.FormatInt(int64(v.Revision), 10)), skel.NewString(v.Kind.String()))
 	}
-	header := skel.NewList(skel.NewString("merge"), skel.NewList(version(left), version(right)))
+	header := skel.NewList(skel.NewString(operation), skel.NewList(version(left), version(right)))
 	return skel.NewList(header, skel.NewList())
 }
 

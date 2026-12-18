@@ -2,6 +2,7 @@ package svnproto
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/otuschhoff/go-svn/rasvn"
@@ -88,6 +89,10 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 	case svn.ErrFSNoUser:
 		msg = fmt.Sprintf("No username is currently associated with filesystem '%s'", uuid)
 	case svn.ErrFSOutOfDate:
+		var detail *svn.Error
+		if errors.As(err, &detail) && detail.Code == code {
+			return detail
+		}
 		msg = fmt.Sprintf("Lock failed: newer version of '%s' exists", full)
 	case svn.ErrFSNotFile:
 		kind, e := c.session.CheckPath(ctx, name, svn.InvalidRevnum)

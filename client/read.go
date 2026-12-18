@@ -94,6 +94,27 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 		}
 	}
 	err = db.Status(ctx, target, options, func(s *wc.Status) error {
+		// A repository addition can overlap a versioned node in an external.
+		if s.NodeStatus == wc.StatusNone && s.RepositoryStatus == wc.StatusAdded {
+			for parent := path.Dir(s.RelativePath); parent != "."; parent = path.Dir(parent) {
+				if !dirs[parent] {
+					continue
+				}
+				external, err := wc.Open(ctx, filepath.Join(db.RootPath(), filepath.FromSlash(parent)), wc.Options{})
+				if err != nil {
+					break
+				}
+				defer external.Close()
+				if external.RootPath() == db.RootPath() {
+					break
+				}
+				return external.Status(ctx, s.Path, wc.StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(local *wc.Status) error {
+					local.RepositoryStatus = s.RepositoryStatus
+					local.RelativePath = s.RelativePath
+					return receive(local)
+				})
+			}
+		}
 		if s.Kind == svn.NodeDir && parents[s.RelativePath] && (s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored) {
 			s.NodeStatus, s.TextStatus = wc.StatusExternal, wc.StatusExternal
 		} else if s.NodeStatus == wc.StatusExternal && !dirs[s.RelativePath] {

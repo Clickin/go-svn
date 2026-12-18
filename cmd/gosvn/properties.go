@@ -269,8 +269,13 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			}
 			return svn.NewError(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned")
 		}
-		if !get && multi && errors.Is(err, svn.ErrWCPathNotFound) {
-			continue
+		if errors.Is(err, svn.ErrWCPathNotFound) {
+			if !get && multi {
+				continue
+			}
+			if !isURL(plain) && operative.Kind == svn.RevisionUnspecified {
+				return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", plain))
+			}
 		}
 		if err != nil {
 			return err

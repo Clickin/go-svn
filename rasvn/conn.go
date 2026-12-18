@@ -23,16 +23,17 @@ var clientCapabilities = []string{
 }
 
 type connection struct {
-	stream      io.ReadWriteCloser
-	reader      *Reader
-	writer      *Writer
-	callbacks   *ra.Callbacks
-	username    string
-	password    string
-	realmPrefix string
-	secure      bool
-	mu          sync.Mutex
-	closed      bool
+	stream             io.ReadWriteCloser
+	reader             *Reader
+	writer             *Writer
+	callbacks          *ra.Callbacks
+	username           string
+	password           string
+	realmPrefix        string
+	authenticatedRealm string
+	secure             bool
+	mu                 sync.Mutex
+	closed             bool
 }
 
 type handshakeInfo struct {

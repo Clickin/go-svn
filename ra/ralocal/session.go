@@ -111,6 +111,7 @@ func (session *Session) getUsername(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	session.credentials.Accepted(ctx, creds)
 	session.SetUser(creds.Username)
 	return nil
 }

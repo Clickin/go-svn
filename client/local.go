@@ -262,7 +262,7 @@ func (client *Client) ResolveWithChoice(ctx context.Context, targetPath string, 
 }
 
 func (client *Client) Cleanup(ctx context.Context, targetPath string) error {
-	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Cleanup(ctx) })
+	return client.CleanupWithOptions(ctx, targetPath, wc.CleanupOptions{VacuumPristines: true})
 }
 
 func (client *Client) CleanupWithOptions(ctx context.Context, targetPath string, options wc.CleanupOptions) error {

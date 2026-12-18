@@ -17,6 +17,185 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+func TestPartialWCCopy(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/d", "wc/d/e", "wc/d/f")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "ps", "p", "value", "wc/d/e")
+	db, err := sql.Open("sqlite", filepath.Join("wc", ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("UPDATE nodes SET presence='incomplete' WHERE local_relpath IN ('d/e','d/f')"); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	if got := filepath.ToSlash(runCLI(t, "ci", "-mprop", "wc")); !strings.Contains(got, "wc/d/e") || strings.Contains(got, "wc/d/f") {
+		t.Fatal(got)
+	}
+	var out bytes.Buffer
+	if run(t.Context(), []string{"cp", "wc/d", "wc/c"}, strings.NewReader(""), &out, &out) == 0 || !strings.Contains(out.String(), "E155035") {
+		t.Fatal(out.String())
+	}
+	if got := runCLI(t, "st", "wc"); !strings.Contains(filepath.ToSlash(got), "wc/c/e") {
+		t.Fatal(got)
+	}
+	runCLI(t, "ci", "-mcopy", "wc")
+	if got := runCLI(t, "up", "wc"); !strings.Contains(filepath.ToSlash(got), "wc/c/e") {
+		t.Fatal(got)
+	}
+}
+func TestCleanupMissingTarget(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	var out bytes.Buffer
+	if run(t.Context(), []string{"cleanup", "wc/missing"}, strings.NewReader(""), &out, &out) == 0 || !strings.Contains(out.String(), "is not a working copy directory") {
+		t.Fatal(out.String())
+	}
+}
+func TestRemoteExternalOverlap(t *testing.T) {
+	t.Chdir(t.TempDir())
+	create := func() string {
+		r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.URL()
+	}
+	url, other := create(), create()
+	runCLI(t, "mkdir", other+"/e", "-mext")
+	runCLI(t, "co", url, "w")
+	runCLI(t, "ps", "svn:externals", other+" x", "w")
+	runCLI(t, "ci", "-mext", "w")
+	runCLI(t, "pd", "svn:externals", "w")
+	runCLI(t, "mkdir", "w/x", "w/x/e")
+	runCLI(t, "ci", "-mtree", "w")
+	runCLI(t, "up", "w")
+	runCLI(t, "up", "-r1", "w")
+	if got := filepath.ToSlash(runCLI(t, "st", "-uvq", "w")); strings.Count(got, "w/x/e") != 2 {
+		t.Fatal(got)
+	}
+}
+func TestSubtreeSyncGap(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "w")
+	runCLI(t, "mkdir", "w/a", "w/a/d", "w/a/e")
+	runCLI(t, "ci", "-mseed", "w")
+	runCLI(t, "cp", r.URL()+"/a", r.URL()+"/b", "-mbranch")
+	runCLI(t, "up", "w")
+	for _, p := range []string{"a/d/x", "a/e/y", "a/d/z", "b/n"} {
+		runCLI(t, "mkdir", "w/"+p)
+		runCLI(t, "ci", "-medit", "w")
+		runCLI(t, "up", "w")
+	}
+	runCLI(t, "merge", "^/a/d", "w/b/d")
+	runCLI(t, "ci", "-msync", "w")
+	runCLI(t, "up", "w")
+	var out bytes.Buffer
+	if run(t.Context(), []string{"merge", "^/b", "w/a"}, strings.NewReader(""), &out, &out) == 0 || !strings.Contains(out.String(), "Missing ranges: /a:4") {
+		t.Fatal(out.String())
+	}
+}
+func TestMergeDeleteReplacement(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "w")
+	runCLI(t, "mkdir", "w/a", "w/a/d")
+	runCLI(t, "ci", "-mseed", "w")
+	runCLI(t, "cp", r.URL()+"/a", r.URL()+"/b", "-mbranch")
+	runCLI(t, "up", "w")
+	runCLI(t, "rm", "w/b/d")
+	if err := os.WriteFile("w/b/d", []byte("new"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "add", "w/b/d")
+	runCLI(t, "ci", "-mreplace", "w")
+	runCLI(t, "up", "w")
+	runCLI(t, "rm", "w/a/d")
+	got := runCLI(t, "merge", r.URL()+"/a", r.URL()+"/b", "w/a")
+	if !strings.Contains(filepath.ToSlash(got), "A    w/a/d") {
+		t.Fatal(got)
+	}
+	if got := runCLI(t, "info", "w/a/d"); !strings.Contains(got, "Tree conflict:") {
+		t.Fatal(got)
+	}
+}
+func TestReplayMovedObstructions(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "w")
+	runCLI(t, "mkdir", "w/a", "w/a/d")
+	runCLI(t, "ci", "-mseed", "w")
+	runCLI(t, "rm", "w/a/d")
+	runCLI(t, "mkdir", "w/a/e")
+	runCLI(t, "ps", "p", "incoming", "w/a")
+	runCLI(t, "ci", "-mchange", "w")
+	runCLI(t, "up", "-r1", "w")
+	runCLI(t, "mv", "w/a", "w/b")
+	runCLI(t, "up", "w")
+	runCLI(t, "ps", "p", "local", "w/b", "w/b/d")
+	runCLI(t, "mkdir", "w/b/e")
+	got := runCLI(t, "resolve", "--accept=mine-conflict", "w/a")
+	if !strings.Contains(got, "Updated to revision 2.") {
+		t.Error(got)
+	}
+	for _, p := range []string{"w/b/d", "w/b/e"} {
+		if got := runCLI(t, "info", p); !strings.Contains(got, "Tree conflict:") {
+			t.Error(got)
+		}
+	}
+}
+func TestInteractiveIncomingMove(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "w")
+	runCLI(t, "mkdir", "w/a", "w/a/d")
+	write := func(name, text string) {
+		if err := os.WriteFile(name, []byte(text), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("w/a/d/f", "before")
+	runCLI(t, "add", "w/a/d/f")
+	runCLI(t, "ci", "-mseed", "w")
+	runCLI(t, "cp", r.URL()+"/a", r.URL()+"/b", "-mbranch")
+	runCLI(t, "up", "w")
+	runCLI(t, "mv", "w/a/d", "w/a/e")
+	runCLI(t, "ci", "-mmove", "w")
+	write("w/a/e/f", "after")
+	runCLI(t, "ci", "-medit", "w")
+	runCLI(t, "up", "w")
+	var out bytes.Buffer
+	if run(t.Context(), []string{"merge", "--force-interactive", "-c4", "^/a", "w/b"}, strings.NewReader(""), &out, &out) != 0 {
+		t.Fatal(out.String())
+	}
+	if data, err := os.ReadFile("w/b/d/f"); err != nil || string(data) != "after" {
+		t.Fatal(string(data), err, out.String())
+	}
+}
 func TestWorkingCopyVersions(t *testing.T) {
 	t.Chdir(t.TempDir())
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})

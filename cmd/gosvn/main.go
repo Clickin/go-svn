@@ -100,11 +100,14 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 		}
 		cmd.usage()
 		return nil
+	case "auth":
+		return cmd.listAuth(ctx, args[1:])
 	case "version", "--version":
 		if cmd.global.quiet {
 			fmt.Fprintln(cmd.stdout, version)
 		} else {
 			fmt.Fprintf(cmd.stdout, "gosvn, version %s\n", version)
+			fmt.Fprintln(cmd.stdout, "WARNING: Plaintext password storage is enabled!")
 		}
 		return nil
 	case "info":
@@ -182,7 +185,7 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 
 func (cmd *command) usage() {
 	fmt.Fprintln(cmd.stdout, "usage: gosvn <subcommand> [options] [args]")
-	fmt.Fprintln(cmd.stdout, "subcommands: add, blame, cat, changelist, checkout, cleanup, commit, copy, delete, diff, export, import, info, list, lock, log, merge, mergeinfo, mkdir, move, relocate, propedit, propdel, propget, proplist, propset, resolve, revert, status, switch, unlock, update, upgrade, help, version")
+	fmt.Fprintln(cmd.stdout, "subcommands: add, auth, blame, cat, changelist, checkout, cleanup, commit, copy, delete, diff, export, import, info, list, lock, log, merge, mergeinfo, mkdir, move, relocate, propedit, propdel, propget, proplist, propset, resolve, revert, status, switch, unlock, update, upgrade, help, version")
 }
 
 func canonicalCommand(name string) string {

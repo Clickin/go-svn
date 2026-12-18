@@ -531,6 +531,10 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 	if info.Conflict != nil {
 		if info.Conflict.Property {
 			status.PropertyStatus = StatusConflicted
+			if status.NodeStatus == StatusAdded && status.Copied {
+				status.NodeStatus = StatusConflicted
+				status.TextStatus = StatusNormal
+			}
 		}
 		if info.Conflict.Text {
 			status.NodeStatus = StatusConflicted

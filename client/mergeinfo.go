@@ -4,6 +4,7 @@ import (
 	"context"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
@@ -31,6 +32,8 @@ type automaticMerge struct {
 	sourceURL, targetURL         string
 	targetBase                   svn.Revnum
 	targetGap, localAdd          bool
+	missing                      svn.Revnum
+	missingPath                  string
 }
 
 func (client *Client) findAutomaticMerge(ctx context.Context, source, target string) (automaticMerge, error) {
@@ -76,11 +79,11 @@ func (client *Client) findAutomaticMerge(ctx context.Context, source, target str
 	s.SourcePath, _ = svnpath.URISkipAncestor(a.repositoryRoot, a.url)
 	s.TargetPath, _ = svnpath.URISkipAncestor(b.repositoryRoot, b.url)
 	s.SourceRevision, s.TargetRevision = a.revision, b.revision
-	s.Base, _, err = lastMergedLocation(ctx, a, b, sourceHistory, s.Ancestor)
+	s.Base, _, err = lastMergedLocation(ctx, a, b, sourceHistory, s.Ancestor, nil)
 	if err != nil {
 		return s, err
 	}
-	s.targetBase, s.targetGap, err = lastMergedLocation(ctx, b, a, s.targetHistory, s.Ancestor)
+	s.targetBase, s.targetGap, err = lastMergedLocation(ctx, b, a, s.targetHistory, s.Ancestor, &s)
 	if s.targetBase > s.Base {
 		s.Base = s.targetBase
 		s.Reintegrate = true
@@ -90,7 +93,7 @@ func (client *Client) findAutomaticMerge(ctx context.Context, source, target str
 
 // merge.c:12414-12657. Only operative revisions count; a cherry-pick
 // beyond a hole cannot advance the base past that hole.
-func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, history mergeinfo.Mergeinfo, yca svn.Revnum) (svn.Revnum, bool, error) {
+func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, history mergeinfo.Mergeinfo, yca svn.Revnum, plan *automaticMerge) (svn.Revnum, bool, error) {
 	if source.revision <= yca {
 		return yca, false, nil
 	}
@@ -107,24 +110,51 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 			merged = append(merged, mergeinfo.IntersectRangelists(mergeinfo.Inheritable(info[key]), ranges, false)...)
 		}
 	}
-	if len(merged) == 0 {
-		return yca, false, nil
-	}
 	current, ok := svnpath.URISkipAncestor(source.repositoryRoot, source.url)
 	if !ok {
 		return 0, false, svn.ErrRAIllegalURL
 	}
+	subtrees := false
+	for name, info := range catalog {
+		if name != "" && len(info[path.Join("/", current, name)]) > 0 {
+			subtrees = true
+			break
+		}
+	}
+	if len(merged) == 0 && !subtrees {
+		return yca, false, nil
+	}
 	youngest, oldest, unsynced := yca, svn.InvalidRevnum, svn.InvalidRevnum
-	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: yca + 1, DiscoverChangedPaths: len(catalog) > 1}, func(entry *svn.LogEntry) error {
+	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: yca + 1, DiscoverChangedPaths: subtrees}, func(entry *svn.LogEntry) error {
 		rev := entry.Revision
 		for _, span := range merged {
 			if span.Start < rev && rev <= span.End {
 				youngest = max(youngest, rev)
+				if plan != nil && subtrees {
+					// Explicit subtree mergeinfo overrides coverage inherited from the root.
+					for _, change := range entry.ChangedPaths {
+						rel, ok := svnpath.FspathSkipAncestor("/"+current, change.Path)
+						if !ok {
+							continue
+						}
+						for p := path.Clean(rel); p != "."; p = path.Dir(p) {
+							mi, ok := catalog[p]
+							if !ok {
+								continue
+							}
+							ranges := mi[path.Join("/", current, p)]
+							if len(ranges) > 0 && !slices.ContainsFunc(ranges, func(r mergeinfo.Range) bool { return r.Start < rev && rev <= r.End && (p == rel || r.Inheritable) }) {
+								plan.missing, plan.missingPath = rev, p
+							}
+							break
+						}
+					}
+				}
 				return nil
 			}
 		}
 		// A gap at the root may have been synchronized by subtree merges.
-		if len(catalog) > 1 && subtreeRevisionMerged(catalog, "/"+current, entry) {
+		if subtrees && subtreeRevisionMerged(catalog, "/"+current, entry) {
 			youngest = max(youngest, rev)
 			return nil
 		}
@@ -151,9 +181,12 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 				}
 			}
 		}
+		if plan != nil && unsynced.IsValid() && unsynced < youngest {
+			plan.missing, plan.missingPath = unsynced, ""
+		}
 		return base, unsynced.IsValid() && unsynced < youngest, nil
 	}
-	return youngest, false, nil
+	return youngest, plan != nil && plan.missing > 0, nil
 }
 
 func subtreeRevisionMerged(catalog mergeinfo.Catalog, source string, entry *svn.LogEntry) bool {

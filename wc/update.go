@@ -183,7 +183,7 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 				if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
 					return svn.InvalidRevnum, nodeErr
 				}
-				if node != nil && node.Conflict != nil && node.Conflict.Tree {
+				if node != nil && node.Conflict != nil && node.Conflict.Tree && (current != targetPath || node.Presence != PresenceNotPresent) {
 					if options.Notify != nil {
 						options.Notify(notify.Notify{Action: notify.ActionSkip, Path: targetPath, ContentState: 'C'})
 					}

@@ -34,7 +34,23 @@ gosvn log --xml https://svn.example.com/repos/project/trunk
 Run `gosvn help` or `gosvn help COMMAND` for the supported command surface.
 Authentication can come from `--username` and `--password`, the Subversion auth
 cache, or a terminal prompt. Use `--non-interactive` in automation and pass
-`--no-auth-cache` when credentials must not be persisted.
+`--no-auth-cache` when credentials must not be persisted. Like Apache svn,
+this still reads existing credentials. `gosvn auth` lists cache entries
+without revealing passwords. The default `store-plaintext-passwords = ask`
+does not store passwords non-interactively. Explicitly enabling plaintext
+storage writes unencrypted secrets; protect the config directory.
+
+RA sessions use the user's Subversion config and disk cache by default.
+For local replay, `ra.Open` with a `file:` URL and nil callbacks preserves
+the caller's revision author; pass `&ra.Callbacks{}` to use cached identity.
+Set `auth.Baton.NoAuthCache` to prevent writes or `DisableDiskCache` to
+omit the automatic disk provider entirely. An explicit provider list replaces
+the default list. Callers driving authentication themselves should call
+`Baton.Accepted` only after a credential succeeds. Platform password stores
+selected by `[auth] password-stores` (Keychain, GNOME Keyring, KWallet,
+Wincrypt, etc.) are not available. Go neither decrypts these records nor
+writes fake keyring entries. Windows uses the same portable file provider;
+Unix 0600 mode does not configure Windows ACLs.
 
 ## Libraries
 

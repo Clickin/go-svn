@@ -489,6 +489,8 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath string, 
 			return false, svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("Aborting commit: '%s' remains in conflict", s.Path))
 		}
 		switch s.NodeStatus {
+		case StatusIncomplete:
+			return s.PropertyStatus == StatusModified, nil
 		case StatusObstructed:
 			return false, svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("Node '%s' has unexpectedly changed kind", s.Path))
 		case StatusMissing:
@@ -717,6 +719,12 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 				}
 			}
 			if node.info.OperationDepth > 0 {
+				if node.info.Copied && node.info.Kind == svn.NodeDir {
+					if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET op_depth=0,repos_id=?,repos_path=? || substr(local_relpath,length(?)+1),revision=?,presence='not-present'
+ WHERE wc_id=? AND op_depth=? AND presence='incomplete' AND kind='unknown' AND local_relpath LIKE ? ESCAPE '#'`, database.repository.ID, reposPath, relpath, committed.Revision, database.wcID, node.info.OperationDepth, descendantPattern(relpath)); err != nil {
+						return err
+					}
+				}
 				if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth<?`, database.wcID, relpath, node.info.OperationDepth); err != nil {
 					return err
 				}

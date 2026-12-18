@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -51,8 +52,24 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	if factory == nil {
 		return nil, "", fmt.Errorf("%w: unsupported repository access scheme %q", svn.ErrRAIllegalURL, parsed.Scheme)
 	}
-	if callbacks == nil {
-		callbacks = &Callbacks{}
+	// A bare file session is also used for replay: no authentication baton
+	// means the caller supplies svn:author, not the local account or cache.
+	if callbacks != nil || parsed.Scheme != "file" {
+		var local Callbacks
+		if callbacks != nil {
+			local = *callbacks
+		}
+		if local.Config == nil {
+			local.Config, err = config.Load("")
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		local.Auth, err = local.Auth.ForSession(local.Config, parsed.Hostname())
+		if err != nil {
+			return nil, "", err
+		}
+		callbacks = &local
 	}
 	session, corrected, err := factory(ctx, parsed, callbacks)
 	if err != nil {

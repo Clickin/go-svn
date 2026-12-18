@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,13 +107,47 @@ func TestParseGlobalOptions(t *testing.T) {
 	}
 }
 
-func TestStaticProviderAllowsProviderFallback(t *testing.T) {
-	provider := staticProvider{username: "alice", password: "secret"}
-	if _, err := provider.Get(context.Background(), auth.SSLServerTrust, "realm", ""); !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
-		t.Fatalf("get error = %v", err)
+func TestAuthListing(t *testing.T) {
+	dir := t.TempDir()
+	cb, err := makeCallbacks(globalOptions{configDir: dir, forceInteractive: true}, strings.NewReader("alice\nprivate\nyes\n"), io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := provider.Save(context.Background(), &auth.Credentials{}); !errors.Is(err, svn.ErrAuthnCredsNotSaved) {
-		t.Fatalf("save error = %v", err)
+	b, err := cb.Auth.ForSession(cb.Config, "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := b.GetCredentials(t.Context(), auth.Simple, "realm", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Accepted(t.Context(), c)
+	got := runCLI(t, "auth", "--config-dir", dir)
+	if !strings.Contains(got, "Username: alice") || !strings.Contains(got, "Password: [not shown]") || strings.Contains(got, "private") {
+		t.Fatal("bad auth listing")
+	}
+}
+
+func TestCredentialDefaults(t *testing.T) {
+	cb, err := makeCallbacks(globalOptions{configDir: t.TempDir(), username: "alice", password: "secret", nonInteractive: true}, nil, io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := cb.Auth.ForSession(cb.Config, "example.org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.GetCredentials(t.Context(), auth.SSLServerTrust, "realm", ""); !errors.Is(err, svn.ErrAuthnNoProvider) {
+		t.Fatal(err)
+	}
+	c, err := b.GetCredentials(t.Context(), auth.Simple, "realm", "")
+	if err != nil || !c.MaySave || c.Username != "alice" {
+		t.Fatal("missing defaults")
+	}
+	b.Accepted(t.Context(), c)
+	b.DefaultPassword = nil
+	if _, err := b.GetCredentials(t.Context(), auth.Simple, "realm", ""); !errors.Is(err, svn.ErrAuthnNoProvider) {
+		t.Fatal("noninteractive ask stored a password")
 	}
 }
 

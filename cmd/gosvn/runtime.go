@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/url"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/term"
 
@@ -25,7 +28,7 @@ const (
 	sslExpired
 	sslCNMismatch
 	sslUnknownCA
-	sslOther
+	sslOther = 0x40000000
 )
 
 type globalOptions struct {
@@ -35,6 +38,7 @@ type globalOptions struct {
 	configOptions    []string
 	username         string
 	password         string
+	passwordSet      bool
 	nonInteractive   bool
 	forceInteractive bool
 	editor           string
@@ -106,6 +110,7 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 			options.username = value
 		case "password":
 			options.password = value
+			options.passwordSet = true
 		case "force-interactive":
 			options.forceInteractive = true
 		case "non-interactive":
@@ -332,24 +337,60 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 			return nil, err
 		}
 	}
-	baton := auth.Baton{StorePasswords: !options.noAuthCache, StorePlaintext: auth.PlaintextAsk}
-	if options.username != "" || options.password != "" {
-		baton.Providers = append(baton.Providers, staticProvider{username: options.username, password: options.password})
+	baton := auth.Baton{ScopedPrompts: true, DefaultUsername: options.username, NoAuthCache: options.noAuthCache}
+	if options.passwordSet || options.password != "" {
+		baton.DefaultPassword = &options.password
 	}
-	if !options.noAuthCache {
-		configDir := options.configDir
-		if configDir == "" {
-			home, err := os.UserHomeDir()
+	input, _ := stdin.(*os.File)
+	if !options.nonInteractive && (options.forceInteractive || input != nil && term.IsTerminal(int(input.Fd()))) {
+		if input == nil || !term.IsTerminal(int(input.Fd())) {
+			stdin = bufio.NewReader(stdin)
+		}
+		baton.Prompt.Simple = simplePrompt(stdin, stderr)
+		baton.Prompt.SSLServerTrust = func(_ context.Context, realm string, failures uint32, certificate string, maySave bool) (*auth.Credentials, error) {
+			der, err := base64.StdEncoding.DecodeString(certificate)
 			if err != nil {
 				return nil, err
 			}
-			configDir = filepath.Join(home, ".subversion")
+			fmt.Fprintf(stderr, "Error validating server certificate for '%s' (failures: %#x).\nSHA-256: %X\n", realm, failures, sha256.Sum256(der))
+			prompt := "(R)eject or accept (t)emporarily? "
+			if maySave {
+				prompt = "(R)eject, accept (t)emporarily or accept (p)ermanently? "
+			}
+			answer, err := readPromptLine(stdin, stderr, prompt)
+			if err != nil {
+				return nil, err
+			}
+			permanent := maySave && strings.EqualFold(answer, "p")
+			if !permanent && !strings.EqualFold(answer, "t") {
+				return nil, svn.ErrAuthnCredsUnavailable
+			}
+			return &auth.Credentials{Failures: failures, MaySave: permanent}, nil
 		}
-		baton.Providers = append(baton.Providers, auth.NewDiskProvider(filepath.Join(configDir, "auth")))
-	}
-	if !options.nonInteractive {
-		baton.Prompt.Simple = simplePrompt(stdin, stderr)
-		baton.Prompt.Username = usernamePrompt(stdin, stderr)
+		answers := map[string]bool{}
+		var mu sync.Mutex
+		baton.Prompt.AllowPlaintext = func(_ context.Context, realm string) (bool, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if answer, ok := answers[realm]; ok {
+				return answer, nil
+			}
+			fmt.Fprintf(stderr, "Authentication realm: %s\n", realm)
+			for {
+				value, err := readPromptLine(stdin, stderr, "Store password unencrypted (yes/no)? ")
+				if err != nil {
+					return false, err
+				}
+				switch strings.ToLower(value) {
+				case "yes", "y":
+					answers[realm] = true
+					return true, nil
+				case "no", "n":
+					answers[realm] = false
+					return false, nil
+				}
+			}
+		}
 	}
 	if options.trustFailures != "" {
 		acceptedFailures, err := parseTrustFailures(options.trustFailures)
@@ -360,34 +401,10 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 			if failures&^acceptedFailures != 0 {
 				return nil, fmt.Errorf("%w: server certificate has unaccepted failures", svn.ErrAuthnCredsUnavailable)
 			}
-			return &auth.Credentials{Failures: failures, MaySave: !options.noAuthCache}, nil
+			return &auth.Credentials{Failures: failures}, nil
 		}
 	}
 	return &ra.Callbacks{Auth: baton, Config: configuration}, nil
-}
-
-type staticProvider struct {
-	username string
-	password string
-}
-
-func (provider staticProvider) Get(_ context.Context, kind auth.Kind, realm, preferredUsername string) (*auth.Credentials, error) {
-	username := provider.username
-	if username == "" {
-		username = preferredUsername
-	}
-	switch kind {
-	case auth.Simple:
-		return &auth.Credentials{Kind: kind, Realm: realm, Username: username, Password: provider.password}, nil
-	case auth.Username:
-		return &auth.Credentials{Kind: kind, Realm: realm, Username: username}, nil
-	default:
-		return nil, fmt.Errorf("%w: %s", svn.ErrAuthnCredsUnavailable, kind)
-	}
-}
-
-func (staticProvider) Save(context.Context, *auth.Credentials) error {
-	return fmt.Errorf("%w: static credentials cannot be saved", svn.ErrAuthnCredsNotSaved)
 }
 
 func parseTrustFailures(value string) (uint32, error) {
@@ -432,25 +449,9 @@ func simplePrompt(stdin io.Reader, stderr io.Writer) func(context.Context, strin
 	}
 }
 
-func usernamePrompt(stdin io.Reader, stderr io.Writer) func(context.Context, string, string, bool) (*auth.Credentials, error) {
-	return func(ctx context.Context, _ string, username string, maySave bool) (*auth.Credentials, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if username == "" {
-			value, err := readPromptLine(stdin, stderr, "Username: ")
-			if err != nil {
-				return nil, err
-			}
-			username = value
-		}
-		return &auth.Credentials{Username: username, MaySave: maySave}, nil
-	}
-}
-
 func readPromptLine(input io.Reader, output io.Writer, prompt string) (string, error) {
 	fmt.Fprint(output, prompt)
-	line, err := bufio.NewReader(input).ReadString('\n')
+	line, err := readLine(input)
 	return strings.TrimSpace(line), err
 }
 
@@ -459,6 +460,14 @@ func readPassword(input io.Reader) (string, error) {
 		value, err := term.ReadPassword(int(file.Fd()))
 		return string(value), err
 	}
-	line, err := bufio.NewReader(input).ReadString('\n')
+	return readLine(input)
+}
+
+func readLine(input io.Reader) (string, error) {
+	reader, ok := input.(*bufio.Reader)
+	if !ok {
+		reader = bufio.NewReader(input)
+	}
+	line, err := reader.ReadString('\n')
 	return strings.TrimRight(line, "\r\n"), err
 }
