@@ -163,15 +163,19 @@ func (client *Client) RelocatePrefix(ctx context.Context, target, from, to strin
 		if ext.Kind != svn.NodeDir || !filepath.IsLocal(ext.LocalPath) {
 			continue
 		}
-		p := filepath.Join(db.RootPath(), filepath.FromSlash(ext.LocalPath))
+		p, err := db.ExternalPath(ext.LocalPath)
+		if err != nil {
+			return err
+		}
 		child, err := wc.Open(ctx, p, wc.Options{})
 		if err != nil {
 			continue
 		}
-		match := child.RootPath() == p && child.RepositoryUUID() == info.RepositoryUUID
+		childRoot := child.RepositoryRoot()
+		match := p != db.RootPath() && child.RootPath() == p && child.RepositoryUUID() == info.RepositoryUUID
 		child.Close()
 		if match {
-			if err := client.Relocate(ctx, p, root); err != nil {
+			if err := client.RelocatePrefix(ctx, p, childRoot, root, false); err != nil {
 				return err
 			}
 		}

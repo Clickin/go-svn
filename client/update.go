@@ -45,6 +45,14 @@ func (client *Client) Checkout(ctx context.Context, repositoryURL, destination s
 }
 func (client *Client) checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
 	options.Notify = client.combineNotify(options.Notify)
+	if options.Format == 0 {
+		format, err := client.WorkingCopyFormat("")
+		if err != nil {
+			return svn.InvalidRevnum, err
+		}
+		options.Format = format
+	}
+	options.Callbacks = client.Callbacks
 	database, err := wc.Checkout(ctx, session, destination, revision, options)
 	if err != nil {
 		return svn.InvalidRevnum, err

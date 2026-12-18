@@ -14,6 +14,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/otuschhoff/go-svn/auth"
+	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -92,6 +93,11 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 			value, args = args[0], args[1:]
 		}
 		switch name {
+		case "compatible-version":
+			if _, err := client.New(nil).WorkingCopyFormat(value); err != nil {
+				return options, nil, err
+			}
+			flags = append(flags, "--compatible-version="+value)
 		case "config-dir":
 			options.configDir = value
 		case "config-option":

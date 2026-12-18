@@ -13,6 +13,8 @@ import (
 )
 
 type CreateOptions struct {
+	Format         int
+	StorePristine  *bool
 	RepositoryRoot string
 	RepositoryUUID string
 	RepositoryPath string
@@ -37,7 +39,16 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 	if err != nil {
 		return nil, err
 	}
+	format, err := checkoutFormat(options.Format, options.StorePristine)
+	if err != nil {
+		return nil, err
+	}
 	adminPath := filepath.Join(absolute, ".svn")
+	if _, err := os.Lstat(adminPath); err == nil {
+		return nil, svn.ErrWCObstructedUpdate
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Join(adminPath, "pristine"), 0o755); err != nil {
 		return nil, err
 	}
@@ -77,6 +88,16 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 		return nil, err
 	}
 	wcID, _ := result.LastInsertId()
+	if format == MaxFormat {
+		if _, err = transaction.ExecContext(ctx, upgrade32); err == nil && options.StorePristine != nil && !*options.StorePristine {
+			_, err = transaction.ExecContext(ctx, "UPDATE SETTINGS SET store_pristine=0 WHERE wc_id=?", wcID)
+		}
+		if err != nil {
+			transaction.Rollback()
+			handle.Close()
+			return nil, err
+		}
+	}
 	_, err = transaction.ExecContext(ctx, `INSERT INTO NODES
 		(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind, properties, depth, changed_revision)
 		VALUES (?, '', 0, NULL, ?, ?, ?, 'incomplete', 'dir', X'2829', ?, ?)`,

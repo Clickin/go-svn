@@ -39,6 +39,7 @@ type Info struct {
 	WorkingCopy       *wc.Info
 	WorkingCopyRoot   string
 	WorkingCopyFormat int
+	OptionalPristines bool
 	CopyFromURL       string
 }
 
@@ -212,7 +213,7 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 		return result, nil
 	}
 
-	database, err := wc.Open(ctx, targetValue, wc.Options{})
+	database, err := wc.Open(ctx, targetValue, wc.Options{Callbacks: client.Callbacks})
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +268,7 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 
 // WorkingInfo reads local metadata without requiring repository access.
 func (client *Client) WorkingInfo(ctx context.Context, target string) (*Info, error) {
-	db, err := wc.Open(ctx, target, wc.Options{})
+	db, err := wc.Open(ctx, target, wc.Options{Callbacks: client.Callbacks})
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +290,7 @@ func (client *Client) WalkInfo(ctx context.Context, target string, revision svn.
 		revision = peg
 	}
 	if !targetIsURL(base, runtime.GOOS) && revision.Kind == svn.RevisionUnspecified {
-		db, err := wc.Open(ctx, base, wc.Options{})
+		db, err := wc.Open(ctx, base, wc.Options{Callbacks: client.Callbacks})
 		if err != nil {
 			return err
 		}
@@ -376,7 +377,7 @@ func workingInfo(ctx context.Context, db *wc.Database, w *wc.Info) (*Info, error
 			}
 		}
 	}
-	return &Info{WorkingCopyRoot: db.RootPath(), WorkingCopyFormat: db.Format(), CopyFromURL: copyURL, Path: w.Path, URL: w.URL, RepositoryRoot: w.RepositoryRoot, RepositoryUUID: w.RepositoryUUID, Kind: w.Kind, Revision: w.Revision, Size: -1, ChangedRevision: w.ChangedRevision, ChangedDate: w.ChangedDate, ChangedAuthor: w.ChangedAuthor, Lock: w.Lock, WorkingCopy: w}, nil
+	return &Info{WorkingCopyRoot: db.RootPath(), WorkingCopyFormat: db.Format(), OptionalPristines: !db.StorePristine(), CopyFromURL: copyURL, Path: w.Path, URL: w.URL, RepositoryRoot: w.RepositoryRoot, RepositoryUUID: w.RepositoryUUID, Kind: w.Kind, Revision: w.Revision, Size: -1, ChangedRevision: w.ChangedRevision, ChangedDate: w.ChangedDate, ChangedAuthor: w.ChangedAuthor, Lock: w.Lock, WorkingCopy: w}, nil
 }
 
 func (client *Client) Info(ctx context.Context, targetValue string, options InfoOptions) (*Info, error) {

@@ -69,7 +69,7 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 		options.Ranges = []svn.RevisionRange{{Start: numericRevision(plan.Ancestor), End: numericRevision(plan.SourceRevision)}}
 		return client.mergeRanges(ctx, right, target, options)
 	}
-	db, err := wc.Open(ctx, target, wc.Options{Writable: true})
+	db, err := wc.Open(ctx, target, wc.Options{Callbacks: client.Callbacks, Writable: true})
 	if err != nil {
 		return err
 	}
@@ -122,7 +122,7 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 
 func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarget, targetPath string, options MergeOptions) error {
 	options.Notify = client.combineNotify(options.Notify)
-	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
+	database, err := wc.Open(ctx, targetPath, wc.Options{Callbacks: client.Callbacks, Writable: true})
 	if err != nil {
 		return err
 	}
@@ -227,7 +227,7 @@ func (client *Client) Merge(ctx context.Context, source, targetPath string, opti
 }
 
 func (client *Client) mergeRanges(ctx context.Context, source, targetPath string, options MergeOptions) error {
-	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
+	database, err := wc.Open(ctx, targetPath, wc.Options{Callbacks: client.Callbacks, Writable: true})
 	if err != nil {
 		return err
 	}

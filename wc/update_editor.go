@@ -19,6 +19,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/diff3"
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -26,6 +27,9 @@ import (
 )
 
 type UpdateOptions struct {
+	Format          int
+	StorePristine   *bool
+	Callbacks       *ra.Callbacks
 	Depth           svn.Depth
 	SetDepth        *svn.Depth
 	Parents         bool
@@ -106,7 +110,7 @@ type updateFile struct {
 	baseChecksum  *svn.Checksum
 	baseRevision  svn.Revnum
 	temporary     *os.File
-	source        *os.File
+	source        pristineReader
 	textState     byte
 	localModified bool
 	localDeleted  bool
@@ -211,7 +215,7 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 			}
 		}
 	}
-	if err := editor.database.RunWorkQueue(ctx); err != nil {
+	if err := editor.database.runWorkQueue(ctx); err != nil {
 		editor.rollback()
 		return err
 	}
@@ -220,6 +224,9 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 		return err
 	}
 	editor.transactionOpen = false
+	if err := editor.database.syncPristines(ctx); err != nil {
+		return err
+	}
 	if editor.options.Notify != nil {
 		editor.options.Notify(notify.Notify{Action: notify.ActionUpdateCompleted, Path: editor.localPath(""), Revision: editor.target})
 	}
@@ -622,7 +629,7 @@ func (directory *updateDirectory) deletedAncestor() int {
 	if directory.shadowDepth != 0 {
 		return directory.shadowDepth
 	}
-	if directory.localDeleted {
+	if directory.localDeleted || directory.localAdded {
 		return relpathDepth(directory.editor.relpath(directory.path))
 	}
 	return 0
@@ -776,6 +783,13 @@ func (directory *updateDirectory) OpenDirectory(ctx context.Context, name string
 		}
 	}
 	directory.editor.rememberLink(name, info)
+	if info.Schedule == ScheduleReplace {
+		base, err := directory.editor.database.readNode(ctx, "NODES_BASE", directory.editor.relpath(name))
+		if err != nil {
+			return nil, err
+		}
+		directory.editor.original[name] = *base
+	}
 	if info.Conflict != nil && info.Conflict.Tree && info.OperationDepth > 0 {
 		base, err := directory.editor.database.readNode(ctx, "NODES_BASE", directory.editor.relpath(name))
 		if err != nil {
@@ -1056,11 +1070,11 @@ func (file *updateFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) 
 	}
 	var err error
 	if file.baseChecksum != nil {
-		reader, openErr := file.editor.database.OpenPristine(ctx, *file.baseChecksum)
+		reader, openErr := file.editor.database.openPristine(ctx, *file.baseChecksum)
 		if openErr != nil {
 			return nil, openErr
 		}
-		file.source = reader.(*os.File)
+		file.source = reader
 		hash := sha1.New()
 		if _, err = io.Copy(hash, file.source); err == nil && !bytes.Equal(hash.Sum(nil), file.baseChecksum.Digest) {
 			err = svn.NewError(svn.ErrWCCorruptTextBase, fmt.Sprintf("Checksum mismatch while updating '%s'", file.editor.localPath(file.path)))
@@ -1443,6 +1457,9 @@ func (database *Database) installPristine(ctx context.Context, source string, sh
 		}
 	}
 	_, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO PRISTINE (checksum, compression, size, refcount, md5_checksum) VALUES (?, NULL, ?, 0, ?)`, sha1Checksum.Serialize(), size, md5Checksum.Serialize())
+	if err == nil && database.optional {
+		_, err = database.sql.ExecContext(ctx, "UPDATE PRISTINE SET hydrated=1 WHERE checksum=?", sha1Checksum.Serialize())
+	}
 	return err
 }
 

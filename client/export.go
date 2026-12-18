@@ -280,7 +280,7 @@ func (client *Client) exportWorkingTree(ctx context.Context, db *wc.Database, ro
 		if !filepath.IsLocal(rel) || rel == "." {
 			continue
 		}
-		nested, err := wc.Open(ctx, src, wc.Options{})
+		nested, err := wc.Open(ctx, src, wc.Options{Callbacks: client.Callbacks})
 		if errors.Is(err, svn.ErrWCNotWorkingCopy) {
 			continue
 		}

@@ -414,7 +414,7 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 	case ScheduleReplace:
 		status.NodeStatus, status.TextStatus = StatusReplaced, StatusReplaced
 		base, err := database.readNode(ctx, "NODES_BASE", info.RelativePath)
-		if info.Copied && errors.Is(err, svn.ErrWCPathNotFound) {
+		if errors.Is(err, svn.ErrWCPathNotFound) {
 			status.Revision = svn.InvalidRevnum
 			break
 		}
@@ -425,6 +425,10 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 	}
 	if info.Presence == PresenceIncomplete {
 		status.NodeStatus = StatusIncomplete
+		if info.OperationDepth > 0 {
+			status.Copied = false
+			status.Revision = svn.InvalidRevnum
+		}
 	}
 	// Removing all marker files is also a manual resolution.
 	if c := info.Conflict; c != nil {
@@ -464,7 +468,7 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 		}
 		if filesystemStatus != StatusNormal {
 			status.TextStatus = filesystemStatus
-			if status.NodeStatus == StatusNormal || filesystemStatus == StatusMissing || filesystemStatus == StatusObstructed {
+			if status.NodeStatus != StatusIncomplete && (status.NodeStatus == StatusNormal || filesystemStatus == StatusMissing || filesystemStatus == StatusObstructed) {
 				status.NodeStatus = filesystemStatus
 			}
 		}
@@ -523,22 +527,18 @@ func (database *Database) filesystemStatus(ctx context.Context, info *Info) (Sta
 }
 
 func (database *Database) matchesPristine(ctx context.Context, info *Info, special bool) (bool, error) {
-	pristine, err := database.OpenPristine(ctx, *info.Checksum)
-	if err != nil && database.format != 32 {
-		return false, err
-	}
-	var expected []byte
-	if pristine != nil {
+	expected := info.Checksum.Digest
+	if !database.optional {
+		pristine, err := database.OpenPristine(ctx, *info.Checksum)
+		if err != nil {
+			return false, err
+		}
 		defer pristine.Close()
 		hash := sha1.New()
 		if _, err := io.Copy(hash, pristine); err != nil {
 			return false, err
 		}
 		expected = hash.Sum(nil)
-	} else if info.Checksum.Kind == svn.ChecksumSHA1 {
-		expected = info.Checksum.Digest
-	} else {
-		return false, err
 	}
 	actual := sha1.New()
 	if special {

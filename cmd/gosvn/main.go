@@ -75,6 +75,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	cmd.client = client.New(callbacks)
 	if err := cmd.execute(ctx, remaining); err != nil {
+		if errors.Is(err, svn.ErrWCUpgradeRequired) {
+			fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
+		}
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
 		if e, ok := err.(*svn.Error); ok && (e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
 			fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
@@ -348,7 +351,7 @@ func infoItem(ctx context.Context, i *client.Info, item string) (string, error) 
 			return i.WorkingCopyRoot, nil
 		}
 		if item == "wc-compatible-version" {
-			return "1.8", nil
+			return makeInfoXMLEntry(i).WC.Compatible, nil
 		}
 		return fmt.Sprint(i.WorkingCopyFormat), nil
 	default:
@@ -745,6 +748,12 @@ func makeInfoXMLEntry(info *client.Info) infoXMLEntry {
 	}
 	if w := info.WorkingCopy; w != nil {
 		x := &infoWCXML{Root: info.WorkingCopyRoot, Compatible: "1.8", Format: info.WorkingCopyFormat, Store: "yes", Schedule: w.Schedule, Depth: w.Depth.String(), CopyURL: info.CopyFromURL, Updated: formatXMLTime(w.LastModified), Changelist: w.Changelist}
+		if info.WorkingCopyFormat == wc.MaxFormat {
+			x.Compatible = "1.15"
+		}
+		if info.OptionalPristines {
+			x.Store = "no"
+		}
 		if x.CopyURL != "" {
 			x.CopyRev = fmt.Sprint(w.CopyFromRevision)
 		}

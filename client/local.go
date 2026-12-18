@@ -19,17 +19,17 @@ func (client *Client) Add(ctx context.Context, targetPath string, options wc.Add
 	if stat, err := os.Lstat(targetPath); err == nil && stat.Mode()&os.ModeSymlink != 0 {
 		anchor = filepath.Dir(targetPath)
 	}
-	return withDatabase(ctx, anchor, func(database *wc.Database) error { return database.Add(ctx, targetPath, options) })
+	return client.withDatabase(ctx, anchor, func(database *wc.Database) error { return database.Add(ctx, targetPath, options) })
 }
 
 func (client *Client) Mkdir(ctx context.Context, targetPath string, parents bool) error {
-	return withDatabase(ctx, targetPath, func(database *wc.Database) error {
+	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
 		return database.MkdirWithNotify(ctx, targetPath, parents, client.notify)
 	})
 }
 
 func (client *Client) Delete(ctx context.Context, targetPath string, options wc.DeleteOptions) error {
-	return withDatabase(ctx, targetPath, func(database *wc.Database) error {
+	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
 		return database.DeleteWithNotify(ctx, targetPath, options, client.notify)
 	})
 }
@@ -101,7 +101,7 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 				return err
 			}
 		}
-		err = withDatabase(ctx, raw, func(db *wc.Database) error {
+		err = client.withDatabase(ctx, raw, func(db *wc.Database) error {
 			if move {
 				return db.MoveWithParents(ctx, raw, dst, parents, client.notify)
 			}
@@ -111,7 +111,7 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 			if len(pins) == 0 {
 				return nil
 			}
-			return withDatabase(ctx, dst, func(dest *wc.Database) error { return applyPins(ctx, dest, dst, pins) })
+			return client.withDatabase(ctx, dst, func(dest *wc.Database) error { return applyPins(ctx, dest, dst, pins) })
 		})
 		if err != nil {
 			return err
@@ -160,7 +160,7 @@ func (client *Client) copyURLToWC(ctx context.Context, source, destination strin
 		}
 		destination = filepath.Join(destination, name)
 	}
-	return withDatabase(ctx, filepath.Dir(destination), func(db *wc.Database) error {
+	return client.withDatabase(ctx, filepath.Dir(destination), func(db *wc.Database) error {
 		var pins []Action
 		if opts.PinExternals {
 			pins, err = client.pinnedExternalActions(ctx, target.url, ".", target.revision)
@@ -192,7 +192,7 @@ func (client *Client) Move(ctx context.Context, sourcePath, destinationPath stri
 
 func (client *Client) SetProperty(ctx context.Context, targetPath, name string, value []byte, force bool) error {
 	action := notify.ActionPropertyModified
-	err := withDatabase(ctx, targetPath, func(db *wc.Database) error {
+	err := client.withDatabase(ctx, targetPath, func(db *wc.Database) error {
 		if value == nil {
 			_, found, err := db.PropGet(ctx, targetPath, name, wc.PropertiesWorking)
 			if err != nil {
@@ -213,7 +213,7 @@ func (client *Client) SetProperty(ctx context.Context, targetPath, name string, 
 }
 
 func (client *Client) SetChangelist(ctx context.Context, targetPath, changelist string) error {
-	return withDatabase(ctx, targetPath, func(db *wc.Database) error {
+	return client.withDatabase(ctx, targetPath, func(db *wc.Database) error {
 		info, err := db.Info(ctx, targetPath)
 		if err != nil {
 			return err
@@ -239,29 +239,29 @@ func (client *Client) SetChangelist(ctx context.Context, targetPath, changelist 
 }
 
 func (client *Client) Revert(ctx context.Context, targetPath string, options wc.RevertOptions) error {
-	return withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Revert(ctx, targetPath, options) })
+	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Revert(ctx, targetPath, options) })
 }
 
 func (client *Client) Resolve(ctx context.Context, targetPath string) error {
-	return withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Resolve(ctx, targetPath) })
+	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Resolve(ctx, targetPath) })
 }
 
 func (client *Client) ResolveWithChoice(ctx context.Context, targetPath string, choice wc.ConflictChoice) error {
-	return withDatabase(ctx, targetPath, func(database *wc.Database) error {
+	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error {
 		return database.ResolveWithChoice(ctx, targetPath, choice)
 	})
 }
 
 func (client *Client) Cleanup(ctx context.Context, targetPath string) error {
-	return withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Cleanup(ctx) })
+	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Cleanup(ctx) })
 }
 
 func (client *Client) CleanupWithOptions(ctx context.Context, targetPath string, options wc.CleanupOptions) error {
-	return withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.CleanupWithOptions(ctx, options) })
+	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.CleanupWithOptions(ctx, options) })
 }
 
-func withDatabase(ctx context.Context, targetPath string, operation func(*wc.Database) error) error {
-	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
+func (client *Client) withDatabase(ctx context.Context, targetPath string, operation func(*wc.Database) error) error {
+	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true, Callbacks: client.Callbacks})
 	if err != nil {
 		return err
 	}

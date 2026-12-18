@@ -86,7 +86,7 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 			}
 			group = byRoot[root]
 			if group == nil {
-				db, err := Open(ctx, root, Options{Writable: true})
+				db, err := Open(ctx, root, Options{Writable: true, Callbacks: database.callbacks})
 				if err != nil {
 					return nil, err
 				}

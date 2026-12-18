@@ -200,7 +200,7 @@ func (database *Database) readNode(ctx context.Context, table, relpath string) (
 func (database *Database) infoFromRows(ctx context.Context, current, base *nodeRow, actual *actualRow) (*Info, error) {
 	// A delete or replacement inside a copy covers the next lower layer,
 	// not necessarily BASE (libsvn_wc/wc_db.c: read_info).
-	if current.opDepth > 1 && (current.presence == string(PresenceBaseDeleted) || current.revision.IsValid() && current.opDepth == relpathDepth(current.relpath)) {
+	if current.opDepth > 1 && (current.presence == string(PresenceBaseDeleted) || current.opDepth == relpathDepth(current.relpath)) {
 		var lower nodeRow
 		err := scanNode(database.sql.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0 AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, database.wcID, current.relpath, current.opDepth), &lower)
 		if err == nil {

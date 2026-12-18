@@ -81,7 +81,7 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 	dirs := map[string]bool{}
 	parents := map[string]bool{}
 	for _, ext := range externals {
-		if ext.Kind == svn.NodeDir {
+		if ext.Kind == svn.NodeDir || ext.Kind == svn.NodeUnknown {
 			dirs[ext.LocalPath] = true
 			for p := path.Dir(ext.LocalPath); p != "." && p != "/" && p != ext.DefinitionPath; p = path.Dir(p) {
 				parents[p] = true
@@ -108,7 +108,7 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 	child.Session = nil
 	child.Revision = nil
 	for _, ext := range externals {
-		if !dirs[ext.LocalPath] {
+		if ext.Kind != svn.NodeDir {
 			continue
 		}
 		rel, err := filepath.Rel(abs, filepath.Join(db.RootPath(), filepath.FromSlash(ext.LocalPath)))

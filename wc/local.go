@@ -270,7 +270,7 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 		return err
 	}
 	if root != database.wcRoot {
-		dst, err = Open(ctx, filepath.Dir(destinationPath), Options{Writable: true})
+		dst, err = Open(ctx, filepath.Dir(destinationPath), Options{Writable: true, Callbacks: database.callbacks})
 		if err != nil {
 			return err
 		}
@@ -409,6 +409,24 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 			if err != nil {
 				return err
 			}
+			if database.optional {
+				f, err := database.OpenPristine(ctx, sum)
+				if err != nil {
+					return err
+				}
+				data, err := io.ReadAll(f)
+				f.Close()
+				if err != nil {
+					return err
+				}
+				if !sum.Equal(svn.Sum(svn.ChecksumSHA1, data)) {
+					return svn.ErrChecksumMismatch
+				}
+				if _, err := dst.installPristineBytes(ctx, data); err != nil {
+					return err
+				}
+				continue
+			}
 			p, err := database.Pristine(ctx, sum)
 			if err != nil {
 				return err
@@ -496,7 +514,7 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 			return err
 		}
 	}
-	return nil
+	return dst.syncPristines(ctx)
 }
 
 func (database *Database) Move(ctx context.Context, sourcePath, destinationPath string, force bool) error {

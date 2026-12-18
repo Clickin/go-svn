@@ -35,10 +35,7 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 	if err := os.Remove(filepath.Join(root, ".svn", "pristine", hexValue[:2], hexValue+".svn-base")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.sql.Exec(`DELETE FROM PRISTINE WHERE checksum=?`, sha1Checksum.Serialize()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := database.sql.Exec(`PRAGMA user_version = 32`); err != nil {
+	if _, err := database.sql.Exec(upgrade32 + "UPDATE SETTINGS SET store_pristine=0; UPDATE PRISTINE SET hydrated=0;"); err != nil {
 		t.Fatal(err)
 	}
 	database.Close()
@@ -70,7 +67,7 @@ func TestOpenDatabaseFormat(t *testing.T) {
 	for _, test := range []struct {
 		format int
 		want   error
-	}{{30, svn.ErrWCUpgradeRequired}, {31, nil}, {32, svn.ErrWCUnsupportedFormat}} {
+	}{{30, svn.ErrWCUpgradeRequired}, {31, nil}, {32, nil}, {33, svn.ErrWCUnsupportedFormat}} {
 		databasePath := filepath.Join(t.TempDir(), "wc.db")
 		handle, err := sql.Open("sqlite", databasePath)
 		if err != nil {
@@ -95,7 +92,7 @@ func TestOpenDatabaseFormat(t *testing.T) {
 	}
 }
 
-func TestOpenDatabaseFormat32IsExplicitlyReadOnly(t *testing.T) {
+func TestOpenDatabaseFormat32Writable(t *testing.T) {
 	databasePath := filepath.Join(t.TempDir(), "wc.db")
 	handle, err := sql.Open("sqlite", databasePath)
 	if err != nil {
@@ -112,12 +109,11 @@ func TestOpenDatabaseFormat32IsExplicitlyReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	database.Close()
-	if database, err := OpenDatabase(context.Background(), databasePath, Options{AllowFormat32: true, Writable: true}); !errors.Is(err, svn.ErrWCUnsupportedFormat) {
-		if database != nil {
-			database.Close()
-		}
-		t.Fatalf("writable format 32 error = %v", err)
+	database, err = OpenDatabase(context.Background(), databasePath, Options{AllowFormat32: true, Writable: true})
+	if err != nil {
+		t.Fatal(err)
 	}
+	database.Close()
 }
 
 func TestOpenReferenceWorkingCopy(t *testing.T) {

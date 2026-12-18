@@ -154,7 +154,7 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 
 // libsvn_wc/adm_crawler.c: restore missing BASE nodes before reporting them.
 func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *UpdateOptions) error {
-	if row.presence != string(PresenceNormal) || row.relpath == "" {
+	if row.presence != string(PresenceNormal) && row.presence != string(PresenceIncomplete) || row.relpath == "" {
 		return nil
 	}
 	name := filepath.Join(db.wcRoot, filepath.FromSlash(row.relpath))
@@ -165,7 +165,7 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 	if err != nil {
 		return err
 	}
-	if info.OperationDepth != 0 || info.Conflict != nil && (info.Conflict.Tree || info.Kind != svn.NodeFile || !info.Conflict.Text) {
+	if info.OperationDepth != 0 && info.Presence != PresenceIncomplete || info.Conflict != nil && (info.Conflict.Tree || info.Kind != svn.NodeFile || !info.Conflict.Text) {
 		return nil
 	}
 	for p := filepath.Dir(name); p != db.wcRoot; p = filepath.Dir(p) {

@@ -27,6 +27,8 @@ import (
 
 func (cmd *command) checkout(ctx context.Context, args []string) error {
 	flags := newFlagSet("checkout", cmd.stderr)
+	version := flags.String("compatible-version", "", "compatible client version")
+	store := flags.String("store-pristine", "", "store pristine texts")
 	revision := flags.String("revision", "", "revision")
 	flags.StringVar(revision, "r", "", "revision")
 	depthValue := flags.String("depth", "unknown", "checkout depth")
@@ -60,7 +62,21 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	rev, err := cmd.client.CheckoutAt(ctx, flags.Arg(0), destination, operative, wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force})
+	format, err := cmd.client.WorkingCopyFormat(*version)
+	if err != nil {
+		return err
+	}
+	var setting *bool
+	switch strings.ToLower(*store) {
+	case "":
+	case "yes", "true", "on", "1":
+		setting = new(true)
+	case "no", "false", "off", "0":
+		setting = new(false)
+	default:
+		return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Unknown value '%s' for --store-pristine.\nSupported values: yes, no", *store))
+	}
+	rev, err := cmd.client.CheckoutAt(ctx, flags.Arg(0), destination, operative, wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force, Format: format, StorePristine: setting})
 	if err == nil {
 		fmt.Fprintf(cmd.stdout, "Checked out revision %d.\n", rev)
 	}
@@ -594,11 +610,20 @@ func (cmd *command) cleanup(ctx context.Context, args []string) error {
 
 func (cmd *command) upgrade(ctx context.Context, args []string) error {
 	flags := newFlagSet("upgrade", cmd.stderr)
+	version := flags.String("compatible-version", "", "compatible client version")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	for _, target := range defaultTargets(flags.Args()) {
-		if err := cmd.client.Upgrade(ctx, target); err != nil {
+		if err := cmd.client.UpgradeTo(ctx, target, *version, func(name string, skipped bool) {
+			if !cmd.global.quiet {
+				verb := "Upgraded"
+				if skipped {
+					verb = "Skipped"
+				}
+				fmt.Fprintf(cmd.stdout, "%s '%s'\n", verb, displayPath(name))
+			}
+		}); err != nil {
 			return err
 		}
 	}

@@ -13,6 +13,69 @@ import (
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
 
+func TestWorkingCopyVersions(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := repo.URL()
+	runCLI(t, "co", url, "src")
+	write := func(t *testing.T, name, value string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(value), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, "src/f", "one\n")
+	runCLI(t, "add", "src/f")
+	runCLI(t, "ci", "src", "-m", "one")
+	write(t, "src/f", "two\n")
+	runCLI(t, "ci", "src", "-m", "two")
+	item := func(t *testing.T, path, key, want string) {
+		t.Helper()
+		if got := strings.TrimSpace(runCLI(t, "info", "--show-item", key, path)); got != want {
+			t.Fatalf("%s: got %q, want %q", key, got, want)
+		}
+	}
+	t.Run("upgrade", func(t *testing.T) {
+		item(t, "src", "wc-format", "31")
+		runCLI(t, "upgrade", "src", "--config-option=config:working-copy:compatible-version=1.15")
+		runCLI(t, "upgrade", "src")
+		item(t, "src", "wc-format", "32")
+		item(t, "src", "wc-compatible-version", "1.15")
+		item(t, "src", "store-pristine", "yes")
+		var stderr bytes.Buffer
+		if code := run(t.Context(), []string{"upgrade", "src", "--compatible-version=1.8"}, strings.NewReader(""), &bytes.Buffer{}, &stderr); code == 0 || !strings.Contains(stderr.String(), "E155021") {
+			t.Fatalf("downgrade: %s", stderr.String())
+		}
+		item(t, "src", "wc-format", "32")
+	})
+	t.Run("optional", func(t *testing.T) {
+		runCLI(t, "co", url, "opt", "--store-pristine=no", "-r1")
+		item(t, "opt", "store-pristine", "no")
+		item(t, "opt", "wc-format", "32")
+		empty := func() {
+			t.Helper()
+			if paths, err := filepath.Glob("opt/.svn/pristine/*/*.svn-base"); err != nil || len(paths) != 0 {
+				t.Fatalf("pristine files: %v (%v)", paths, err)
+			}
+		}
+		empty()
+		runCLI(t, "up", "opt")
+		empty()
+		write(t, "opt/f", "local\n")
+		if diff := runCLI(t, "diff", "opt/f"); !strings.Contains(diff, "-two\n+local") {
+			t.Fatal(diff)
+		}
+		runCLI(t, "revert", "opt/f")
+		if data, _ := os.ReadFile("opt/f"); string(data) != "two\n" {
+			t.Fatalf("reverted to %q", data)
+		}
+		empty()
+	})
+}
+
 func TestTargetPreflight(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
