@@ -26,6 +26,7 @@ type mergeDriver struct {
 	options                       MergeOptions
 	root, source                  string
 	start, end                    svn.Revnum
+	pendingDeletes                []notify.Notify
 	paths                         map[string]*mergePath
 	blocked, added, deleted       map[string]bool
 	began, single, sameRepository bool
@@ -42,9 +43,9 @@ func (v mergeSourceVersion) child(name string, kind svn.NodeKind) wc.ConflictVer
 }
 
 type mergePath struct {
-	current               mergeinfo.Mergeinfo
-	remaining             mergeinfo.Rangelist
-	inheritable, switched bool
+	current                        mergeinfo.Mergeinfo
+	remaining, applied             mergeinfo.Rangelist
+	inheritable, switched, touched bool
 }
 
 func (m *mergeDriver) header(action notify.Action, local string) {
@@ -59,8 +60,38 @@ func (m *mergeDriver) notify(n notify.Notify) {
 	if n.Action == notify.ActionTreeConflict || n.Action == notify.ActionUpdateUpdate && (n.ContentState == 'C' || n.PropertyState == 'C') {
 		m.conflicted = true
 	}
+	if len(m.paths) > 1 {
+		if rel, err := filepath.Rel(m.root, n.Path); err == nil {
+			for name := filepath.ToSlash(rel); name != "." && name != ".." && name != "/"; name = path.Dir(name) {
+				if p := m.paths[name]; p != nil {
+					p.touched = true
+				}
+			}
+		}
+	}
+	if n.Action == notify.ActionUpdateDelete {
+		m.pendingDeletes = append(m.pendingDeletes, n)
+		return
+	}
+	if n.Action == notify.ActionUpdateAdd {
+		for i, d := range m.pendingDeletes {
+			if d.Path == n.Path {
+				n.Action = notify.ActionUpdateReplace
+				m.pendingDeletes = slices.Delete(m.pendingDeletes, i, i+1)
+				break
+			}
+		}
+	}
+	m.emit(n)
+}
+
+func (m *mergeDriver) emit(n notify.Notify) {
 	if !m.began {
-		m.header(notify.ActionMergeBegin, m.root)
+		action := notify.ActionMergeBegin
+		if !m.sameRepository {
+			action = notify.ActionForeignMergeBegin
+		}
+		m.header(action, m.root)
 		m.began = true
 	}
 	m.options.Notify(n)
@@ -261,12 +292,16 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 	}
 	m.added = map[string]bool{}
 	m.deleted = map[string]bool{}
+	sourceStart := svn.InvalidRevnum
 	rangeStart := svn.InvalidRevnum
 	for i := 1; i < len(bounds); i++ {
 		m.start, m.end = bounds[i-1], bounds[i]
 		m.began = false
 		if track && !slices.ContainsFunc(names, m.eligible) {
 			continue
+		}
+		if !sourceStart.IsValid() {
+			sourceStart = m.start
 		}
 		if !rangeStart.IsValid() {
 			rangeStart = m.start
@@ -280,12 +315,15 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 				return err
 			}
 		}
+		for _, d := range m.pendingDeletes {
+			m.emit(d)
+		}
+		m.pendingDeletes = nil
 		if !m.options.DryRun {
 			for _, name := range names {
 				if m.eligible(name) {
-					if err := m.record(ctx, c, name); err != nil {
-						return err
-					}
+					p := m.paths[name]
+					p.applied = append(p.applied, mergeinfo.Range{Start: min(m.start, m.end), End: max(m.start, m.end), Inheritable: true})
 				}
 			}
 		}
@@ -294,9 +332,30 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 			continue
 		}
 		if m.conflicted && (m.moreRanges || i+1 < len(bounds)) {
+			if err := m.recordRange(ctx, c, names, sourceStart); err != nil {
+				return err
+			}
 			return fmt.Errorf("%w: One or more conflicts were produced while merging r%d:%d into '%s' -- resolve all conflicts and rerun the merge to apply the remaining unmerged revisions", svn.ErrWCFoundConflict, rangeStart, m.end, m.root)
 		}
 		rangeStart = svn.InvalidRevnum
+	}
+	m.end = bounds[len(bounds)-1]
+	return m.recordRange(ctx, c, names, sourceStart)
+}
+
+// merge.c:9685 records once per source, not once per editor drive.
+func (m *mergeDriver) recordRange(ctx context.Context, c *Client, names []string, start svn.Revnum) error {
+	m.start = start
+	for _, name := range names {
+		p := m.paths[name]
+		if name != "." && !m.options.RecordOnly && !p.touched && p.inheritable {
+			continue
+		}
+		if len(p.applied) > 0 && !m.deleted[name] && !m.blocked[name] {
+			if err := m.record(ctx, c, name); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -327,7 +386,13 @@ func (m *mergeDriver) record(ctx context.Context, c *Client, name string) error 
 	if m.cousin != nil {
 		start = m.cousin.Ancestor
 	}
-	r := mergeinfo.Rangelist{{Start: min(start, m.end), End: max(start, m.end), Inheritable: p.inheritable}}
+	r := p.applied
+	if m.cousin != nil {
+		r = mergeinfo.Rangelist{{Start: min(start, m.end), End: max(start, m.end)}}
+	}
+	for i := range r {
+		r[i].Inheritable = p.inheritable
+	}
 	info, err := m.db.Info(ctx, local)
 	if err != nil {
 		return err
@@ -345,34 +410,34 @@ func (m *mergeDriver) record(ctx context.Context, c *Client, name string) error 
 		p.current[key] = mergeinfo.RemoveRangelist(r, p.current[key], false)
 	}
 	value := mergeinfo.String(p.current)
-	if value == old {
+	if value == old && start < m.end {
 		return nil
 	}
 	state := byte('U')
-	if !equalProps(info.BaseProperties, info.WorkingProperties) {
+	_, explicit := info.WorkingProperties[props.Mergeinfo]
+	if !equalProps(info.BaseProperties, info.WorkingProperties) || !explicit && old != "" {
 		state = 'G'
 	}
 	m.header(notify.ActionMergeRecordBegin, local)
-	var data []byte
-	if value != "" || info.Path != m.db.RootPath() {
-		data = []byte(value)
-	}
+	data := []byte(value)
 	if err := m.db.SetProperty(ctx, local, props.Mergeinfo, data, false); err != nil {
 		return err
 	}
 	m.options.Notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: local, PropertyState: state})
+	elide := value == "" && info.Path == m.db.RootPath()
 	if !p.switched && info.Path != m.db.RootPath() {
 		parent, err := c.WorkingCopyMergeinfo(ctx, filepath.Dir(info.Path), mergeinfo.InheritanceInherited)
 		if err != nil {
 			return err
 		}
-		if value == mergeinfo.String(adjustInheritedMergeinfo(parent.Mergeinfo, filepath.Base(info.Path), true)) && data != nil {
-			if err := m.db.SetProperty(ctx, local, props.Mergeinfo, nil, false); err != nil {
-				return err
-			}
-			m.options.Notify(notify.Notify{Action: notify.ActionMergeElide, Path: local})
-			m.options.Notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: local, PropertyState: 'U'})
+		elide = value == mergeinfo.String(adjustInheritedMergeinfo(parent.Mergeinfo, filepath.Base(info.Path), true))
+	}
+	if elide {
+		if err := m.db.SetProperty(ctx, local, props.Mergeinfo, nil, false); err != nil {
+			return err
 		}
+		m.options.Notify(notify.Notify{Action: notify.ActionMergeElide, Path: local})
+		m.options.Notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: local, PropertyState: 'U'})
 	}
 	return nil
 }

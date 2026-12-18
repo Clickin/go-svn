@@ -117,14 +117,30 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 		}
 		repositoryPath := strings.TrimPrefix(strings.TrimSuffix(target.url, "/"), strings.TrimSuffix(target.repositoryRoot, "/"))
 		old, _ := parent.Info(ctx, destination)
+		items, err := target.session.GetInheritedProps(ctx, target.path, revision)
+		if err != nil {
+			return err
+		}
 		if err := parent.InstallFileExternal(ctx, destination, target.repositoryRoot, uuid, repositoryPath, revision, regularProps(properties), contents.Bytes(), entry.CreatedRev, entry.Time, entry.LastAuthor, options.Force); err != nil {
+			return err
+		}
+		if err := parent.CacheInheritedProps(ctx, destination, items); err != nil {
 			return err
 		}
 		if options.Notify != nil {
 			if old == nil {
 				options.Notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: destination, Kind: kind})
-			} else if old.ChangedRevision != entry.CreatedRev {
-				options.Notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: destination, Kind: kind, ContentState: 'U'})
+			} else {
+				event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: destination, Kind: kind}
+				if old.Checksum == nil || !old.Checksum.Equal(svn.Sum(old.Checksum.Kind, contents.Bytes())) {
+					event.ContentState = 'U'
+				}
+				if !equalProps(old.BaseProperties, regularProps(properties)) {
+					event.PropertyState = 'U'
+				}
+				if event.ContentState != 0 || event.PropertyState != 0 {
+					options.Notify(event)
+				}
 			}
 			options.Notify(notify.Notify{Action: notify.ActionExternalEnd, Path: destination, Revision: revision})
 		}
@@ -179,6 +195,24 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 			return err
 		}
 		if info.URL != repositoryURL {
+			// The switch reporter describes the old URL, not the destination.
+			uuid, err := session.UUID(ctx)
+			if err != nil {
+				return err
+			}
+			if uuid != info.RepositoryUUID {
+				return svn.ErrRAUUIDMismatch
+			}
+			root, err := session.RepositoryRoot(ctx)
+			if err != nil {
+				return err
+			}
+			if root != info.RepositoryRoot {
+				return svn.ErrRAReposRootURLMismatch
+			}
+			if err := session.Reparent(ctx, info.URL); err != nil {
+				return err
+			}
 			if _, err := database.Switch(ctx, session, destination, repositoryURL, revision, externalOptions); err != nil {
 				return err
 			}

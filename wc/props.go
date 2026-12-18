@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/otuschhoff/go-svn/ra"
 	"path/filepath"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
@@ -70,6 +72,29 @@ func (database *Database) InheritedPropList(ctx context.Context, targetPath stri
 	database.inherited[relpath] = cloneInherited(result)
 	database.mu.Unlock()
 	return result, nil
+}
+
+// CacheInheritedProps stores the repository ancestors above a WC boundary.
+func (database *Database) CacheInheritedProps(ctx context.Context, targetPath string, items []ra.InheritedProps) error {
+	rel, err := database.localRelpath(targetPath)
+	if err != nil {
+		return err
+	}
+	list := skel.NewList()
+	for _, item := range items {
+		list.Children = append(list.Children, skel.NewString(strings.TrimPrefix(item.Path, "/")), skel.PropsToProplist(item.Props))
+	}
+	data, err := list.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	if _, err = database.sql.ExecContext(ctx, `UPDATE NODES SET inherited_props=? WHERE wc_id=? AND local_relpath=? AND op_depth=0`, data, database.wcID, rel); err != nil {
+		return err
+	}
+	database.mu.Lock()
+	delete(database.inherited, rel)
+	database.mu.Unlock()
+	return nil
 }
 
 func decodeInheritedProperties(data []byte) ([]InheritedProperties, error) {

@@ -410,7 +410,7 @@ func (database *Database) syncFileFlags(ctx context.Context, relpath string) err
 		return nil
 	}
 	mode := os.FileMode(0o644)
-	if len(info.WorkingProperties[props.Executable]) != 0 {
+	if _, ok := info.WorkingProperties[props.Executable]; ok {
 		mode = 0o755
 	}
 	if len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil {

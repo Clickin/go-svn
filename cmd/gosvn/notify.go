@@ -35,6 +35,10 @@ func displayPath(path string) string {
 
 func (cmd *command) notify(event notify.Notify) {
 	event.Path = displayPath(event.Path)
+	switch event.Action {
+	case notify.ActionUpdateAdd, notify.ActionUpdateDelete, notify.ActionUpdateUpdate, notify.ActionUpdateReplace, notify.ActionUpdateShadowed:
+		cmd.updateChanged = true
+	}
 	if event.Copied && event.Kind == svn.NodeDir && (event.Action == notify.ActionCommitAdded || event.Action == notify.ActionCommitReplaced) && cmd.shallowCopyDepth >= svn.DepthEmpty && cmd.shallowCopyDepth < svn.DepthInfinity {
 		defer fmt.Fprintf(cmd.stdout, "%s: The depth of this commit is '%s', but copies are always performed recursively in the repository.\n", diagnosticName(), cmd.shallowCopyDepth)
 		cmd.shallowCopyDepth = svn.DepthInfinity
@@ -49,7 +53,12 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionExternalBegin:
 		fmt.Fprintf(cmd.stdout, "\nFetching external item into '%s':\n", event.Path)
 	case notify.ActionExternalEnd:
-		fmt.Fprintf(cmd.stdout, "Updated external to revision %d.\n\n", event.Revision)
+		if cmd.updateChanged {
+			fmt.Fprintf(cmd.stdout, "Updated external to revision %d.\n\n", event.Revision)
+		} else {
+			fmt.Fprintf(cmd.stdout, "External at revision %d.\n\n", event.Revision)
+		}
+		cmd.updateChanged = false
 	case notify.ActionExternalRemoved:
 		fmt.Fprintf(cmd.stdout, "Removed external '%s'\n", event.Path)
 	case notify.ActionUpdateAdd:
@@ -134,6 +143,8 @@ func (cmd *command) notify(event notify.Notify) {
 		fmt.Fprintf(cmd.stdout, "   C %s\n", event.Path)
 	case notify.ActionSkip:
 		switch event.ContentState {
+		case 'W':
+			fmt.Fprintf(cmd.stdout, "Skipped '%s' -- An obstructing working copy was found\n", event.Path)
 		case '!':
 			fmt.Fprintf(cmd.stdout, "Skipped missing target: '%s'\n", event.Path)
 		case '~':
@@ -145,7 +156,7 @@ func (cmd *command) notify(event notify.Notify) {
 		}
 	case notify.ActionMergeElide:
 		fmt.Fprintf(cmd.stdout, "--- Eliding mergeinfo from '%s':\n", event.Path)
-	case notify.ActionMergeBegin, notify.ActionMergeRecordBegin:
+	case notify.ActionMergeBegin, notify.ActionForeignMergeBegin, notify.ActionMergeRecordBegin:
 		verb, record, span := "Merging", "merge", "differences between repository URLs"
 		if r := event.MergeRange; r != nil {
 			first, last := r.Start.Number+1, r.End.Number
@@ -156,6 +167,13 @@ func (cmd *command) notify(event notify.Notify) {
 			span = fmt.Sprintf("r%d", first)
 			if first != last {
 				span += fmt.Sprintf(" through r%d", last)
+			}
+		}
+		if event.Action == notify.ActionForeignMergeBegin {
+			if event.MergeRange == nil {
+				span = "differences between foreign repository URLs"
+			} else {
+				verb += " (from foreign repository)"
 			}
 		}
 		if event.Action == notify.ActionMergeRecordBegin {

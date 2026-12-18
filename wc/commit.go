@@ -123,7 +123,7 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 				node.replaceInherited = kind != svn.NodeNone
 			}
 		}
-		if info.OperationDepth > 0 && (info.Schedule != ScheduleDelete || info.RepositoryPath == "") {
+		if info.OperationDepth > 0 && (info.Schedule != ScheduleDelete || info.RepositoryPath == "" || info.Copied) {
 			parent := info
 			for parent.OperationDepth > 0 {
 				if parent != info && parent.OperationDepth == relpathDepth(parent.RelativePath) && nodes[parent.RelativePath] == nil {
@@ -302,7 +302,11 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 		node.notify(fn, notify.ActionCommitReplaced)
 	case StatusDeleted:
 		node.notify(fn, notify.ActionCommitDeleted)
-		return nil, parent.DeleteEntry(ctx, relpath, node.info.Revision)
+		revision := node.info.Revision
+		if node.info.Copied {
+			revision = svn.InvalidRevnum
+		}
+		return nil, parent.DeleteEntry(ctx, relpath, revision)
 	default:
 		node.notify(fn, notify.ActionCommitModified)
 	}

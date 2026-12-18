@@ -83,6 +83,7 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 		}
 		return reporter.FinishReport(ctx)
 	}
+	depths := make(map[string]svn.Depth, len(nodes))
 	revisions := make(map[string]svn.Revnum, len(nodes))
 	for index, item := range nodes {
 		row := item.row
@@ -110,6 +111,7 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 		if parent == "." {
 			parent = ""
 		}
+		depths[row.relpath] = nodeDepth
 		parentReposPath := parentRepositoryPath(nodes, parent)
 		if row.relpath != "" && parentReposPath == "" {
 			if err := database.sql.QueryRowContext(ctx, `SELECT repos_path FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, database.wcID, parent).Scan(&parentReposPath); err != nil {
@@ -128,7 +130,9 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 			}
 		}
 		parentRevision, parentKnown := revisions[parent]
-		mustReport := index == 0 || switched || !parentKnown || row.revision != parentRevision || item.lock != "" || row.presence == string(PresenceIncomplete) || (row.kind == svn.NodeDir.String() && nodeDepth != svn.DepthInfinity)
+		// adm_crawler.c: explicitly report children beyond their parent's ambient depth.
+		sparse := depths[parent] == svn.DepthEmpty || row.kind == "dir" && (depths[parent] == svn.DepthFiles || depths[parent] == svn.DepthImmediates)
+		mustReport := index == 0 || sparse || switched || !parentKnown || row.revision != parentRevision || item.lock != "" || row.presence == string(PresenceIncomplete) || (row.kind == svn.NodeDir.String() && nodeDepth != svn.DepthInfinity)
 		if mustReport {
 			startEmpty := row.presence == string(PresenceIncomplete)
 			if switched {

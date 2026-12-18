@@ -171,6 +171,17 @@ func (database *Database) scheduleAdd(ctx context.Context, relpath string, stat 
 				properties[props.MIMEType] = []byte(mimeType)
 			}
 		}
+		if stat.Mode().IsRegular() {
+			if stat.Mode()&0100 != 0 {
+				properties[props.Executable] = []byte("*")
+			}
+			if style, ok := properties[props.EOLStyle]; ok {
+				info := &Info{Path: filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), Kind: svn.NodeFile, WorkingProperties: properties}
+				if _, err := canonicalWCProperty(info, props.EOLStyle, style, false); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	parent := path.Dir(relpath)
 	if parent == "." {
@@ -266,7 +277,7 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 	if err := copyTree(sourcePath, destinationPath); err != nil {
 		return err
 	}
-	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_CURRENT WHERE wc_id=? AND presence!='not-present' AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, sourceRelpath, descendantPattern(sourceRelpath))
+	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_CURRENT WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, sourceRelpath, descendantPattern(sourceRelpath))
 	if err != nil {
 		return err
 	}
@@ -296,7 +307,18 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 		relpath := destinationRelpath + suffix
 		parent := svnpath.RelpathDirname(relpath)
 		depth := relpathDepth(relpath)
-		if p, ok := origins[parent]; ok && node.revision.IsValid() && node.revision == p.revision && node.reposPath == svnpath.RelpathJoin(p.reposPath, path.Base(relpath)) && node.opDepth < relpathDepth(node.relpath) {
+		if node.presence == string(PresenceBaseDeleted) {
+			// Preserve the copied pristine under a local deletion (wc_db.c).
+			copyDepth := relpathDepth(destinationRelpath)
+			_, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
+            SELECT wc_id,?,?,?,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author FROM NODES
+            WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, relpath, copyDepth, parent, database.wcID, node.relpath, node.opDepth)
+			if err != nil {
+				return err
+			}
+			depth = copyDepth + node.opDepth - relpathDepth(sourceRelpath)
+		}
+		if p, ok := origins[parent]; ok && (node.presence == string(PresenceNotPresent) || node.revision.IsValid() && node.revision == p.revision && node.reposPath == svnpath.RelpathJoin(p.reposPath, path.Base(relpath)) && node.opDepth < relpathDepth(node.relpath)) {
 			depth = p.opDepth
 		}
 		node.opDepth = depth
@@ -383,7 +405,7 @@ func (database *Database) MoveWithParents(ctx context.Context, sourcePath, desti
  (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=NODES.wc_id AND b.local_relpath=NODES.local_relpath AND b.repos_path=NODES.repos_path AND b.revision=NODES.revision)`, database.wcID, destinationRelpath, descendantPattern(destinationRelpath), relpathDepth(destinationRelpath))
 			return err
 		}
-	} else if !sourceInfo.Revision.IsValid() || sourceInfo.Schedule == ScheduleAdd {
+	} else if !sourceInfo.Revision.IsValid() || sourceInfo.Schedule == ScheduleAdd && sourceInfo.OperationDepth == relpathDepth(sourceRelpath) {
 		return nil
 	}
 	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_here=1 WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth=?`, database.wcID, destinationRelpath, descendantPattern(destinationRelpath), relpathDepth(destinationRelpath)); err != nil {
@@ -410,17 +432,7 @@ func (database *Database) Delete(ctx context.Context, targetPath string, options
 			return err
 		}
 	}
-	if info.OperationDepth > 0 {
-		var baseCount int
-		_ = database.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=0`, database.wcID, relpath).Scan(&baseCount)
-		if baseCount == 0 {
-			_, err = database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>0`, database.wcID, relpath, escapeLike(relpath)+"/%")
-		} else {
-			err = database.insertDeleteLayer(ctx, relpath)
-		}
-	} else {
-		err = database.insertDeleteLayer(ctx, relpath)
-	}
+	err = database.insertDeleteLayer(ctx, relpath)
 	if err != nil {
 		return err
 	}
@@ -449,6 +461,10 @@ func (database *Database) checkDeleteSafe(ctx context.Context, targetPath string
 
 func (database *Database) insertDeleteLayer(ctx context.Context, relpath string) error {
 	opDepth := relpathDepth(relpath)
+	if opDepth == 0 {
+		return svn.ErrWCInvalidOpOnCwd
+	}
+	// Deleting a copied child must leave the parent copy layer below it.
 	if _, err := database.sql.ExecContext(ctx, `SAVEPOINT insert_delete_layer`); err != nil {
 		return err
 	}
@@ -457,14 +473,14 @@ func (database *Database) insertDeleteLayer(ctx context.Context, relpath string)
 		_, _ = database.sql.ExecContext(ctx, `RELEASE insert_delete_layer`)
 	}
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND
-		(local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>0`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+		(local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>=?`, database.wcID, relpath, descendantPattern(relpath), opDepth); err != nil {
 		rollback()
 		return err
 	}
 	if _, err := database.sql.ExecContext(ctx, `INSERT OR REPLACE INTO NODES
 		(wc_id, local_relpath, op_depth, parent_relpath, presence, kind)
-		SELECT wc_id, local_relpath, ?, parent_relpath, 'base-deleted', kind FROM NODES_BASE
-		WHERE wc_id=? AND presence!='not-present' AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, opDepth, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+		SELECT wc_id, local_relpath, ?, parent_relpath, 'base-deleted', kind FROM NODES_CURRENT
+		WHERE wc_id=? AND presence IN ('normal','incomplete') AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, opDepth, database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		rollback()
 		return err
 	}
@@ -624,24 +640,25 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 		return err
 	}
 	var addedPaths []string
+	copiedDirs := map[string]bool{}
 	for _, current := range paths {
-		// libsvn_wc/revert.c: added_keep_local does not preserve copied files.
-		var remove bool
-		err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=? AND n.local_relpath=? AND n.op_depth>0
- AND (? OR (n.kind='file' AND n.repos_id IS NOT NULL))
- AND NOT EXISTS (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=n.wc_id AND b.local_relpath=n.local_relpath))`,
-			database.wcID, current, options.RemoveAdded).Scan(&remove)
-		if err != nil {
+		// revert.c: remove copied directories bottom-up only if empty.
+		var kind string
+		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_CURRENT n WHERE n.wc_id=? AND n.local_relpath=? AND n.op_depth>=?
+ AND (? OR (n.presence='normal' AND n.repos_id IS NOT NULL))
+ AND NOT EXISTS (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=n.wc_id AND b.local_relpath=n.local_relpath)`,
+			database.wcID, current, max(1, relpathDepth(relpath)), options.RemoveAdded).Scan(&kind)
+		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
-		if remove {
+		if err == nil {
+			copiedDirs[current] = kind == "dir"
 			addedPaths = append(addedPaths, current)
 		}
 		if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND moved_to=?`, database.wcID, current); err != nil {
 			return err
 		}
-		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0`, database.wcID, current); err != nil {
+		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>=?`, database.wcID, current, max(1, relpathDepth(relpath))); err != nil {
 			return err
 		}
 		if _, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL, conflict_old=NULL, conflict_new=NULL,
@@ -660,9 +677,13 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 			if err != nil {
 				return err
 			}
-			err = root.Remove(filepath.FromSlash(added))
+			name := filepath.FromSlash(added)
+			stat, err := root.Lstat(name)
+			if err == nil && stat.IsDir() == copiedDirs[added] {
+				err = root.Remove(name)
+			}
 			root.Close()
-			if err != nil && !os.IsNotExist(err) {
+			if err != nil && !os.IsNotExist(err) && !(copiedDirs[added] && errors.Is(err, os.ErrExist)) {
 				return err
 			}
 		} else if err := os.RemoveAll(filepath.Join(database.wcRoot, filepath.FromSlash(added))); err != nil {
@@ -671,7 +692,7 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	}
 	for _, current := range paths {
 		var kind string
-		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_BASE WHERE wc_id=? AND local_relpath=? AND presence='normal'`, database.wcID, current).Scan(&kind)
+		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_CURRENT WHERE wc_id=? AND local_relpath=? AND presence='normal'`, database.wcID, current).Scan(&kind)
 		if err == sql.ErrNoRows {
 			continue
 		}

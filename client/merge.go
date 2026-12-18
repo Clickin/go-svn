@@ -180,7 +180,7 @@ func (client *Client) mergeRange(ctx context.Context, database *wc.Database, lef
 		}
 	}
 	m := mergeDriver{db: database, root: targetPath, options: options, start: a.revision, end: b.revision, blocked: map[string]bool{}, moreRanges: moreRanges}
-	return m.drive(ctx, client, a, b, left.Target == right.Target)
+	return m.drive(ctx, client, a, b, left.Target == right.Target || checkAncestry && a.url == b.url)
 }
 
 func (client *Client) mergeSource(ctx context.Context, source, target string) (string, error) {
@@ -288,7 +288,8 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			return svn.ErrRAIllegalURL
 		}
 	}
-	if before.kind == svn.NodeNone && m.deleted[name] {
+	replacing := before.kind == svn.NodeNone && m.deleted[name]
+	if replacing {
 		delete(m.deleted, name)
 	}
 	if !m.eligible(name) {
@@ -358,6 +359,9 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		return nil
 	}
 	if before.kind == svn.NodeNone {
+		if replacing && options.DryRun {
+			info, stat = nil, nil
+		}
 		existingDir := stat != nil && stat.IsDir() && after.kind == svn.NodeDir
 		if info != nil && info.Schedule != wc.ScheduleDelete && info.Presence != wc.PresenceNotPresent {
 			if stat == nil {
@@ -512,7 +516,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		merged := internaldiff3.Merge(before.content, mine, after.content, ".r"+revisionString(leftRevision), ".r"+revisionString(rightRevision))
 		event.ContentState = 'U'
 		// merge.c:2205-2233 checks WC modifications, not just the left source.
-		if !bytes.Equal(mine, before.content) || info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
+		if info.Schedule == wc.ScheduleAdd && !info.Copied || !bytes.Equal(mine, before.content) || info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
 			event.ContentState = 'G'
 		}
 		if merged.Conflicted {

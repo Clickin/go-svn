@@ -185,6 +185,20 @@ func (database *Database) readNode(ctx context.Context, table, relpath string) (
 }
 
 func (database *Database) infoFromRows(ctx context.Context, current, base *nodeRow, actual *actualRow) (*Info, error) {
+	// A delete or replacement inside a copy covers the next lower layer,
+	// not necessarily BASE (libsvn_wc/wc_db.c: read_info).
+	if current.opDepth > 1 && (current.presence == string(PresenceBaseDeleted) || current.revision.IsValid() && current.opDepth == relpathDepth(current.relpath)) {
+		var lower nodeRow
+		err := scanNode(database.sql.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0 AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, database.wcID, current.relpath, current.opDepth), &lower)
+		if err == nil {
+			base = &lower
+			if lower.presence != string(PresenceNormal) {
+				base = nil
+			}
+		} else if err != sql.ErrNoRows {
+			return nil, err
+		}
+	}
 	metadata := current
 	if current.presence == string(PresenceBaseDeleted) && base != nil {
 		metadata = base
@@ -205,13 +219,13 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		return nil, err
 	}
 	baseProperties := properties.Clone()
-	copied := current.opDepth > 0 && current.revision.IsValid()
+	copied := metadata.opDepth > 0 && metadata.revision.IsValid()
 	if base != nil && !copied {
 		baseProperties, err = parseProperties([]byte(base.properties))
 		if err != nil {
 			return nil, err
 		}
-	} else if current.opDepth > 0 && !current.revision.IsValid() {
+	} else if current.opDepth > 0 && !copied {
 		baseProperties = make(svn.Props)
 	}
 	if actual != nil && actual.properties != nil {
@@ -311,7 +325,7 @@ func (database *Database) conflictMarkerPath(parent, marker string) string {
 }
 
 func scheduleFor(current, base *nodeRow) Schedule {
-	if current.presence == string(PresenceBaseDeleted) {
+	if current.presence == string(PresenceBaseDeleted) || current.opDepth > 0 && current.presence == string(PresenceNotPresent) {
 		return ScheduleDelete
 	}
 	if current.opDepth == 0 {

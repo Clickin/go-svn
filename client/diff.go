@@ -155,7 +155,7 @@ func canonicalDiffWorking(info *wc.Info) ([]byte, error) {
 		Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
 	})
 	var canonical bytes.Buffer
-	if err := props.DetranslateFile(contents, &canonical, string(info.WorkingProperties[props.EOLStyle]), keywords, false); err != nil {
+	if err := props.DetranslateFile(contents, &canonical, string(info.WorkingProperties[props.EOLStyle]), keywords, true); err != nil {
 		return nil, err
 	}
 	return canonical.Bytes(), nil
@@ -322,7 +322,7 @@ func gitFileMode(node diffNode) string {
 	if len(node.properties[props.Special]) != 0 {
 		return "120000"
 	}
-	if len(node.properties[props.Executable]) != 0 {
+	if _, ok := node.properties[props.Executable]; ok {
 		return "100755"
 	}
 	return "100644"

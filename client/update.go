@@ -82,7 +82,7 @@ func (client *Client) Update(ctx context.Context, targetPath string, revision sv
 		return svn.InvalidRevnum, svn.ErrRAUUIDMismatch
 	}
 	updated, err := database.Update(ctx, session, targetPath, revision, options)
-	if err == nil && !options.IgnoreExternals {
+	if err == nil && updated.IsValid() && !options.IgnoreExternals {
 		err = client.reconcileExternals(ctx, database, targetPath, previous, options)
 	}
 	return updated, err

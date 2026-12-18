@@ -34,6 +34,7 @@ type command struct {
 	client           *client.Client
 	global           globalOptions
 	commitDeltas     int
+	updateChanged    bool
 	shallowCopyDepth svn.Depth
 }
 
@@ -468,21 +469,38 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 				return err
 			}
 			copy.Path = filepath.Join(target, rel)
-			if !filepath.IsAbs(target) {
-				if copy.MovedFrom != "" {
-					copy.MovedFrom = displayPath(copy.MovedFrom)
+			for _, partner := range []*string{&copy.MovedFrom, &copy.MovedTo} {
+				if *partner == "" {
+					continue
 				}
-				if copy.MovedTo != "" {
-					copy.MovedTo = displayPath(copy.MovedTo)
+				if rel, err := filepath.Rel(targetAbs, *partner); err == nil {
+					if filepath.IsLocal(rel) {
+						*partner = filepath.Join(target, rel)
+					} else {
+						*partner = rel
+					}
 				}
 			}
 			statuses = append(statuses, &copy)
 			return nil
 		})
+		if errors.Is(err, svn.ErrWCPathNotFound) {
+			fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), targetAbs)
+			continue
+		}
+		if errors.Is(err, svn.ErrWCNotWorkingCopy) {
+			fmt.Fprintf(cmd.stderr, "%s: warning: W155007: '%s' is not a working copy\n", diagnosticName(), targetAbs)
+			continue
+		}
 		if err != nil {
 			return err
 		}
-		sort.SliceStable(statuses, func(i, j int) bool { return statuses[i].Path < statuses[j].Path })
+		sort.SliceStable(statuses, func(i, j int) bool {
+			if *updates && statuses[i].Path != statuses[j].Path && (statuses[i].Path == target || statuses[j].Path == target) {
+				return statuses[j].Path == target
+			}
+			return statuses[i].Path < statuses[j].Path
+		})
 		targetXML := statusXMLTarget{Path: target}
 		for _, status := range statuses {
 			if *quiet && !status.Conflicted && (status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusNone || status.NodeStatus == wc.StatusExternal && !*verbose && status.RepositoryStatus == wc.StatusNone) {

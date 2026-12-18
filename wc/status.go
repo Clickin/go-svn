@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -95,6 +96,11 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	if err != nil {
 		return err
 	}
+	if targetRelpath != "" && !options.ShowUpdates {
+		if _, err := database.Info(ctx, filepath.Dir(filepath.Join(database.wcRoot, filepath.FromSlash(targetRelpath)))); err != nil {
+			return err
+		}
+	}
 	versioned, err := database.versionedPaths(ctx, targetRelpath, options.Depth)
 	if err != nil {
 		return err
@@ -108,7 +114,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 		if err != nil {
 			return err
 		}
-		if info.Presence == PresenceExcluded || info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent {
+		if info.Presence == PresenceExcluded || info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.OperationDepth == 0 {
 			continue
 		}
 		status, err := database.statusForInfo(ctx, info)
@@ -391,10 +397,17 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 			status.NodeStatus, status.TextStatus = StatusAdded, StatusAdded
 		}
 	case ScheduleDelete:
+		if status.Copied {
+			status.Revision, status.ChangedRevision, status.ChangedAuthor = svn.InvalidRevnum, svn.InvalidRevnum, ""
+		}
 		status.NodeStatus, status.TextStatus = StatusDeleted, StatusDeleted
 	case ScheduleReplace:
 		status.NodeStatus, status.TextStatus = StatusReplaced, StatusReplaced
 		base, err := database.readNode(ctx, "NODES_BASE", info.RelativePath)
+		if info.Copied && errors.Is(err, svn.ErrWCPathNotFound) {
+			status.Revision = svn.InvalidRevnum
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -432,6 +445,7 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 			status.PropertyStatus = StatusConflicted
 		}
 		if info.Conflict.Text {
+			status.NodeStatus = StatusConflicted
 			status.TextStatus = StatusConflicted
 		}
 	}

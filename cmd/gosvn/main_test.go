@@ -301,13 +301,79 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, test := range []string{"safeCrop", "targetDelete", "logPeg", "logPaths", "relativeProps", "summaryWC", "recheckout", "pegCheckout", "mkdirPeg", "propChecks", "legacyExternal", "forceUpdate", "summary", "logEnd", "inherit", "ignoredTarget", "subdir", "sticky", "staleLock", "partial", "mixedCopy", "infoWC", "exclude", "nestedAdd", "obstruct", "missing", "noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete", "switchCommit", "shallowCopy"} {
+	for _, test := range []string{"safeCrop", "targetDelete", "logPeg", "logPaths", "relativeProps", "summaryWC", "recheckout", "pegCheckout", "mkdirPeg", "propChecks", "legacyExternal", "forceUpdate", "summary", "logEnd", "inherit", "ignoredTarget", "subdir", "sticky", "staleLock", "partial", "mixedCopy", "infoWC", "exclude", "nestedAdd", "obstruct", "missing", "noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete", "switchCommit", "shallowCopy", "copyDelete", "propPeg", "reverseElide", "nestedWarning", "externalSummary", "importRules"} {
 		t.Run(test, func(t *testing.T) {
 			w := filepath.Join(t.TempDir(), "wc")
 			runCLI(t, "co", "-r1", url, w)
 			src := filepath.Join(w, "src")
 			a, b := filepath.Join(src, "a"), filepath.Join(src, "b")
 			switch test {
+			case "copyDelete":
+				dst := filepath.Join(w, "branch")
+				runCLI(t, "cp", src, dst)
+				file := filepath.Join(dst, "a")
+				runCLI(t, "rm", file)
+				if got := runCLI(t, "st", dst); !strings.Contains(got, "D  +    "+file) {
+					t.Fatal(got)
+				}
+				runCLI(t, "diff", "-r1", w)
+				runCLI(t, "revert", file)
+				if data, err := os.ReadFile(file); err != nil || string(data) != "a\n" {
+					t.Fatalf("%q %v", data, err)
+				}
+			case "propPeg":
+				if got := runCLI(t, "pl", "-v", url+"/src@1"); strings.Contains(got, "p\n") {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "pl", "-v", src+"@2"); !strings.Contains(got, "v") {
+					t.Fatal(got)
+				}
+			case "reverseElide":
+				runCLI(t, "up", "-r2", w)
+				if got := runCLI(t, "merge", "-c", "-2", url, w); !strings.Contains(got, "--- Eliding mergeinfo") {
+					t.Fatal(got)
+				}
+			case "nestedWarning":
+				nested := filepath.Join(w, "one", "two")
+				if err := os.MkdirAll(nested, 0755); err != nil {
+					t.Fatal(err)
+				}
+				var out, stderr bytes.Buffer
+				if run(ctx, []string{"st", nested}, strings.NewReader(""), &out, &stderr) != 0 || !strings.Contains(stderr.String(), "W155010") || out.Len() != 0 {
+					t.Fatalf("%q %q", out.String(), stderr.String())
+				}
+			case "externalSummary":
+				runCLI(t, "ps", "svn:externals", "^/src ext", w)
+				runCLI(t, "up", "-r1", w)
+				if got := runCLI(t, "up", "-r1", w); !strings.Contains(got, "External at revision") {
+					t.Fatal(got)
+				}
+			case "importRules":
+				rules := filepath.Join(w, "rules")
+				runCLI(t, "mkdir", rules)
+				runCLI(t, "ps", "svn:auto-props", "*.h = custom:lang=C;svn:eol-style=LF", rules)
+				runCLI(t, "ci", "-m", "rules", rules)
+				dir := t.TempDir()
+				write(filepath.Join(dir, "a.h"), "one\r\ntwo\n")
+				write(filepath.Join(dir, "a.o"), "ignored")
+				runCLI(t, "import", "-m", "files", dir, url+"/rules/headers")
+				headers := filepath.Join(t.TempDir(), "headers")
+				runCLI(t, "co", url+"/rules/headers", headers)
+				if got := runCLI(t, "pl", "-v", filepath.Join(headers, "a.h")); strings.Contains(got, "svn:mime-type") || !strings.Contains(got, "custom:lang") {
+					t.Fatal(got)
+				}
+				if data, err := os.ReadFile(filepath.Join(headers, "a.h")); err != nil || string(data) != "one\ntwo\n" {
+					t.Fatalf("%q %v", data, err)
+				}
+				if _, err := os.Stat(filepath.Join(headers, "a.o")); !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				h := filepath.Join(headers, "b.h")
+				write(h, "text")
+				runCLI(t, "add", h)
+				if got := runCLI(t, "pg", "custom:lang", h); strings.TrimSpace(got) != "C" {
+					t.Fatal(got)
+				}
 			case "shallowCopy":
 				branch := filepath.Join(w, "branch")
 				runCLI(t, "cp", url+"/src@1", branch)

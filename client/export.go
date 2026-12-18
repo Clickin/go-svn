@@ -167,7 +167,7 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 	if closeErr != nil {
 		return closeErr
 	}
-	if len(properties[props.Executable]) != 0 {
+	if _, ok := properties[props.Executable]; ok {
 		return os.Chmod(destination, 0o755)
 	}
 	return nil

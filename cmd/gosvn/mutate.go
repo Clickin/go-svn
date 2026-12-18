@@ -132,14 +132,8 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 		if options.SetDepth == nil || *options.SetDepth != svn.DepthExclude {
 			fmt.Fprintf(cmd.stdout, "Updating '%s':\n", displayPath(target))
 		}
-		changed := false
-		options.Notify = func(n notify.Notify) {
-			count(n)
-			switch n.Action {
-			case notify.ActionUpdateAdd, notify.ActionUpdateDelete, notify.ActionUpdateUpdate, notify.ActionUpdateReplace, notify.ActionUpdateShadowed:
-				changed = true
-			}
-		}
+		cmd.updateChanged = false
+		options.Notify = count
 		updated, err := cmd.client.Update(ctx, target, rev, options)
 		if err != nil {
 			return err
@@ -147,7 +141,7 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 		if !updated.IsValid() {
 			continue
 		}
-		if changed {
+		if cmd.updateChanged {
 			fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", updated)
 		} else {
 			fmt.Fprintf(cmd.stdout, "At revision %d.\n", updated)
@@ -241,6 +235,25 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	return err
 }
 
+func (cmd *command) addOptions(auto, noAuto bool) (wc.AddOptions, error) {
+	if auto && noAuto {
+		return wc.AddOptions{}, svn.ErrCLArgParsingError
+	}
+	cfg := cmd.client.Callbacks.Config
+	enabled, err := cfg.GetBool("miscellany", "enable-auto-props", false)
+	if err != nil {
+		return wc.AddOptions{}, err
+	}
+	opts := wc.AddOptions{NoAutoProps: noAuto, DetectMIMEType: true, GlobalIgnores: cfg.GetList("miscellany", "global-ignores", nil)}
+	if _, ok := cfg.File("config").Lookup("miscellany", "global-ignores"); !ok {
+		opts.GlobalIgnores = config.New().GetList("miscellany", "global-ignores", nil)
+	}
+	if auto || enabled {
+		opts.ConfigAutoProps = cfg.File("config").Section("auto-props")
+	}
+	return opts, nil
+}
+
 func (cmd *command) add(ctx context.Context, args []string) error {
 	flags := newFlagSet("add", cmd.stderr)
 	force := flags.Bool("force", false, "force")
@@ -259,21 +272,11 @@ func (cmd *command) add(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if *auto && *noAuto {
-		return svn.ErrCLArgParsingError
-	}
-	cfg := cmd.client.Callbacks.Config
-	enabled, err := cfg.GetBool("miscellany", "enable-auto-props", false)
+	opts, err := cmd.addOptions(*auto, *noAuto)
 	if err != nil {
 		return err
 	}
-	opts := wc.AddOptions{Depth: depth, Force: *force, Parents: *parents, NoIgnore: *noIgnore, NoAutoProps: *noAuto, DetectMIMEType: true, GlobalIgnores: cfg.GetList("miscellany", "global-ignores", nil)}
-	if _, ok := cfg.File("config").Lookup("miscellany", "global-ignores"); !ok {
-		opts.GlobalIgnores = config.New().GetList("miscellany", "global-ignores", nil)
-	}
-	if *auto || enabled {
-		opts.ConfigAutoProps = cfg.File("config").Section("auto-props")
-	}
+	opts.Depth, opts.Force, opts.Parents, opts.NoIgnore = depth, *force, *parents, *noIgnore
 	for _, target := range flags.Args() {
 		if isURL(target) {
 			return svn.ErrIllegalTarget
@@ -588,6 +591,9 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 
 func (cmd *command) importPath(ctx context.Context, args []string) error {
 	flags := newFlagSet("import", cmd.stderr)
+	auto := flags.Bool("auto-props", false, "enable automatic properties")
+	noAuto := flags.Bool("no-auto-props", false, "disable automatic properties")
+	force := flags.Bool("force", false, "skip unsupported nodes")
 	depth := depthFlag(flags, svn.DepthInfinity)
 	revprops := commitProperties(flags)
 	message := flags.String("message", "", "log message")
@@ -608,8 +614,12 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	info, err := cmd.client.Import(ctx, flags.Arg(0), root, destination, client.ImportOptions{RevisionProperties: revprops(logMessage), Depth: *depth, Parents: *parents, NoIgnore: *noIgnore})
-	if err == nil {
+	opts, err := cmd.addOptions(*auto, *noAuto)
+	if err != nil {
+		return err
+	}
+	info, err := cmd.client.Import(ctx, flags.Arg(0), root, destination, client.ImportOptions{RevisionProperties: revprops(logMessage), Depth: *depth, Parents: *parents, NoIgnore: *noIgnore, Force: *force, GlobalIgnores: opts.GlobalIgnores, ConfigAutoProps: opts.ConfigAutoProps, NoAutoProps: *noAuto})
+	if err == nil && info.Revision.IsValid() {
 		fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 	}
 	return err

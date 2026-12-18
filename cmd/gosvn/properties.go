@@ -177,23 +177,45 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			}
 			continue
 		}
-		err = cmd.client.WalkTargets(ctx, target, rev, *depth, func(path string) error {
-			p, err := cmd.client.PropList(ctx, path, client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: rev}})
+		plain, peg, err := client.SplitPegTarget(target)
+		if err != nil {
+			return err
+		}
+		operative := rev
+		if operative.Kind == svn.RevisionUnspecified {
+			operative = peg
+		}
+		if operative.Kind == svn.RevisionBase && *inherit && !isURL(plain) {
+			info, err := cmd.client.WorkingInfo(ctx, plain)
+			if err != nil {
+				return err
+			}
+			operative = svn.Revision{Kind: svn.RevisionNumber, Number: info.Revision}
+		}
+		if operative.Kind == svn.RevisionUnspecified || operative.Kind == svn.RevisionWorking || operative.Kind == svn.RevisionBase {
+			target = plain
+		}
+		err = cmd.client.WalkTargets(ctx, target, operative, *depth, func(path string) error {
+			label := path
+			if path == target {
+				label = plain
+			}
+			p, err := cmd.client.PropList(ctx, path, client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: operative}})
 			if err != nil {
 				return err
 			}
 			if *inherit {
-				items, err := cmd.client.InheritedProperties(ctx, path, rev)
+				items, err := cmd.client.InheritedProperties(ctx, path, operative)
 				if err != nil {
 					return err
 				}
 				for _, item := range items {
-					if err := printProps(item.Path, item.Props, displayPath(path)); err != nil {
+					if err := printProps(item.Path, item.Props, displayPath(label)); err != nil {
 						return err
 					}
 				}
 			}
-			return printProps(displayPath(path), p, "")
+			return printProps(displayPath(label), p, "")
 		})
 		if !get && multi && errors.Is(err, svn.ErrWCPathNotFound) {
 			continue

@@ -139,6 +139,12 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	editorAnchor := targetPath
 	if target != "" {
 		info, err := database.Info(ctx, targetPath)
+		if err == nil && info.Conflict != nil && info.Conflict.Tree && switchURL == "" {
+			if options.Notify != nil {
+				options.Notify(notify.Notify{Action: notify.ActionSkip, Path: targetPath, ContentState: 'C'})
+			}
+			return svn.InvalidRevnum, nil
+		}
 		if err != nil || info.Kind != svn.NodeDir || !database.isSwitched(ctx, info) {
 			editorAnchor = filepath.Dir(targetPath)
 			options.switchTarget = filepath.Base(targetPath)
@@ -200,7 +206,66 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 			return svn.InvalidRevnum, err
 		}
 	}
+	// libsvn_client/iprops.c: WC roots and switches cannot inherit locally.
+	if err := database.refreshInherited(ctx, session, target, revision, options.Depth); err != nil {
+		return svn.InvalidRevnum, err
+	}
 	return revision, nil
+}
+
+func (database *Database) refreshInherited(ctx context.Context, session ra.Session, target string, revision svn.Revnum, depth svn.Depth) error {
+	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath,repos_path,kind FROM NODES_BASE
+        WHERE wc_id=? AND presence='normal' AND repos_path<>'' AND file_external IS NOT 1
+        AND (local_relpath=? OR (inherited_props IS NOT NULL AND local_relpath LIKE ? ESCAPE '#'))`, database.wcID, target, descendantPattern(target))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	paths := map[string]string{}
+	for rows.Next() {
+		var rel, repos, kind string
+		if err := rows.Scan(&rel, &repos, &kind); err != nil {
+			return err
+		}
+		if rel == target || withinDepth(target, rel, depth, kind != "dir") {
+			paths[rel] = repos
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	original := session.URL()
+	defer func() {
+		if session.URL() != original {
+			_ = session.Reparent(context.Background(), original)
+		}
+	}()
+	for rel, repos := range paths {
+		local := filepath.Join(database.wcRoot, filepath.FromSlash(rel))
+		if rel != "" {
+			info, err := database.Info(ctx, local)
+			if err != nil {
+				return err
+			}
+			if !database.isSwitched(ctx, info) {
+				continue
+			}
+		}
+		url := svnpath.URIJoin(database.RepositoryRoot(), repos)
+		if session.URL() != url {
+			if err := session.Reparent(ctx, url); err != nil {
+				return err
+			}
+		}
+		items, err := session.GetInheritedProps(ctx, "", revision)
+		if err != nil {
+			return err
+		}
+		if err := database.CacheInheritedProps(ctx, local, items); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (database *Database) depthPruneCandidates(ctx context.Context, target string, depth svn.Depth) ([]string, error) {

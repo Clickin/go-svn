@@ -264,9 +264,9 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 	body.WriteString(`</S:inherited-props-report>`)
 	var response struct {
 		Items []struct {
-			Path  string `xml:"iprop-path"`
-			Name  string `xml:"iprop-propname"`
-			Value struct {
+			Path   string   `xml:"iprop-path"`
+			Names  []string `xml:"iprop-propname"`
+			Values []struct {
 				Encoding string `xml:"encoding,attr"`
 				Text     string `xml:",chardata"`
 			} `xml:"iprop-propval"`
@@ -283,18 +283,23 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 			byPath[item.Path] = make(svn.Props)
 			order = append(order, item.Path)
 		}
-		if item.Value.Encoding != "" && item.Value.Encoding != "base64" {
-			return nil, malformed("unsupported inherited property encoding %q", item.Value.Encoding)
+		if len(item.Names) != len(item.Values) {
+			return nil, malformed("unpaired inherited property")
 		}
-		value := []byte(item.Value.Text)
-		if item.Value.Encoding == "base64" {
-			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(item.Value.Text))
-			if err != nil {
-				return nil, malformed("invalid inherited property encoding")
+		for i, v := range item.Values {
+			if v.Encoding != "" && v.Encoding != "base64" {
+				return nil, malformed("unsupported inherited property encoding %q", v.Encoding)
 			}
-			value = decoded
+			value := []byte(v.Text)
+			if v.Encoding == "base64" {
+				decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(v.Text))
+				if err != nil {
+					return nil, malformed("invalid inherited property encoding")
+				}
+				value = decoded
+			}
+			byPath[item.Path][item.Names[i]] = value
 		}
-		byPath[item.Path][item.Name] = value
 	}
 	result := make([]ra.InheritedProps, 0, len(order))
 	for _, itemPath := range order {

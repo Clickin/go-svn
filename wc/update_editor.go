@@ -599,6 +599,16 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 		}
 	}
 	if st, err := os.Lstat(directory.editor.localPath(name)); err == nil && !directory.editor.deleted[name] {
+		if st.IsDir() {
+			if _, err := os.Lstat(filepath.Join(directory.editor.localPath(name), ".svn", "wc.db")); err == nil {
+				if fn := directory.editor.options.Notify; fn != nil {
+					fn(notify.Notify{Action: notify.ActionSkip, ContentState: 'W', Path: directory.editor.localPath(name)})
+				}
+				return delta.Noop().OpenRoot(ctx, directory.editor.target)
+			} else if !os.IsNotExist(err) {
+				return nil, err
+			}
+		}
 		child := &updateDirectory{editor: directory.editor, path: name, added: true, props: make(svn.Props), depth: depth, existed: true, obstructed: !directory.editor.options.Force || !st.IsDir()}
 		if err := child.writeNode(ctx, PresenceIncomplete); err != nil {
 			return nil, err
@@ -781,9 +791,6 @@ func (directory *updateDirectory) Close(ctx context.Context) error {
 	if directory.shadowDepth != 0 {
 		action := byte('A')
 		if !directory.added {
-			if propsEqual(directory.baseProps, directory.props) {
-				return nil
-			}
 			action = 'U'
 		}
 		return directory.editor.closeShadow(ctx, directory.path, svn.NodeDir, action, directory.shadowDepth)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -60,6 +61,14 @@ func (client *Client) CopyToWC(ctx context.Context, sources []string, destinatio
 		dir = true
 	}
 	for _, source := range sources {
+		if strings.HasPrefix(source, "^/") {
+			db, err := wc.Open(ctx, destination, wc.Options{})
+			if err != nil {
+				return err
+			}
+			source = strings.TrimSuffix(db.RepositoryRoot(), "/") + source[1:]
+			db.Close()
+		}
 		raw, peg, err := splitPegTarget(source)
 		if err != nil {
 			return err
