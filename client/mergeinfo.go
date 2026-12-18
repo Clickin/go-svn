@@ -80,7 +80,7 @@ func (client *Client) WorkingCopyMergeinfo(ctx context.Context, targetPath strin
 	for current := target; ; current = filepath.Dir(current) {
 		info, infoErr := database.Info(ctx, current)
 		if infoErr == nil {
-			if value := info.WorkingProperties[props.Mergeinfo]; len(value) != 0 {
+			if value, ok := info.WorkingProperties[props.Mergeinfo]; ok {
 				parsed, err := mergeinfo.Parse(string(value))
 				if err != nil {
 					return nil, err

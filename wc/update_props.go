@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
@@ -32,6 +33,12 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 		case propertyEqual(theirsValue, theirsOK, baseValue, baseOK), propertyEqual(mineValue, mineOK, theirsValue, theirsOK):
 			setPropertyValue(merged, name, mineValue, mineOK)
 		default:
+			if name == props.Mergeinfo && mineOK && theirsOK {
+				if value, ok := mergeinfo.CombineForked(baseValue, mineValue, theirsValue); ok {
+					merged[name] = value
+					continue
+				}
+			}
 			switch editor.options.Accept {
 			case ConflictBase:
 				setPropertyValue(merged, name, baseValue, baseOK)

@@ -84,6 +84,16 @@ func TestReferenceInheritanceAlgebra(t *testing.T) {
 	}
 }
 
+func TestCombineForked(t *testing.T) {
+	got, ok := CombineForked([]byte("/A:3*"), []byte("/A:3"), []byte("/A:3*,5"))
+	if !ok || string(got) != "/A:3,5" {
+		t.Fatalf("combined mergeinfo = %q, ok=%v", got, ok)
+	}
+	if _, ok := CombineForked(nil, []byte("bad"), []byte("/A:5")); ok {
+		t.Fatal("accepted invalid property")
+	}
+}
+
 func TestMergeinfoMapDiffIntersectAndRemove(t *testing.T) {
 	from, _ := Parse("/trunk:1,3-4,7,9,11-12,31-34\n/old:2")
 	to, _ := Parse("/trunk:1-6,12-16,30-32\n/new:4")

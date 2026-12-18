@@ -36,17 +36,22 @@ const (
 	ActionRevisionPropertyDeleted
 	ActionCommitFinalizing
 	ActionCommitCompleted
+	ActionMergeRecordBegin
+	ActionMergeElide
+	ActionTreeConflict
 )
 
 type Notify struct {
-	Action       Action
-	Path         string
-	Kind         svn.NodeKind
-	Revision     svn.Revnum
-	Error        error
-	PropertyName string
-	MimeType     string
-	Lock         *svn.Lock
+	Action                      Action
+	MergeRange                  *svn.RevisionRange
+	ContentState, PropertyState byte
+	Path                        string
+	Kind                        svn.NodeKind
+	Revision                    svn.Revnum
+	Error                       error
+	PropertyName                string
+	MimeType                    string
+	Lock                        *svn.Lock
 }
 
 type Func func(Notify)

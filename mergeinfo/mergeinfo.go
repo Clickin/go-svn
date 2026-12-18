@@ -229,6 +229,29 @@ func Intersect(first, second Mergeinfo, considerInheritance bool) Mergeinfo {
 func Remove(eraser, whiteboard Mergeinfo, considerInheritance bool) Mergeinfo {
 	return combineMergeinfo(whiteboard, eraser, func(a, b Rangelist) Rangelist { return RemoveRangelist(b, a, considerInheritance) })
 }
+
+// CombineForked applies both sides' range changes to a common property value.
+// Invalid mergeinfo must fall back to normal property conflict handling.
+// Apache libsvn_wc/props.c:combine_forked_mergeinfo_props.
+func CombineForked(base, mine, theirs []byte) ([]byte, bool) {
+	original, err := Parse(string(base))
+	if err != nil {
+		return nil, false
+	}
+	local, err := Parse(string(mine))
+	if err != nil {
+		return nil, false
+	}
+	incoming, err := Parse(string(theirs))
+	if err != nil {
+		return nil, false
+	}
+	ld, la := Diff(original, local, true)
+	rd, ra := Diff(original, incoming, true)
+	combined := Merge(original, Merge(la, ra))
+	return []byte(String(Remove(Merge(ld, rd), combined, true))), true
+}
+
 func Diff(from, to Mergeinfo, considerInheritance bool) (deleted, added Mergeinfo) {
 	return Remove(to, from, considerInheritance), Remove(from, to, considerInheritance)
 }

@@ -40,7 +40,17 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionUpdateDelete:
 		fmt.Fprintf(cmd.stdout, "D    %s\n", event.Path)
 	case notify.ActionUpdateUpdate:
-		fmt.Fprintf(cmd.stdout, "U    %s\n", event.Path)
+		text, prop := event.ContentState, event.PropertyState
+		if text == 0 && prop == 0 {
+			text = 'U'
+		}
+		if text == 0 {
+			text = ' '
+		}
+		if prop == 0 {
+			prop = ' '
+		}
+		fmt.Fprintf(cmd.stdout, "%c%c   %s\n", text, prop, event.Path)
 	case notify.ActionUpdateReplace:
 		fmt.Fprintf(cmd.stdout, "R    %s\n", event.Path)
 	case notify.ActionCommitAdded:
@@ -99,7 +109,28 @@ func (cmd *command) notify(event notify.Notify) {
 		fmt.Fprintf(cmd.stdout, "A [%s]\n", event.Path)
 	case notify.ActionChangelistClear:
 		fmt.Fprintf(cmd.stdout, "D [%s]\n", event.Path)
-	case notify.ActionMergeBegin:
-		fmt.Fprintf(cmd.stdout, "--- Merging into '%s':\n", event.Path)
+	case notify.ActionTreeConflict:
+		fmt.Fprintf(cmd.stdout, "   C %s\n", event.Path)
+	case notify.ActionSkip:
+		fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", event.Path)
+	case notify.ActionMergeElide:
+		fmt.Fprintf(cmd.stdout, "--- Eliding mergeinfo from '%s':\n", event.Path)
+	case notify.ActionMergeBegin, notify.ActionMergeRecordBegin:
+		verb, record, span := "Merging", "merge", "differences between repository URLs"
+		if r := event.MergeRange; r != nil {
+			first, last := r.Start.Number+1, r.End.Number
+			if r.Start.Number > r.End.Number {
+				verb, record = "Reverse-merging", "reverse merge"
+				first, last = r.Start.Number, r.End.Number+1
+			}
+			span = fmt.Sprintf("r%d", first)
+			if first != last {
+				span += fmt.Sprintf(" through r%d", last)
+			}
+		}
+		if event.Action == notify.ActionMergeRecordBegin {
+			verb = "Recording mergeinfo for " + record + " of"
+		}
+		fmt.Fprintf(cmd.stdout, "--- %s %s into '%s':\n", verb, span, event.Path)
 	}
 }

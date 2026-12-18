@@ -553,6 +553,30 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	target := "."
 	if flags.NArg() == 2 {
 		target = flags.Arg(1)
+	} else {
+		// svn/merge-cmd.c:425-477: a file source can imply the WC target.
+		candidate := flags.Arg(0)
+		if i := strings.LastIndexByte(candidate, '@'); i >= 0 {
+			if _, err := svn.ParseRevision(candidate[i+1:]); err == nil || i == len(candidate)-1 {
+				candidate = candidate[:i]
+			}
+		}
+		if isURL(candidate) || strings.HasPrefix(candidate, "^/") {
+			base, err := url.PathUnescape(path.Base(candidate))
+			if err != nil {
+				return err
+			}
+			if !filepath.IsLocal(base) || filepath.Base(base) != base {
+				return svn.ErrRAIllegalURL
+			}
+			candidate = base
+			if info, err := cmd.client.WorkingInfo(ctx, "."); err == nil && path.Base(info.URL) == base {
+				candidate = "."
+			}
+		}
+		if stat, err := os.Stat(candidate); err == nil && stat.Mode().IsRegular() {
+			target = candidate
+		}
 	}
 	if *reintegrate {
 		return cmd.client.Reintegrate(ctx, flags.Arg(0), target, options)
