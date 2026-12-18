@@ -7,7 +7,6 @@ import (
 	"context"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +20,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func readFixture(t *testing.T) *Server {
@@ -33,8 +33,11 @@ func readFixture(t *testing.T) *Server {
 			t.Fatal(err)
 		}
 	}
-	u := url.URL{Scheme: "file", Path: filepath.Join(root, "repo")}
-	cmd := exec.CommandContext(t.Context(), "svnmucc", "-U", u.String(), "--username", "alice", "-m", "seed",
+	u, err := svnpath.DirentToFileURL(filepath.Join(root, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "svnmucc", "-U", u, "--username", "alice", "-m", "seed",
 		"mkdir", "d", "propset", "inherited", "parent", "d", "mkdir", "d/sub", "propset", "private", "value", "d/sub",
 		"put", "small", "d/f", "propset", "p", "value", "d/f", "put", "large", "big")
 	cmd.Dir = root

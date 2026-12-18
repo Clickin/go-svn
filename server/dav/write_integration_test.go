@@ -18,6 +18,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	"github.com/otuschhoff/go-svn/radav/davxml"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func TestCLICommit(t *testing.T) {
@@ -72,7 +73,11 @@ func TestApacheCommit(t *testing.T) {
 	var dump []byte
 	for i, base := range []string{a.HTTPURL + "basic", g.URL + "/svn/basic"} {
 		repo := filepath.Join(roots[i], "basic")
-		out, e := exec.Command("svn", "info", "--xml", "file://"+repo+"/trunk/README.txt").Output()
+		readmeURL, err := svnpath.DirentToFileURL(filepath.Join(repo, "trunk/README.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, e := exec.Command("svn", "info", "--xml", readmeURL).Output()
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -202,7 +207,7 @@ func TestApacheCommit(t *testing.T) {
 		do("PUT", tx+"/trunk/README.txt", "bad")
 		do("PUT", tx+"/trunk/README.txt", "SVN\x00\x00\x00\x03\x01\x03\x83abc", "Content-Type", davxml.Svndiff, "If", "<@/trunk/README.txt> (<#>)", "X-SVN-Result-Fulltext-MD5", "900150983cd24fb0d6963f7d28e17f72")
 		do("MERGE", "", merge+`<S:lock-token-list><S:lock><S:lock-path>trunk/README.txt</S:lock-path><S:lock-token>#</S:lock-token></S:lock></S:lock-token-list></D:merge>`, "X-SVN-Options", "release-locks no-merge-response")
-		out, e = exec.Command("svn", "info", "--xml", "file://"+repo+"/trunk/README.txt").Output()
+		out, e = exec.Command("svn", "info", "--xml", readmeURL).Output()
 		if e != nil || bytes.Contains(out, []byte("<lock>")) {
 			t.Fatalf("release-locks: %v %s", e, out)
 		}

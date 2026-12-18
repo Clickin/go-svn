@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func command(ctx context.Context, dir, tool string, args ...string) (string, error) {
@@ -121,7 +123,11 @@ func TestSoak(t *testing.T) {
 	for i := range clients {
 		write(t, fmt.Sprintf("%s/seed/f%d", dir, i), "seed")
 	}
-	mustRun(t, dir, "svn", "import", "seed", "file://"+dir+"/repo", "-m", "initial import")
+	repoURL, err := svnpath.DirentToFileURL(filepath.Join(dir, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, dir, "svn", "import", "seed", repoURL, "-m", "initial import")
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

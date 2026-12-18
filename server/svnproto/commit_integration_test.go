@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +21,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func commitRun(t *testing.T, dir, stdin, tool string, args ...string) string {
@@ -50,9 +50,12 @@ func commitWrite(t *testing.T, name, data string) {
 func commitDump(t *testing.T) string {
 	t.Setenv("LC_ALL", "C")
 	root := newServer(t).Locator.Root
-	u := url.URL{Scheme: "file", Path: filepath.Join(root, "repo")}
+	u, err := svnpath.DirentToFileURL(filepath.Join(root, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	commitWrite(t, filepath.Join(root, "seed"), "original\n")
-	commitRun(t, root, "", "svnmucc", "--username", "alice", "-m", "seed", "-U", u.String(), "put", "seed", "f", "mkdir", "d")
+	commitRun(t, root, "", "svnmucc", "--username", "alice", "-m", "seed", "-U", u, "put", "seed", "f", "mkdir", "d")
 	return commitRun(t, root, "", "svnadmin", "dump", "-q", "repo")
 }
 

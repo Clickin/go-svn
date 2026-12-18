@@ -3,6 +3,7 @@ package fsfs
 import (
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -64,9 +65,14 @@ func TestDigestIndex(t *testing.T) {
 	if err := os.Remove(missing); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("missing", missing); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("dangling-entry", func(t *testing.T) {
+		if err := os.Symlink("missing", missing); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+	})
 	if e := os.Remove(f.lockPath(lockDigest("/a/go"))); e != nil {
 		t.Fatal(e)
 	}

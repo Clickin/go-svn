@@ -6,7 +6,6 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -14,13 +13,17 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func replayFixture(t *testing.T) *Server {
 	s := historyFixture(t)
 	root := s.Locator.Root
-	u := url.URL{Scheme: "file", Path: filepath.Join(root, "repo")}
-	commitRun(t, root, "", "svnmucc", "-U", u.String(), "-m", "replace", "rm", "d/f", "cp", "1", "d/f", "d/f")
+	u, err := svnpath.DirentToFileURL(filepath.Join(root, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitRun(t, root, "", "svnmucc", "-U", u, "-m", "replace", "rm", "d/f", "cp", "1", "d/f", "d/f")
 	return s
 }
 

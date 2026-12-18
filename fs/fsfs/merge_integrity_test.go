@@ -1,12 +1,12 @@
 package fsfs
 
 import (
-	"net/url"
 	"os/exec"
 	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func TestConcurrentDeleteReplaceCopy(t *testing.T) {
@@ -66,8 +66,11 @@ func TestConcurrentDeleteReplaceCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := exec.LookPath("svnmucc"); err == nil {
-		target := url.URL{Scheme: "file", Path: f.path + "/external"}
-		if out, err := exec.CommandContext(ctx, "svnmucc", "-m", "interleaved", "mkdir", target.String()).CombinedOutput(); err != nil {
+		repoURL, err := svnpath.DirentToFileURL(f.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.CommandContext(ctx, "svnmucc", "-m", "interleaved", "mkdir", repoURL+"/external").CombinedOutput(); err != nil {
 			t.Fatalf("svnmucc: %v: %s", err, out)
 		}
 	}

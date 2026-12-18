@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func cacheCommit(t *testing.T, f *FS, data []byte, paths ...string) svn.Revnum {
@@ -220,11 +221,15 @@ func TestRepCacheConcurrentApache(t *testing.T) {
 	if err := os.WriteFile(file, []byte("common"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	repoURL, err := svnpath.DirentToFileURL(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for j := range 5 {
-			target := fmt.Sprintf("file://%s/f0-%d", f.path, j)
+			target := fmt.Sprintf("%s/f0-%d", repoURL, j)
 			cmd := exec.CommandContext(ctx, "svnmucc", "-m", "add", "put", file, target, "propset", "unique", target, target)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Errorf("%v: %s", err, out)

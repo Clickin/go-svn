@@ -5,7 +5,6 @@ package diff
 import (
 	"fmt"
 	"math/rand"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func TestApacheBatch(t *testing.T) {
@@ -28,8 +28,11 @@ func TestApacheBatch(t *testing.T) {
 		return string(out)
 	}
 	run("svnadmin", "create", "repo")
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(root, "repo"))}
-	run("svn", "co", u.String(), "wc")
+	u, err := svnpath.DirentToFileURL(filepath.Join(root, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	run("svn", "co", u, "wc")
 	rng := rand.New(rand.NewSource(29))
 	sample := func() string {
 		var b strings.Builder

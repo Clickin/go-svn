@@ -3,7 +3,6 @@ package fsfs
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func TestApachePermanentIDs(t *testing.T) {
@@ -104,7 +104,10 @@ func TestMergeApacheRevision(t *testing.T) {
 			}
 			dir := t.TempDir()
 			repo := filepath.Join(dir, "repo")
-			baseURL := (&url.URL{Scheme: "file", Path: filepath.ToSlash(repo)}).String()
+			baseURL, err := svnpath.DirentToFileURL(repo)
+			if err != nil {
+				t.Fatal(err)
+			}
 			run("svnadmin", "create", repo)
 			if tc.name == "sibling" {
 				run("svn", "mkdir", "-m", "seed", baseURL+"/left", baseURL+"/right")

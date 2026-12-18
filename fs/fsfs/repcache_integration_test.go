@@ -13,6 +13,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/repos"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func TestRepCacheInterop(t *testing.T) {
@@ -32,9 +33,13 @@ func TestRepCacheInterop(t *testing.T) {
 		}
 		return file
 	}
+	repoURL, err := svnpath.DirentToFileURL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mucc := func(args ...string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, "svnmucc", append([]string{"-m", "add", "-U", "file://" + path}, args...)...)
+		cmd := exec.CommandContext(ctx, "svnmucc", append([]string{"-m", "add", "-U", repoURL}, args...)...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}

@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -513,7 +514,7 @@ func TestFileExternalRefresh(t *testing.T) {
 	}
 	runCLI(t, "ps", "svn:externals", "^/b x", "wc")
 	runCLI(t, "ci", "-mswitch", "wc")
-	if out := runCLI(t, "up", "wc"); !strings.Contains(out, "C    wc/x") {
+	if out := runCLI(t, "up", "wc"); !strings.Contains(out, "C    "+filepath.Join("wc", "x")) {
 		t.Error(out)
 	}
 	if out := runCLI(t, "info", "wc/x"); !strings.Contains(out, "incoming file edit upon switch") || !strings.Contains(out, "^/a@2") || !strings.Contains(out, "^/b@3") {
@@ -627,7 +628,11 @@ func TestLogControls(t *testing.T) {
 		t.Error(*entry.Message)
 	}
 	var out bytes.Buffer
-	if run(t.Context(), []string{"log", "file://" + filepath.ToSlash(t.TempDir()) + "/missing"}, nil, &out, &out) == 0 || !strings.Contains(out.String(), "E170013") {
+	missing, err := svnpath.DirentToFileURL(filepath.Join(t.TempDir(), "missing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run(t.Context(), []string{"log", missing}, nil, &out, &out) == 0 || !strings.Contains(out.String(), "E170013") {
 		t.Error(out.String())
 	}
 }
@@ -1096,7 +1101,7 @@ func TestLocalParity(t *testing.T) {
 		return out.String()
 	}
 	runCLI(t, "co", url+"/a", "sparse", "--depth=empty")
-	if st := runCLI(t, "st", "-u", "sparse"); strings.Contains(st, "sparse/f") {
+	if st := runCLI(t, "st", "-u", "sparse"); strings.Contains(st, filepath.Join("sparse", "f")) {
 		t.Error(st)
 	}
 	fail("Invalid relocation destination", "relocate", url+"/a", url+"/b", "sparse")

@@ -8,7 +8,6 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +20,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -63,8 +63,11 @@ func buildReportTree(t *testing.T, base, dir string) {
 		}
 	}
 	commit := func(args ...string) {
-		u := url.URL{Scheme: "file", Path: dir}
-		cmd := exec.CommandContext(t.Context(), "svnmucc", append([]string{"-U", u.String(), "-m", args[0]}, args...)...)
+		u, err := svnpath.DirentToFileURL(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(t.Context(), "svnmucc", append([]string{"-U", u, "-m", args[0]}, args...)...)
 		cmd.Dir = base
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)

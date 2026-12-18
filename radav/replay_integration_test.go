@@ -8,7 +8,6 @@ import (
 	"encoding/xml"
 	"fmt"
 	"maps"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +21,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 // Replay supplies -1; the destination's commit editor needs its actual base.
@@ -98,7 +98,11 @@ func compareReplayDump(t *testing.T, root string, server *servers.HTTPD, rules s
 	}
 	run(nil, admin, "setuuid", mirror, uuid)
 	testutil.InstallAcceptingHook(t, mirror, "pre-revprop-change")
-	local, _, err := ra.Open(ctx, (&url.URL{Scheme: "file", Path: mirror}).String(), nil)
+	mirrorURL, err := svnpath.DirentToFileURL(mirror)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, _, err := ra.Open(ctx, mirrorURL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +132,11 @@ func compareReplayDump(t *testing.T, root string, server *servers.HTTPD, rules s
 	// libsvn_repos/fs-wrap.c: svn_repos_fs_revision_proplist. Only tags
 	// is hidden in r1; every change is hidden in the new r5.
 	client := testutil.RequireTool(t, "svn", "GOSVN_SVN")
-	run(nil, client, "mkdir", (&url.URL{Scheme: "file", Path: source + "/tags/private"}).String(), "-m", "hidden")
+	sourceURL, err := svnpath.DirentToFileURL(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(nil, client, "mkdir", sourceURL+"/tags/private", "-m", "hidden")
 	for r, count := range map[svn.Revnum]int{1: 2, 5: 0} {
 		data := run(nil, client, append([]string{"proplist", "--revprop", "--xml", "-v", fmt.Sprintf("-r%d", r)}, args...)...)
 		var list struct {

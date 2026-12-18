@@ -21,6 +21,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	"github.com/otuschhoff/go-svn/radav/davxml"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 // Namespace prefixes, XML syntax and indentation are not data. Apache iterates
@@ -82,7 +83,11 @@ func loadDumps(t *testing.T) string {
 			t.Fatal(e, string(out))
 		}
 	}
-	if out, err := exec.Command("svn", "lock", "--username", "fixture", "-m", "read fixture", "file://"+filepath.ToSlash(filepath.Join(root, "basic/trunk/README.txt"))).CombinedOutput(); err != nil {
+	readmeURL, err := svnpath.DirentToFileURL(filepath.Join(root, "basic/trunk/README.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("svn", "lock", "--username", "fixture", "-m", "read fixture", readmeURL).CombinedOutput(); err != nil {
 		t.Fatal(err, string(out))
 	}
 	return root

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,12 +16,16 @@ import (
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func historyFixture(t *testing.T) *Server {
 	s := readFixture(t)
 	root := s.Locator.Root
-	u := url.URL{Scheme: "file", Path: filepath.Join(root, "repo")}
+	u, err := svnpath.DirentToFileURL(filepath.Join(root, "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	run := func(cmd string, args ...string) {
 		c := exec.CommandContext(t.Context(), cmd, args...)
 		c.Dir = root
@@ -31,7 +34,7 @@ func historyFixture(t *testing.T) *Server {
 		}
 	}
 	commit := func(msg string, args ...string) {
-		run("svnmucc", append([]string{"-U", u.String(), "--username", "alice", "-m", msg}, args...)...)
+		run("svnmucc", append([]string{"-U", u, "--username", "alice", "-m", msg}, args...)...)
 	}
 	commit("branch", "cp", "1", "d", "branch", "cp", "1", "d", "nested")
 	if err := os.WriteFile(filepath.Join(root, "small"), []byte("hello\nworld\n"), 0600); err != nil {
@@ -41,7 +44,7 @@ func historyFixture(t *testing.T) *Server {
 	commit("merge", "put", "small", "branch/f", "propset", "svn:mergeinfo", "/d:3", "branch")
 	commit("move", "mv", "branch/f", "branch/new")
 	commit("property", "propdel", "p", "branch/new", "propset", "svn:mergeinfo", "/branch:4", "nested")
-	run("svn", "lock", "--username", "alice", "-m", "reserved", u.String()+"/branch/new")
+	run("svn", "lock", "--username", "alice", "-m", "reserved", u+"/branch/new")
 	return s
 }
 

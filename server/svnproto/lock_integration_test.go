@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/rasvn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 var lockUUID = regexp.MustCompile(`opaquelocktoken:[0-9a-f-]+`)
@@ -29,7 +30,11 @@ func compareLocks(t *testing.T, anon bool, run func(root, dir string) string) {
 		config := private + "authz-db = authz\n"
 		if anon {
 			config = "anon-access = write\nauth-access = none\n"
-			commitRun(t, dir, "", "svn", "lock", "--username", "alice", "file://"+dir+"/repo/f")
+			fileURL, err := svnpath.DirentToFileURL(filepath.Join(dir, "repo/f"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitRun(t, dir, "", "svn", "lock", "--username", "alice", fileURL)
 		}
 		configure(t, s, config, "[users]\nalice = secret\nbob = secret\n")
 		commitWrite(t, filepath.Join(dir, "repo/conf/authz"), "[repo:/]\n* = rw\n[repo:/denied]\n* = r\n")

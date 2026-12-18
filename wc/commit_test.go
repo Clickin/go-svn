@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -196,6 +197,9 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 	}
 	special := filepath.Join(working, "special")
 	if err := os.Symlink("modified", special); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
 		t.Fatal(err)
 	}
 	if err := database.Add(ctx, special, AddOptions{}); err != nil {
@@ -515,9 +519,14 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatalf("added properties = %#v, error = %v", properties, err)
 		}
 	})
+	var symlinkErr error
 	t.Run("add-special-file", func(t *testing.T) {
 		special := filepath.Join(working, "special")
 		if err := os.Symlink("root-file", special); err != nil {
+			if runtime.GOOS == "windows" {
+				symlinkErr = err
+				t.Skipf("symlinks unavailable: %v", err)
+			}
 			t.Fatal(err)
 		}
 		if err := database.Add(ctx, special, AddOptions{}); err != nil {
@@ -623,6 +632,9 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 	})
 	special := filepath.Join(working, "special")
 	t.Run("modify-special-file", func(t *testing.T) {
+		if symlinkErr != nil {
+			t.Skip(symlinkErr)
+		}
 		if err := os.Remove(special); err != nil {
 			t.Fatal(err)
 		}
@@ -633,6 +645,9 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 		assertRepositoryFile(t, ctx, session, "special", revision, "link selected")
 	})
 	t.Run("replace-special-with-file", func(t *testing.T) {
+		if symlinkErr != nil {
+			t.Skip(symlinkErr)
+		}
 		if err := database.Delete(ctx, special, DeleteOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -912,11 +927,13 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	special := filepath.Join(working, "special")
-	if err := os.Symlink("modified", special); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.Add(context.Background(), special, AddOptions{}); err != nil {
-		t.Fatal(err)
+	symlinkErr := os.Symlink("modified", special)
+	if symlinkErr == nil {
+		if err := database.Add(context.Background(), special, AddOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	} else if runtime.GOOS != "windows" {
+		t.Fatal(symlinkErr)
 	}
 	if err := database.Delete(context.Background(), filepath.Join(working, "deleted"), DeleteOptions{}); err != nil {
 		t.Fatal(err)
@@ -944,11 +961,16 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	if err != nil || string(rootProperties["root-custom"]) != "root-value" {
 		t.Fatalf("root properties = %#v, error = %v", rootProperties, err)
 	}
-	var specialContents bytes.Buffer
-	_, specialProperties, err := session.GetFile(context.Background(), "special", 2, &specialContents, true)
-	if err != nil || specialContents.String() != "link modified" || string(specialProperties["svn:special"]) != "*" {
-		t.Fatalf("repository special = %q, properties = %#v, error = %v", specialContents.String(), specialProperties, err)
-	}
+	t.Run("special", func(t *testing.T) {
+		if symlinkErr != nil {
+			t.Skipf("symlinks unavailable: %v", symlinkErr)
+		}
+		var specialContents bytes.Buffer
+		_, specialProperties, err := session.GetFile(context.Background(), "special", 2, &specialContents, true)
+		if err != nil || specialContents.String() != "link modified" || string(specialProperties["svn:special"]) != "*" {
+			t.Fatalf("repository special = %q, properties = %#v, error = %v", specialContents.String(), specialProperties, err)
+		}
+	})
 	translatedInfo, err := database.Info(context.Background(), translated)
 	if err != nil {
 		t.Fatal(err)

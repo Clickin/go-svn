@@ -3,7 +3,6 @@
 package fsfs
 
 import (
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func TestCopyRootOracle(t *testing.T) {
@@ -41,7 +41,8 @@ func TestCopyRootOracle(t *testing.T) {
 			return string(out)
 		}
 		dir := filepath.Join(t.TempDir(), "repo")
-		u := (&url.URL{Scheme: "file", Path: dir}).String()
+		u, err := svnpath.DirentToFileURL(dir)
+		check(err)
 		commit := func(actions string) {
 			run(mucc, append([]string{"-U", u, "-m", "test", "--"}, strings.Fields(actions)...)...)
 		}
