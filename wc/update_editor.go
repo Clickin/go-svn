@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -65,6 +66,7 @@ type updateEditor struct {
 	original         map[string]nodeRow
 	transactionOpen  bool
 	shadowChanges    []notify.Notify
+	skipped          []string
 }
 
 type entryMetadata struct {
@@ -213,9 +215,14 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
  SELECT n.local_relpath,n.presence,t.level+1 FROM tree t JOIN NODES_BASE n
  ON n.wc_id=?1 AND n.parent_relpath=t.local_relpath
  WHERE t.presence IN ('normal','incomplete') AND COALESCE(n.file_external,0)=0
+ AND n.local_relpath NOT IN (SELECT value FROM json_each(?5) WHERE value IS NOT NULL)
  AND (?3='infinity' OR (t.level=0 AND (?3='immediates' OR (?3='files' AND n.kind!='dir'))))
  ) `
-	args := []any{db.wcID, target, depth.String(), editor.target}
+	skipped, err := json.Marshal(editor.skipped)
+	if err != nil {
+		return err
+	}
+	args := []any{db.wcID, target, depth.String(), editor.target, string(skipped)}
 	if _, err := db.sql.ExecContext(ctx, tree+`DELETE FROM NODES WHERE wc_id=?1 AND op_depth=0
  AND (presence='server-excluded' AND revision IS NOT ?4 OR presence='not-present' AND
  (revision IS NOT ?4 OR EXISTS (SELECT 1 FROM NODES_BASE p WHERE p.wc_id=?1 AND p.local_relpath=NODES.parent_relpath
@@ -229,10 +236,10 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
 	if editor.options.SwitchURL != "" {
 		switchRoot = editor.repositoryBase
 	}
-	_, err := db.sql.ExecContext(ctx, tree+`UPDATE NODES SET revision=?4,
- repos_path=CASE WHEN ?5 IS NULL THEN repos_path ELSE
- trim(?5 || '/' || ltrim(substr(local_relpath,length(?2)+1),'/'),'/') END
- WHERE wc_id=?1 AND op_depth=0 AND (revision IS NOT ?4 OR ?5 IS NOT NULL)
+	_, err = db.sql.ExecContext(ctx, tree+`UPDATE NODES SET revision=?4,
+ repos_path=CASE WHEN ?6 IS NULL THEN repos_path ELSE
+ trim(?6 || '/' || ltrim(substr(local_relpath,length(?2)+1),'/'),'/') END
+ WHERE wc_id=?1 AND op_depth=0 AND (revision IS NOT ?4 OR ?6 IS NOT NULL)
  AND local_relpath IN (SELECT local_relpath FROM tree)`, append(args, switchRoot)...)
 	return err
 }
@@ -309,21 +316,29 @@ func copySourceKey(repositoryPath string, revision svn.Revnum) string {
 	return strings.TrimPrefix(repositoryPath, "/") + "@" + strconv.FormatInt(int64(revision), 10)
 }
 
-func (editor *updateEditor) rememberCopySources(ctx context.Context, relpath string) error {
+func (editor *updateEditor) rememberCopySources(ctx context.Context, relpath string) ([]*skel.Node, error) {
+	var removals []*skel.Node
 	rows, err := editor.database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE
-		WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, editor.database.wcID, relpath, descendantPattern(relpath))
+		WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath DESC`, editor.database.wcID, relpath, descendantPattern(relpath))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var row nodeRow
 		if err := scanNode(rows, &row); err != nil {
-			return err
+			return nil, err
 		}
 		editor.copySources[copySourceKey(row.reposPath, row.revision)] = row
+		if row.presence == string(PresenceNormal) {
+			item := FileRemoveWork(row.relpath)
+			if row.kind == "dir" {
+				item = DirectoryRemoveWork(row.relpath, false)
+			}
+			removals = append(removals, item)
+		}
 	}
-	return rows.Err()
+	return removals, rows.Err()
 }
 
 func (editor *updateEditor) copySourceNode(ctx context.Context, source *delta.CopySource) (*nodeRow, error) {
@@ -460,7 +475,8 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 	}
 	relpath := directory.editor.relpath(name)
 	directory.editor.deleted[name] = true
-	if err := directory.editor.rememberCopySources(ctx, relpath); err != nil {
+	removals, err := directory.editor.rememberCopySources(ctx, relpath)
+	if err != nil {
 		return err
 	}
 	info, infoErr := directory.editor.database.Info(ctx, directory.editor.localPath(name))
@@ -556,13 +572,9 @@ VALUES (?,?,0,?,?,?,?,'not-present',?)`, db.wcID, relpath, svnpath.RelpathDirnam
 		}
 		return nil
 	}
-	if infoErr == nil {
-		op := workFileRemove
-		args := []string{relpath}
-		if info.Kind == svn.NodeDir {
-			op, args = workDirRemove, []string{relpath, "1"}
-		}
-		if _, err := directory.editor.database.Enqueue(ctx, WorkItem(op, args...)); err != nil {
+	// Only remove BASE children. Unversioned entries keep their directories alive.
+	if infoErr == nil && len(removals) > 0 {
+		if _, err := directory.editor.database.Enqueue(ctx, skel.NewList(removals...)); err != nil {
 			return err
 		}
 	}
@@ -697,6 +709,18 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 	return child, nil
 }
 
+func (editor *updateEditor) skipUnresolved(info *Info) bool {
+	c := info.Conflict
+	if c == nil || c.Tree || !c.Text && !c.Property {
+		return false
+	}
+	editor.skipped = append(editor.skipped, info.RelativePath)
+	if fn := editor.options.Notify; fn != nil {
+		fn(notify.Notify{Action: notify.ActionSkip, Path: info.Path, ContentState: 'C'})
+	}
+	return true
+}
+
 func (directory *updateDirectory) OpenDirectory(ctx context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
 	directory.childEdited = true
 	if err := validateEditorPath(name); err != nil {
@@ -708,6 +732,14 @@ func (directory *updateDirectory) OpenDirectory(ctx context.Context, name string
 	info, err := directory.editor.database.Info(ctx, directory.editor.localPath(name))
 	if err != nil {
 		return directory.AddDirectory(ctx, name, nil)
+	}
+	if info.Conflict != nil {
+		if _, err := directory.editor.database.statusForInfo(ctx, info); err != nil {
+			return nil, err
+		}
+		if directory.editor.skipUnresolved(info) {
+			return noopUpdateDirectory(ctx)
+		}
 	}
 	directory.editor.rememberLink(name, info)
 	if info.Conflict != nil && info.Conflict.Tree && info.OperationDepth > 0 {
@@ -802,6 +834,9 @@ func (directory *updateDirectory) OpenFile(ctx context.Context, name string, _ s
 	status, err := directory.editor.database.statusForInfo(ctx, info)
 	if err != nil {
 		return nil, err
+	}
+	if directory.editor.skipUnresolved(info) {
+		return noopUpdateFile(ctx)
 	}
 	if info.Schedule == ScheduleReplace || info.Conflict != nil && info.Conflict.Tree && info.OperationDepth > 0 {
 		base, err := directory.editor.database.readNode(ctx, "NODES_BASE", directory.editor.relpath(name))
@@ -1208,7 +1243,16 @@ func (file *updateFile) mergeLocalChanges(ctx context.Context, incomingName stri
 	if err != nil {
 		return "", err
 	}
-	result := diff3.Merge(base, mine, theirs, ".r"+strconv.FormatInt(int64(file.baseRevision), 10), ".r"+strconv.FormatInt(int64(file.editor.target), 10))
+	binary := props.IsBinaryMIMEType(string(file.workingProps[props.MIMEType])) || props.IsBinaryMIMEType(string(file.props[props.MIMEType]))
+	var result diff3.Result
+	if binary {
+		result = diff3.Result{Contents: mine, Conflicted: !bytes.Equal(base, theirs) && !bytes.Equal(mine, theirs)}
+	} else {
+		if err := diff3.TranslateEOL(string(file.workingProps[props.EOLStyle]), &base, &theirs); err != nil {
+			return "", err
+		}
+		result = diff3.Merge(base, mine, theirs, ".r"+strconv.FormatInt(int64(file.baseRevision), 10), ".r"+strconv.FormatInt(int64(file.editor.target), 10))
+	}
 	file.textState = 'G'
 	if result.Conflicted {
 		file.textState = 'C'
@@ -1220,10 +1264,53 @@ func (file *updateFile) mergeLocalChanges(ctx context.Context, incomingName stri
 		case ConflictTheirs:
 			result.Contents, result.Conflicted = theirs, false
 		case ConflictMineConflict:
-			result.Contents, result.Conflicted = ResolveConflictHunks(result.Contents, true), false
+			if !binary {
+				result.Contents, result.Conflicted = ResolveConflictHunks(result.Contents, true), false
+			}
 		case ConflictTheirsConflict:
-			result.Contents, result.Conflicted = ResolveConflictHunks(result.Contents, false), false
+			if !binary {
+				result.Contents, result.Conflicted = ResolveConflictHunks(result.Contents, false), false
+			}
 		}
+	}
+	if file.textState == 'C' && !result.Conflicted && file.editor.options.Notify != nil {
+		file.editor.options.Notify(notify.Notify{Action: notify.ActionResolvedText, Path: local})
+	}
+	if result.Conflicted {
+		basename := filepath.Base(file.editor.localPath(file.path))
+		oldMarker := basename + ".r" + strconv.FormatInt(int64(file.baseRevision), 10)
+		newMarker := basename + ".r" + strconv.FormatInt(int64(file.editor.target), 10)
+		mineMarker := basename + ".mine"
+		markers := map[string][]byte{oldMarker: base, newMarker: theirs}
+		minePath := ""
+		if !binary {
+			markers[mineMarker] = mine
+			minePath = path.Join(path.Dir(file.editor.relpath(file.path)), mineMarker)
+		}
+		for name, contents := range markers {
+			if err := file.queueMarker(ctx, name, contents); err != nil {
+				return "", err
+			}
+		}
+		relpath := file.editor.relpath(file.path)
+		parent := path.Dir(relpath)
+		if parent == "." {
+			parent = ""
+		}
+		conflictData, marshalErr := file.textConflictSkel(path.Join(parent, oldMarker), minePath, path.Join(parent, newMarker)).MarshalBinary()
+		if marshalErr != nil {
+			return "", marshalErr
+		}
+		_, err = file.editor.database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE
+			(wc_id, local_relpath, parent_relpath, conflict_data) VALUES (?, ?, ?, ?)
+			ON CONFLICT(wc_id, local_relpath) DO UPDATE SET conflict_data=excluded.conflict_data`,
+			file.editor.database.wcID, relpath, parent, conflictData)
+		if err != nil {
+			return "", err
+		}
+	}
+	if binary && result.Conflicted {
+		return "", nil
 	}
 	merged, err := os.CreateTemp(filepath.Join(file.editor.database.wcRoot, ".svn", "tmp"), "merge-")
 	if err != nil {
@@ -1242,42 +1329,16 @@ func (file *updateFile) mergeLocalChanges(ctx context.Context, incomingName stri
 	if err != nil {
 		return "", err
 	}
-	if file.textState == 'C' && !result.Conflicted && file.editor.options.Notify != nil {
-		file.editor.options.Notify(notify.Notify{Action: notify.ActionResolvedText, Path: local})
-	}
-	if result.Conflicted {
-		basename := filepath.Base(file.editor.localPath(file.path))
-		oldMarker := basename + ".r" + strconv.FormatInt(int64(file.baseRevision), 10)
-		newMarker := basename + ".r" + strconv.FormatInt(int64(file.editor.target), 10)
-		mineMarker := basename + ".mine"
-		for name, contents := range map[string][]byte{oldMarker: base, newMarker: theirs, mineMarker: mine} {
-			if err := file.queueMarker(ctx, name, contents); err != nil {
-				return "", err
-			}
-		}
-		relpath := file.editor.relpath(file.path)
-		parent := path.Dir(relpath)
-		if parent == "." {
-			parent = ""
-		}
-		conflictData, marshalErr := file.textConflictSkel(path.Join(parent, oldMarker), path.Join(parent, mineMarker), path.Join(parent, newMarker)).MarshalBinary()
-		if marshalErr != nil {
-			return "", marshalErr
-		}
-		_, err = file.editor.database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE
-			(wc_id, local_relpath, parent_relpath, conflict_data) VALUES (?, ?, ?, ?)
-			ON CONFLICT(wc_id, local_relpath) DO UPDATE SET conflict_data=excluded.conflict_data`,
-			file.editor.database.wcID, relpath, parent, conflictData)
-		if err != nil {
-			return "", err
-		}
-	}
 	return mergedRelpath, nil
 }
 
 func (file *updateFile) textConflictSkel(oldMarker, mineMarker, newMarker string) *skel.Node {
 	operation := file.editor.conflictHeader(file.path, file.baseRevision, svn.NodeFile, svn.NodeFile)
-	markers := skel.NewList(skel.NewString(oldMarker), skel.NewString(mineMarker), skel.NewString(newMarker))
+	mine := skel.NewList()
+	if mineMarker != "" {
+		mine = skel.NewString(mineMarker)
+	}
+	markers := skel.NewList(skel.NewString(oldMarker), mine, skel.NewString(newMarker))
 	conflicts := skel.NewList(skel.NewList(skel.NewString("text"), markers))
 	return skel.NewList(operation, conflicts)
 }

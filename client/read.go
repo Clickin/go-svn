@@ -657,12 +657,28 @@ func (client *Client) MergeinfoRevisions(ctx context.Context, sourceValue, targe
 }
 
 func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, recursive bool, partial map[svn.Revnum]bool) ([]svn.Revnum, error) {
-	source, err := client.resolveTarget(ctx, sourceValue, InfoOptions{Revision: revision})
+	// svn/mergeinfo-cmd.c: the source defaults to HEAD even for a WC path.
+	_, sourcePeg, err := splitPegTarget(sourceValue)
+	if err != nil {
+		return nil, err
+	}
+	_, targetPeg, err := splitPegTarget(targetValue)
+	if err != nil {
+		return nil, err
+	}
+	sourceRev, targetRev := revision, revision
+	if revision.Kind == svn.RevisionUnspecified {
+		if sourcePeg.Kind == svn.RevisionUnspecified {
+			sourcePeg.Kind = svn.RevisionHead
+		}
+		sourceRev, targetRev = sourcePeg, targetPeg
+	}
+	source, err := client.resolveTarget(ctx, sourceValue, InfoOptions{Revision: sourceRev, PegRevision: sourcePeg})
 	if err != nil {
 		return nil, err
 	}
 	defer source.close()
-	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{Revision: revision})
+	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{Revision: targetRev})
 	if err != nil {
 		return nil, err
 	}
@@ -695,6 +711,10 @@ func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targe
 	}
 	if start > end {
 		return nil, nil
+	}
+	// A historical peg asks for repository mergeinfo, not local property edits.
+	if targetPeg.Kind != svn.RevisionUnspecified && targetPeg.Kind != svn.RevisionWorking {
+		target.workingInfo = nil
 	}
 	catalog, err := client.mergeinfoCatalog(ctx, target, recursive)
 	if err != nil {

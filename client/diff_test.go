@@ -132,6 +132,18 @@ func TestEmitDiffLabelsAbsentSidesAsNonexistent(t *testing.T) {
 	}
 }
 
+func TestGitLinkModeChange(t *testing.T) {
+	file := diffNode{kind: svn.NodeFile, content: []byte("ordinary\n")}
+	link := diffNode{kind: svn.NodeFile, content: []byte("link target"), properties: svn.Props{"svn:special": []byte("*")}}
+	var buf bytes.Buffer
+	if err := emitDiffNode(t.Context(), &buf, "iota", file, link, 1, 2, DiffOptions{Git: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "old mode 100644\nnew mode 120644\n") || !strings.Contains(buf.String(), "+target\n") {
+		t.Fatal(buf.String())
+	}
+}
+
 func TestGitLinkIndex(t *testing.T) {
 	link := func(name string) diffNode {
 		return diffNode{kind: svn.NodeFile, content: []byte("link " + name), properties: svn.Props{"svn:special": []byte("*")}}

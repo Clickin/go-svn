@@ -3,14 +3,16 @@ package wc
 import (
 	"context"
 	"database/sql"
-	"github.com/otuschhoff/go-svn/svn/notify"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
+	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
 type reportNode struct {
@@ -163,7 +165,7 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 	if err != nil {
 		return err
 	}
-	if info.OperationDepth != 0 || info.Conflict != nil {
+	if info.OperationDepth != 0 || info.Conflict != nil && (info.Conflict.Tree || info.Kind != svn.NodeFile || !info.Conflict.Text) {
 		return nil
 	}
 	for p := filepath.Dir(name); p != db.wcRoot; p = filepath.Dir(p) {
@@ -178,6 +180,34 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 		err = db.installFile(ctx, row.relpath, "", opts.UseCommitTimes, true)
 	} else {
 		return nil
+	}
+	if c := info.Conflict; err == nil && c != nil {
+		if !c.Property {
+			err = db.Resolve(ctx, name)
+		} else {
+			// Removing the victim resolves text, but not a simultaneous property conflict.
+			if c.Data == nil || len(c.Data.Children) != 2 {
+				return svn.ErrWCCorrupt
+			}
+			records := c.Data.Children[1]
+			records.Children = slices.DeleteFunc(records.Children, func(n *skel.Node) bool { return len(n.Children) > 0 && string(n.Children[0].Atom) == "text" })
+			data, e := c.Data.MarshalBinary()
+			if e != nil {
+				return e
+			}
+			for _, marker := range []string{c.WorkingPath, c.OldPath, c.NewPath} {
+				if marker == "" {
+					continue
+				}
+				if filepath.Dir(marker) != filepath.Dir(name) || !strings.HasPrefix(marker, name+".") {
+					return svn.ErrWCCorrupt
+				}
+				if e := os.Remove(marker); e != nil && !os.IsNotExist(e) {
+					return e
+				}
+			}
+			_, err = db.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET conflict_data=? WHERE wc_id=? AND local_relpath=?", data, db.wcID, row.relpath)
+		}
 	}
 	if err == nil && opts.Notify != nil {
 		opts.Notify(notify.Notify{Action: notify.ActionRestore, Path: name, Kind: info.Kind})

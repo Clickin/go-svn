@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/diff"
 	internaldiff3 "github.com/otuschhoff/go-svn/internal/diff3"
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
@@ -30,6 +31,9 @@ type MergeOptions struct {
 	Force               bool
 	DryRun              bool
 	AllowMixedRevisions bool
+	IgnoreAllSpace      bool
+	IgnoreSpaceChange   bool
+	IgnoreEOL           bool
 	Accept              wc.ConflictChoice
 	Notify              notify.Func
 }
@@ -105,7 +109,7 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 		return err
 	}
 	defer b.close()
-	m := mergeDriver{db: db, root: target, options: options, start: a.revision, end: b.revision, blocked: map[string]bool{}, cousin: &plan}
+	m := mergeDriver{db: db, root: target, options: options, start: a.revision, end: b.revision, blocked: map[string]string{}, cousin: &plan}
 	return m.drive(ctx, client, a, b, false)
 }
 
@@ -171,17 +175,25 @@ func (client *Client) mergeRange(ctx context.Context, database *wc.Database, lef
 	if a.url == b.url && a.revision == b.revision {
 		return nil
 	}
+	m := mergeDriver{db: database, root: targetPath, options: options, start: a.revision, end: b.revision, blocked: map[string]string{}, moreRanges: moreRanges, gapEnd: gapEnd}
+	single := left.Target == right.Target
 	if checkAncestry {
-		common, ancestryErr := youngestCommonLocation(ctx, a, b)
-		if ancestryErr != nil {
-			return ancestryErr
+		// merge.c:merge_locked2 compares unrelated sources without tracking.
+		source, err := branchHistory(ctx, b, 0)
+		if err != nil {
+			return err
 		}
-		if !common.IsValid() {
-			return fmt.Errorf("%w: merge sources have no common ancestry", svn.ErrClientUnrelatedResources)
+		target, err := branchHistory(ctx, a, 0)
+		if err != nil {
+			return err
+		}
+		common := commonRevision(source, target)
+		single = common.IsValid() && (common == a.revision || common == b.revision)
+		if common.IsValid() && !single {
+			m.cousin = &automaticMerge{MergeSummary: MergeSummary{Ancestor: common}, sourceHistory: source, targetHistory: target}
 		}
 	}
-	m := mergeDriver{db: database, root: targetPath, options: options, start: a.revision, end: b.revision, blocked: map[string]bool{}, moreRanges: moreRanges, gapEnd: gapEnd}
-	return m.drive(ctx, client, a, b, left.Target == right.Target || checkAncestry && a.url == b.url)
+	return m.drive(ctx, client, a, b, single)
 }
 
 func (client *Client) mergeSource(ctx context.Context, source, target string) (string, error) {
@@ -336,6 +348,53 @@ func requireSingleRevision(ctx context.Context, database *wc.Database, targetPat
 	})
 }
 
+// merge.c:filter_self_referential_mergeinfo. Do not import a target's
+// own natural history back into it through a forward merge.
+func (m *mergeDriver) filterIncoming(ctx context.Context, info *wc.Info, before, after svn.Props) error {
+	raw := after[props.Mergeinfo]
+	if m.paths == nil || m.cousin == nil && m.start >= m.end || info.Copied || !info.Revision.IsValid() || len(raw) == 0 || bytes.Equal(raw, before[props.Mergeinfo]) {
+		return nil
+	}
+	incoming, err := mergeinfo.Parse(string(raw))
+	if err != nil {
+		return err
+	}
+	target := resolvedTarget{session: m.base, path: info.RepositoryPath, revision: info.Revision, url: info.URL, repositoryRoot: info.RepositoryRoot}
+	implicit, err := branchHistory(ctx, &target, 0)
+	if err != nil {
+		return err
+	}
+	// For revisions younger than BASE, check the first revision of each
+	// range rather than assuming that the path survived a replacement.
+	key := "/" + target.path
+	for _, r := range incoming[key] {
+		if r.End <= target.revision {
+			continue
+		}
+		r.Start = max(r.Start, target.revision)
+		rev := r.Start + 1
+		locations, err := m.base.GetLocations(ctx, target.path, target.revision, []svn.Revnum{rev})
+		if errors.Is(err, svn.ErrFSNotFound) || errors.Is(err, svn.ErrFSNoSuchRevision) || errors.Is(err, svn.ErrClientUnrelatedResources) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if loc, ok := locations[rev]; ok && strings.TrimPrefix(loc, "/") == target.path {
+			implicit[key] = append(implicit[key], r)
+		}
+	}
+	filtered := mergeinfo.Remove(implicit, incoming, false)
+	if len(filtered) > 0 {
+		after[props.Mergeinfo] = []byte(mergeinfo.String(filtered))
+	} else if old, ok := before[props.Mergeinfo]; ok {
+		after[props.Mergeinfo] = old
+	} else {
+		delete(after, props.Mergeinfo)
+	}
+	return nil
+}
+
 func (m *mergeDriver) node(ctx context.Context, name string, before, after diffNode) error {
 	if !fs.ValidPath(name) || !filepath.IsLocal(filepath.FromSlash(name)) || strings.Contains(name, "\\") {
 		return svn.ErrRAIllegalURL
@@ -350,6 +409,18 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		delete(m.deleted, name)
 	}
 	if !m.eligible(name) {
+		if m.shadowed(name) {
+			state := byte('U')
+			switch {
+			case before.kind == svn.NodeNone:
+				state = 'A'
+			case after.kind == svn.NodeNone:
+				state = 'D'
+			case after.kind == svn.NodeDir && equalProps(before.properties, after.properties):
+				return nil
+			}
+			m.notify(notify.Notify{Path: mergeLocalPath(m.root, name), Action: notify.ActionUpdateShadowed, ContentState: state})
+		}
 		return nil
 	}
 	database, options := m.db, m.options
@@ -373,10 +444,17 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		if info.Kind != before.kind || info.Conflict != nil || info.Schedule == wc.ScheduleDelete {
 			return m.skip(name, 'C')
 		}
+		if err := m.filterIncoming(ctx, info, before.properties, after.properties); err != nil {
+			return err
+		}
+		if equalProps(before.properties, after.properties) {
+			return nil
+		}
 		state, err := applyMergedProperties(ctx, database, local, before.properties, after.properties, options)
 		if err != nil {
 			return err
 		}
+		m.trackMergeinfo(name, before.properties, after.properties, state)
 		m.notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: local, PropertyState: state})
 		return nil
 	}
@@ -406,7 +484,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		return err
 	}
 	conflict := func(reason, action string, kind svn.NodeKind) error {
-		m.blocked[name] = true
+		m.blocked[name] = reason
 		if !options.DryRun {
 			if err := database.RecordMergeTreeConflict(ctx, local, reason, action, m.left.child(name, before.kind), m.right.child(name, after.kind)); err != nil {
 				return err
@@ -453,7 +531,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 				if entry == nil || entry.Kind != source.Kind {
 					return svn.ErrFSNotFound
 				}
-				if source.Kind == svn.NodeDir && entry.HasProps {
+				if source.Kind == svn.NodeDir {
 					_, _, p, err := m.base.GetDir(ctx, source.Path, source.Revision, 0)
 					if err != nil {
 						return err
@@ -490,6 +568,25 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 					return err
 				}
 			}
+		}
+		if _, explicit := after.properties[props.Mergeinfo]; explicit && m.paths != nil && m.start < m.end && !options.DryRun {
+			// Added subtrees can only record revisions in which that path existed.
+			key := m.right.child(name, after.kind).Path
+			var history mergeinfo.Rangelist
+			err := m.base.GetLocationSegments(ctx, key, m.end, m.end, m.start, func(s ra.LocationSegment) error {
+				if strings.TrimPrefix(s.Path, "/") == key {
+					history = append(history, mergeinfo.Range{Start: s.RangeStart - 1, End: s.RangeEnd, Inheritable: true})
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			if m.addedHistory == nil {
+				m.addedHistory = make(map[string]mergeinfo.Rangelist)
+			}
+			m.addedHistory[name] = history
+			m.newMergeinfo = append(m.newMergeinfo, name)
 		}
 		m.added[name] = true
 		m.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: local, Kind: after.kind})
@@ -572,10 +669,24 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		if err != nil {
 			return err
 		}
-		merged := internaldiff3.Merge(before.content, mine, after.content, ".r"+revisionString(leftRevision), ".r"+revisionString(rightRevision))
+		eol := string(info.WorkingProperties[props.EOLStyle])
+		if props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+			eol = ""
+		}
+		if err := internaldiff3.TranslateEOL(eol, &before.content, &after.content); err != nil {
+			return err
+		}
+		merged := internaldiff3.MergeWithOptions(before.content, mine, after.content, ".working", ".merge-left.r"+revisionString(leftRevision), ".merge-right.r"+revisionString(rightRevision), diff.Options{IgnoreAllSpace: options.IgnoreAllSpace, IgnoreEOL: options.IgnoreEOL, IgnoreSpaceChange: options.IgnoreSpaceChange})
+		if merged.Conflicted {
+			if err := internaldiff3.TranslateEOL(eol, &merged.Contents); err != nil {
+				return err
+			}
+		}
 		event.ContentState = 'U'
 		// merge.c:2205-2233 checks WC modifications, not just the left source.
-		if info.Schedule == wc.ScheduleAdd && !info.Copied || !bytes.Equal(mine, before.content) || info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
+		if bytes.Equal(mine, merged.Contents) && !merged.Conflicted {
+			event.ContentState = 0
+		} else if info.Schedule == wc.ScheduleAdd && !info.Copied || info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
 			event.ContentState = 'G'
 		}
 		if merged.Conflicted {
@@ -608,33 +719,37 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			}
 		}
 	}
-	if m.cousin != nil {
-		// Don't import the target's own history from the synchronized branch.
-		implicit := adjustInheritedMergeinfo(m.cousin.targetHistory, name, false)
-		for _, p := range []svn.Props{before.properties, after.properties} {
-			if raw, ok := p[props.Mergeinfo]; ok {
-				mi, err := mergeinfo.Parse(string(raw))
-				if err != nil {
-					return err
-				}
-				mi = mergeinfo.Remove(implicit, mi, false)
-				if len(mi) == 0 {
-					delete(p, props.Mergeinfo)
-				} else {
-					p[props.Mergeinfo] = []byte(mergeinfo.String(mi))
-				}
-			}
-		}
+	if err := m.filterIncoming(ctx, info, before.properties, after.properties); err != nil {
+		return err
 	}
+
 	if !equalProps(before.properties, after.properties) {
 		event.PropertyState, err = applyMergedProperties(ctx, database, local, before.properties, after.properties, options)
 		if err != nil {
 			return err
 		}
 	}
-	if _, incoming := after.properties[props.Mergeinfo]; incoming && event.PropertyState == 'U' && m.paths != nil && m.paths[name] == nil {
-		m.newMergeinfo = append(m.newMergeinfo, name)
+	if before.kind == svn.NodeFile && event.PropertyState == 'U' && event.ContentState == 0 && !bytes.Equal(before.properties[props.EOLStyle], after.properties[props.EOLStyle]) {
+		mine, err := os.ReadFile(local)
+		if err != nil {
+			return err
+		}
+		if info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)) {
+			event.ContentState = 'G'
+		}
+		if eol := string(after.properties[props.EOLStyle]); eol != "" && !options.DryRun {
+			translated := mine
+			if err := internaldiff3.TranslateEOL(eol, &translated); err != nil {
+				return err
+			}
+			if !bytes.Equal(mine, translated) {
+				if err := os.WriteFile(local, translated, 0644); err != nil {
+					return err
+				}
+			}
+		}
 	}
+	m.trackMergeinfo(name, before.properties, after.properties, event.PropertyState)
 	if event.ContentState != 0 || event.PropertyState != 0 {
 		m.notify(event)
 	}
@@ -718,6 +833,7 @@ func applyMergedProperties(ctx context.Context, database *wc.Database, targetPat
 		names[name] = true
 	}
 	var conflicted []string
+	state := byte('U')
 	for name := range names {
 		if options.RecordOnly && name != props.Mergeinfo {
 			continue
@@ -728,7 +844,15 @@ func applyMergedProperties(ctx context.Context, database *wc.Database, targetPat
 			continue
 		}
 		mine, present := info.WorkingProperties[name]
-		conflict := (was != present || !bytes.Equal(mine, before[name])) && (now != present || !bytes.Equal(mine, value))
+		modified := was != present || !bytes.Equal(mine, before[name])
+		_, base := info.BaseProperties[name]
+		if modified || !now && !base {
+			state = 'G'
+		}
+		conflict := modified && (now != present || !bytes.Equal(mine, value))
+		if base && !present && !was && now && name != props.Mergeinfo {
+			conflict = true
+		}
 		if conflict && name == props.Mergeinfo && present && (now || options.RecordOnly) {
 			if combined, ok := mergeinfo.CombineForked(before[name], mine, value); ok {
 				value = combined
@@ -758,9 +882,9 @@ func applyMergedProperties(ctx context.Context, database *wc.Database, targetPat
 		if options.DryRun {
 			return 'C', nil
 		}
-		return 'C', database.RecordPropertyConflict(ctx, targetPath, conflicted, info.WorkingProperties, after)
+		return 'C', database.RecordPropertyMergeConflict(ctx, targetPath, conflicted, before, info.WorkingProperties, after)
 	}
-	return 'U', nil
+	return state, nil
 }
 
 func mergeLocalPath(root, name string) string {

@@ -92,6 +92,7 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 	}
 	body.WriteString(`</S:log-report>`)
 	return session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error {
+		depth := 0
 		for {
 			token, err := decoder.Token()
 			if err == io.EOF {
@@ -109,9 +110,14 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 			if err := decoder.DecodeElement(&item, &start); err != nil {
 				return err
 			}
-			entry, err := decodeLogItem(item)
+			entry, err := decodeLogItem(item, options.IncludeMerged && depth > 0)
 			if err != nil {
 				return err
+			}
+			if entry.HasChildren {
+				depth++
+			} else if !entry.Revision.IsValid() {
+				depth--
 			}
 			if handler != nil {
 				if err := handler(entry); err != nil {
@@ -122,7 +128,11 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 	})
 }
 
-func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
+func decodeLogItem(item logItemXML, nested bool) (*svn.LogEntry, error) {
+	// ra_serf/log.c: an empty log item terminates a merged revision group.
+	if nested && item.Revision == int64(svn.InvalidRevnum) && item.HasChildren == nil && len(item.Paths) == 0 && len(item.RevProps) == 0 && item.Author == "" && item.Comment == "" && item.Date == "" && item.CreationDate == "" && item.SubtractiveMerge == nil {
+		return &svn.LogEntry{Revision: svn.InvalidRevnum}, nil
+	}
 	if !svn.Revnum(item.Revision).IsValid() {
 		return nil, malformed("log item omitted a valid revision")
 	}

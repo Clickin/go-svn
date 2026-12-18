@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
@@ -327,6 +328,9 @@ func propertyRejectContents(names, original, mine, theirs svn.Props) []byte {
 		_, mineOK := mine[name]
 		_, theirsOK := theirs[name]
 		switch {
+		case !baseOK && !mineOK:
+			fmt.Fprintf(&output, "Trying to add new property '%s'\nbut the property has been locally deleted.\nIncoming property value:\n%s\n", name, theirs[name])
+			continue
 		case !baseOK:
 			fmt.Fprintf(&output, "Trying to add new property '%s'\nbut the property already exists.\n", name)
 		case !theirsOK:
@@ -344,5 +348,18 @@ func propertyRejectContents(names, original, mine, theirs svn.Props) []byte {
 		output.Write(theirs[name])
 		output.WriteString(">>>>>>> (incoming 'changed to' value)\n")
 	}
-	return output.Bytes()
+	if utf8.Valid(output.Bytes()) {
+		return output.Bytes()
+	}
+	var escaped bytes.Buffer
+	for data := output.Bytes(); len(data) > 0; {
+		r, n := utf8.DecodeRune(data)
+		if r == utf8.RuneError && n == 1 {
+			fmt.Fprintf(&escaped, "?\\%02x", data[0])
+		} else {
+			escaped.Write(data[:n])
+		}
+		data = data[n:]
+	}
+	return escaped.Bytes()
 }

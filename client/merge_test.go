@@ -93,7 +93,10 @@ func TestMergeRecordsAndResolvesTextConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(working, "file")
-	if err := os.WriteFile(file, []byte("mine\n"), 0o644); err != nil {
+	if err := instance.SetProperty(ctx, file, props.EOLStyle, []byte("CRLF"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte("mine\r\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ranges := []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 1}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}}
@@ -103,6 +106,9 @@ func TestMergeRecordsAndResolvesTextConflict(t *testing.T) {
 	description, err := instance.DescribeConflict(ctx, file)
 	if err != nil || description == nil || !description.Text {
 		t.Fatalf("conflict = %#v, error = %v", description, err)
+	}
+	if got, err := os.ReadFile(file); err != nil || !strings.HasPrefix(string(got), "<<<<<<< .working\r\n") || !strings.Contains(string(got), "||||||| .merge-left.r1\r\n") {
+		t.Errorf("markers: %q %v", got, err)
 	}
 	resolved := 0
 	if err := instance.ResolveConflicts(ctx, working, svn.DepthInfinity, func(_ context.Context, conflict client.ConflictDescription) (wc.ConflictChoice, error) {
@@ -115,7 +121,7 @@ func TestMergeRecordsAndResolvesTextConflict(t *testing.T) {
 		t.Fatalf("resolved conflicts = %d", resolved)
 	}
 	contents, err := os.ReadFile(file)
-	if err != nil || string(contents) != "theirs\n" {
+	if err != nil || string(contents) != "theirs\r\n" {
 		t.Fatalf("resolved contents = %q, error = %v", contents, err)
 	}
 }
@@ -129,7 +135,8 @@ func TestMergeRecordOnlyDryRunAndReverse(t *testing.T) {
 	rootURL := repository.URL()
 	instance := client.New(nil)
 	_, err = instance.Mucc(ctx, rootURL, []client.Action{
-		{Kind: client.ActionMkdir, Path: "source"}, {Kind: client.ActionMkdir, Path: "record"}, {Kind: client.ActionMkdir, Path: "dry"}, {Kind: client.ActionMkdir, Path: "reverse"},
+		{Kind: client.ActionMkdir, Path: "source"}, {Kind: client.ActionMkdir, Path: "record"}, {Kind: client.ActionMkdir, Path: "dry"}, {Kind: client.ActionMkdir, Path: "reverse"}, {Kind: client.ActionMkdir, Path: "dryReverse"},
+		{Kind: client.ActionPut, Path: "dryReverse/file", Content: []byte("two\n")},
 		{Kind: client.ActionPut, Path: "source/file", Content: []byte("one\n")},
 		{Kind: client.ActionPut, Path: "record/file", Content: []byte("one\n")},
 		{Kind: client.ActionPut, Path: "dry/file", Content: []byte("one\n")},
@@ -138,16 +145,17 @@ func TestMergeRecordOnlyDryRunAndReverse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = instance.Mucc(ctx, rootURL, []client.Action{{Kind: client.ActionPut, Path: "source/file", Content: []byte("two\n")}, {Kind: client.ActionPut, Path: "reverse/file", Content: []byte("two\n")}}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("change")}, BaseRevision: 1})
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{{Kind: client.ActionPut, Path: "source/file", Content: []byte("two\n")}, {Kind: client.ActionPut, Path: "reverse/file", Content: []byte("two\n")}, {Kind: client.ActionSetProperty, Path: "reverse", PropertyName: props.Mergeinfo, PropertyValue: []byte("/source:2")}}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("change")}, BaseRevision: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	forward := []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 1}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}}
 	reverse := []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 2}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 1}}}
 	for name, options := range map[string]client.MergeOptions{
-		"record":  {Ranges: forward, Depth: svn.DepthInfinity, RecordOnly: true},
-		"dry":     {Ranges: forward, Depth: svn.DepthInfinity, DryRun: true},
-		"reverse": {Ranges: reverse, Depth: svn.DepthInfinity},
+		"record":     {Ranges: forward, Depth: svn.DepthInfinity, RecordOnly: true},
+		"dry":        {Ranges: forward, Depth: svn.DepthInfinity, DryRun: true},
+		"reverse":    {Ranges: reverse, Depth: svn.DepthInfinity},
+		"dryReverse": {Ranges: reverse, Depth: svn.DepthInfinity},
 	} {
 		working := filepath.Join(t.TempDir(), name)
 		if _, err := instance.Checkout(ctx, rootURL+"/"+name, working, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
@@ -157,7 +165,11 @@ func TestMergeRecordOnlyDryRunAndReverse(t *testing.T) {
 			t.Fatalf("%s merge: %v", name, err)
 		}
 		contents, err := os.ReadFile(filepath.Join(working, "file"))
-		if err != nil || string(contents) != "one\n" {
+		want := "one\n"
+		if name == "dryReverse" {
+			want = "two\n"
+		}
+		if err != nil || string(contents) != want {
 			t.Fatalf("%s contents = %q, error = %v", name, contents, err)
 		}
 		database, err := wc.Open(ctx, working, wc.Options{})
@@ -184,16 +196,16 @@ func TestMergeRecordOnlyIncoming(t *testing.T) {
 	}
 	c := client.New(nil)
 	url := repo.URL()
-	_, err = c.Mucc(ctx, url, []client.Action{{Kind: client.ActionMkdir, Path: "src"}, {Kind: client.ActionMkdir, Path: "dst"}}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("base")}})
+	_, err = c.Mucc(ctx, url, []client.Action{{Kind: client.ActionMkdir, Path: "src"}, {Kind: client.ActionMkdir, Path: "dst"}, {Kind: client.ActionMkdir, Path: "src/sub"}, {Kind: client.ActionMkdir, Path: "dst/sub"}}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("base")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = c.Mucc(ctx, url, []client.Action{{Kind: client.ActionSetProperty, Path: "src", PropertyName: props.Mergeinfo, PropertyValue: []byte("/other:1")}, {Kind: client.ActionSetProperty, Path: "src", PropertyName: "extra", PropertyValue: []byte("ignore")}, {Kind: client.ActionPut, Path: "src/new", Content: []byte("ignored")}}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("incoming")}})
+	_, err = c.Mucc(ctx, url, []client.Action{{Kind: client.ActionSetProperty, Path: "src", PropertyName: props.Mergeinfo, PropertyValue: []byte("/dst:1-2\n/other:1")}, {Kind: client.ActionSetProperty, Path: "src/sub", PropertyName: props.Mergeinfo, PropertyValue: []byte("/other/sub:1-2")}, {Kind: client.ActionSetProperty, Path: "src", PropertyName: "extra", PropertyValue: []byte("ignore")}, {Kind: client.ActionPut, Path: "src/new", Content: []byte("ignored")}}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{"svn:log": []byte("incoming")}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	root := filepath.Join(t.TempDir(), "wc")
-	if _, err := c.Checkout(ctx, url+"/dst", root, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+	if _, err := c.Checkout(ctx, url+"/dst", root, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Merge(ctx, url+"/src", root, client.MergeOptions{Depth: svn.DepthInfinity, RecordOnly: true, Ranges: []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 1}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}}}); err != nil {
@@ -202,6 +214,10 @@ func TestMergeRecordOnlyIncoming(t *testing.T) {
 	info, err := c.WorkingInfo(ctx, root)
 	if err != nil {
 		t.Fatal(err)
+	}
+	sub, err := c.WorkingInfo(ctx, filepath.Join(root, "sub"))
+	if err != nil || string(sub.WorkingCopy.WorkingProperties[props.Mergeinfo]) != "/other/sub:1-2\n/src/sub:2" {
+		t.Errorf("child mergeinfo: %+v %v", sub, err)
 	}
 	p := info.WorkingCopy.WorkingProperties
 	if string(p[props.Mergeinfo]) != "/other:1\n/src:2" || p["extra"] != nil {
@@ -246,14 +262,12 @@ func TestMergeTwoSources(t *testing.T) {
 	if err := instance.MergeTwoSources(ctx,
 		client.DiffTarget{Target: rootURL + "/left", Revision: revision},
 		client.DiffTarget{Target: rootURL + "/right", Revision: revision}, working,
-		client.MergeOptions{Depth: svn.DepthInfinity}); err == nil {
-		t.Fatal("unrelated two-source merge succeeded without IgnoreAncestry")
-	}
-	if err := instance.MergeTwoSources(ctx,
-		client.DiffTarget{Target: rootURL + "/left", Revision: revision},
-		client.DiffTarget{Target: rootURL + "/right", Revision: revision}, working,
-		client.MergeOptions{Depth: svn.DepthInfinity, IgnoreAncestry: true}); err != nil {
+		client.MergeOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
+	}
+	info, err := instance.WorkingInfo(ctx, working)
+	if err != nil || info.WorkingCopy.WorkingProperties[props.Mergeinfo] != nil {
+		t.Fatalf("unrelated roots must not record mergeinfo: %+v %v", info, err)
 	}
 	for name, want := range map[string]string{"file": "right\n", "added": "added\n"} {
 		contents, err := os.ReadFile(filepath.Join(working, name))
@@ -261,6 +275,147 @@ func TestMergeTwoSources(t *testing.T) {
 			t.Fatalf("%s = %q, error = %v", name, contents, err)
 		}
 	}
+}
+
+func TestUpdateConflictReplay(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	commit := func(base svn.Revnum, actions ...client.Action) {
+		t.Helper()
+		if _, err := c.Mucc(ctx, repo.URL(), actions, client.MuccOptions{BaseRevision: base, RevisionProperties: svn.Props{"svn:log": []byte("test")}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit(0, client.Action{Kind: client.ActionMkdir, Path: "gone"},
+		client.Action{Kind: client.ActionPut, Path: "gone/versioned", Content: []byte("versioned")},
+		client.Action{Kind: client.ActionMkdir, Path: "dir"},
+		client.Action{Kind: client.ActionPut, Path: "dir/old", Content: []byte("old")},
+		client.Action{Kind: client.ActionPut, Path: "dir/modified", Content: []byte("old")},
+		client.Action{Kind: client.ActionPut, Path: "dir/file", Content: []byte("original")},
+		client.Action{Kind: client.ActionPut, Path: "binary", Content: []byte("base")},
+		client.Action{Kind: client.ActionSetProperty, Path: "binary", PropertyName: props.MIMEType, PropertyValue: []byte("application/octet-stream")})
+	commit(1, client.Action{Kind: client.ActionDelete, Path: "gone", Revision: 1}, client.Action{Kind: client.ActionDelete, Path: "dir/old", Revision: 1},
+		client.Action{Kind: client.ActionDelete, Path: "dir/modified", Revision: 1},
+		client.Action{Kind: client.ActionPut, Path: "dir/new", Content: []byte("new")},
+		client.Action{Kind: client.ActionPut, Path: "dir/file", Content: []byte("edited")},
+		client.Action{Kind: client.ActionPut, Path: "binary", Content: []byte("incoming")})
+	root := filepath.Join(t.TempDir(), "wc")
+	opts := wc.UpdateOptions{Depth: svn.DepthInfinity}
+	if _, err := c.Checkout(ctx, repo.URL(), root, 1, opts); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("break-move", func(t *testing.T) {
+		other := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, repo.URL(), other, 1, opts); err != nil {
+			t.Fatal(err)
+		}
+		from, to := filepath.Join(other, "dir"), filepath.Join(other, "moved")
+		if err := c.Move(ctx, from, to, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Update(ctx, other, 2, opts); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ResolveWithChoice(ctx, from, wc.ConflictWorking); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{from, to} {
+			info, err := c.WorkingInfo(ctx, name)
+			if err != nil || info.WorkingCopy.MovedFrom != "" || info.WorkingCopy.MovedTo != "" {
+				t.Fatalf("move still linked: %+v %v", info, err)
+			}
+		}
+	})
+	src, dst := filepath.Join(root, "dir"), filepath.Join(root, "moved")
+	if err := c.Move(ctx, src, dst, false); err != nil {
+		t.Fatal(err)
+	}
+	modified := filepath.Join(dst, "modified")
+	if err := os.WriteFile(modified, []byte("preserve"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(root, "nested")
+	if err := c.Move(ctx, filepath.Join(dst, "file"), nested, false); err != nil {
+		t.Fatal(err)
+	}
+	unversioned := filepath.Join(root, "gone", "local")
+	if err := os.WriteFile(unversioned, []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(root, "binary")
+	if err := os.WriteFile(bin, []byte("local"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Update(ctx, root, 2, opts); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("unversioned", func(t *testing.T) {
+		if got, err := os.ReadFile(unversioned); err != nil || string(got) != "keep" {
+			t.Errorf("local: %q %v", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "gone", "versioned")); !os.IsNotExist(err) {
+			t.Fatalf("versioned: %v", err)
+		}
+	})
+	t.Run("binary", func(t *testing.T) {
+		db, err := wc.Open(ctx, root, wc.Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		info, err := db.Info(ctx, bin)
+		if err != nil || info.Conflict == nil || info.Conflict.WorkingPath != "" {
+			t.Fatalf("binary conflict: %+v %v", info, err)
+		}
+		if got, err := os.ReadFile(bin); err != nil || string(got) != "local" {
+			t.Fatalf("binary: %q %v", got, err)
+		}
+	})
+	t.Run("skip-conflict", func(t *testing.T) {
+		commit(2, client.Action{Kind: client.ActionPut, Path: "binary", Content: []byte("later")})
+		if _, err := c.Update(ctx, root, 3, opts); err != nil {
+			t.Fatal(err)
+		}
+		info, err := c.WorkingInfo(ctx, bin)
+		if err != nil || info.WorkingCopy.Revision != 2 || info.WorkingCopy.Conflict == nil {
+			t.Fatalf("conflict not preserved: %+v %v", info, err)
+		}
+	})
+	t.Run("restore", func(t *testing.T) {
+		if err := os.Remove(bin); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Update(ctx, root, 2, opts); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(bin); err != nil || string(got) != "incoming" {
+			t.Fatalf("restored: %q %v", got, err)
+		}
+	})
+	t.Run("move", func(t *testing.T) {
+		if err := c.ResolveWithChoice(ctx, src, wc.ConflictMineConflict); err != nil {
+			t.Fatal(err)
+		}
+		info, err := c.WorkingInfo(ctx, modified)
+		if err != nil || info.WorkingCopy.Conflict == nil || !info.WorkingCopy.Conflict.Tree {
+			t.Fatalf("missing tree conflict: %+v %v", info, err)
+		}
+		if got, err := os.ReadFile(nested); err != nil || string(got) != "edited" {
+			t.Fatalf("nested: %q %v", got, err)
+		}
+		for name, want := range map[string]string{"new": "new", "modified": "preserve"} {
+			if got, err := os.ReadFile(filepath.Join(dst, name)); err != nil || string(got) != want {
+				t.Fatalf("%s: %q %v", name, got, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(dst, "old")); !os.IsNotExist(err) {
+			t.Fatalf("old: %v", err)
+		}
+	})
 }
 
 func TestMergeEditor(t *testing.T) {
@@ -282,6 +437,24 @@ func TestMergeEditor(t *testing.T) {
 	commit(2, client.Action{Kind: client.ActionPut, Path: "src/missing", Content: []byte("changed")})
 	commit(3, client.Action{Kind: client.ActionPut, Path: "src/sub/file", Content: []byte("first")})
 	commit(4, client.Action{Kind: client.ActionPut, Path: "src/sub/file", Content: []byte("second")})
+	t.Run("eol-property", func(t *testing.T) {
+		commit(5, client.Action{Kind: client.ActionSetProperty, Path: "src/sub/file", PropertyName: props.EOLStyle, PropertyValue: []byte("CRLF")})
+		root := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, url+"/src", root, 5, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(root, "sub", "file")
+		if err := os.WriteFile(file, []byte("second\nlocal\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		opts := client.MergeOptions{Depth: svn.DepthInfinity, Ranges: []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 5}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 6}}}}
+		if err := c.Merge(ctx, url+"/src", root, opts); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(file); err != nil || string(got) != "second\r\nlocal\r\n" {
+			t.Fatalf("translated %q %v", got, err)
+		}
+	})
 	for _, mode := range []string{"origin", "absent-dir", "versioned", "delete-edited"} {
 		t.Run(mode, func(t *testing.T) {
 			root := filepath.Join(t.TempDir(), "wc")
@@ -337,6 +510,24 @@ func TestMergeEditor(t *testing.T) {
 			}
 		})
 	}
+	t.Run("shadowed", func(t *testing.T) {
+		w := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, url+"/src", w, 3, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(filepath.Join(w, "sub")); err != nil {
+			t.Fatal(err)
+		}
+		shadow := false
+		opts := client.MergeOptions{IgnoreAncestry: true, Depth: svn.DepthInfinity, Ranges: []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 3}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 4}}}, Notify: func(n notify.Notify) {
+			if n.Action == notify.ActionUpdateShadowed && n.ContentState == 'U' && n.Path == filepath.Join(w, "sub", "file") {
+				shadow = true
+			}
+		}}
+		if err := c.Merge(ctx, url+"/src", w, opts); err != nil || !shadow {
+			t.Fatalf("missing shadow notification: %v", err)
+		}
+	})
 	t.Run("replace-history", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "wc")
 		if _, err := c.Checkout(ctx, url+"/src", root, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
@@ -677,6 +868,36 @@ func TestMergeAcrossCopyGap(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "f")); !os.IsNotExist(err) {
 		t.Fatalf("intermediate addition not removed: %v", err)
 	}
+	t.Run("deleted-subtree", func(t *testing.T) {
+		w := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, url+"/src", w, 5, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		f := filepath.Join(w, "f")
+		if err := c.SetProperty(ctx, f, props.Mergeinfo, []byte("/branch/f:5"), false); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Merge(ctx, url+"/branch", w, client.MergeOptions{Depth: svn.DepthInfinity, Ranges: []svn.RevisionRange{{Start: rev(4), End: rev(5)}}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(f); !os.IsNotExist(err) {
+			t.Fatalf("parent deletion not applied: %v", err)
+		}
+	})
+	t.Run("added-history", func(t *testing.T) {
+		commit(5, client.Action{Kind: client.ActionPut, Path: "branch/new", Content: []byte("new")}, client.Action{Kind: client.ActionSetProperty, Path: "branch/new", PropertyName: props.Mergeinfo, PropertyValue: []byte("/other:2")})
+		w := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, url+"/dst", w, 6, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Merge(ctx, url+"/branch", w, client.MergeOptions{Depth: svn.DepthInfinity, Ranges: []svn.RevisionRange{{Start: rev(4), End: rev(6)}}}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := c.WorkingInfo(ctx, filepath.Join(w, "new"))
+		if err != nil || string(info.WorkingCopy.WorkingProperties[props.Mergeinfo]) != "/branch/new:6\n/other:2" {
+			t.Fatalf("added history: %+v %v", info, err)
+		}
+	})
 }
 
 func TestMergeEmitsNotifications(t *testing.T) {
@@ -736,6 +957,35 @@ func TestAutomaticMergeUsesCommonHistoryAndEligibleRevisions(t *testing.T) {
 	if _, err := instance.Checkout(ctx, rootURL+"/trunk", working, 3, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("mergeinfo-pegs", func(t *testing.T) {
+		old := filepath.Join(t.TempDir(), "old")
+		if _, err := instance.Checkout(ctx, rootURL, old, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		if err := instance.SetProperty(ctx, working, props.Mergeinfo, []byte("/branch:3"), false); err != nil {
+			t.Fatal(err)
+		}
+		defer instance.SetProperty(ctx, working, props.Mergeinfo, nil, false)
+		for _, peg := range []string{"", "@2"} {
+			revs, err := instance.MergeinfoRevisions(ctx, filepath.Join(old, "branch"), working+peg, svn.Revision{}, true, 1, svn.InvalidRevnum)
+			if err != nil || peg == "" && (len(revs) != 1 || revs[0] != 3) || peg != "" && len(revs) != 0 {
+				t.Fatalf("peg %q: %v %v", peg, revs, err)
+			}
+		}
+	})
+	t.Run("cousins", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "wc")
+		if _, err := instance.Checkout(ctx, rootURL+"/trunk", target, 3, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		if err := instance.MergeTwoSources(ctx, client.DiffTarget{Target: rootURL + "/trunk@3"}, client.DiffTarget{Target: rootURL + "/branch@3"}, target, client.MergeOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := instance.WorkingInfo(ctx, target)
+		if err != nil || string(info.WorkingCopy.WorkingProperties[props.Mergeinfo]) != "/branch:2-3" {
+			t.Fatalf("cousin mergeinfo: %+v %v", info, err)
+		}
+	})
 	if err := instance.Merge(ctx, rootURL+"/branch", working, client.MergeOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
@@ -840,6 +1090,17 @@ func TestMergeRecordsPropertyConflict(t *testing.T) {
 	description, err := instance.DescribeConflict(ctx, file)
 	if err != nil || description == nil || !description.Property {
 		t.Fatalf("property conflict = %#v, error = %v", description, err)
+	}
+	reject, err := os.ReadFile(description.PropertyRejectPath)
+	if err != nil || !strings.Contains(string(reject), "base=======\ntheirs") {
+		t.Errorf("property reject: %q %v", reject, err)
+	}
+	if err := instance.ResolveWithChoice(ctx, file, wc.ConflictTheirs); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := instance.WorkingInfo(ctx, file)
+	if err != nil || string(resolved.WorkingCopy.WorkingProperties["custom"]) != "theirs" {
+		t.Fatalf("resolved: %+v %v", resolved, err)
 	}
 }
 

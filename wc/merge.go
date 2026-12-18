@@ -1,9 +1,7 @@
 package wc
 
 import (
-	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,22 +11,31 @@ import (
 )
 
 func (database *Database) RecordPropertyConflict(ctx context.Context, targetPath string, propertyNames []string, mine, theirs svn.Props) error {
+	return database.RecordPropertyMergeConflict(ctx, targetPath, propertyNames, nil, mine, theirs)
+}
+
+// RecordPropertyMergeConflict keeps the incoming left side distinct from WC BASE.
+func (database *Database) RecordPropertyMergeConflict(ctx context.Context, targetPath string, propertyNames []string, original, mine, theirs svn.Props) error {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
 	}
-	rejectName := filepath.Base(targetPath) + ".prej"
-	var reject bytes.Buffer
-	for _, name := range propertyNames {
-		fmt.Fprintf(&reject, "Trying to change property '%s'\n", name)
-		fmt.Fprintf(&reject, "but the property has been locally changed from %q to %q.\n", mine[name], theirs[name])
+	if original == nil {
+		original = info.BaseProperties
 	}
-	return database.recordMergeMarkers(ctx, info, info.Revision, "prop", []string{rejectName}, [][]byte{reject.Bytes()})
+	names := make(svn.Props)
+	keys := skel.NewList()
+	for _, name := range propertyNames {
+		names[name] = nil
+		keys.Children = append(keys.Children, skel.NewString(name))
+	}
+	reject := propertyRejectContents(names, original, mine, theirs)
+	return database.recordMergeMarkers(ctx, info, info.Revision, "prop", []string{filepath.Base(info.Path) + ".prej"}, [][]byte{reject}, keys, skel.PropsToProplist(original), skel.PropsToProplist(mine), skel.PropsToProplist(theirs))
 }
 
 // libsvn_wc/conflicts.c:345-496. Markers are WC-relative, never overwrite
 // an unrelated file or follow an existing symlink at a suggested name.
-func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, end svn.Revnum, kind string, names []string, contents [][]byte) (err error) {
+func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, end svn.Revnum, kind string, names []string, contents [][]byte, details ...*skel.Node) (err error) {
 	root, err := database.Info(ctx, database.wcRoot)
 	if err != nil {
 		return err
@@ -43,7 +50,7 @@ func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, en
 	}()
 	markers := skel.NewList()
 	dir := filepath.Dir(info.Path)
-	if info.Path == database.wcRoot {
+	if info.Kind == svn.NodeDir {
 		dir = info.Path
 		names[0] = "dir_conflicts.prej"
 	}
@@ -73,6 +80,7 @@ func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, en
 	}
 	editor := &updateEditor{database: database, repositoryBase: root.RepositoryPath, target: end}
 	record := skel.NewList(skel.NewString(kind), markers)
+	record.Children = append(record.Children, details...)
 	return database.appendConflictRecord(ctx, editor, info.RelativePath, info.Kind, record)
 }
 

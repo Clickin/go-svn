@@ -96,6 +96,17 @@ func TestClientParity(t *testing.T) {
 	write("wc/a", "one\nnext\n")
 	runCLI(t, "ci", "-medit", "wc/a")
 	runCLI(t, "up", "wc")
+	t.Run("merge-extensions", func(t *testing.T) {
+		runCLI(t, "co", "-r1", url, "merge-wc")
+		write("merge-wc/a", "o ne\n")
+		runCLI(t, "merge", "-x", "-w", "-c2", url, "merge-wc")
+		if got, err := os.ReadFile("merge-wc/a"); err != nil || string(got) != "o ne\nnext\n" {
+			t.Fatalf("%q %v", got, err)
+		}
+	})
+	t.Run("merge-ranges", func(t *testing.T) {
+		runCLI(t, "merge", "--dry-run", "-r2:1", "-c2", url, "wc")
+	})
 	t.Run("urls", func(t *testing.T) {
 		if got := runCLI(t, "diff", url+"/a", url+"/b"); !strings.Contains(got, "+two") {
 			t.Fatal(got)

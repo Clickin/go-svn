@@ -968,6 +968,11 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 		if info.Conflict.Tree {
 			switch choice {
 			case ConflictWorking, ConflictMine:
+				if choice == ConflictWorking && info.Conflict.Operation == "update" && info.Conflict.TreeReason == "moved-away" && info.MovedTo != "" && !info.Conflict.Text && !info.Conflict.Property {
+					return database.resolveMovedUpdate(ctx, info, true)
+				}
+			case ConflictMineConflict:
+				return database.resolveMovedUpdate(ctx, info, false)
 			case ConflictTheirs:
 				if info.Conflict.Operation == "merge" || info.Presence == PresenceNotPresent {
 					return svn.ErrClientConflictOptionNotApplicable
@@ -1053,8 +1058,12 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 			}
 		}
 	}
-	_, err = database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET conflict_old=NULL, conflict_new=NULL, conflict_working=NULL,
-		prop_reject=NULL, tree_conflict_data=NULL, conflict_data=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, info.RelativePath)
+	return database.clearConflict(ctx, info.RelativePath)
+}
+
+func (database *Database) clearConflict(ctx context.Context, relpath string) error {
+	_, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET conflict_old=NULL, conflict_new=NULL, conflict_working=NULL,
+		prop_reject=NULL, tree_conflict_data=NULL, conflict_data=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath)
 	return err
 }
 

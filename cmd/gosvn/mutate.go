@@ -740,11 +740,23 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	mixed := flags.Bool("allow-mixed-revisions", false, "allow mixed revisions")
 	reintegrate := flags.Bool("reintegrate", false, "reintegrate branch")
 	depth := depthFlag(flags, svn.DepthUnknown)
-	revision := flags.String("revision", "", "revision range")
-	flags.StringVar(revision, "r", "", "revision range")
-	changes := stringListFlag{}
-	flags.Var(&changes, "change", "change number")
-	flags.Var(&changes, "c", "change number")
+	extensions := flags.String("extensions", "", "diff options")
+	flags.StringVar(extensions, "x", "", "diff options")
+	var ranges []svn.RevisionRange
+	addRange := func(value string) error {
+		r, err := parseRevisionRanges(value)
+		ranges = append(ranges, r...)
+		return err
+	}
+	addChange := func(value string) error {
+		r, err := parseChangeRanges([]string{value})
+		ranges = append(ranges, r...)
+		return err
+	}
+	flags.Func("revision", "revision range", addRange)
+	flags.Func("r", "revision range", addRange)
+	flags.Func("change", "change number", addChange)
+	flags.Func("c", "change number", addChange)
 	recordOnly := flags.Bool("record-only", false, "record mergeinfo only")
 	ignoreAncestry := flags.Bool("ignore-ancestry", false, "ignore ancestry")
 	dryRun := flags.Bool("dry-run", false, "do not change working copy")
@@ -756,18 +768,9 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	if flags.NArg() < 1 || flags.NArg() > 3 {
 		return fmt.Errorf("merge requires source and optional target")
 	}
-	if *revision != "" && len(changes) != 0 {
-		return fmt.Errorf("--revision and --change are mutually exclusive")
-	}
-	ranges, err := parseRevisionRanges(*revision)
+	x, err := diffExtensions(*extensions)
 	if err != nil {
 		return err
-	}
-	if len(changes) != 0 {
-		ranges, err = parseChangeRanges(changes)
-		if err != nil {
-			return err
-		}
 	}
 	accept, err := parseAccept(*acceptValue)
 	if err != nil {
@@ -779,7 +782,7 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	if *depth == svn.DepthUnknown {
 		*depth = svn.DepthInfinity
 	}
-	options := client.MergeOptions{Ranges: ranges, Depth: *depth, AllowMixedRevisions: *mixed, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
+	options := client.MergeOptions{IgnoreSpaceChange: x.IgnoreSpaceChange, IgnoreAllSpace: x.IgnoreAllSpace, IgnoreEOL: x.IgnoreEOL, Ranges: ranges, Depth: *depth, AllowMixedRevisions: *mixed, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
 	var summarize func()
 	options.Notify, summarize = cmd.conflictSummary()
 	defer summarize()

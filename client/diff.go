@@ -275,7 +275,11 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 			if _, err := fmt.Fprintf(output, "diff --git %s %s\n", oldPath, newPath); err != nil {
 				return err
 			}
-			if status == 'M' && !newNode.copied && len(oldNode.properties[props.Special]) != 0 && len(newNode.properties[props.Special]) != 0 && textChanged {
+			if status == 'M' && kind == svn.NodeFile && !newNode.copied && gitFileMode(oldNode) != gitFileMode(newNode) {
+				if _, err := fmt.Fprintf(output, "old mode %s\nnew mode %s\n", gitFileMode(oldNode), gitFileMode(newNode)); err != nil {
+					return err
+				}
+			} else if status == 'M' && !newNode.copied && len(oldNode.properties[props.Special]) != 0 && len(newNode.properties[props.Special]) != 0 && textChanged {
 				blob := func(data []byte) []byte {
 					h := sha1.New()
 					fmt.Fprintf(h, "blob %d\x00", len(data))
