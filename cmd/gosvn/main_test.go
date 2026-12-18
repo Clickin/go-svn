@@ -301,13 +301,49 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, test := range []string{"safeCrop", "targetDelete", "logPeg", "logPaths", "relativeProps", "summaryWC", "recheckout", "pegCheckout", "mkdirPeg", "propChecks", "legacyExternal", "forceUpdate", "summary", "logEnd", "inherit", "ignoredTarget", "subdir", "sticky", "staleLock", "partial", "mixedCopy", "infoWC", "exclude", "nestedAdd", "obstruct", "missing", "noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete", "switchCommit", "shallowCopy", "copyDelete", "propPeg", "reverseElide", "nestedWarning", "externalSummary", "importRules"} {
+	for _, test := range []string{"safeCrop", "targetDelete", "logPeg", "logPaths", "relativeProps", "summaryWC", "recheckout", "pegCheckout", "mkdirPeg", "propChecks", "legacyExternal", "forceUpdate", "summary", "logEnd", "inherit", "ignoredTarget", "subdir", "sticky", "staleLock", "partial", "mixedCopy", "infoWC", "exclude", "nestedAdd", "obstruct", "missing", "noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete", "switchCommit", "shallowCopy", "copyDelete", "propPeg", "reverseElide", "nestedWarning", "externalSummary", "importRules", "exportVersioned", "logValidation", "commitLock"} {
 		t.Run(test, func(t *testing.T) {
 			w := filepath.Join(t.TempDir(), "wc")
 			runCLI(t, "co", "-r1", url, w)
 			src := filepath.Join(w, "src")
 			a, b := filepath.Join(src, "a"), filepath.Join(src, "b")
 			switch test {
+			case "exportVersioned":
+				out := filepath.Join(t.TempDir(), "export")
+				write(filepath.Join(src, "private"), "secret")
+				if got := runCLI(t, "export", src, out); !strings.Contains(got, "A    "+filepath.Join(out, "a")) {
+					t.Error(got)
+				}
+				if _, err := os.Stat(filepath.Join(out, "private")); !os.IsNotExist(err) {
+					t.Fatal("unversioned file exported")
+				}
+				runCLI(t, "export", "-r2", url+"/src/new@2", out)
+				if _, err := os.Stat(filepath.Join(out, "new")); err != nil {
+					t.Fatal(err)
+				}
+			case "logValidation":
+				for input, code := range map[string]string{"a\x00b": "E205008", "a\nb\r\n": "E135000"} {
+					name := filepath.Join(t.TempDir(), "message")
+					write(name, input)
+					var stdout, stderr bytes.Buffer
+					if run(ctx, []string{"ci", "-F", name, a}, strings.NewReader(""), &stdout, &stderr) == 0 || !strings.Contains(stderr.String(), code) {
+						t.Errorf("log error: %s", stderr.String())
+					}
+				}
+			case "commitLock":
+				db, err := wc.Open(ctx, w, wc.Options{Writable: true})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				lock, err := db.AcquireLock(ctx, src, -1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Release(ctx)
+				if _, err := client.New(nil).Commit(ctx, w, wc.CommitOptions{Depth: svn.DepthInfinity}); !errors.Is(err, svn.ErrWCLocked) {
+					t.Fatalf("locked commit: %v", err)
+				}
 			case "copyDelete":
 				dst := filepath.Join(w, "branch")
 				runCLI(t, "cp", src, dst)

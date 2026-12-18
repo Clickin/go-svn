@@ -206,6 +206,7 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	flags.StringVar(message, "m", "", "log message")
 	messageFile := flags.String("file", "", "read log message from file")
 	flags.StringVar(messageFile, "F", "", "read log message from file")
+	forceLog := flags.Bool("force-log", false, "allow a versioned log message file")
 	depthValue := flags.String("depth", "infinity", "commit depth")
 	keepLocks := flags.Bool("no-unlock", false, "keep locks")
 	keepChangelists := flags.Bool("keep-changelists", false, "retain changelists")
@@ -214,6 +215,13 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	flags.Var(&changelists, "changelist", "operate only on changelist")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *messageFile != "" && !*forceLog {
+		if _, err := cmd.client.WorkingInfo(ctx, *messageFile); err == nil {
+			return svn.NewError(svn.ErrCLLogMessageIsVersionedFile, "Log message file is a versioned file; use '--force-log' to override")
+		} else if !errors.Is(err, svn.ErrWCPathNotFound) && !errors.Is(err, svn.ErrWCNotWorkingCopy) {
+			return err
+		}
 	}
 	logMessage, err := cmd.logMessage(*message, *messageFile)
 	if err != nil {
@@ -567,6 +575,8 @@ func (cmd *command) unlock(ctx context.Context, args []string) error {
 
 func (cmd *command) export(ctx context.Context, args []string) error {
 	flags := newFlagSet("export", cmd.stderr)
+	native := flags.String("native-eol", "", "native line ending style")
+	ignoreKeywords := flags.Bool("ignore-keywords", false, "do not expand keywords")
 	depth := depthFlag(flags, svn.DepthInfinity)
 	revision := flags.String("revision", "", "revision")
 	flags.StringVar(revision, "r", "", "revision")
@@ -582,9 +592,13 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	rev, err := cmd.client.Export(ctx, flags.Arg(0), flags.Arg(1), client.ExportOptions{Depth: depth, InfoOptions: client.InfoOptions{Revision: parsed}, Force: *force, IgnoreExternals: *ignoreExternals})
+	rev, err := cmd.client.Export(ctx, flags.Arg(0), flags.Arg(1), client.ExportOptions{Depth: depth, InfoOptions: client.InfoOptions{Revision: parsed}, Force: *force, IgnoreExternals: *ignoreExternals, NativeEOL: *native, IgnoreKeywords: *ignoreKeywords})
 	if err == nil {
-		fmt.Fprintf(cmd.stdout, "Exported revision %d.\n", rev)
+		if rev.IsValid() && isURL(flags.Arg(0)) {
+			fmt.Fprintf(cmd.stdout, "Exported revision %d.\n", rev)
+		} else {
+			fmt.Fprintln(cmd.stdout, "Export complete.")
+		}
 	}
 	return err
 }
@@ -915,7 +929,18 @@ func (cmd *command) logMessage(value, filename string) (string, error) {
 	}
 	if filename != "" {
 		contents, err := os.ReadFile(filename)
-		return string(contents), err
+		if err != nil {
+			return "", err
+		}
+		value = string(contents)
+		if strings.IndexByte(value, 0) >= 0 {
+			return "", svn.NewError(svn.ErrCLBadLogMessage, "Log message contains a zero byte")
+		}
+		var normalized strings.Builder
+		if err := props.Translate(strings.NewReader(value), &normalized, "LF", nil, false, false); err != nil {
+			return "", svn.Wrap(svn.ErrIOInconsistentEol, "Error normalizing log message to internal format", err)
+		}
+		return normalized.String(), nil
 	}
 	if cmd.global.messageSet {
 		return value, nil

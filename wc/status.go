@@ -539,13 +539,8 @@ func (database *Database) matchesPristine(ctx context.Context, info *Info, speci
 }
 
 func propertyStatus(base, working svn.Props) StatusKind {
-	if len(base) != len(working) {
+	if !propsEqual(base, working) {
 		return StatusModified
-	}
-	for name, value := range base {
-		if !bytes.Equal(value, working[name]) {
-			return StatusModified
-		}
 	}
 	return StatusNormal
 }

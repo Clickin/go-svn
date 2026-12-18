@@ -481,10 +481,16 @@ func sendPropertyChanges(ctx context.Context, change func(context.Context, strin
 	}
 	sort.Strings(ordered)
 	for _, name := range ordered {
-		if bytes.Equal(base[name], working[name]) {
+		old, was := base[name]
+		value, present := working[name]
+		if propertyEqual(old, was, value, present) {
 			continue
 		}
-		if err := change(ctx, name, working[name]); err != nil {
+		// A proplist key can hold nil; a delta editor reserves nil for removal.
+		if present && value == nil {
+			value = []byte{}
+		}
+		if err := change(ctx, name, value); err != nil {
 			return err
 		}
 	}

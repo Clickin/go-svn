@@ -27,10 +27,10 @@ func (client *Client) MergeSummary(ctx context.Context, source, target string) (
 
 type automaticMerge struct {
 	MergeSummary
-	targetHistory        mergeinfo.Mergeinfo
-	sourceURL, targetURL string
-	targetBase           svn.Revnum
-	targetGap            bool
+	sourceHistory, targetHistory mergeinfo.Mergeinfo
+	sourceURL, targetURL         string
+	targetBase                   svn.Revnum
+	targetGap                    bool
 }
 
 func (client *Client) findAutomaticMerge(ctx context.Context, source, target string) (automaticMerge, error) {
@@ -63,6 +63,7 @@ func (client *Client) findAutomaticMerge(ctx context.Context, source, target str
 	if err != nil {
 		return s, err
 	}
+	s.sourceHistory = sourceHistory
 	s.Ancestor = commonRevision(sourceHistory, s.targetHistory)
 	if !s.Ancestor.IsValid() {
 		return s, svn.ErrClientUnrelatedResources
@@ -160,9 +161,18 @@ func (client *Client) WorkingCopyMergeinfo(ctx context.Context, targetPath strin
 	if err != nil {
 		return nil, err
 	}
+	base := svn.InvalidRevnum
 	for current := target; ; current = filepath.Dir(current) {
 		info, infoErr := database.Info(ctx, current)
 		if infoErr == nil {
+			// mergeinfo.c:get_wc_mergeinfo: don't inherit across a revision gap.
+			if current == target {
+				if info.OperationDepth == 0 {
+					base = info.Revision
+				}
+			} else if base.IsValid() && (base < info.ChangedRevision || base > info.Revision) {
+				break
+			}
 			if value, ok := info.WorkingProperties[props.Mergeinfo]; ok {
 				parsed, err := mergeinfo.Parse(string(value))
 				if err != nil {

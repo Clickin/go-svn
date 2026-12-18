@@ -139,18 +139,29 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	editorAnchor := targetPath
 	if target != "" {
 		info, err := database.Info(ctx, targetPath)
-		if err == nil && info.Conflict != nil && info.Conflict.Tree && switchURL == "" {
-			if options.Notify != nil {
-				options.Notify(notify.Notify{Action: notify.ActionSkip, Path: targetPath, ContentState: 'C'})
+		if switchURL == "" {
+			for current := targetPath; ; current = filepath.Dir(current) {
+				node, nodeErr := database.InfoIncludingConflicts(ctx, current)
+				if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
+					return svn.InvalidRevnum, nodeErr
+				}
+				if node != nil && node.Conflict != nil && node.Conflict.Tree {
+					if options.Notify != nil {
+						options.Notify(notify.Notify{Action: notify.ActionSkip, Path: targetPath, ContentState: 'C'})
+					}
+					return svn.InvalidRevnum, nil
+				}
+				if current == database.wcRoot {
+					break
+				}
 			}
-			return svn.InvalidRevnum, nil
 		}
 		if err != nil || info.Kind != svn.NodeDir || !database.isSwitched(ctx, info) {
 			editorAnchor = filepath.Dir(targetPath)
 			options.switchTarget = filepath.Base(targetPath)
 		}
 		anchor, err := database.Info(ctx, editorAnchor)
-		if errors.Is(err, svn.ErrWCPathNotFound) && options.Parents {
+		if options.Parents && (errors.Is(err, svn.ErrWCPathNotFound) || err == nil && anchor.Presence == PresenceExcluded) {
 			parentOptions := options
 			parentOptions.SetDepth = nil
 			parentOptions.Depth = svn.DepthEmpty
@@ -158,7 +169,13 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 				anchor, err = database.Info(ctx, editorAnchor)
 			}
 		}
-		if errors.Is(err, svn.ErrWCPathNotFound) {
+		if err == nil && anchor.Schedule == ScheduleAdd {
+			if options.Notify != nil {
+				options.Notify(notify.Notify{Action: notify.ActionSkip, Path: targetPath, SkipReason: "Has no versioned parent"})
+			}
+			return svn.InvalidRevnum, nil
+		}
+		if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && (anchor.Presence == PresenceNotPresent || anchor.Presence == PresenceExcluded) {
 			return svn.InvalidRevnum, svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy", editorAnchor))
 		}
 		if err != nil {
@@ -185,7 +202,12 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	// Matches libsvn_client/update.c and switch.c: both disable send_copyfrom_args.
 	var reporter ra.Reporter
 	if switchURL == "" {
-		reporter, err = session.DoUpdate(ctx, revision, options.switchTarget, options.Depth, false, false, editor)
+		// update.c:548. Non-sticky infinity respects the reported ambient depths.
+		depth := options.Depth
+		if depth == svn.DepthInfinity && options.SetDepth == nil {
+			depth = svn.DepthUnknown
+		}
+		reporter, err = session.DoUpdate(ctx, revision, options.switchTarget, depth, false, false, editor)
 	} else {
 		reporter, err = session.DoSwitch(ctx, revision, options.switchTarget, options.Depth, switchURL, false, options.IgnoreAncestry, editor)
 	}

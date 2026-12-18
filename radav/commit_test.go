@@ -25,6 +25,25 @@ type recordedDAVRequest struct {
 	body   string
 }
 
+func TestCommitEmptyProperty(t *testing.T) {
+	dir := &commitDir{properties: make(svn.Props)}
+	file := &commitFile{properties: make(svn.Props)}
+	for _, change := range []func(context.Context, string, []byte) error{dir.ChangeProp, file.ChangeProp} {
+		if err := change(t.Context(), "empty", []byte{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := change(t.Context(), "gone", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, props := range []svn.Props{dir.properties, file.properties} {
+		body, err := propertyUpdateXML(props, nil)
+		if err != nil || !bytes.Contains(body, []byte("<D:set><D:prop><C:empty")) || !bytes.Contains(body, []byte("<D:remove><D:prop><C:gone")) {
+			t.Errorf("PROPPATCH %s: %v", body, err)
+		}
+	}
+}
+
 func TestHTTPv2CommitEditorRequestSequence(t *testing.T) {
 	var mutex sync.Mutex
 	var requests []recordedDAVRequest

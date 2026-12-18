@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -28,6 +29,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 	if err != nil {
 		return err
 	}
+	var failed error
 	for _, external := range externals {
 		definition := filepath.Join(database.RootPath(), filepath.FromSlash(external.DefinitionPath))
 		rel, err := filepath.Rel(target, definition)
@@ -51,20 +53,43 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 		}
 		visited[key] = true
 		if err := client.updateExternal(ctx, database, external, repositoryURL, destination, options, visited); err != nil {
-			return err
+			if !errors.Is(err, svn.ErrRAIllegalURL) && !errors.Is(err, svn.ErrWCBadPath) {
+				return err
+			}
+			if options.Notify != nil {
+				options.Notify(notify.Notify{Action: notify.ActionFailedExternal, Path: destination, Error: err})
+			}
+			failed = &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: "Failure occurred processing one or more externals definitions", Child: err}
 		}
 		delete(visited, key)
 	}
-	return nil
+	return failed
 }
 
 func (client *Client) reconcileExternals(ctx context.Context, database *wc.Database, targetPath string, previous []wc.External, options wc.UpdateOptions) error {
+	if options.SetDepth != nil {
+		options.Depth = *options.SetDepth
+	}
+	target, err := filepath.Abs(targetPath)
+	if err != nil {
+		return err
+	}
 	current, err := database.Externals(ctx)
 	if err != nil {
 		return err
 	}
 	present := make(map[string]bool, len(current))
 	for _, external := range current {
+		if options.SetDepth != nil && options.Depth < svn.DepthInfinity {
+			definition := filepath.Join(database.RootPath(), filepath.FromSlash(external.DefinitionPath))
+			rel, err := filepath.Rel(target, definition)
+			if err != nil {
+				return err
+			}
+			if filepath.IsLocal(rel) {
+				continue
+			}
+		}
 		present[external.LocalPath] = true
 	}
 	for _, external := range previous {
@@ -85,7 +110,8 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 	if operative.Kind == svn.RevisionUnspecified {
 		operative = external.Peg
 	}
-	target, err := client.resolveTarget(ctx, repositoryURL, InfoOptions{PegRevision: external.Peg, Revision: operative})
+	// ParseExternals already split the peg. Legacy DIR URL treats @ literally.
+	target, err := client.resolveTarget(ctx, repositoryURL+"@", InfoOptions{PegRevision: external.Peg, Revision: operative})
 	if err != nil {
 		return err
 	}
@@ -94,6 +120,18 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 	kind, err := target.session.CheckPath(ctx, target.path, revision)
 	if err != nil {
 		return err
+	}
+	if kind == svn.NodeNone {
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' at revision %d doesn't exist", repositoryURL, revision))
+	}
+	if kind == svn.NodeFile {
+		root, err := wc.FindRoot(ctx, filepath.Dir(destination))
+		if err != nil {
+			return err
+		}
+		if root != parent.RootPath() {
+			return svn.NewError(svn.ErrWCBadPath, fmt.Sprintf("Cannot insert a file external defined on '%s' into the working copy '%s'.", filepath.Join(parent.RootPath(), external.DefinitionPath), root))
+		}
 	}
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionExternalBegin, Path: destination})

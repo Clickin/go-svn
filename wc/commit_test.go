@@ -18,6 +18,21 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestCommitEmptyPropertyChanges(t *testing.T) {
+	base, working := svn.Props{"old": nil}, svn.Props{"new": nil}
+	if propertyStatus(base, working) != StatusModified {
+		t.Error("empty property rename was not detected")
+	}
+	got := svn.Props{}
+	err := sendPropertyChanges(t.Context(), func(_ context.Context, name string, value []byte) error {
+		got[name] = value
+		return nil
+	}, base, working)
+	if err != nil || len(got) != 2 || got["new"] == nil || got["old"] != nil {
+		t.Fatalf("changes %#v: %v", got, err)
+	}
+}
+
 func TestCommitErrorChain(t *testing.T) {
 	item := &Info{Path: "f", Kind: svn.NodeFile}
 	for _, code := range []svn.Code{svn.ErrFSConflict, svn.ErrRAOutOfDate, svn.ErrFSTxnOutOfDate} {

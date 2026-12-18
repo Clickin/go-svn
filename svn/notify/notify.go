@@ -46,6 +46,7 @@ const (
 	ActionCommitCopied
 	ActionUpdateShadowed
 	ActionPatchHunk
+	ActionFailedExternal
 )
 
 type Notify struct {

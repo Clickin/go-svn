@@ -51,6 +51,28 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 		t.Fatalf("file external contents = %q, error = %v", contents, err)
 	}
 
+	t.Run("local-definition", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "wc")
+		if _, err := instance.Checkout(ctx, rootURL+"/trunk", root, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		added := filepath.Join(root, "added")
+		if err := os.Mkdir(added, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := instance.Add(ctx, added, wc.AddOptions{Depth: svn.DepthEmpty}); err != nil {
+			t.Fatal(err)
+		}
+		if err := instance.SetProperty(ctx, added, "svn:externals", []byte("^/library ext"), false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := instance.Update(ctx, root, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(added, "ext", "file")); err != nil {
+			t.Fatal(err)
+		}
+	})
 	ignored := filepath.Join(t.TempDir(), "ignored")
 	if _, err := instance.Checkout(ctx, rootURL+"/trunk", ignored, 1, wc.UpdateOptions{Depth: svn.DepthInfinity, IgnoreExternals: true}); err != nil {
 		t.Fatal(err)
@@ -69,6 +91,28 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(working, name)); !os.IsNotExist(err) {
 			t.Fatalf("removed external %s remains: %v", name, err)
 		}
+	}
+}
+
+func TestUpdateAmbientDepth(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	if _, err := c.Mucc(ctx, repo.URL(), []client.Action{{Kind: client.ActionPut, Path: "f", Content: []byte("file")}}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("seed")}}); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(t.TempDir(), "wc")
+	if _, err := c.Checkout(ctx, repo.URL(), root, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Update(ctx, root, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "f")); !os.IsNotExist(err) {
+		t.Fatalf("non-sticky update deepened checkout: %v", err)
 	}
 }
 

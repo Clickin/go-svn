@@ -385,6 +385,41 @@ func TestMergeEditor(t *testing.T) {
 			t.Fatalf("committed history: %v %v", i, err)
 		}
 	})
+	t.Run("shallow-operative", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, url+"/src", root, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		rev := func(n svn.Revnum) svn.Revision { return svn.Revision{Kind: svn.RevisionNumber, Number: n} }
+		if err := c.Merge(ctx, url+"/src", root, client.MergeOptions{Depth: svn.DepthFiles, Ranges: []svn.RevisionRange{{Start: rev(2), End: rev(3)}}}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := c.WorkingInfo(ctx, root)
+		if err != nil || string(info.WorkingCopy.WorkingProperties[props.Mergeinfo]) != "/src:3" {
+			t.Fatalf("shallow record: %+v %v", info, err)
+		}
+	})
+	t.Run("untouched-elision", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, url+"/src", root, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		sub := filepath.Join(root, "sub")
+		if err := c.SetProperty(ctx, sub, props.Mergeinfo, []byte("/src/sub:3"), false); err != nil {
+			t.Fatal(err)
+		}
+		rev := func(n svn.Revnum) svn.Revision { return svn.Revision{Kind: svn.RevisionNumber, Number: n} }
+		if err := c.Merge(ctx, url+"/src", root, client.MergeOptions{Depth: svn.DepthInfinity, Ranges: []svn.RevisionRange{{Start: rev(2), End: rev(3)}}}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := c.WorkingInfo(ctx, sub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := info.WorkingCopy.WorkingProperties[props.Mergeinfo]; ok {
+			t.Fatal("redundant subtree mergeinfo")
+		}
+	})
 	t.Run("deepen", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "wc")
 		if _, err := c.Checkout(ctx, url+"/dst", root, 5, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
@@ -602,6 +637,45 @@ func TestMergeEditor(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestMergeAcrossCopyGap(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	url := repo.URL()
+	commit := func(n svn.Revnum, actions ...client.Action) {
+		t.Helper()
+		if _, err := c.Mucc(ctx, url, actions, client.MuccOptions{BaseRevision: n, RevisionProperties: svn.Props{"svn:log": []byte("test")}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit(0, client.Action{Kind: client.ActionMkdir, Path: "src"}, client.Action{Kind: client.ActionMkdir, Path: "dst"})
+	commit(1, client.Action{Kind: client.ActionPut, Path: "src/f", Content: []byte("new")})
+	commit(2, client.Action{Kind: client.ActionMkdir, Path: "other"})
+	commit(3, client.Action{Kind: client.ActionCopy, Path: "branch", Source: url + "/src", Revision: 2, NodeKind: svn.NodeDir})
+	commit(4, client.Action{Kind: client.ActionDelete, Path: "branch/f", Revision: 4, NodeKind: svn.NodeFile})
+	root := filepath.Join(t.TempDir(), "wc")
+	if _, err := c.Checkout(ctx, url+"/dst", root, 5, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	rev := func(n svn.Revnum) svn.Revision { return svn.Revision{Kind: svn.RevisionNumber, Number: n} }
+	if err := c.Merge(ctx, url+"/branch", root, client.MergeOptions{Depth: svn.DepthInfinity, Ranges: []svn.RevisionRange{{Start: rev(1), End: rev(5)}}}); err != nil {
+		t.Fatal(err)
+	}
+	i, err := c.WorkingInfo(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(i.WorkingCopy.WorkingProperties[props.Mergeinfo]); got != "/branch:4-5\n/src:2" {
+		t.Errorf("mergeinfo %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "f")); !os.IsNotExist(err) {
+		t.Fatalf("intermediate addition not removed: %v", err)
 	}
 }
 

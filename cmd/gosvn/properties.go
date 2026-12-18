@@ -109,7 +109,8 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 				if *depth > svn.DepthEmpty || *inherit {
 					return nil
 				}
-				return fmt.Errorf("property %q not found on %s", name, target)
+				fmt.Fprintf(cmd.stderr, "%s: warning: W200017: Property '%s' not found on '%s'\n", diagnosticName(), name, target)
+				return svn.ErrBase
 			}
 			p = svn.Props{name: v}
 		}

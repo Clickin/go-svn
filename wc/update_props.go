@@ -113,9 +113,9 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 func (editor *updateEditor) collectExternals(ctx context.Context) error {
 	db := editor.database
 	target := editor.relpath(editor.repositoryTarget)
-	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath,n.repos_path,COALESCE(a.properties,n.properties)
+	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
  FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
- WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal' AND n.op_depth=0
+ WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal'
  AND (n.local_relpath=? OR n.local_relpath LIKE ? ESCAPE '#')
  AND (instr(COALESCE(a.properties,n.properties),'svn:externals')>0 OR n.local_relpath IN
  (SELECT def_local_relpath FROM EXTERNALS WHERE wc_id=?))`, db.wcID, target, descendantPattern(target), db.wcID)
@@ -137,6 +137,9 @@ func (editor *updateEditor) collectExternals(ctx context.Context) error {
 		properties, err := parseProperties(data)
 		if err != nil {
 			return err
+		}
+		if d.repos == "" && d.local != "" {
+			d.repos = path.Join(editor.repositoryBase, strings.TrimPrefix(d.local, editor.anchor))
 		}
 		d.value = properties[props.Externals]
 		dirs = append(dirs, d)
@@ -306,7 +309,7 @@ func propsEqual(left, right svn.Props) bool {
 		return false
 	}
 	for name, value := range left {
-		if !bytes.Equal(value, right[name]) {
+		if other, ok := right[name]; !ok || !bytes.Equal(value, other) {
 			return false
 		}
 	}

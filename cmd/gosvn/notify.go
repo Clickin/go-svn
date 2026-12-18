@@ -50,6 +50,11 @@ func (cmd *command) notify(event notify.Notify) {
 		fmt.Fprintf(cmd.stdout, "Restored '%s'\n", event.Path)
 	case notify.ActionCommitCopied:
 		fmt.Fprintf(cmd.stdout, "Adding copy of        %s\n", event.Path)
+	case notify.ActionFailedExternal:
+		if errorCode(event.Error) != int(svn.ErrWCBadPath) {
+			fmt.Fprintf(cmd.stderr, "%s: warning: W205011: Error handling externals definition for '%s':\n", diagnosticName(), event.Path)
+		}
+		fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(event.Error), event.Error)
 	case notify.ActionExternalBegin:
 		fmt.Fprintf(cmd.stdout, "\nFetching external item into '%s':\n", event.Path)
 	case notify.ActionExternalEnd:
@@ -142,6 +147,10 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionTreeConflict:
 		fmt.Fprintf(cmd.stdout, "   C %s\n", event.Path)
 	case notify.ActionSkip:
+		if event.SkipReason != "" {
+			fmt.Fprintf(cmd.stdout, "Skipped '%s' -- %s\n", event.Path, event.SkipReason)
+			break
+		}
 		switch event.ContentState {
 		case 'W':
 			fmt.Fprintf(cmd.stdout, "Skipped '%s' -- An obstructing working copy was found\n", event.Path)

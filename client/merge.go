@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	internaldiff3 "github.com/otuschhoff/go-svn/internal/diff3"
@@ -120,10 +121,10 @@ func (client *Client) MergeTwoSources(ctx context.Context, left, right DiffTarge
 			return err
 		}
 	}
-	return client.mergeRange(ctx, database, left, right, targetPath, options, !options.IgnoreAncestry, false)
+	return client.mergeRange(ctx, database, left, right, targetPath, options, !options.IgnoreAncestry, false, 0)
 }
 
-func (client *Client) mergeRange(ctx context.Context, database *wc.Database, left, right DiffTarget, targetPath string, options MergeOptions, checkAncestry, moreRanges bool) error {
+func (client *Client) mergeRange(ctx context.Context, database *wc.Database, left, right DiffTarget, targetPath string, options MergeOptions, checkAncestry, moreRanges bool, gapEnd svn.Revnum) error {
 	resolve := func(t DiffTarget) (*resolvedTarget, error) {
 		value, err := client.mergeSource(ctx, t.Target, targetPath)
 		if err != nil {
@@ -179,7 +180,7 @@ func (client *Client) mergeRange(ctx context.Context, database *wc.Database, lef
 			return fmt.Errorf("%w: merge sources have no common ancestry", svn.ErrClientUnrelatedResources)
 		}
 	}
-	m := mergeDriver{db: database, root: targetPath, options: options, start: a.revision, end: b.revision, blocked: map[string]bool{}, moreRanges: moreRanges}
+	m := mergeDriver{db: database, root: targetPath, options: options, start: a.revision, end: b.revision, blocked: map[string]bool{}, moreRanges: moreRanges, gapEnd: gapEnd}
 	return m.drive(ctx, client, a, b, left.Target == right.Target || checkAncestry && a.url == b.url)
 }
 
@@ -218,12 +219,68 @@ func (client *Client) mergeRanges(ctx context.Context, source, targetPath string
 		}
 	}
 	for i, revisionRange := range options.Ranges {
-		left, right := DiffTarget{source, revisionRange.Start}, DiffTarget{source, revisionRange.End}
-		if err := client.mergeRange(ctx, database, left, right, targetPath, options, false, i+1 < len(options.Ranges)); err != nil {
+		ranges, err := client.splitMergeRange(ctx, source, revisionRange)
+		if err != nil {
 			return err
+		}
+		for j, part := range ranges {
+			left, right := DiffTarget{source, part.Start}, DiffTarget{source, part.End}
+			more := i+1 < len(options.Ranges) || j+1 < len(ranges)
+			if err := client.mergeRange(ctx, database, left, right, targetPath, options, false, more, part.gapEnd); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+type mergeSegment struct {
+	svn.RevisionRange
+	gapEnd svn.Revnum
+}
+
+// merge.c:combine_range_with_segments. The copy revision belongs to the
+// new name; its left endpoint is the last revision of the copy source.
+func (client *Client) splitMergeRange(ctx context.Context, source string, r svn.RevisionRange) ([]mergeSegment, error) {
+	if r.Start.Kind != svn.RevisionNumber || r.End.Kind != svn.RevisionNumber ||
+		r.Start.Number+1 == r.End.Number || r.End.Number+1 == r.Start.Number {
+		return []mergeSegment{{RevisionRange: r}}, nil
+	}
+	lo, hi := min(r.Start.Number, r.End.Number), max(r.Start.Number, r.End.Number)
+	tip, err := client.resolveTarget(ctx, source, InfoOptions{Revision: numericRevision(hi)})
+	if err != nil {
+		return nil, err
+	}
+	defer tip.close()
+	var segments []ra.LocationSegment
+	err = tip.session.GetLocationSegments(ctx, tip.path, hi, hi, lo, func(s ra.LocationSegment) error {
+		if s.Path != "" || tip.url == tip.repositoryRoot {
+			segments = append(segments, s)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var ranges []mergeSegment
+	for i, s := range segments {
+		start := s.RangeStart
+		if i+1 < len(segments) {
+			start = segments[i+1].RangeEnd
+		}
+		if start >= s.RangeEnd {
+			continue
+		}
+		part := svn.RevisionRange{Start: numericRevision(start), End: numericRevision(s.RangeEnd)}
+		if r.Start.Number > r.End.Number {
+			part.Start, part.End = part.End, part.Start
+		}
+		ranges = append(ranges, mergeSegment{part, max(0, s.RangeStart-1)})
+	}
+	if r.Start.Number < r.End.Number {
+		slices.Reverse(ranges)
+	}
+	return ranges, nil
 }
 
 func branchHistory(ctx context.Context, value *resolvedTarget, start svn.Revnum) (mergeinfo.Mergeinfo, error) {
@@ -496,7 +553,9 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			}
 		}
 		if !options.DryRun {
-			if err := database.Delete(ctx, local, wc.DeleteOptions{Force: options.Force}); err != nil {
+			// merge.c:merge_file_deleted compares with the left source, not BASE.
+			// A matching file may be a local add from an earlier merge range.
+			if err := database.Delete(ctx, local, wc.DeleteOptions{Force: options.Force || before.kind == svn.NodeFile}); err != nil {
 				if errors.Is(err, svn.ErrClientModified) {
 					return conflict("edited", "deleted", before.kind)
 				}
@@ -572,6 +631,9 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		if err != nil {
 			return err
 		}
+	}
+	if _, incoming := after.properties[props.Mergeinfo]; incoming && event.PropertyState == 'U' && m.paths != nil && m.paths[name] == nil {
+		m.newMergeinfo = append(m.newMergeinfo, name)
 	}
 	if event.ContentState != 0 || event.PropertyState != 0 {
 		m.notify(event)

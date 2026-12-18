@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -16,7 +17,7 @@ func (client *Client) Commit(ctx context.Context, targetPath string, options wc.
 }
 
 // CommitTargets commits the selected paths in one working copy as one revision.
-func (client *Client) CommitTargets(ctx context.Context, targets []string, options wc.CommitOptions) (*ra.CommitInfo, error) {
+func (client *Client) CommitTargets(ctx context.Context, targets []string, options wc.CommitOptions) (_ *ra.CommitInfo, resultErr error) {
 	if len(targets) == 0 {
 		return nil, svn.ErrIncorrectParams
 	}
@@ -26,6 +27,29 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 	}
 	defer database.Close()
 	defer session.Close()
+	// commit.c: acquire the WC write lock before harvesting any changes.
+	anchor := database.RootPath()
+	if len(targets) == 1 {
+		info, err := database.InfoIncludingConflicts(ctx, targets[0])
+		if err == nil {
+			anchor = info.Path
+			if info.Kind != svn.NodeDir || info.Schedule != wc.ScheduleNormal {
+				anchor = filepath.Dir(anchor)
+			}
+		}
+	}
+	lock, err := database.AcquireLock(ctx, anchor, -1)
+	if errors.Is(err, svn.ErrWCLocked) {
+		return nil, svn.Wrap(svn.ErrWCLocked, fmt.Sprintf("Working copy '%s' locked", anchor), err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err := lock.Release(context.WithoutCancel(ctx)); err != nil && resultErr == nil {
+			resultErr = err
+		}
+	}()
 	var externalCommit *ra.CommitInfo
 	if options.IncludeExternals && options.Depth != svn.DepthEmpty && options.Depth != svn.DepthFiles {
 		externals, err := database.Externals(ctx)

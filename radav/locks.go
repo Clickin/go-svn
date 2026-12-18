@@ -188,18 +188,14 @@ func (session *Session) changeRevProp(ctx context.Context, revision svn.Revnum, 
 		}
 		oldValue, dontCare = current, false
 	}
-	properties := svn.Props{name: append([]byte(nil), value...)}
-	if value == nil {
-		properties[name] = nil
-	}
+	properties := svn.Props{name: value}
 	var oldValues map[string]*[]byte
 	if !dontCare {
 		oldValues = make(map[string]*[]byte)
 		if oldValue == nil {
 			oldValues[name] = nil
 		} else {
-			copy := append([]byte(nil), oldValue...)
-			oldValues[name] = &copy
+			oldValues[name] = &oldValue
 		}
 	}
 	body, err := propertyUpdateXML(properties, oldValues)
