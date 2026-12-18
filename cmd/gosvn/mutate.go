@@ -146,6 +146,7 @@ func (cmd *command) conflictSummary() (notify.Func, func()) {
 
 func (cmd *command) update(ctx context.Context, args []string) error {
 	flags := newFlagSet("update", cmd.stderr)
+	diff3 := flags.String("diff3-cmd", "", "external merge executable")
 	var changelists stringListFlag
 	flags.Var(&changelists, "changelist", "restrict to changelist")
 	revision := flags.String("revision", "", "revision")
@@ -178,6 +179,7 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 		return err
 	}
 	options.IgnoreExternals, options.Force, options.Parents = *ignoreExternals, *force, *parents
+	options.ExternalDiff3 = *diff3
 	options.AddsAsModification = *adopt
 	if len(changelists) > 0 {
 		var selected []string
@@ -252,6 +254,7 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 
 func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error {
 	flags := newFlagSet("switch", cmd.stderr)
+	diff3 := flags.String("diff3-cmd", "", "external merge executable")
 	ignore := flags.Bool("ignore-ancestry", false, "allow unrelated targets")
 	relocate := flags.Bool("relocate", false, "relocate working copy")
 	setDepth := flags.String("set-depth", "", "sticky depth")
@@ -285,6 +288,7 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 	if err != nil {
 		return err
 	}
+	options.ExternalDiff3 = *diff3
 	options.IgnoreAncestry, options.IgnoreExternals, options.Force = *ignore, *ignoreExternals, *force
 	updated, err := cmd.client.Switch(ctx, target, flags.Arg(0), rev, options)
 	if err == nil {

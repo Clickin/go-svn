@@ -1,0 +1,38 @@
+package diff3
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+// External follows svn_io_run_diff3_3: exit 1 is a merge with conflicts.
+func External(ctx context.Context, tool string, mine, base, theirs []byte, mineLabel, baseLabel, theirsLabel string) (Result, error) {
+	dir, err := os.MkdirTemp("", "diff3-")
+	if err != nil {
+		return Result{}, err
+	}
+	defer os.RemoveAll(dir)
+	args := []string{"-E", "-m", "-L", mineLabel, "-L", baseLabel, "-L", theirsLabel}
+	for i, data := range [][]byte{mine, base, theirs} {
+		path := filepath.Join(dir, []string{"mine", "base", "theirs"}[i])
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			return Result{}, err
+		}
+		args = append(args, path)
+	}
+	out, err := exec.CommandContext(ctx, tool, args...).Output()
+	if ctx.Err() != nil {
+		return Result{}, ctx.Err()
+	}
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
+			return Result{}, fmt.Errorf("%w: %s: %v", svn.ErrExternalProgram, tool, err)
+		}
+	}
+	return Result{Contents: out, Conflicted: err != nil}, nil
+}

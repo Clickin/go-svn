@@ -33,6 +33,7 @@ const (
 
 type globalOptions struct {
 	quiet            bool
+	verbose          bool
 	messageSet       bool
 	configDir        string
 	configOptions    []string
@@ -87,6 +88,9 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 				flags = append(flags, "--"+name)
 			}
 		}
+		if name == "summarise" {
+			name = "summarize"
+		}
 		if name == "cl" {
 			name = "changelist"
 		}
@@ -134,11 +138,12 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 			flags = append(flags, flag)
 		}
 	}
+	options.verbose = slices.Contains(flags, "--verbose")
+	if versionRequested && (len(operands) == 0 || len(operands) == 1 && canonicalCommand(operands[0]) == "help") {
+		options.quiet = slices.Contains(flags, "--quiet")
+		return options, []string{"version"}, nil
+	}
 	if len(operands) == 0 {
-		if versionRequested {
-			options.quiet = slices.Contains(flags, "--quiet")
-			return options, []string{"version"}, nil
-		}
 		return options, flags, nil
 	}
 	command := canonicalCommand(operands[0])
@@ -152,6 +157,10 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 				return options, nil, &optionError{command, name}
 			}
 		}
+	}
+	if command == "help" {
+		operands[0] = "help"
+		return options, operands, nil
 	}
 	for _, f := range flags {
 		name, value, _ := strings.Cut(f, "=")
@@ -333,6 +342,14 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 		return nil, err
 	}
 	for _, override := range options.configOptions {
+		file, err := checkConfigOption(override, stderr)
+		if err != nil {
+			return nil, err
+		}
+		if file != "servers" && file != "config" {
+			fmt.Fprintf(stderr, "%s: warning: W205000: Unrecognized file in argument of --config-option\n", diagnosticName())
+			continue
+		}
 		if err := configuration.ApplyOverride(override); err != nil {
 			return nil, err
 		}

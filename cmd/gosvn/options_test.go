@@ -825,6 +825,21 @@ func TestUpdateExternalConflict(t *testing.T) {
 	runCLI(t, "ci", "-mseed", "wc")
 	write(f, "incoming")
 	runCLI(t, "ci", "-mchange", "wc")
+	t.Run("diff tools", func(t *testing.T) {
+		diff := filepath.Join(t.TempDir(), "diff tool")
+		if err := os.WriteFile(diff, []byte("#!/bin/sh\necho external-result\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if out := runCLI(t, "log", "--diff", "--diff-cmd", diff, "-r2", r.URL()); !strings.Contains(out, "external-result") {
+			t.Error(out)
+		}
+		runCLI(t, "co", "-r1", r.URL(), "switch")
+		write("switch/p; i", "local")
+		runCLI(t, "sw", "--diff3-cmd", diff, r.URL(), "switch")
+		if data, err := os.ReadFile("switch/p; i"); err != nil || string(data) != "external-result\n" {
+			t.Errorf("merge: %q %v", data, err)
+		}
+	})
 	for _, mode := range []string{"edit", "launch"} {
 		runCLI(t, "co", "-r1", r.URL(), mode)
 		p := mode + "/p; i"
@@ -1879,7 +1894,7 @@ func TestOptionBoundaries(t *testing.T) {
 	}
 	var out, stderr bytes.Buffer
 	code := run(context.Background(), []string{"st", ".", "-mmsg"}, nil, &out, &stderr)
-	if code != 1 || stderr.String() != "Subcommand 'status' doesn't accept option '-m [--message] ARG'\nType 'svn help status' for usage.\n" {
+	if code != 1 || stderr.String() != "Subcommand 'status' doesn't accept option '-m [--message] ARG'\nType '"+programName()+" help status' for usage.\n" {
 		t.Errorf("%d %q", code, stderr.String())
 	}
 }

@@ -39,8 +39,12 @@ type command struct {
 	shallowCopyDepth svn.Depth
 }
 
+func programName() string {
+	return strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe")
+}
+
 func diagnosticName() string {
-	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "svn" {
+	if programName() == "svn" {
 		return "svn"
 	}
 	return "gosvn"
@@ -62,13 +66,17 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
 		return 1
 	}
+	if len(remaining) == 0 {
+		fmt.Fprintf(stderr, "Type '%s help' for usage.\n", programName())
+		return 1
+	}
 	callbacks, err := makeCallbacks(options, stdin, stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
 		return 1
 	}
 	cmd := &command{stdin: stdin, stdout: stdout, stderr: stderr, global: options}
-	if options.quiet && len(remaining) != 0 && remaining[0] != "version" {
+	if options.quiet && remaining[0] != "version" {
 		cmd.stdout = io.Discard
 	} else {
 		callbacks.Notify = cmd.notify
@@ -89,27 +97,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 }
 
 func (cmd *command) execute(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		cmd.usage()
-		return nil
-	}
 	switch args[0] {
-	case "help", "--help", "-h":
-		if len(args) > 1 {
-			return cmd.commandHelp(args[1])
-		}
-		cmd.usage()
+	case "help":
+		cmd.help(args[1:])
 		return nil
 	case "auth":
 		return cmd.listAuth(ctx, args[1:])
-	case "version", "--version":
-		if cmd.global.quiet {
-			fmt.Fprintln(cmd.stdout, version)
-		} else {
-			fmt.Fprintf(cmd.stdout, "gosvn, version %s\n", version)
-			fmt.Fprintln(cmd.stdout, "WARNING: Plaintext password storage is enabled!")
-		}
-		return nil
+	case "version":
+		return cmd.printVersion()
 	case "info":
 		return cmd.info(ctx, args[1:])
 	case "cat":
@@ -120,7 +115,7 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 		return cmd.status(ctx, args[1:])
 	case "log":
 		return cmd.log(ctx, args[1:])
-	case "blame", "praise", "annotate":
+	case "blame", "praise", "annotate", "ann":
 		return cmd.blame(ctx, args[1:])
 	case "diff", "di":
 		return cmd.diff(ctx, args[1:])
@@ -183,13 +178,9 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 	}
 }
 
-func (cmd *command) usage() {
-	fmt.Fprintln(cmd.stdout, "usage: gosvn <subcommand> [options] [args]")
-	fmt.Fprintln(cmd.stdout, "subcommands: add, auth, blame, cat, changelist, checkout, cleanup, commit, copy, delete, diff, export, import, info, list, lock, log, merge, mergeinfo, mkdir, move, relocate, propedit, propdel, propget, proplist, propset, resolve, revert, status, switch, unlock, update, upgrade, help, version")
-}
-
 func canonicalCommand(name string) string {
 	canonical := map[string]string{
+		"?": "help", "h": "help", "ann": "blame",
 		"co": "checkout", "up": "update", "sw": "switch", "ci": "commit",
 		"del": "delete", "remove": "delete", "rm": "delete", "cp": "copy",
 		"mv": "move", "rename": "move", "ren": "move", "pset": "propset", "ps": "propset",
@@ -201,27 +192,6 @@ func canonicalCommand(name string) string {
 		name = resolved
 	}
 	return name
-}
-
-func (cmd *command) commandHelp(name string) error {
-	name = canonicalCommand(name)
-	if name == "resolved" {
-		name = "resolve"
-	}
-	known := map[string]bool{
-		"add": true, "blame": true, "cat": true, "changelist": true, "checkout": true,
-		"cleanup": true, "commit": true, "copy": true, "delete": true, "diff": true,
-		"export": true, "import": true, "info": true, "list": true, "lock": true,
-		"log": true, "mergeinfo": true, "relocate": true, "propedit": true, "merge": true, "patch": true, "mkdir": true, "move": true, "propdel": true,
-		"propget": true, "proplist": true, "propset": true, "resolve": true, "revert": true,
-		"status": true, "switch": true, "unlock": true, "update": true, "upgrade": true,
-	}
-	if !known[name] {
-		fmt.Fprintf(cmd.stderr, "%q: unknown command.\n\n", name)
-		return nil
-	}
-	fmt.Fprintf(cmd.stdout, "usage: gosvn %s [options] [args]\n", name)
-	return nil
 }
 
 func (cmd *command) info(ctx context.Context, args []string) error {

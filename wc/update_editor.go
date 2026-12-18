@@ -40,6 +40,7 @@ type UpdateOptions struct {
 	Force              bool
 	AddsAsModification bool
 	Accept             ConflictChoice
+	ExternalDiff3      string // Explicitly trusted merge executable, run without a shell.
 	SwitchURL          string
 	switchTarget       string
 	movedAncestor      string
@@ -1623,7 +1624,15 @@ func (file *updateFile) mergeLocalChanges(ctx context.Context, theirs []byte) (s
 		case ConflictTheirsConflict:
 			favor = diff3.Theirs
 		}
-		result = diff3.MergeWithFavor(base, mine, theirs, mineLabel, oldLabel, newLabel, diff.Options{}, favor)
+		if tool := file.editor.options.ExternalDiff3; tool != "" {
+			result, err = diff3.External(ctx, tool, mine, base, theirs, mineLabel, oldLabel, newLabel)
+			if err != nil {
+				return "", err
+			}
+		}
+		if file.editor.options.ExternalDiff3 == "" || result.Conflicted && favor != diff3.Markers {
+			result = diff3.MergeWithFavor(base, mine, theirs, mineLabel, oldLabel, newLabel, diff.Options{}, favor)
+		}
 	}
 	file.textState = 'G'
 	if result.Conflicted {

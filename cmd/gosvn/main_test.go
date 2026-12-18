@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -20,19 +21,76 @@ import (
 )
 
 func TestHelpAndVersion(t *testing.T) {
+	old := os.Args[0]
+	os.Args[0] = filepath.Join("bin", "custom.exe")
+	defer func() { os.Args[0] = old }()
+	dir := t.TempDir()
+	const plaintext = "--config-option=servers:global:store-plaintext-passwords=yes"
 	for _, test := range []struct {
 		args []string
 		want string
 	}{
-		{[]string{"help"}, "usage: gosvn <subcommand>"},
-		{[]string{"--version"}, "gosvn, version 0.1.0\n"},
+		{[]string{"help"}, "usage: custom <subcommand>"},
+		{[]string{"--help"}, "   blame (praise, annotate, ann)\n"},
+		{[]string{"help", "log", "sw"}, "options.)\n\nswitch (sw):"},
+		{[]string{"help", "-v", "ann"}, "Global options:\n  --username ARG"},
+		{[]string{"help", "auth"}, "usage: custom auth"},
+		{[]string{"help", "version"}, "usage: custom --version"},
+		{[]string{"--version"}, "custom, version 0.1.0 ("},
+		{[]string{"--version"}, "\n* ra_serf : "},
+		{[]string{"--version", "--verbose"}, "System information:\n\n* running on "},
+		{[]string{"--version", plaintext, "--config-option=config:auth:store-passwords=no"}, "* Plaintext cache in " + dir},
 	} {
 		var stdout, stderr bytes.Buffer
-		if code := run(context.Background(), test.args, strings.NewReader(""), &stdout, &stderr); code != 0 {
-			t.Fatalf("run(%v) code=%d stderr=%q", test.args, code, stderr.String())
+		args := append([]string{"--config-dir", dir}, test.args...)
+		if code := run(t.Context(), args, nil, &stdout, &stderr); code != 0 || stderr.Len() != 0 || !strings.Contains(stdout.String(), test.want) || strings.Contains(stdout.String(), "WARNING:") {
+			t.Errorf("%v: code=%d stderr=%q want %q, stdout=%.90q", test.args, code, stderr.String(), test.want, stdout.String())
 		}
-		if !strings.Contains(stdout.String(), test.want) {
-			t.Fatalf("run(%v) output=%q, want substring %q", test.args, stdout.String(), test.want)
+	}
+	var out, stderr bytes.Buffer
+	if code := run(t.Context(), nil, nil, &out, &stderr); code != 1 || out.Len() != 0 || stderr.String() != "Type 'custom help' for usage.\n" {
+		t.Errorf("no args: %d %q %q", code, out.String(), stderr.String())
+	}
+	if got := runCLI(t, "--version", "--quiet", plaintext); got != version+"\n" {
+		t.Errorf("quiet: %q", got)
+	}
+	if runtime.GOOS != "windows" {
+		if got := runCLI(t, "--config-dir", dir, "--version", plaintext); !strings.Contains(got, "\n\nWARNING: Plaintext password storage is enabled!\n\nSupported working copy") {
+			t.Errorf("warning: %q", got)
+		}
+	}
+}
+
+func TestHelpTable(t *testing.T) {
+	for name, options := range acceptedOptions {
+		if commandHelp[name] == "" {
+			t.Errorf("missing help for %s", name)
+		}
+		for option := range strings.FieldsSeq(options) {
+			if optionHelp[option] == "" && optionHelp[name+" "+option] == "" {
+				t.Errorf("missing help for %s --%s", name, option)
+			}
+		}
+	}
+}
+
+func TestConfigOptionWarnings(t *testing.T) {
+	for arg, want := range map[string]string{
+		"config:miscellanous:diff-extensions=-u -p":       "Ignoring unknown value 'miscellanous'; did you mean 'miscellany'?",
+		"config:helpers:diff-cm=":                         "Ignoring unknown value 'diff-cm'; did you mean 'diff-cmd'?",
+		"confi:auth:store-passwords=no":                   "Ignoring unknown value 'confi'; did you mean 'config'?\n" + diagnosticName() + ": warning: W205000: Unrecognized file in argument of --config-option",
+		"config:auth:zzz=secret":                          "Ignoring unknown value 'zzz'",
+		"config:auto-props:*.custom=svn:eol-style=native": "",
+		"servers:groups:custom=example.org":               "",
+		"config:helpers:diff-extensions=-u":               "",
+	} {
+		var out, stderr bytes.Buffer
+		if want != "" {
+			want = diagnosticName() + ": warning: W205000: " + want + "\n"
+		}
+		code := run(t.Context(), []string{"--version", "-q", "--config-option", arg}, nil, &out, &stderr)
+		if code != 0 || out.String() != version+"\n" || stderr.String() != want {
+			t.Errorf("%s: %d %q %q", arg, code, out.String(), stderr.String())
 		}
 	}
 }
@@ -42,7 +100,7 @@ func TestCommandHelp(t *testing.T) {
 	if code := run(context.Background(), []string{"help", "co"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, stderr.String())
 	}
-	if got := stdout.String(); got != "usage: gosvn checkout [options] [args]\n" {
+	if got := stdout.String(); !strings.HasPrefix(got, "checkout (co): Check out a working copy") {
 		t.Fatalf("output=%q", got)
 	}
 	stdout.Reset()

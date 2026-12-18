@@ -5,45 +5,46 @@ import (
 	"strings"
 )
 
-// svn/svn.c: svn_cl__options and svn_cl__cmd_table_main. An allowed
-// option still needs a binding in the command's FlagSet to be implemented.
+// svn/svn.c: supported options in help order, after alias expansion.
 var acceptedOptions = map[string]string{
-	"propedit":   "revision revprop force editor-cmd encoding message file with-revprop",
-	"mergeinfo":  "revision recursive depth show-revs log quiet verbose incremental",
-	"relocate":   "ignore-externals",
 	"add":        "targets non-recursive depth quiet force no-ignore auto-props no-auto-props parents",
+	"auth":       "",
 	"blame":      "revision verbose use-merge-history incremental xml extensions force",
 	"cat":        "revision ignore-keywords",
 	"changelist": "quiet recursive depth remove targets changelist",
 	"checkout":   "revision quiet non-recursive depth force ignore-externals compatible-version store-pristine",
-	"cleanup":    "remove-unversioned remove-ignored vacuum-pristines include-externals quiet diff3-cmd",
-	"commit":     "quiet non-recursive depth targets no-unlock message file force-log editor-cmd encoding with-revprop changelist keep-changelists include-externals",
-	"copy":       "revision quiet ignore-externals parents message file force-log editor-cmd encoding with-revprop pin-externals",
-	"delete":     "force quiet targets message file force-log editor-cmd encoding with-revprop keep-local",
-	"diff":       "revision change old new non-recursive depth diff-cmd internal-diff extensions no-diff-added no-diff-deleted ignore-properties properties-only show-copies-as-adds notice-ancestry summarize changelist force xml git patch-compatible summarise",
+	"cleanup":    "remove-unversioned remove-ignored vacuum-pristines include-externals quiet",
+	"commit":     "quiet non-recursive depth targets no-unlock message file force-log editor-cmd with-revprop changelist keep-changelists include-externals",
+	"copy":       "revision quiet ignore-externals parents message file with-revprop pin-externals",
+	"delete":     "force quiet targets message with-revprop keep-local",
+	"diff":       "revision change old new non-recursive depth diff-cmd internal-diff extensions no-diff-added no-diff-deleted ignore-properties properties-only show-copies-as-adds notice-ancestry summarize changelist force xml git patch-compatible",
 	"export":     "revision quiet non-recursive depth force native-eol ignore-externals ignore-keywords",
 	"help":       "verbose",
-	"import":     "quiet non-recursive depth auto-props force no-auto-props message file force-log editor-cmd encoding with-revprop no-ignore parents",
-	"info":       "revision recursive human-readable depth targets incremental xml changelist include-externals show-item no-newline x-viewspec",
-	"list":       "revision verbose recursive human-readable depth incremental xml include-externals search",
-	"lock":       "targets message file force-log encoding force quiet",
+	"import":     "quiet non-recursive depth auto-props force no-auto-props message with-revprop no-ignore parents",
+	"info":       "revision recursive human-readable depth targets incremental xml changelist include-externals show-item no-newline",
+	"list":       "revision verbose recursive depth xml include-externals search",
+	"lock":       "targets message force quiet",
 	"log":        "revision change quiet verbose use-merge-history targets stop-on-copy incremental xml limit with-all-revprops with-no-revprops with-revprop depth diff diff-cmd internal-diff extensions search search-and",
+	"merge":      "revision change non-recursive depth quiet force dry-run record-only extensions ignore-ancestry accept reintegrate allow-mixed-revisions",
+	"mergeinfo":  "revision recursive quiet verbose depth show-revs log incremental",
+	"mkdir":      "quiet parents message with-revprop",
+	"move":       "quiet force parents message file with-revprop revision",
 	"patch":      "quiet dry-run strip reverse-diff ignore-whitespace",
-	"merge":      "revision change non-recursive depth quiet force dry-run diff3-cmd record-only extensions ignore-ancestry accept reintegrate allow-mixed-revisions verbose",
-	"mkdir":      "quiet parents message file force-log editor-cmd encoding with-revprop",
-	"move":       "quiet force parents allow-mixed-revisions message file force-log editor-cmd encoding with-revprop revision",
 	"propdel":    "quiet recursive depth revision revprop changelist",
+	"propedit":   "revision revprop message file editor-cmd with-revprop force",
 	"propget":    "verbose recursive depth revision revprop strict no-newline xml changelist show-inherited-props",
 	"proplist":   "verbose recursive depth revision quiet revprop xml changelist show-inherited-props",
-	"propset":    "file encoding quiet revision targets recursive depth revprop force changelist",
+	"propset":    "file quiet revision targets recursive depth revprop force changelist",
+	"relocate":   "ignore-externals",
 	"resolve":    "targets recursive depth quiet accept",
 	"resolved":   "targets recursive depth quiet",
 	"revert":     "targets recursive depth quiet changelist remove-added",
-	"status":     "show-updates verbose non-recursive depth revision quiet no-ignore incremental xml ignore-externals changelist",
+	"status":     "show-updates verbose non-recursive depth revision quiet no-ignore xml ignore-externals",
 	"switch":     "revision non-recursive depth set-depth quiet diff3-cmd ignore-externals ignore-ancestry force accept relocate",
 	"unlock":     "targets force quiet",
-	"update":     "revision non-recursive depth set-depth quiet diff3-cmd force ignore-externals changelist editor-cmd accept parents adds-as-modification",
+	"update":     "revision non-recursive depth set-depth quiet diff3-cmd force ignore-externals changelist accept parents adds-as-modification",
 	"upgrade":    "quiet compatible-version",
+	"version":    "quiet verbose",
 }
 
 var shortOptions = map[byte]string{
@@ -81,7 +82,7 @@ func containsOption(list, name string) bool {
 }
 
 func knownOption(name string) bool {
-	if containsOption("log show-revs strip reverse-diff ignore-whitespace show-passwords drop", name) {
+	if containsOption("encoding x-viewspec show-passwords drop summarise", name) {
 		return true
 	}
 	for _, list := range acceptedOptions {
@@ -104,5 +105,5 @@ func (e *optionError) Error() string {
 	if takesValue(e.name) {
 		label += " ARG"
 	}
-	return fmt.Sprintf("Subcommand '%s' doesn't accept option '%s'\nType 'svn help %s' for usage.", e.command, label, e.command)
+	return fmt.Sprintf("Subcommand '%s' doesn't accept option '%s'\nType '%s help %s' for usage.", e.command, label, programName(), e.command)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"flag"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -21,6 +22,7 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 	flags := newFlagSet("log", cmd.stderr)
 	depth := depthFlag(flags, svn.DepthUnknown)
 	showDiff := flags.Bool("diff", false, "include differences")
+	tool := diffToolFlags(flags)
 	merged := flags.Bool("use-merge-history", false, "include merged revisions")
 	incremental := flags.Bool("incremental", false, "omit framing")
 	allProps := flags.Bool("with-all-revprops", false, "include all revision properties")
@@ -83,6 +85,14 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 	if !*showDiff && *depth != svn.DepthUnknown {
 		return svn.NewError(svn.ErrCLArgParsingError, "'depth' option requires 'diff' option")
 	}
+	if !*showDiff && (tool.external != "" || tool.internal || tool.extensions != "") {
+		return svn.ErrCLArgParsingError
+	}
+	logDiff, err := tool.options(cmd)
+	if err != nil {
+		return err
+	}
+	logDiff.Depth, logDiff.NoDiffDeleted = *depth, true
 	if *showDiff && *xmlOutput {
 		return svn.ErrCLMutuallyExclusiveArgs
 	}
@@ -171,7 +181,7 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 					right := left
 					right.Revision.Number++
 					fmt.Fprintln(cmd.stdout)
-					if err := cmd.client.Diff(ctx, left, right, cmd.stdout, client.DiffOptions{Depth: *depth, NoDiffDeleted: true}); err != nil {
+					if err := cmd.client.Diff(ctx, left, right, cmd.stdout, logDiff); err != nil {
 						return err
 					}
 					fmt.Fprintln(cmd.stdout)
@@ -374,6 +384,26 @@ func diffExtensions(value string) (client.DiffOptions, error) {
 	return o, nil
 }
 
+type diffTool struct {
+	external, extensions string
+	internal             bool
+}
+
+func diffToolFlags(flags *flag.FlagSet) *diffTool {
+	var tool diffTool
+	flags.StringVar(&tool.extensions, "extensions", "", "diff options")
+	flags.BoolVar(&tool.internal, "internal-diff", false, "use built-in diff")
+	flags.StringVar(&tool.external, "diff-cmd", "", "external diff executable")
+	return &tool
+}
+
+func (tool diffTool) options(cmd *command) (client.DiffOptions, error) {
+	if tool.external != "" && !tool.internal {
+		return client.DiffOptions{ExternalDiff: append([]string{tool.external}, strings.Fields(tool.extensions)...), ExternalStderr: cmd.stderr}, nil
+	}
+	return diffExtensions(tool.extensions)
+}
+
 func (cmd *command) diff(ctx context.Context, args []string) error {
 	flags := newFlagSet("diff", cmd.stderr)
 	depth := depthFlag(flags, svn.DepthInfinity)
@@ -383,13 +413,10 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 	flags.Var(&changes, "change", "change number")
 	xmlOutput := flags.Bool("xml", false, "output summary in XML")
 	summarize := flags.Bool("summarize", false, "show only changed paths")
-	flags.BoolVar(summarize, "summarise", false, "show only changed paths")
 	revision := flags.String("revision", "", "revision range")
 	flags.StringVar(revision, "r", "", "revision range")
 	git := flags.Bool("git", false, "use git diff format")
-	extensions := flags.String("extensions", "", "diff options")
-	internal := flags.Bool("internal-diff", false, "use built-in diff")
-	external := flags.String("diff-cmd", "", "external diff executable")
+	tool := diffToolFlags(flags)
 	var opts client.DiffOptions
 	var changelists stringListFlag
 	flags.Var(&changelists, "changelist", "restrict to changelist")
@@ -419,18 +446,14 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 			}
 		}
 	}
-	if *external != "" && !*internal {
-		if *summarize {
-			return svn.ErrCLArgParsingError
-		}
-		opts.ExternalDiff = append([]string{*external}, strings.Fields(*extensions)...)
-		opts.ExternalStderr = cmd.stderr
-		*extensions = ""
-	}
-	x, err := diffExtensions(*extensions)
+	x, err := tool.options(cmd)
 	if err != nil {
 		return err
 	}
+	if *summarize && len(x.ExternalDiff) > 0 {
+		return svn.ErrCLArgParsingError
+	}
+	opts.ExternalDiff, opts.ExternalStderr = x.ExternalDiff, x.ExternalStderr
 	if !opts.Force {
 		opts.Force, err = cmd.client.Callbacks.Config.GetBool("miscellany", "diff-ignore-content-type", false)
 		if err != nil {
