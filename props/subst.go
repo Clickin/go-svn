@@ -27,19 +27,29 @@ type KeywordContext struct {
 }
 
 func ParseKeywords(spec string, context KeywordContext) KeywordValues {
+	return parseKeywords(spec, context, fmt.Sprint(context.Revision))
+}
+
+// ParseModifiedKeywords uses the local author and revision marker for WC exports.
+func ParseModifiedKeywords(spec string, context KeywordContext) KeywordValues {
+	context.Author = "(local)"
+	return parseKeywords(spec, context, fmt.Sprintf("%dM", context.Revision))
+}
+
+func parseKeywords(spec string, context KeywordContext, revision string) KeywordValues {
 	values := make(KeywordValues)
 	standard := map[string]string{
-		"Rev": fmt.Sprint(context.Revision), "Revision": fmt.Sprint(context.Revision), "LastChangedRevision": fmt.Sprint(context.Revision),
+		"Rev": revision, "Revision": revision, "LastChangedRevision": revision,
 		"Date": formatKeywordDate(context.Date), "LastChangedDate": formatKeywordDate(context.Date),
 		"Author": context.Author, "LastChangedBy": context.Author,
 		"URL": context.URL, "HeadURL": context.URL,
-		"Id":     strings.TrimSpace(fmt.Sprintf("%s %d %s %s", context.Basename, context.Revision, formatKeywordDate(context.Date), context.Author)),
-		"Header": strings.TrimSpace(fmt.Sprintf("%s %d %s %s", context.URL, context.Revision, formatKeywordDate(context.Date), context.Author)),
+		"Id":     strings.TrimSpace(fmt.Sprintf("%s %s %s %s", context.Basename, revision, formatKeywordDate(context.Date), context.Author)),
+		"Header": strings.TrimSpace(fmt.Sprintf("%s %s %s %s", context.URL, revision, formatKeywordDate(context.Date), context.Author)),
 	}
 	for _, field := range strings.Fields(spec) {
 		name, format, custom := strings.Cut(field, "=")
 		if custom {
-			values[name] = expandKeywordFormat(format, context)
+			values[name] = expandKeywordFormat(format, context, revision)
 		} else {
 			// libsvn_subr/subst.c enables every spelling in a standard keyword family.
 			for _, aliases := range [][]string{{"Rev", "Revision", "LastChangedRevision"}, {"Date", "LastChangedDate"}, {"Author", "LastChangedBy"}, {"URL", "HeadURL"}, {"Id"}, {"Header"}} {
@@ -78,6 +88,9 @@ func Translate(reader io.Reader, writer io.Writer, eol string, keywords KeywordV
 }
 
 func DetranslateFile(reader io.Reader, writer io.Writer, eol string, keywords KeywordValues, repair bool) error {
+	if strings.EqualFold(eol, "native") {
+		eol = "LF"
+	}
 	return Translate(reader, writer, eol, keywords, false, repair)
 }
 
@@ -188,33 +201,31 @@ func (state *translationState) close() error {
 
 func translateKeyword(candidate []byte, values KeywordValues, expand bool) []byte {
 	inside := string(candidate[1 : len(candidate)-1])
-	name := inside
-	if index := strings.IndexByte(name, ':'); index >= 0 {
-		name = name[:index]
-	}
-	name = strings.TrimSpace(name)
+	name, field, colon := strings.Cut(inside, ":")
 	value, enabled := values[name]
-	if !enabled {
+	if !enabled || len(name) > 250 || len(candidate) > 255 {
+		return candidate
+	}
+	if strings.HasPrefix(field, ": ") && len(field) >= 4 && (strings.HasSuffix(field, " ") || strings.HasSuffix(field, "#")) {
+		width := len(field) - 3
+		if !expand {
+			value = ""
+		}
+		if len(value) > width {
+			return []byte("$" + name + ":: " + value[:width] + "#$")
+		}
+		return []byte("$" + name + ":: " + value + strings.Repeat(" ", width-len(value)+1) + "$")
+	}
+	if colon && field != "" && !(strings.HasPrefix(field, " ") && strings.HasSuffix(field, " ")) {
 		return candidate
 	}
 	if !expand {
 		return []byte("$" + name + "$")
 	}
-	if marker := strings.Index(inside, "::"); marker >= 0 {
-		width := len(candidate)
-		prefix := "$" + name + "::"
-		available := width - len(prefix) - 1
-		if available < 0 {
-			return candidate
-		}
-		content := " " + value
-		if len(content) > available {
-			content = content[:available]
-		}
-		content += strings.Repeat(" ", available-len(content))
-		return []byte(prefix + content + "$")
+	if value == "" {
+		return []byte("$" + name + ": $")
 	}
-	return []byte("$" + name + ": " + value + " $")
+	return []byte("$" + name + ": " + value[:min(len(value), 250-len(name))] + " $")
 }
 
 func canonicalEOL(style string) ([]byte, error) {
@@ -237,10 +248,10 @@ func canonicalEOL(style string) ([]byte, error) {
 	}
 }
 
-func expandKeywordFormat(format string, context KeywordContext) string {
+func expandKeywordFormat(format string, context KeywordContext, revision string) string {
 	values := map[byte]string{
 		'a': context.Author, 'b': context.Basename, 'd': formatKeywordDate(context.Date), 'D': context.Date.UTC().Format(time.RFC3339),
-		'P': context.Path, 'r': fmt.Sprint(context.Revision), 'R': context.RootURL, 'u': context.URL, '_': " ", '%': "%",
+		'P': context.Path, 'r': revision, 'R': context.RootURL, 'u': context.URL, '_': " ", '%': "%",
 	}
 	var result strings.Builder
 	for index := 0; index < len(format); index++ {

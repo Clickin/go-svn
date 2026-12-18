@@ -182,7 +182,7 @@ func workingCopyActions(ctx context.Context, session ra.Session, root, src, dst 
 	}
 	var actions []Action
 	dirs := map[string]*wc.Info{}
-	err = db.Status(ctx, src, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(st *wc.Status) error {
+	err = db.Status(ctx, src, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true, IncludeNotPresent: true}, func(st *wc.Status) error {
 		switch st.NodeStatus {
 		case wc.StatusUnversioned, wc.StatusIgnored, wc.StatusExternal:
 			return nil

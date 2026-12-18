@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -147,6 +148,337 @@ func TestDisplayWCPaths(t *testing.T) {
 	}
 	if got := runCLI(t, "st", ".", "--xml"); !strings.Contains(got, `<entry path="-new">`) {
 		t.Fatal(got)
+	}
+}
+
+func TestRepositoryTargetsAndMoves(t *testing.T) {
+	t.Chdir(t.TempDir())
+	create := func(name string) string {
+		r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), name), repos.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.URL()
+	}
+	reject := func(code string, args ...string) {
+		t.Helper()
+		var out bytes.Buffer
+		if run(t.Context(), append(args, "--non-interactive"), strings.NewReader(""), &out, &out) == 0 || !strings.Contains(out.String(), code) {
+			t.Errorf("%v: %s", args, out.String())
+		}
+	}
+	a, b := create("a"), create("b")
+	t.Run("remote", func(t *testing.T) {
+		reject("E170000", "rm", "-mroot", a)
+		runCLI(t, "mkdir", "-mone", a+"/C# hi")
+		if !strings.Contains(runCLI(t, "ls", a), "C# hi") {
+			t.Error("truncated URL")
+		}
+		runCLI(t, "mkdir", "-mtwo", b+"/B")
+		if got := runCLI(t, "rm", "-mboth", a+"/C# hi", b+"/B"); strings.Count(got, "Committed revision") != 2 {
+			t.Error(got)
+		}
+	})
+	runCLI(t, "co", b, "wc")
+	if err := os.MkdirAll("wc/d/child", 0755); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "mkdir", "--parents", "wc/d")
+	if got := runCLI(t, "st", "wc"); !strings.Contains(got, "?       "+filepath.FromSlash("wc/d/child")) {
+		t.Error(got)
+	}
+	runCLI(t, "mkdir", "wc/sub")
+	if err := os.WriteFile("wc/file", []byte("original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "add", "wc/file")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	t.Run("history", func(t *testing.T) {
+		runCLI(t, "co", b, "old")
+		runCLI(t, "rm", "-mdel", b+"/file")
+		runCLI(t, "mkdir", "-mreplace", b+"/file")
+		reject("E195012", "cat", "-rHEAD", "old/file")
+	})
+	t.Run("nested", func(t *testing.T) {
+		runCLI(t, "mv", "wc/file", "wc/d/f")
+		runCLI(t, "mv", "wc/d", "wc/sub/d")
+		runCLI(t, "mv", "wc/sub/d/f", "wc/f")
+		reject("E200009", "ci", "-mpartial", "wc/f")
+	})
+}
+
+func TestCheckoutAndDiffEdges(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := repo.URL()
+	runCLI(t, "co", url, "wc")
+	runCLI(t, "mkdir", "wc/d")
+	if err := os.WriteFile("wc/d/f", []byte("a\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "add", "wc/d/f")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	t.Run("crop", func(t *testing.T) {
+		runCLI(t, "co", url, "crop")
+		for _, p := range []string{"crop/d/f", "crop/untracked"} {
+			if err := os.WriteFile(p, []byte("keep\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		runCLI(t, "up", "--set-depth=empty", "crop")
+		for _, p := range []string{"crop/d/f", "crop/untracked"} {
+			if b, err := os.ReadFile(p); err != nil || string(b) != "keep\n" {
+				t.Fatalf("%q: %v", b, err)
+			}
+		}
+	})
+	t.Run("excluded", func(t *testing.T) {
+		runCLI(t, "co", url, "sparse")
+		runCLI(t, "up", "--set-depth=exclude", "sparse/d")
+		var out bytes.Buffer
+		if run(t.Context(), []string{"mkdir", "sparse/d"}, nil, &out, &out) == 0 || !strings.Contains(out.String(), "E150002: '") {
+			t.Error(out.String())
+		}
+	})
+	t.Run("nested-wc", func(t *testing.T) {
+		runCLI(t, "co", "--depth=empty", url, "outer")
+		runCLI(t, "co", url, "outer/d")
+		runCLI(t, "up", "--set-depth=infinity", "outer")
+		if got := runCLI(t, "revert", "-R", "outer"); !strings.Contains(got, "obstructing") {
+			t.Error(got)
+		}
+	})
+	t.Run("shadow", func(t *testing.T) {
+		if err := os.MkdirAll("blocked/d", 0755); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCLI(t, "co", url, "blocked"); !strings.Contains(got, "   A "+filepath.FromSlash("blocked/d/f")) {
+			t.Error(got)
+		}
+	})
+	t.Run("adopt", func(t *testing.T) {
+		runCLI(t, "co", "-r0", url, "other")
+		runCLI(t, "mkdir", "other/d")
+		if got := runCLI(t, "co", url, "other", "--force"); !strings.Contains(got, "E    "+filepath.FromSlash("other/d")) {
+			t.Error(got)
+		}
+	})
+	t.Run("added", func(t *testing.T) { runCLI(t, "diff", "-c1", "wc/d/f"); runCLI(t, "diff", "-c-1", "wc/d/f") })
+	t.Run("url", func(t *testing.T) { runCLI(t, "diff", "-rHEAD", url+"/d") })
+	t.Run("summary", func(t *testing.T) {
+		runCLI(t, "cp", "wc/d/f", "wc/d/g")
+		if got := runCLI(t, "diff", "--summarize", "--old=wc/d/f@HEAD", "--new=wc/d/g"); !strings.Contains(got, filepath.FromSlash("wc/d/f")) {
+			t.Error(got)
+		}
+	})
+	t.Run("eol", func(t *testing.T) {
+		runCLI(t, "ps", "svn:eol-style", "CRLF", "wc/d/f")
+		if got := runCLI(t, "ci", "-meol", "wc/d/f"); !strings.Contains(got, "Transmitting file data") {
+			t.Error(got)
+		}
+	})
+	t.Run("percent", func(t *testing.T) { runCLI(t, "mkdir", "-mpct", url+"/C%"); runCLI(t, "info", url+"/C%") })
+}
+
+func TestLogControls(t *testing.T) {
+	entry := makeLogXMLEntry(&svn.LogEntry{Message: "ok\x15\x16\x11\n"}, false, false)
+	if *entry.Message != "ok?\\021?\\022?\\017\n" {
+		t.Error(*entry.Message)
+	}
+	var out bytes.Buffer
+	if run(t.Context(), []string{"log", "file://" + filepath.ToSlash(t.TempDir()) + "/missing"}, nil, &out, &out) == 0 || !strings.Contains(out.String(), "E170013") {
+		t.Error(out.String())
+	}
+}
+
+func TestInterruptedUpdateAndAncestry(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/d")
+	write := func(p, s string) {
+		if err := os.WriteFile(p, []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("wc/d/f", "first\n")
+	runCLI(t, "add", "wc/d/f")
+	runCLI(t, "ps", "old", "yes", "wc/d")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "co", r.URL(), "other")
+	db, err := sql.Open("sqlite", filepath.Join("other", ".svn", "wc.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	files, err := filepath.Glob("other/.svn/pristine/*/*.svn-base")
+	if err != nil || len(files) != 1 {
+		t.Fatalf("%v %v", files, err)
+	}
+	if err := os.Chmod(files[0], 0644); err != nil {
+		t.Fatal(err)
+	}
+	write(files[0], "corrupt\n")
+	write("other/d/f", "local\n")
+	var out bytes.Buffer
+	if run(t.Context(), []string{"ci", "-mfail", "--non-interactive", "other"}, nil, &out, &out) == 0 || !strings.Contains(out.String(), "E155017") || !strings.Contains(out.String(), "Sending") || !strings.Contains(out.String(), "Transmitting file data .\n") {
+		t.Error(out.String())
+	}
+	runCLI(t, "pd", "old", "wc/d")
+	write("wc/d/f", "second\n")
+	runCLI(t, "ci", "-msecond", "wc")
+	out.Reset()
+	if run(t.Context(), []string{"up", "other"}, nil, &out, &out) == 0 || !strings.Contains(out.String(), "E155017") {
+		t.Fatal(out.String())
+	}
+	if got := runCLI(t, "st", "other"); strings.Count(got, "! ") != 2 {
+		t.Error(got)
+	}
+	write(files[0], "first\n")
+	write("other/d/f", "first\n")
+	if _, err := db.Exec("UPDATE NODES SET revision=2,presence='incomplete' WHERE kind='dir'"); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCLI(t, "diff", "-rHEAD", "--notice-ancestry", "other"); !strings.Contains(got, "Added: old") {
+		t.Error(got)
+	}
+	runCLI(t, "rm", "wc/d")
+	runCLI(t, "mkdir", "wc/d")
+	write("wc/d/f", "replacement\n")
+	runCLI(t, "add", "wc/d/f")
+	runCLI(t, "revert", "-R", "wc/d")
+	runCLI(t, "rm", "wc/d")
+	runCLI(t, "ci", "-mgone", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "mkdir", "wc/d")
+	write("wc/d/f", "new\n")
+	runCLI(t, "add", "wc/d/f")
+	if got := runCLI(t, "diff", "-r1", "--notice-ancestry", "--show-copies-as-adds", "--no-diff-added", "--no-diff-deleted", "wc"); !strings.Contains(got, "(added)") || !strings.Contains(got, "(deleted)") {
+		t.Error(got)
+	}
+	runCLI(t, "ci", "-mreplace", "wc")
+	runCLI(t, "up", "wc")
+	if got := runCLI(t, "diff", "-r1", "--notice-ancestry", "--show-copies-as-adds", "--no-diff-added", "--no-diff-deleted", "wc"); !strings.Contains(got, "(added)") || !strings.Contains(got, "(deleted)") {
+		t.Error(got)
+	}
+}
+
+func TestMoveRevisionGap(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	if err := os.WriteFile("wc/f", []byte("first\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "add", "wc/f")
+	runCLI(t, "ci", "-mfirst", "wc")
+	runCLI(t, "cp", "wc/f", "wc/copy")
+	runCLI(t, "mv", "wc/f", "wc/moved")
+	runCLI(t, "mkdir", "-munrelated", r.URL()+"/other")
+	runCLI(t, "ci", "-mthird", "wc")
+	if got := runCLI(t, "log", "-r2", "wc/moved"); got != strings.Repeat("-", 72)+"\n" {
+		t.Error(got)
+	}
+	if got := runCLI(t, "log", "-v", "-r3", r.URL()); !strings.Contains(got, "/moved (from /f:2)") || !strings.Contains(got, "/copy (from /f:1)") {
+		t.Error(got)
+	}
+	if got := runCLI(t, "log", "--diff", r.URL()+"/moved@3"); !strings.Contains(got, "Index: f\n") || strings.Contains(got, "Index: moved\n") {
+		t.Error(got)
+	}
+	var out bytes.Buffer
+	if run(t.Context(), []string{"log", "-r2", "wc/copy"}, nil, &out, &out) == 0 || !strings.Contains(out.String(), "E195012") {
+		t.Error(out.String())
+	}
+}
+
+func TestMixedCopyDelete(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/d", "wc/d/a", "wc/d/b", "wc/d/c")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "rm", "wc/d/a")
+	runCLI(t, "ci", "-mdelete", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "up", "-r1", "wc/d/a", "wc/d/b")
+	runCLI(t, "up", "--set-depth=exclude", "wc/d/c")
+	runCLI(t, "cp", "wc/d", "wc/copy")
+	runCLI(t, "rm", "--force", "wc/copy/a", "wc/copy/b")
+	if got := runCLI(t, "st", "wc/copy"); strings.Count(got, "D ") != 2 {
+		t.Error(got)
+	}
+	runCLI(t, "ci", "-mcopy", "wc/copy")
+	runCLI(t, "cp", "wc/d", "^/tag", "-mtag")
+	runCLI(t, "up", "wc/d")
+	runCLI(t, "rm", "wc/d/b")
+	runCLI(t, "ci", "-mremove", "wc/d/b")
+	runCLI(t, "cp", "wc/d", "^/tag2", "-mtag")
+	if got := runCLI(t, "ls", r.URL()+"/tag2"); strings.Contains(got, "b/") {
+		t.Error(got)
+	}
+	if got := runCLI(t, "ls", r.URL()+"/copy"); got != "c/\n" {
+		t.Error(got)
+	}
+	runCLI(t, "up", "--set-depth=infinity", "wc")
+	if _, err := os.Stat("wc/copy/c"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestKeywordExportRevert(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", repo.URL(), "wc")
+	runCLI(t, "mkdir", "wc/sub")
+	write := func(s string) {
+		if err := os.WriteFile("wc/sub/f", []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("$Rev$ $P$\n")
+	runCLI(t, "add", "wc/sub/f")
+	runCLI(t, "ps", "svn:keywords", "Rev P=%P", "wc/sub/f")
+	runCLI(t, "ci", "-mseed", "wc")
+	write("$Rev$ $P$\n")
+	if got := runCLI(t, "revert", "wc/sub/f"); !strings.Contains(got, "Reverted") {
+		t.Error("no keyword revert")
+	}
+	write("$Rev$ $P$\n")
+	runCLI(t, "cleanup", "wc")
+	if got := runCLI(t, "revert", "wc/sub/f"); got != "" {
+		t.Error(got)
+	}
+	if b, err := os.ReadFile("wc/sub/f"); err != nil || string(b) != "$Rev$ $P$\n" {
+		t.Errorf("cached file %q: %v", b, err)
+	}
+	write("$Rev$ $P$\nedit")
+	runCLI(t, "export", "wc/sub", "local")
+	runCLI(t, "export", repo.URL()+"/sub", "remote")
+	if got := runCLI(t, "export", repo.URL()+"/sub/f", "escaped@"); !strings.Contains(got, "Export complete.") {
+		t.Error(got)
+	}
+	for p, want := range map[string]string{"local/f": "$Rev: 1M $ $P: sub/f $\nedit", "remote/f": "$Rev: 1 $ $P: sub/f $\n", "escaped": "$Rev: 1 $ $P: sub/f $\n"} {
+		if b, err := os.ReadFile(p); err != nil || string(b) != want {
+			t.Errorf("%s: %q %v", p, b, err)
+		}
 	}
 }
 

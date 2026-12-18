@@ -30,13 +30,30 @@ func TestTranslateKeywordsAndEOL(t *testing.T) {
 	}
 }
 
+func TestKeywordLimits(t *testing.T) {
+	values := KeywordValues{"Rev": strings.Repeat("x", 300)}
+	for _, tc := range []struct {
+		input  string
+		expand bool
+		want   string
+	}{
+		{"$Rev$", true, "$Rev: " + strings.Repeat("x", 247) + " $"},
+		{"$Rev::  $", true, "$Rev::  $"},
+		{"$Rev:: xx#$", false, "$Rev::    $"},
+	} {
+		if got := string(translateKeyword([]byte(tc.input), values, tc.expand)); got != tc.want {
+			t.Errorf("%q: %q", tc.input, got)
+		}
+	}
+}
+
 func TestTranslateFixedWidthKeyword(t *testing.T) {
 	input := "$Rev::        $"
 	var output bytes.Buffer
 	if err := Translate(strings.NewReader(input), &output, "LF", KeywordValues{"Rev": "123456789"}, true, false); err != nil {
 		t.Fatal(err)
 	}
-	if output.Len() != len(input) || output.String() != "$Rev:: 1234567$" {
+	if output.Len() != len(input) || output.String() != "$Rev:: 123456#$" {
 		t.Fatalf("output = %q", output.String())
 	}
 }

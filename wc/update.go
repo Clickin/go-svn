@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -48,6 +49,7 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 	if kind != svn.NodeDir {
 		return nil, svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("URL '%s' refers to a file, not a directory", session.URL()))
 	}
+	options.AddsAsModification = true
 	// libsvn_client/checkout.c: resume a matching WC instead of reinitializing it.
 	if stat, err := os.Lstat(destination); err == nil {
 		if !stat.IsDir() {
@@ -68,6 +70,10 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 				if options.Depth != svn.DepthUnknown {
 					depth := options.Depth
 					options.SetDepth = &depth
+					if err := db.checkDepthPrune(ctx, info.RelativePath, depth, nil); err != nil {
+						db.Close()
+						return nil, err
+					}
 				}
 				if _, err = db.Update(ctx, session, destination, revision, options); err != nil {
 					db.Close()
@@ -160,10 +166,10 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 				}
 			}
 		}
-		if err := database.checkDepthPrune(ctx, target, svn.DepthExclude); err != nil {
+		if err := database.checkDepthPrune(ctx, target, svn.DepthExclude, nil); err != nil {
 			return svn.InvalidRevnum, err
 		}
-		return svn.InvalidRevnum, database.pruneDepth(ctx, target, svn.DepthExclude, options.Notify)
+		return svn.InvalidRevnum, database.pruneDepth(ctx, target, svn.DepthExclude, nil, options.Notify)
 	}
 	// Matches libsvn_wc/lock.c: svn_wc__acquire_write_lock and
 	// libsvn_client/{update,switch}.c: the editor and RA share an anchor.
@@ -224,9 +230,11 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 			defer session.Reparent(context.Background(), originalURL)
 		}
 	}
+	var preserve map[string]bool
 	if options.SetDepth != nil {
 		options.Depth = *options.SetDepth
-		if err := database.checkDepthPrune(ctx, target, options.Depth); err != nil {
+		preserve = make(map[string]bool)
+		if err := database.checkDepthPrune(ctx, target, options.Depth, preserve); err != nil {
 			return svn.InvalidRevnum, err
 		}
 	}
@@ -279,7 +287,7 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 		if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET depth=? WHERE wc_id=? AND local_relpath=? AND op_depth=0 AND kind='dir'`, options.Depth.String(), database.wcID, target); err != nil {
 			return svn.InvalidRevnum, err
 		}
-		if err := database.pruneDepth(ctx, target, options.Depth, options.Notify); err != nil {
+		if err := database.pruneDepth(ctx, target, options.Depth, preserve, options.Notify); err != nil {
 			return svn.InvalidRevnum, err
 		}
 	}
@@ -367,8 +375,8 @@ func (database *Database) depthPruneCandidates(ctx context.Context, target strin
 	return result, rows.Err()
 }
 
-// --force permits matching obstructions, not loss of edits when cropping.
-func (database *Database) checkDepthPrune(ctx context.Context, target string, depth svn.Depth) error {
+// Update crops around edits; exclusion and resumed checkout require a clean subtree.
+func (database *Database) checkDepthPrune(ctx context.Context, target string, depth svn.Depth, preserve map[string]bool) error {
 	candidates, err := database.depthPruneCandidates(ctx, target, depth)
 	if err != nil || len(candidates) == 0 {
 		return err
@@ -379,14 +387,20 @@ func (database *Database) checkDepthPrune(ctx context.Context, target string, de
 	}
 	return database.Status(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(target)), StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}, func(status *Status) error {
 		if (removed[status.RelativePath] || removed[svnpath.RelpathDirname(status.RelativePath)] || depth == svn.DepthExclude) && (status.FileExternal || status.NodeStatus != StatusNormal || status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted) {
-			return fmt.Errorf("%w: %s has local modifications", svn.ErrClientModified, status.Path)
+			if preserve == nil || status.FileExternal || status.Conflicted || status.NodeStatus == StatusObstructed || status.NodeStatus == StatusExternal {
+				return fmt.Errorf("%w: %s has local modifications", svn.ErrClientModified, status.Path)
+			}
+			for name := status.RelativePath; name != "" && name != target; name = svnpath.RelpathDirname(name) {
+				preserve[name] = true
+			}
 		}
 		return nil
 	})
 }
 
-func (database *Database) pruneDepth(ctx context.Context, target string, depth svn.Depth, fn notify.Func) error {
+func (database *Database) pruneDepth(ctx context.Context, target string, depth svn.Depth, preserve map[string]bool, fn notify.Func) error {
 	candidates, err := database.depthPruneCandidates(ctx, target, depth)
+	candidates = slices.DeleteFunc(candidates, func(name string) bool { return preserve[name] })
 	if err != nil || len(candidates) == 0 && depth != svn.DepthImmediates {
 		return err
 	}

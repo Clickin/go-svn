@@ -3,6 +3,7 @@ package wc
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -95,7 +96,7 @@ func (database *Database) addPath(ctx context.Context, relpath string, stat os.F
 	}
 	if info != nil && info.Presence != PresenceNotPresent && info.Schedule != ScheduleDelete {
 		if !options.Force {
-			return fmt.Errorf("%w: '%s' is already under version control", svn.ErrEntryExists, name)
+			return svn.NewError(svn.ErrEntryExists, fmt.Sprintf("'%s' is already under version control", name))
 		}
 	} else if err := database.scheduleAdd(ctx, relpath, stat, options); err != nil {
 		return err
@@ -254,7 +255,7 @@ func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string
 	if err != nil {
 		return err
 	}
-	return database.Add(ctx, targetPath, AddOptions{Depth: svn.DepthInfinity, Parents: parents, Notify: fn})
+	return database.Add(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})
 }
 
 func (database *Database) Copy(ctx context.Context, sourcePath, destinationPath string) error {
@@ -262,6 +263,10 @@ func (database *Database) Copy(ctx context.Context, sourcePath, destinationPath 
 }
 
 func (database *Database) CopyWithParents(ctx context.Context, sourcePath, destinationPath string, parents bool, fn notify.Func) error {
+	return database.copyWithParents(ctx, sourcePath, destinationPath, parents, false, fn)
+}
+
+func (database *Database) copyWithParents(ctx context.Context, sourcePath, destinationPath string, parents, moving bool, fn notify.Func) error {
 	sourceRelpath, err := database.localRelpath(sourcePath)
 	if err != nil {
 		return err
@@ -476,8 +481,18 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 			}
 			depth = copyDepth + node.opDepth - relpathDepth(sourceRelpath)
 		}
-		if p, ok := origins[parent]; ok && (node.presence == string(PresenceNotPresent) || node.revision.IsValid() && node.revision == p.revision && node.reposPath == svnpath.RelpathJoin(p.reposPath, path.Base(relpath)) && node.opDepth < relpathDepth(node.relpath)) {
-			depth = p.opDepth
+		if p, ok := origins[parent]; ok {
+			inherited := svnpath.RelpathJoin(p.reposPath, path.Base(relpath))
+			switch {
+			case node.presence == string(PresenceNotPresent) || node.presence == string(PresenceExcluded) || node.revision.IsValid() && node.revision == p.revision && node.reposPath == inherited && node.opDepth < relpathDepth(node.relpath):
+				depth = p.opDepth
+			case node.opDepth == 0 && p.revision.IsValid() && node.revision.IsValid():
+				// Deleting a mixed-revision child must still hide the parent's snapshot.
+				if _, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
+				VALUES(?,?,?,?,?,?,?,'not-present',?)`, dst.wcID, relpath, p.opDepth, parent, p.reposID, inherited, p.revision, node.kind); err != nil {
+					return err
+				}
+			}
 		}
 		node.opDepth = depth
 		if node.presence != string(PresenceBaseDeleted) {
@@ -488,12 +503,16 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 		if err := transaction.QueryRowContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted' RETURNING moved_to`, dst.wcID, relpath, depth).Scan(&movedTo); err != nil && err != sql.ErrNoRows {
 			return err
 		}
+		// Moves entirely inside the relocated subtree keep both endpoints.
+		if moving && strings.HasPrefix(node.movedTo, sourceRelpath+"/") {
+			movedTo = sql.NullString{String: destinationRelpath + strings.TrimPrefix(node.movedTo, sourceRelpath), Valid: true}
+		}
 		_, err = transaction.ExecContext(ctx, `INSERT INTO NODES
 			(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, moved_here,moved_to,
 			kind, properties, depth, checksum, symlink_target, changed_revision, changed_date, changed_author, file_external, translated_size,last_mod_time)
-			VALUES (?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, ''), NULLIF(?, -1), ?, 0, ?, ?, ?, NULLIF(?, ''),
+			VALUES (?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, ''), NULLIF(?, -1), ?, ?, ?, ?, ?, NULLIF(?, ''),
 			NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, -1), NULLIF(?, 0), NULLIF(?, ''), ?,NULLIF(?,-1),NULLIF(?,0))`,
-			dst.wcID, relpath, depth, parent, node.reposID, node.reposPath, node.revision, node.presence, movedTo, node.kind,
+			dst.wcID, relpath, depth, parent, node.reposID, node.reposPath, node.revision, node.presence, moving && node.movedHere, movedTo, node.kind,
 			[]byte(node.properties), node.depth, node.checksum, node.symlinkTarget, node.changedRevision, node.changedDate,
 			node.changedAuthor, node.fileExternal, node.translatedSize, node.lastModified)
 		if err != nil {
@@ -508,6 +527,13 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 		} else if _, err := transaction.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties)
  SELECT wc_id,?,?,properties FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND properties IS NOT NULL
  ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties`, relpath, parent, database.wcID, node.relpath); err != nil {
+			return err
+		}
+	}
+	if moving {
+		// A descendant may have been moved in from outside the tree.
+		if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET moved_to=? || substr(moved_to,length(?)+1)
+WHERE wc_id=? AND moved_to LIKE ? ESCAPE '#' AND local_relpath NOT LIKE ? ESCAPE '#'`, destinationRelpath, sourceRelpath, database.wcID, descendantPattern(sourceRelpath), descendantPattern(sourceRelpath)); err != nil {
 			return err
 		}
 	}
@@ -579,7 +605,7 @@ func (database *Database) MoveWithParents(ctx context.Context, sourcePath, desti
 			return err
 		}
 	}
-	if err := database.CopyWithParents(ctx, sourcePath, destinationPath, parents, fn); err != nil {
+	if err := database.copyWithParents(ctx, sourcePath, destinationPath, parents, !crossWC, fn); err != nil {
 		return err
 	}
 	if err := database.Delete(ctx, sourcePath, DeleteOptions{Force: true}); err != nil {
@@ -991,7 +1017,7 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 		if info.Conflict != nil {
 			conflicts = append(conflicts, p)
 		}
-		if options.Notify == nil {
+		if options.Notify == nil && len(info.BaseProperties[props.Keywords]) == 0 {
 			continue
 		}
 		st, err := database.statusForInfo(ctx, info)
@@ -1003,9 +1029,37 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 			if stat, err := os.Lstat(p); err == nil && stat.Mode().IsRegular() {
 				readonly := len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil && !info.Copied
 				modified = (stat.Mode()&0222 == 0) != readonly || (stat.Mode()&0111 != 0) != (len(info.WorkingProperties[props.Executable]) != 0)
+				if !modified && info.OperationDepth == 0 && stat.Size() == info.TranslatedSize && !info.LastModified.IsZero() && stat.ModTime().UnixMicro() == info.LastModified.UnixMicro() && len(info.BaseProperties[props.Keywords]) != 0 {
+					selected = selected[:len(selected)-1]
+					continue
+				}
 			}
 		}
-		if modified {
+		if !modified && info.Checksum != nil && len(info.BaseProperties[props.Keywords]) != 0 && len(info.BaseProperties[props.Special]) == 0 {
+			// Status contracts keywords; revert must compare the expanded bytes.
+			base, err := database.OpenTranslatedTextBase(ctx, p)
+			if err != nil {
+				return err
+			}
+			want := sha256.New()
+			_, err = io.Copy(want, base)
+			base.Close()
+			if err != nil {
+				return err
+			}
+			file, err := os.Open(p)
+			if err != nil {
+				return err
+			}
+			got := sha256.New()
+			_, err = io.Copy(got, file)
+			file.Close()
+			if err != nil {
+				return err
+			}
+			modified = !bytes.Equal(want.Sum(nil), got.Sum(nil))
+		}
+		if modified && options.Notify != nil {
 			changed = append(changed, p)
 		}
 	}

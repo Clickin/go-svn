@@ -54,11 +54,16 @@ func (client *Client) Export(ctx context.Context, source, destination string, op
 	if err := client.exportRepositoryNode(ctx, target, "", destination, kind, options, make(map[string]bool)); err != nil {
 		return svn.InvalidRevnum, err
 	}
+	// File exports have no update editor to supply a completion revision.
+	if kind == svn.NodeFile {
+		return svn.InvalidRevnum, nil
+	}
 	return target.revision, nil
 }
 
 func (client *Client) exportRepositoryNode(ctx context.Context, target *resolvedTarget, name, destination string, kind svn.NodeKind, options ExportOptions, visited map[string]bool) error {
 	repositoryPath := path.Join(target.path, name)
+	nodeURL := joinRepositoryURL(target.url, repositoryPath)
 	if kind == svn.NodeDir {
 		if err := makeExportDirectory(destination, options.Force); err != nil {
 			return err
@@ -84,7 +89,7 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 			if err != nil {
 				return err
 			}
-			definingURL := joinRepositoryURL(target.repositoryRoot, repositoryPath)
+			definingURL := nodeURL
 			for _, definition := range definitions {
 				externalURL, err := resolveExportExternalURL(target.repositoryRoot, definingURL, definition.URL)
 				if err != nil {
@@ -163,8 +168,8 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 			return fmt.Errorf("%w: %s", svn.ErrFSNotFound, repositoryPath)
 		}
 		keywords = props.ParseKeywords(string(properties[props.Keywords]), props.KeywordContext{
-			Author: entry.LastAuthor, Basename: path.Base(repositoryPath), Date: entry.Time, Revision: entry.CreatedRev, Path: repositoryPath,
-			RootURL: target.repositoryRoot, URL: joinRepositoryURL(target.repositoryRoot, repositoryPath),
+			Author: entry.LastAuthor, Basename: path.Base(nodeURL), Date: entry.Time, Revision: entry.CreatedRev, Path: strings.TrimPrefix(nodeURL, target.repositoryRoot+"/"),
+			RootURL: target.repositoryRoot, URL: nodeURL,
 		})
 	}
 	eol := string(properties[props.EOLStyle])
@@ -252,8 +257,27 @@ func (client *Client) exportWorkingTree(ctx context.Context, db *wc.Database, ro
 			if rel == "." {
 				return nil
 			}
-		} else if err := copyExportPath(node.Path, out, stat, options, node.WorkingProperties); err != nil {
-			return err
+		} else {
+			var keywords props.KeywordValues
+			if spec := string(node.WorkingProperties[props.Keywords]); spec != "" {
+				kw := props.KeywordContext{Author: node.ChangedAuthor, Basename: filepath.Base(node.Path), Date: node.ChangedDate, Path: node.RepositoryPath, Revision: node.ChangedRevision, RootURL: node.RepositoryRoot, URL: node.URL}
+				keywords = props.ParseKeywords(spec, kw)
+				if !options.IgnoreKeywords {
+					err := db.Status(ctx, node.Path, wc.StatusOptions{Depth: svn.DepthEmpty}, func(s *wc.Status) error {
+						if s.TextStatus != wc.StatusNormal {
+							kw.Date = stat.ModTime()
+							keywords = props.ParseModifiedKeywords(spec, kw)
+						}
+						return nil
+					})
+					if err != nil {
+						return err
+					}
+				}
+			}
+			if err := copyExportPath(node.Path, out, stat, options, node.WorkingProperties, keywords); err != nil {
+				return err
+			}
 		}
 		client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: out, Kind: node.Kind})
 		return nil
@@ -330,7 +354,7 @@ func resolveExportExternalURL(repositoryRoot, definingURL, value string) (string
 	}
 }
 
-func copyExportPath(source, destination string, info os.FileInfo, options ExportOptions, properties svn.Props) error {
+func copyExportPath(source, destination string, info os.FileInfo, options ExportOptions, properties svn.Props, keywords props.KeywordValues) error {
 	force := options.Force
 	if info.Mode()&os.ModeSymlink != 0 {
 		target, err := os.Readlink(source)
@@ -363,10 +387,6 @@ func copyExportPath(source, destination string, info os.FileInfo, options Export
 	if err != nil {
 		return err
 	}
-	var keywords props.KeywordValues
-	if options.IgnoreKeywords {
-		keywords = props.ParseKeywords(string(properties[props.Keywords]), props.KeywordContext{})
-	}
 	eol := string(properties[props.EOLStyle])
 	if eol == "native" && options.NativeEOL != "" {
 		eol = options.NativeEOL
@@ -375,7 +395,7 @@ func copyExportPath(source, destination string, info os.FileInfo, options Export
 	if eol == "" && len(keywords) == 0 {
 		_, copyErr = io.Copy(output, input)
 	} else {
-		copyErr = props.Translate(input, output, eol, keywords, false, false)
+		copyErr = props.Translate(input, output, eol, keywords, !options.IgnoreKeywords, false)
 		if errors.Is(copyErr, svn.ErrIOInconsistentEol) {
 			copyErr = svn.ErrIOInconsistentEol
 		}

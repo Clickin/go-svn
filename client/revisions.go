@@ -165,7 +165,13 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 		peg = parsedPeg
 	}
 	if targetIsURL(targetValue, runtime.GOOS) {
+		if svnpath.IsURL(targetValue) {
+			targetValue = svnpath.URICanonicalize(targetValue)
+		}
 		session, corrected, err := ra.Open(ctx, targetValue, client.Callbacks)
+		if errors.Is(err, svn.ErrRALocalReposNotFound) {
+			return nil, svn.Wrap(svn.ErrRACannotCreateSession, fmt.Sprintf("Unable to connect to a repository at URL '%s'", targetValue), svn.NewError(svn.ErrRALocalReposOpenFailed, fmt.Sprintf("Unable to open repository '%s'", targetValue)))
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -255,7 +261,10 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 			result.close()
 			return nil, err
 		}
-		if location, ok := locations[result.revision]; ok {
+		if location, ok := locations[result.revision]; !ok {
+			result.close()
+			return nil, svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("Unable to find repository location for '%s' in revision %d", infoURL, result.revision))
+		} else {
 			result.url = joinRepositoryURL(info.RepositoryRoot, location)
 			if err := session.Reparent(ctx, result.url); err != nil {
 				result.close()
@@ -436,6 +445,9 @@ func (client *Client) Info(ctx context.Context, targetValue string, options Info
 }
 
 func targetIsURL(value, goos string) bool {
+	if svnpath.IsURL(value) {
+		return true
+	}
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.Scheme == "" {
 		return false

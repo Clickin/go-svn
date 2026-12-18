@@ -200,7 +200,7 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 		_, err = fmt.Fprintln(cmd.stdout, xml.Header+strings.ReplaceAll(string(data), "\t", ""))
 		return err
 	}
-	if printed && !*incremental {
+	if (printed || len(search) == 0) && !*incremental {
 		fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
 	}
 	return nil
@@ -468,6 +468,9 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 	for _, target := range targets {
 		left := client.DiffTarget{Target: target, Revision: leftRevision}
 		right := client.DiffTarget{Target: target, Revision: rightRevision}
+		if isURL(target) && right.Revision.Kind == svn.RevisionWorking {
+			right.Revision.Kind = svn.RevisionHead
+		}
 		if *old != "" {
 			if isURL(target) || filepath.IsAbs(target) {
 				return svn.ErrCLArgParsingError
@@ -603,7 +606,22 @@ type logXMLPath struct {
 func makeLogXMLEntry(entry *svn.LogEntry, changedPaths, quiet bool) logXMLEntry {
 	result := logXMLEntry{Revision: entry.Revision, Author: entry.Author, Date: formatXMLTime(entry.Date)}
 	if _, present := entry.RevProps["svn:log"]; !quiet && (present || entry.Message != "") {
-		result.Message = &entry.Message
+		// libsvn_subr/xml_escape.c: preserve control bytes as decimal escapes.
+		message := entry.Message
+		var escaped strings.Builder
+		start := 0
+		for i, c := range message {
+			if (c < 32 || c == 127) && c != '\n' && c != '\r' && c != '\t' {
+				escaped.WriteString(message[start:i])
+				fmt.Fprintf(&escaped, "?\\%03d", c)
+				start = i + 1
+			}
+		}
+		if start > 0 {
+			escaped.WriteString(message[start:])
+			message = escaped.String()
+		}
+		result.Message = &message
 	}
 	if changedPaths {
 		for _, change := range entry.ChangedPaths {

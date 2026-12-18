@@ -229,6 +229,7 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 
 func (database *Database) collectEdits(ctx context.Context, session ra.Session, baseInfo *Info, nodes, edits map[string]*commitNode, directoryRevisions map[string]svn.Revnum) error {
 	var err error
+	youngest := svn.InvalidRevnum
 	locals := make([]string, 0, len(nodes))
 	for local := range nodes {
 		locals = append(locals, local)
@@ -248,14 +249,31 @@ func (database *Database) collectEdits(ctx context.Context, session ra.Session, 
 			if nodes[other] == nil {
 				return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Cannot commit '%s' because it was moved %s '%s' which is not part of the commit; both sides of the move must be committed together", info.Path, move.direction, move.partner))
 			}
+			// commit.c:951. The matching delete checks the original revision for us.
+			if source := nodes[other].info; move.direction == "from" && source.Schedule == ScheduleDelete && source.OperationDepth == relpathDepth(other) && source.RepositoryPath == info.CopyFromPath && source.Revision == info.CopyFromRevision && !source.Copied {
+				if !youngest.IsValid() {
+					youngest, err = session.LatestRevision(ctx)
+					if err != nil {
+						return err
+					}
+				}
+				// Don't promote a mixed-revision subtree below a newer anchor.
+				if source.Kind != svn.NodeDir || baseInfo.Revision <= source.Revision {
+					info.CopyFromRevision = max(info.CopyFromRevision, youngest)
+				}
+			}
 		}
 		// A separate operation under a copied parent may replace an inherited child.
-		if parent := nodes[svnpath.RelpathDirname(local)]; parent != nil && parent.info.Copied && node.status.NodeStatus == StatusAdded {
+		if parent := nodes[svnpath.RelpathDirname(local)]; parent != nil && parent.info.Copied && (node.status.NodeStatus == StatusAdded || info.Presence == PresenceNotPresent) {
 			original := svnpath.RelpathJoin(parent.info.CopyFromPath, path.Base(local))
 			if rel, ok := svnpath.RelpathSkipAncestor(baseInfo.RepositoryPath, original); ok {
 				kind, err := session.CheckPath(ctx, rel, parent.info.CopyFromRevision)
 				if err != nil {
 					return err
+				}
+				if info.Presence == PresenceNotPresent && kind == svn.NodeNone {
+					// Keep it for local cleanup, but there is no inherited path to delete.
+					continue
 				}
 				node.replaceInherited = kind != svn.NodeNone
 			}
@@ -368,6 +386,15 @@ func (database *Database) commitLocks(ctx context.Context, base string, targets 
 	return tokens, rows.Err()
 }
 
+func (node *commitNode) checkBase() error {
+	info := node.info
+	if info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, node.base)) {
+		return svn.Wrap(svn.ErrWCCorruptTextBase, "Working copy text base is corrupt",
+			svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("Checksum mismatch for text base of '%s':\n   expected:  %s\n     actual:  %s", info.Path, info.Checksum.Hex(), svn.Sum(info.Checksum.Kind, node.base).Hex())))
+	}
+	return nil
+}
+
 func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirEditor, relpath string, nodes map[string]*commitNode, fn notify.Func) (delta.DirEditor, error) {
 	node := nodes[relpath]
 	switch node.status.NodeStatus {
@@ -428,6 +455,11 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 	}
 	if node.status.TextStatus == StatusModified || (added && copySource == nil) {
 		node.notify(fn, notify.ActionCommitPostfixTxdelta)
+		if node.status.TextStatus == StatusModified {
+			if err := node.checkBase(); err != nil {
+				return nil, err
+			}
+		}
 		if err := sendTextDelta(ctx, file, node.base, node.working, !added || copySource != nil); err != nil {
 			return nil, err
 		}
@@ -474,11 +506,13 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath string, 
 			return err
 		}
 		node := &commitNode{path: relpath, info: info, status: difference.Status, properties: difference.WorkingProperties.Clone()}
+		if info.Kind == svn.NodeFile && info.Schedule == ScheduleNormal && !bytes.Equal(info.BaseProperties[props.EOLStyle], node.properties[props.EOLStyle]) {
+			node.status.TextStatus = StatusModified
+		}
 		if difference.Base != nil {
 			node.base, err = io.ReadAll(difference.Base)
-			if err == nil && info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, node.base)) {
-				return svn.Wrap(svn.ErrWCCorruptTextBase, "Working copy text base is corrupt",
-					svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("Checksum mismatch for text base of '%s':\n   expected:  %s\n     actual:  %s", info.Path, info.Checksum.Hex(), svn.Sum(info.Checksum.Kind, node.base).Hex())))
+			if err == nil && node.status.TextStatus != StatusModified {
+				err = node.checkBase()
 			}
 		}
 		if err == nil && difference.Working != nil {
@@ -667,7 +701,7 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 				return err
 			}
 			// The parent still describes its old revision. Report the missing child on update.
-			if !deletedAncestor(nodes, relpath) {
+			if !deletedAncestor(nodes, relpath) && !copiedDirectoryAncestor(nodes, relpath) {
 				if _, err := transaction.ExecContext(ctx, `INSERT INTO NODES
 					(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind)
 					VALUES (?, ?, 0, ?, ?, ?, ?, 'not-present', ?)`,
@@ -728,18 +762,16 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 	}
 	// A shallow commit still copies the entire directory in the repository.
 	// Promote only the inherited layer, preserving local edits and nested operations.
-	if options.Depth != svn.DepthInfinity {
-		for _, node := range nodes {
-			if node.status.NodeStatus != StatusAdded || !node.info.Copied || node.info.Kind != svn.NodeDir {
-				continue
-			}
-			if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET op_depth=0,revision=?,
+	for _, node := range nodes {
+		if node.status.NodeStatus != StatusAdded || !node.info.Copied || node.info.Kind != svn.NodeDir {
+			continue
+		}
+		if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET op_depth=0,revision=?,
 repos_path=? || substr(local_relpath,length(?)+1),moved_here=NULL,translated_size=NULL,last_mod_time=NULL
-WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND op_depth=? AND presence='normal'
+WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND op_depth=? AND (presence='excluded' OR (? AND presence='normal'))
 AND NOT EXISTS (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=NODES.wc_id AND b.local_relpath=NODES.local_relpath)`,
-				committed.Revision, node.info.RepositoryPath, node.path, database.wcID, descendantPattern(node.path), node.info.OperationDepth); err != nil {
-				return err
-			}
+			committed.Revision, node.info.RepositoryPath, node.path, database.wcID, descendantPattern(node.path), node.info.OperationDepth, options.Depth != svn.DepthInfinity); err != nil {
+			return err
 		}
 	}
 	for name := range lockTokens {

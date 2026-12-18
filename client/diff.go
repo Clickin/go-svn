@@ -86,19 +86,37 @@ func (client *Client) DiffSummarize(ctx context.Context, left, right DiffTarget,
 }
 
 func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
-	a, err := client.resolveTarget(ctx, left.Target, InfoOptions{Revision: left.Revision})
-	if errors.Is(err, svn.ErrFSNotFound) && left.Target == right.Target {
-		a, err = client.resolveTarget(ctx, left.Target, InfoOptions{Revision: left.Revision, PegRevision: left.Revision})
+	var fallback *resolvedTarget
+	resolve := func(t DiffTarget) (*resolvedTarget, error) {
+		result, err := client.resolveTarget(ctx, t.Target, InfoOptions{Revision: t.Revision})
+		// A one-path diff can span creation or deletion in either direction.
+		if left.Target == right.Target && (errors.Is(err, svn.ErrFSNotFound) || errors.Is(err, svn.ErrClientUnrelatedResources)) {
+			fallback, err = client.resolveTarget(ctx, t.Target, InfoOptions{Revision: t.Revision, PegRevision: t.Revision})
+			return fallback, err
+		}
+		return result, err
 	}
+	a, err := resolve(left)
 	if err != nil {
 		return err
 	}
 	defer a.close()
-	b, err := client.resolveTarget(ctx, right.Target, InfoOptions{Revision: right.Revision})
+	b, err := resolve(right)
 	if err != nil {
 		return err
 	}
 	defer b.close()
+	if fallback != nil && a.url != b.url && a.workingInfo == nil && b.workingInfo == nil {
+		// An absent endpoint uses the surviving historical name, not the peg name.
+		other := b
+		if fallback == b {
+			other = a
+		}
+		fallback.url = other.url
+		if err := fallback.session.Reparent(ctx, other.url); err != nil {
+			return err
+		}
+	}
 	if o.Depth == svn.DepthUnknown {
 		o.Depth = svn.DepthInfinity
 	}
@@ -121,7 +139,11 @@ func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out i
 			}
 			return repositoryDiff(ctx, a, b, out, o, summary)
 		case !aw:
-			return workingDiff(ctx, a, b, right.Target, false, left.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
+			display := right.Target
+			if summary != nil && a.workingInfo != nil && b.workingInfo.Copied {
+				display, _, _ = splitPegTarget(left.Target)
+			}
+			return workingDiff(ctx, a, b, display, false, left.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
 		case !bw:
 			return workingDiff(ctx, b, a, left.Target, true, right.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
 		}

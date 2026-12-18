@@ -219,7 +219,8 @@ func resolveExternalURL(repositoryRoot, location string) (string, error) {
 	case strings.HasPrefix(location, "/"):
 		return root.Scheme + "://" + root.Host + path.Clean(location), nil
 	default:
-		return svnpath.URICanonicalize(strings.TrimSuffix(repositoryRoot, "/") + "/" + location), nil
+		// Escape literal delimiters before resolving backpaths such as ^/../other.
+		return url.JoinPath(svnpath.URICanonicalize(strings.TrimSuffix(repositoryRoot, "/") + "/" + location))
 	}
 }
 

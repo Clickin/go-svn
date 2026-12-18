@@ -42,6 +42,7 @@ const (
 
 type StatusOptions struct {
 	Excluded             func(path string) // Report sparse or server-excluded nodes without probing disk.
+	IncludeNotPresent    bool              // Report missing BASE children as deletions when copying a WC snapshot.
 	IncludeHiddenDeletes bool              // Include the old tree below a replacement file for diff.
 	Depth                svn.Depth
 	Verbose              bool
@@ -122,6 +123,9 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 			return err
 		}
 		if info.Presence == PresenceExcluded || info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.OperationDepth == 0 {
+			if options.IncludeNotPresent && info.Presence == PresenceNotPresent {
+				statuses[relpath] = &Status{Path: info.Path, RelativePath: relpath, Kind: info.Kind, NodeStatus: StatusDeleted, TextStatus: StatusDeleted}
+			}
 			if options.Excluded != nil && info.Presence != PresenceNotPresent {
 				options.Excluded(info.Path)
 			}
@@ -552,6 +556,9 @@ func (database *Database) filesystemStatus(ctx context.Context, info *Info) (Sta
 		return StatusNone, err
 	}
 	if equal {
+		if database.writable && !wantSymlink && info.Presence == PresenceNormal && propsEqual(info.BaseProperties, info.WorkingProperties) {
+			return StatusNormal, database.saveFileInfo(ctx, info.RelativePath, stat)
+		}
 		return StatusNormal, nil
 	}
 	return StatusModified, nil
@@ -591,8 +598,18 @@ func (database *Database) matchesPristine(ctx context.Context, info *Info, speci
 			return err == nil && bytes.Equal(expected, actual.Sum(nil)), err
 		}
 		keywords := props.ParseKeywords(keywordSpec, props.KeywordContext{})
-		if err := props.DetranslateFile(file, actual, "LF", keywords, true); err != nil {
+		if err := props.DetranslateFile(file, actual, eolStyle, keywords, true); err != nil {
 			return false, err
+		}
+		// A fixed EOL property can be applied to an LF repository text without a delta.
+		if (eolStyle == "CRLF" || eolStyle == "CR") && !bytes.Equal(expected, actual.Sum(nil)) {
+			if _, err := file.Seek(0, io.SeekStart); err != nil {
+				return false, err
+			}
+			actual.Reset()
+			if err := props.DetranslateFile(file, actual, "LF", keywords, true); err != nil {
+				return false, err
+			}
 		}
 	}
 	return bytes.Equal(expected, actual.Sum(nil)), nil

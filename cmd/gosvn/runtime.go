@@ -253,6 +253,7 @@ func validateTargets(command string, targets, flags []string) error {
 			start = 2
 		}
 		targets = targets[min(start, len(targets)):]
+		noPeg = command == "export"
 		local = true
 	case "import":
 		if len(targets) != 2 {

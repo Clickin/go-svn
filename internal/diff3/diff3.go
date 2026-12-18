@@ -132,7 +132,7 @@ func touches(change hunk, start, end int) bool {
 		return change.start == start
 	}
 	if change.start == change.end {
-		return change.start >= start && change.start < end
+		return change.start >= start && change.start <= end
 	}
 	return change.start < end && change.end > start
 }

@@ -69,6 +69,7 @@ type updateEditor struct {
 	options              UpdateOptions
 	target               svn.Revnum
 	aborted              bool
+	corruptPath          string
 	deleted              map[string]bool
 	shadowDeleted        map[string]bool
 	copySources          map[string]nodeRow
@@ -364,9 +365,20 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
 	return err
 }
 
-func (editor *updateEditor) AbortEdit(context.Context) error {
+func (editor *updateEditor) AbortEdit(ctx context.Context) error {
+	if editor.aborted {
+		return nil
+	}
 	editor.aborted = true
 	editor.rollback()
+	// On a corrupt base, retry open directories from scratch, not the damaged file.
+	if editor.corruptPath != "" && editor.target.IsValid() && editor.options.SwitchURL == "" {
+		_, err := editor.database.sql.ExecContext(ctx, `UPDATE NODES SET presence='incomplete',revision=?
+WHERE wc_id=? AND op_depth=0 AND kind='dir' AND presence IN ('normal','incomplete')
+AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')
+AND (local_relpath='' OR instr(?,local_relpath||'/')=1)`, editor.target, editor.database.wcID, editor.relpath(editor.repositoryTarget), descendantPattern(editor.relpath(editor.repositoryTarget)), editor.corruptPath)
+		return err
+	}
 	return nil
 }
 
@@ -813,12 +825,20 @@ func (editor *updateEditor) skipConflictedAdd(ctx context.Context, name string, 
 	if err != nil || actual == nil || actual.conflict == nil || !actual.conflict.Tree {
 		return false, err
 	}
-	_, err = db.sql.ExecContext(ctx, `INSERT OR IGNORE INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
- VALUES(?,?,0,?,?,?,?,'not-present',?)`, db.wcID, rel, svnpath.RelpathDirname(rel), db.repository.ID, editor.repositoryPath(name), editor.target, kind.String())
+	err = editor.rememberSkippedAdd(ctx, name, kind)
 	if err == nil && editor.options.Notify != nil {
 		editor.options.Notify(notify.Notify{Action: notify.ActionSkip, Path: editor.localPath(name), ContentState: 'C'})
 	}
 	return true, err
+}
+
+func (editor *updateEditor) rememberSkippedAdd(ctx context.Context, name string, kind svn.NodeKind) error {
+	db := editor.database
+	rel := editor.relpath(name)
+	editor.skipped = append(editor.skipped, rel)
+	_, err := db.sql.ExecContext(ctx, `INSERT OR IGNORE INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
+ VALUES(?,?,0,?,?,?,?,'not-present',?)`, db.wcID, rel, svnpath.RelpathDirname(rel), db.repository.ID, editor.repositoryPath(name), editor.target, kind.String())
+	return err
 }
 
 // A plain local add can become a modification against an empty base.
@@ -882,6 +902,9 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 	if st, err := os.Lstat(directory.editor.localPath(name)); err == nil && !directory.editor.deleted[name] {
 		if st.IsDir() {
 			if _, err := os.Lstat(filepath.Join(directory.editor.localPath(name), ".svn", "wc.db")); err == nil {
+				if err := directory.editor.rememberSkippedAdd(ctx, name, svn.NodeDir); err != nil {
+					return nil, err
+				}
 				if fn := directory.editor.options.Notify; fn != nil {
 					fn(notify.Notify{Action: notify.ActionSkip, ContentState: 'W', Path: directory.editor.localPath(name)})
 				}
@@ -1290,6 +1313,7 @@ func (file *updateFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) 
 		file.source = reader
 		hash := sha1.New()
 		if _, err = io.Copy(hash, file.source); err == nil && !bytes.Equal(hash.Sum(nil), file.baseChecksum.Digest) {
+			file.editor.corruptPath = file.editor.relpath(file.path)
 			err = svn.NewError(svn.ErrWCCorruptTextBase, fmt.Sprintf("Checksum mismatch while updating '%s'", file.editor.localPath(file.path)))
 		}
 		if err == nil {
@@ -1488,11 +1512,13 @@ func (file *updateFile) Close(ctx context.Context, expected *svn.Checksum) error
 }
 
 func (editor *updateEditor) notifyChange(name string, kind svn.NodeKind, added, existed, tree, shadowed bool, text, prop byte) {
-	if editor.options.Notify == nil || shadowed {
+	if editor.options.Notify == nil || shadowed && !added {
 		return
 	}
 	n := notify.Notify{Path: editor.localPath(name), Kind: kind}
 	switch {
+	case shadowed:
+		n.Action, n.ContentState = notify.ActionUpdateShadowed, 'A'
 	case tree:
 		n.Action = notify.ActionTreeConflict
 	case added && existed:
@@ -1544,7 +1570,11 @@ func (file *updateFile) mergeLocalChanges(ctx context.Context, theirs []byte) (s
 	if binary {
 		result = diff3.Result{Contents: mine, Conflicted: !bytes.Equal(base, theirs) && !bytes.Equal(mine, theirs)}
 	} else {
-		if err := diff3.TranslateEOL(string(file.workingProps[props.EOLStyle]), &base, &theirs); err != nil {
+		if style := string(file.props[props.EOLStyle]); style != "" && !bytes.Equal(file.props[props.EOLStyle], file.baseProps[props.EOLStyle]) {
+			if err := diff3.TranslateEOL(style, &base, &mine, &theirs); err != nil {
+				return "", err
+			}
+		} else if err := diff3.TranslateEOL(string(file.workingProps[props.EOLStyle]), &base, &theirs); err != nil {
 			return "", err
 		}
 		favor := diff3.Markers

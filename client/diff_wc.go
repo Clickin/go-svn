@@ -153,6 +153,10 @@ func (w *wcDiff) base(ctx context.Context, name string, dst io.Writer) (svn.Prop
 			return nil, err
 		}
 	}
+	// An incomplete directory is reported start-empty, so its property list is sent in full.
+	if info.Kind == svn.NodeDir && info.Presence == wc.PresenceIncomplete && !w.local {
+		return nil, nil
+	}
 	return info.BaseProperties, nil
 }
 
@@ -232,9 +236,13 @@ func (e *diffEditor) compareWorking(ctx context.Context, name string, remote dif
 		delete(w.pending, name)
 		return nil
 	}
+	// A directory replacement implicitly removes the entire reported subtree.
+	if name != "" && w.deleted[svnpath.RelpathDirname(name)] {
+		w.deleted[name] = true
+	}
 	// With ancestry enabled a replacement is two independent changes.
 	ancestry := e.options.Git || e.options.ShowCopiesAsAdds || e.options.NoticeAncestry
-	if s != nil && remote.kind != svn.NodeNone && !copyBase && (s.NodeStatus == wc.StatusReplaced && (remote.kind != s.Kind || ancestry) || ancestry && (w.deleted[name] || s.Copied)) {
+	if s != nil && remote.kind != svn.NodeNone && !copyBase && (s.NodeStatus == wc.StatusReplaced && (remote.kind != s.Kind || ancestry) || ancestry && (w.deleted[name] || s.Copied || s.NodeStatus == wc.StatusAdded)) {
 		if err := e.emit(ctx, name, remote, diffNode{}, true); err != nil {
 			return err
 		}

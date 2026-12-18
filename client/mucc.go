@@ -172,16 +172,16 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 }
 
 func repositoryActionPath(root, value string) (string, error) {
-	parsed, err := url.Parse(value)
-	if err != nil {
-		return "", err
-	}
 	if !svnpath.IsURL(value) {
 		name := strings.TrimPrefix(path.Clean("/"+value), "/")
 		if name == "." {
 			return "", nil
 		}
 		return name, nil
+	}
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return "", err
 	}
 	repository, err := url.Parse(root)
 	if err != nil || parsed.Scheme != repository.Scheme || parsed.Host != repository.Host {
@@ -342,6 +342,57 @@ func (client *Client) MkdirURL(ctx context.Context, repositoryURL string, paths 
 		}
 	}
 	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: revprops, BaseRevision: svn.InvalidRevnum})
+}
+
+// DeleteURLs preflights all targets, then commits once per repository.
+// A failure in a later repository cannot roll back earlier commits.
+func (client *Client) DeleteURLs(ctx context.Context, targets []string, revprops svn.Props, committed func(*ra.CommitInfo)) error {
+	type group struct {
+		paths    []string
+		revision svn.Revnum
+	}
+	groups := map[string]*group{}
+	var roots []string
+	for _, target := range targets {
+		value := svnpath.URICanonicalize(target)
+		session, _, err := ra.Open(ctx, value, client.Callbacks)
+		if err != nil {
+			return err
+		}
+		root, err := session.RepositoryRoot(ctx)
+		if err != nil {
+			session.Close()
+			return err
+		}
+		rev, err := session.LatestRevision(ctx)
+		session.Close()
+		if err != nil {
+			return err
+		}
+		name, err := repositoryActionPath(root, value)
+		if err != nil {
+			return err
+		}
+		if name == "" {
+			return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' not within a repository", value))
+		}
+		if groups[root] == nil {
+			groups[root] = &group{revision: rev}
+			roots = append(roots, root)
+		}
+		groups[root].paths = append(groups[root].paths, name)
+	}
+	for _, root := range roots {
+		g := groups[root]
+		info, err := client.DeleteURL(ctx, root, g.paths, g.revision, revprops)
+		if err != nil {
+			return err
+		}
+		if committed != nil {
+			committed(info)
+		}
+	}
+	return nil
 }
 
 func (client *Client) DeleteURL(ctx context.Context, repositoryURL string, paths []string, revision svn.Revnum, revprops svn.Props) (*ra.CommitInfo, error) {

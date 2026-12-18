@@ -332,6 +332,9 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 		return nil
 	}
 	if err != nil {
+		if cmd.commitDeltas > 0 {
+			fmt.Fprintf(cmd.stdout, "Transmitting file data %s\n", strings.Repeat(".", cmd.commitDeltas))
+		}
 		fmt.Fprintf(cmd.stderr, "%s: E%06d: Commit failed (details follow):\n", diagnosticName(), errorCode(err))
 	}
 	if info != nil && info.PostCommitError != "" {
@@ -420,15 +423,9 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		root, paths, revision, err := cmd.repositoryTargets(ctx, flags.Args())
-		if err != nil {
-			return err
-		}
-		info, err := cmd.client.DeleteURL(ctx, root, paths, revision, revprops(logMessage))
-		if err == nil {
+		return cmd.client.DeleteURLs(ctx, flags.Args(), revprops(logMessage), func(info *ra.CommitInfo) {
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
-		}
-		return err
+		})
 	}
 	for _, target := range flags.Args() {
 		if err := cmd.client.Delete(ctx, target, wc.DeleteOptions{KeepLocal: *keepLocal, Force: *force}); err != nil {
@@ -469,6 +466,11 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 	}
 	if flags.NArg() < 2 {
 		return fmt.Errorf("%s requires source and destination", name)
+	}
+	if strings.HasPrefix(flags.Arg(flags.NArg()-1), "^/") {
+		if err := cmd.client.ResolveRelativeTargets(ctx, flags.Args()); err != nil {
+			return err
+		}
 	}
 	sources := flags.Args()[:flags.NArg()-1]
 	dst := strings.TrimSuffix(flags.Arg(flags.NArg()-1), "@")
@@ -1103,6 +1105,7 @@ func allURLs(values []string) bool {
 }
 
 func (cmd *command) repositoryTarget(ctx context.Context, value string) (string, string, svn.Revnum, error) {
+	value = svnpath.URICanonicalize(value)
 	session, _, err := ra.Open(ctx, value, cmd.client.Callbacks)
 	if err != nil {
 		return "", "", svn.InvalidRevnum, err

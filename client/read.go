@@ -532,7 +532,7 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 			}
 			if loc, ok := locations[younger]; ok {
 				anchor = svnpath.URIJoin(target.repositoryRoot, strings.TrimPrefix(loc, "/"))
-			} else if younger > target.revision {
+			} else {
 				return svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("Unable to find repository location for '%s' in revision %d", target.url, younger))
 			}
 		}
