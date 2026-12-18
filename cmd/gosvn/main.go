@@ -79,7 +79,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
 		}
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
-		if e, ok := err.(*svn.Error); ok && (e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
+		if e, ok := err.(*svn.Error); ok && (e.Code == svn.ErrMergeinfoParseError || e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
 			fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
 		}
 		return 1
@@ -839,10 +839,7 @@ func makeInfoXMLEntry(info *client.Info) infoXMLEntry {
 				}
 			}
 			if c.Tree {
-				kind := info.Kind
-				if kind == svn.NodeNone {
-					kind = c.Left.Kind
-				}
+				kind := victimKind(c, info.Path, info.Kind)
 				entry.Tree = &infoConflictXML{Victim: filepath.Base(info.Path), Kind: kind.String(), Operation: c.Operation, Action: conflictWord(c.TreeAction), Reason: conflictWord(c.TreeReason), Versions: versions}
 			} else {
 				if c.Text {
@@ -876,16 +873,30 @@ func conflictWord(s string) string {
 	return s
 }
 
-func treeDescription(c *wc.Conflict, kind svn.NodeKind) string {
-	if kind == svn.NodeNone {
-		kind = c.Left.Kind
+func victimKind(c *wc.Conflict, name string, kind svn.NodeKind) svn.NodeKind {
+	if c.TreeReason == "unversioned" {
+		if st, err := os.Lstat(name); err == nil {
+			if st.IsDir() {
+				return svn.NodeDir
+			}
+			return svn.NodeFile
+		}
 	}
+	if kind == svn.NodeNone {
+		return c.Left.Kind
+	}
+	return kind
+}
+
+func treeDescription(c *wc.Conflict, kind svn.NodeKind) string {
 	local := kind.String() + " " + strings.ReplaceAll(conflictWord(c.TreeReason), "-", " ")
 	switch c.TreeReason {
 	case "missing":
 		local = "missing or deleted or moved away"
 	case "unversioned":
-		local = "unversioned"
+		if kind == svn.NodeNone || kind == svn.NodeUnknown {
+			local = "unversioned"
+		}
 	}
 	incoming := c.Right.Kind.String() + " edit"
 	switch c.TreeAction {
@@ -965,13 +976,17 @@ func printInfo(output io.Writer, info *client.Info, human bool) {
 				}
 			}
 			if c.Tree {
-				field("Tree conflict", treeDescription(c, info.Kind))
+				field("Tree conflict", treeDescription(c, victimKind(c, info.Path, info.Kind)))
 			}
 			field("Conflicted Properties", strings.Join(c.PropertyNames, ", "))
 			if !c.Tree {
 				field("Conflict Details", fmt.Sprintf("incoming %s edit upon %s", info.Kind, c.Operation))
 			}
-			fmt.Fprintf(output, "  Source  left: (%s) ^/%s@%d\n", c.Left.Kind, c.Left.Path, c.Left.Revision)
+			if c.Left.Root == "" {
+				fmt.Fprintln(output, "  Source  left: (none)")
+			} else {
+				fmt.Fprintf(output, "  Source  left: (%s) ^/%s@%d\n", c.Left.Kind, c.Left.Path, c.Left.Revision)
+			}
 			fmt.Fprintf(output, "  Source right: (%s) ^/%s@%d\n", c.Right.Kind, c.Right.Path, c.Right.Revision)
 		}
 	}
@@ -1146,7 +1161,7 @@ func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 	if status.TreeConflicted {
 		line[6] = 'C'
 		if status.Conflict != nil {
-			defer fmt.Fprintf(output, "      >   %s\n", treeDescription(status.Conflict, status.Kind))
+			defer fmt.Fprintf(output, "      >   %s\n", treeDescription(status.Conflict, victimKind(status.Conflict, status.Path, status.Kind)))
 		}
 	}
 	if status.MovedTo != "" {

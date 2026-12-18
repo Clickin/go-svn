@@ -21,6 +21,7 @@ import (
 
 type CommitOptions struct {
 	RevisionProperties svn.Props
+	LogMessage         func() (string, error) // Called after harvesting, only for non-empty commits.
 	Depth              svn.Depth
 	Changelists        []string
 	KeepChangelists    bool
@@ -95,7 +96,7 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 				if err != nil {
 					return nil, err
 				}
-				if info.URL != baseInfo.URL || db.RepositoryUUID() != database.RepositoryUUID() {
+				if !svnpath.URIIsAncestor(baseInfo.URL, info.URL) || db.RepositoryRoot() != database.RepositoryRoot() || db.RepositoryUUID() != database.RepositoryUUID() {
 					return nil, svn.NewError(svn.ErrWCNotWorkingCopy, "Are all targets part of the same working copy?")
 				}
 				lock, err := db.AcquireLock(ctx, root, -1)
@@ -150,6 +151,17 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 	}
 	if len(edits) == 0 {
 		return nil, fmt.Errorf("%w: no changes to commit", svn.ErrClientNoVersionedParent)
+	}
+	if options.LogMessage != nil {
+		msg, err := options.LogMessage()
+		if err != nil {
+			return nil, err
+		}
+		options.RevisionProperties = options.RevisionProperties.Clone()
+		if options.RevisionProperties == nil {
+			options.RevisionProperties = make(svn.Props)
+		}
+		options.RevisionProperties[props.Log] = []byte(msg)
 	}
 	var committed *ra.CommitInfo
 	editor, err := session.GetCommitEditor(ctx, options.RevisionProperties, lockTokens, options.KeepLocks, func(info *ra.CommitInfo) error {
@@ -360,7 +372,11 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 	node := nodes[relpath]
 	switch node.status.NodeStatus {
 	case StatusAdded:
-		node.notify(fn, notify.ActionCommitAdded)
+		if node.replaceInherited {
+			node.notify(fn, notify.ActionCommitReplaced)
+		} else {
+			node.notify(fn, notify.ActionCommitAdded)
+		}
 	case StatusReplaced:
 		node.notify(fn, notify.ActionCommitReplaced)
 	case StatusDeleted:
@@ -661,6 +677,11 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 			}
 		} else {
 			reposPath := node.info.RepositoryPath
+			if node.info.Kind == svn.NodeFile && node.status.NodeStatus == StatusReplaced {
+				if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#'`, database.wcID, descendantPattern(relpath)); err != nil {
+					return err
+				}
+			}
 			if node.info.OperationDepth > 0 {
 				if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth<?`, database.wcID, relpath, node.info.OperationDepth); err != nil {
 					return err

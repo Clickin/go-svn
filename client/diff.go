@@ -427,6 +427,9 @@ func emitPropertyDiff(ctx context.Context, output io.Writer, name string, oldPro
 			newInfo, newErr := mergeinfo.Parse(string(newValue))
 			if oldErr == nil && newErr == nil {
 				removed, added := mergeinfo.Diff(oldInfo, newInfo, true)
+				if _, err := fmt.Fprintf(output, "## -0,%d +0,%d ##\n", len(removed), len(added)); err != nil {
+					return err
+				}
 				for _, change := range []struct {
 					label string
 					info  mergeinfo.Mergeinfo

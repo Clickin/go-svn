@@ -602,7 +602,7 @@ type logXMLPath struct {
 
 func makeLogXMLEntry(entry *svn.LogEntry, changedPaths, quiet bool) logXMLEntry {
 	result := logXMLEntry{Revision: entry.Revision, Author: entry.Author, Date: formatXMLTime(entry.Date)}
-	if !quiet {
+	if _, present := entry.RevProps["svn:log"]; !quiet && (present || entry.Message != "") {
 		result.Message = &entry.Message
 	}
 	if changedPaths {

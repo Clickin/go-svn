@@ -36,6 +36,7 @@ type MergeOptions struct {
 	IgnoreEOL           bool
 	Accept              wc.ConflictChoice
 	Notify              notify.Func
+	Warn                func(error) // Non-fatal ambiguous foreign repository warning.
 }
 
 // Reintegrate compares the last synchronized target state with the source tip.
@@ -79,7 +80,7 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 	}
 	var switched, modified bool
 	err = db.Status(ctx, target, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *wc.Status) error {
-		if s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored {
+		if s.FileExternal || s.NodeStatus == wc.StatusExternal || s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored {
 			return nil
 		}
 		switched = switched || s.Switched
@@ -344,7 +345,7 @@ func commonRevision(a, b mergeinfo.Mergeinfo) svn.Revnum {
 func requireSingleRevision(ctx context.Context, database *wc.Database, targetPath string, depth svn.Depth) error {
 	var revision svn.Revnum = svn.InvalidRevnum
 	return database.Status(ctx, targetPath, wc.StatusOptions{Depth: depth, Verbose: true}, func(status *wc.Status) error {
-		if status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusIgnored || status.NodeStatus == wc.StatusAdded || status.Copied || !status.Revision.IsValid() {
+		if status.FileExternal || status.NodeStatus == wc.StatusExternal || status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusIgnored || status.NodeStatus == wc.StatusAdded || status.Copied || !status.Revision.IsValid() {
 			return nil
 		}
 		if !revision.IsValid() {
@@ -432,6 +433,10 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		return nil
 	}
 	database, options := m.db, m.options
+	if !m.sameRepository {
+		delete(before.properties, props.Mergeinfo)
+		delete(after.properties, props.Mergeinfo)
+	}
 	// A shallow range covers the directory's own properties, not its children.
 	if p := m.paths[name]; p != nil && p.nonInheritable && m.start < m.end && before.kind == svn.NodeDir && after.kind == svn.NodeDir && !options.RecordOnly {
 		for _, r := range p.current[path.Join(m.source, name)] {
@@ -472,7 +477,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		if equalProps(before.properties, after.properties) {
 			return nil
 		}
-		state, err := applyMergedProperties(ctx, database, local, before.properties, after.properties, options)
+		state, err := m.applyMergedProperties(ctx, name, local, before.properties, after.properties)
 		if err != nil {
 			return err
 		}
@@ -508,7 +513,18 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 	conflict := func(reason, action string, kind svn.NodeKind) error {
 		m.blocked[name] = reason
 		if !options.DryRun {
-			if err := database.RecordMergeTreeConflict(ctx, local, reason, action, m.left.child(name, before.kind), m.right.child(name, after.kind)); err != nil {
+			right := m.right.child(name, after.kind)
+			// A blocked delete hides the following add of a replacement.
+			if action == "deleted" {
+				incoming, err := m.base.CheckPath(ctx, right.Path, right.Revision)
+				if err != nil {
+					return err
+				}
+				if incoming == svn.NodeFile || incoming == svn.NodeDir {
+					action, right.Kind = "replaced", incoming
+				}
+			}
+			if err := database.RecordMergeTreeConflict(ctx, local, reason, action, m.left.child(name, before.kind), right); err != nil {
 				return err
 			}
 		}
@@ -586,7 +602,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 				return err
 			}
 			if !copyNode && len(after.properties) > 0 {
-				if _, err := applyMergedProperties(ctx, database, local, nil, after.properties, options); err != nil {
+				if _, err := m.applyMergedProperties(ctx, name, local, nil, after.properties); err != nil {
 					return err
 				}
 			}
@@ -624,7 +640,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		if options.DryRun || info != nil && info.Copied && equalProps(info.WorkingProperties, after.properties) {
 			return nil
 		}
-		_, err := applyMergedProperties(ctx, database, local, before.properties, after.properties, options)
+		_, err := m.applyMergedProperties(ctx, name, local, before.properties, after.properties)
 		return err
 	}
 	if options.DryRun && m.added[name] {
@@ -783,7 +799,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 				if options.DryRun {
 					break
 				}
-				if err := database.RecordTextConflict(ctx, local, before.content, mine, after.content, leftRevision, rightRevision); err != nil {
+				if err := database.RecordTextConflictWithSources(ctx, local, before.content, mine, after.content, m.left.child(name, before.kind), m.right.child(name, after.kind)); err != nil {
 					return err
 				}
 			}
@@ -834,7 +850,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 	}
 
 	if !equalProps(before.properties, after.properties) {
-		event.PropertyState, err = applyMergedProperties(ctx, database, local, before.properties, after.properties, options)
+		event.PropertyState, err = m.applyMergedProperties(ctx, name, local, before.properties, after.properties)
 		if err != nil {
 			return err
 		}
@@ -933,7 +949,8 @@ func (m *mergeDriver) checkDirDelete(ctx context.Context, name, local string) er
 	return err
 }
 
-func applyMergedProperties(ctx context.Context, database *wc.Database, targetPath string, before, after svn.Props, options MergeOptions) (byte, error) {
+func (m *mergeDriver) applyMergedProperties(ctx context.Context, rel, targetPath string, before, after svn.Props) (byte, error) {
+	database, options := m.db, m.options
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return 0, err
@@ -963,6 +980,9 @@ func applyMergedProperties(ctx context.Context, database *wc.Database, targetPat
 			state = 'G'
 		}
 		conflict := modified && (now != present || !bytes.Equal(mine, value))
+		if was && !now && base && !present && !bytes.Equal(before[name], info.BaseProperties[name]) {
+			conflict = true
+		}
 		if base && !present && !was && now && name != props.Mergeinfo {
 			conflict = true
 		}
@@ -996,7 +1016,7 @@ func applyMergedProperties(ctx context.Context, database *wc.Database, targetPat
 		if options.DryRun {
 			return 'C', nil
 		}
-		return 'C', database.RecordPropertyMergeConflict(ctx, targetPath, conflicted, before, info.WorkingProperties, after)
+		return 'C', database.RecordPropertyConflictWithSources(ctx, targetPath, conflicted, before, info.WorkingProperties, after, m.left.child(rel, info.Kind), m.right.child(rel, info.Kind))
 	}
 	return state, nil
 }

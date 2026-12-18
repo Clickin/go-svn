@@ -493,6 +493,12 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 		}
 		if filesystemStatus != StatusNormal {
 			status.TextStatus = filesystemStatus
+			if filesystemStatus == StatusObstructed || filesystemStatus == StatusMissing {
+				if status.Copied {
+					status.Revision = svn.InvalidRevnum
+				}
+				status.Copied = false
+			}
 			if status.NodeStatus != StatusIncomplete && (status.NodeStatus == StatusNormal || filesystemStatus == StatusMissing || filesystemStatus == StatusObstructed) {
 				status.NodeStatus = filesystemStatus
 			}

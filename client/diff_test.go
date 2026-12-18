@@ -80,6 +80,14 @@ func TestBinaryPatch(t *testing.T) {
 	}
 }
 
+func TestMergeinfoHunk(t *testing.T) {
+	var out bytes.Buffer
+	err := emitPropertyDiff(t.Context(), &out, ".", svn.Props{"svn:mergeinfo": []byte("/a:1")}, svn.Props{"svn:mergeinfo": []byte("/b:2\n/c:3")})
+	if err != nil || !strings.Contains(out.String(), "## -0,1 +0,2 ##\n") {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+}
+
 func TestEmptyPropertyMembership(t *testing.T) {
 	if equalProps(svn.Props{"a": {}}, svn.Props{"b": {}}) {
 		t.Fatal("different empty properties considered equal")

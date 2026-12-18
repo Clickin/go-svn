@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/otuschhoff/go-svn/props"
@@ -350,12 +351,13 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 	if err != nil {
 		return err
 	}
-	defer source.Close()
 	if err := os.MkdirAll(filepath.Dir(info.Path), 0o755); err != nil {
+		source.Close()
 		return err
 	}
 	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "install-")
 	if err != nil {
+		source.Close()
 		return err
 	}
 	temporaryName := temporary.Name()
@@ -373,6 +375,9 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 			Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
 		})
 		err = props.Translate(source, temporary, string(info.WorkingProperties[props.EOLStyle]), keywords, true, true)
+	}
+	if closeErr := source.Close(); err == nil {
+		err = closeErr
 	}
 	if closeErr := temporary.Close(); err == nil {
 		err = closeErr
@@ -440,7 +445,39 @@ func (database *Database) recordFileInfo(ctx context.Context, relpath string) er
 	if err != nil {
 		return err
 	}
-	_, err = database.sql.ExecContext(ctx, `UPDATE NODES SET translated_size = ?, last_mod_time = ? WHERE wc_id = ? AND local_relpath = ? AND op_depth = (SELECT MAX(op_depth) FROM NODES WHERE wc_id = ? AND local_relpath = ?)`, stat.Size(), stat.ModTime().UnixMicro(), database.wcID, relpath, database.wcID, relpath)
+	return database.saveFileInfo(ctx, relpath, stat)
+}
+
+// Cache only verified clean text. Use the stat from before comparison so
+// a concurrent edit cannot supply a newer timestamp for the old contents.
+func (database *Database) repairTimestamps(ctx context.Context, target string) error {
+	return database.WalkInfo(ctx, target, svn.DepthInfinity, func(info *Info) error {
+		if info.Kind != svn.NodeFile || info.Checksum == nil || info.Presence != PresenceNormal || info.Schedule == ScheduleDelete || len(info.WorkingProperties[props.Special]) != 0 {
+			return nil
+		}
+		st, err := os.Lstat(info.Path)
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !st.Mode().IsRegular() || st.Size() == info.TranslatedSize && st.ModTime().UnixMicro() == info.LastModified.UnixMicro() {
+			return nil
+		}
+		if _, err := database.resolveWorkPath(info.RelativePath); err != nil {
+			return err
+		}
+		clean, err := database.matchesPristine(ctx, info, false)
+		if err != nil || !clean {
+			return err
+		}
+		return database.saveFileInfo(ctx, info.RelativePath, st)
+	})
+}
+
+func (database *Database) saveFileInfo(ctx context.Context, relpath string, stat os.FileInfo) error {
+	_, err := database.sql.ExecContext(ctx, `UPDATE NODES SET translated_size = ?, last_mod_time = ? WHERE wc_id = ? AND local_relpath = ? AND op_depth = (SELECT MAX(op_depth) FROM NODES WHERE wc_id = ? AND local_relpath = ?)`, stat.Size(), stat.ModTime().UnixMicro(), database.wcID, relpath, database.wcID, relpath)
 	return err
 }
 
@@ -495,6 +532,9 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 			return err
 		}
 		if err := database.RunWorkQueue(ctx); err != nil {
+			return err
+		}
+		if err := database.repairTimestamps(ctx, target); err != nil {
 			return err
 		}
 		if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); err != nil {

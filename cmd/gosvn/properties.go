@@ -211,7 +211,10 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		if operative.Kind == svn.RevisionUnspecified || operative.Kind == svn.RevisionWorking || operative.Kind == svn.RevisionBase {
 			target = plain
 		}
+		root := true
 		err = cmd.client.WalkTargets(ctx, target, operative, *depth, func(path string) error {
+			inheritHere := root && *inherit
+			root = false
 			if match, err := cmd.matchesChangelist(ctx, path, filters); !match {
 				return err
 			}
@@ -223,18 +226,21 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			if err != nil {
 				return err
 			}
-			if *inherit {
+			if !filepath.IsAbs(plain) {
+				label = displayPath(label)
+			}
+			if inheritHere {
 				items, err := cmd.client.InheritedProperties(ctx, path, operative)
 				if err != nil {
 					return err
 				}
 				for _, item := range items {
-					if err := printProps(item.Path, item.Props, displayPath(label)); err != nil {
+					if err := printProps(item.Path, item.Props, label); err != nil {
 						return err
 					}
 				}
 			}
-			return printProps(displayPath(label), p, "")
+			return printProps(label, p, "")
 		})
 		if !get && errors.Is(err, svn.ErrUnversionedResource) {
 			if multi {

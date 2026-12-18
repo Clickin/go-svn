@@ -98,7 +98,7 @@ func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []stri
 	}
 	for i, t := range targets {
 		if suffix, ok := strings.CutPrefix(t, "^/"); ok {
-			targets[i] = strings.TrimSuffix(root, "/") + "/" + strings.TrimLeft(suffix, "/")
+			targets[i] = svnpath.URICanonicalize(strings.TrimSuffix(root, "/") + "/" + strings.TrimLeft(suffix, "/"))
 		}
 	}
 	return nil
@@ -202,7 +202,7 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 			location, ok := locations[result.revision]
 			if !ok {
 				result.close()
-				return nil, fmt.Errorf("%w: %s has no location in revision %d", svn.ErrFSNotFound, targetValue, result.revision)
+				return nil, svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("Unable to find repository location for '%s' in revision %d", targetValue, result.revision))
 			}
 			result.url = joinRepositoryURL(result.repositoryRoot, location)
 			if err := session.Reparent(ctx, result.url); err != nil {
@@ -348,10 +348,15 @@ func (client *Client) WalkInfo(ctx context.Context, target string, revision svn.
 }
 
 func workingInfo(ctx context.Context, db *wc.Database, w *wc.Info) (*Info, error) {
-	if w.Presence == wc.PresenceServerExcluded || w.Presence == wc.PresenceNotPresent && w.Conflict == nil {
+	if w.Presence == wc.PresenceServerExcluded || w.Presence == wc.PresenceNotPresent && w.OperationDepth == 0 && w.Conflict == nil {
 		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", w.Path))
 	}
+	if w.Presence == wc.PresenceNotPresent && w.OperationDepth > 0 {
+		w.Kind = svn.NodeUnknown
+		w.Depth = svn.DepthExclude
+	}
 	if w.Presence == wc.PresenceExcluded {
+		w.Schedule = wc.ScheduleNormal
 		w.Depth = svn.DepthExclude
 	}
 	var copyURL string

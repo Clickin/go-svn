@@ -301,9 +301,16 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	logMessage, err := cmd.logMessage(*message, *messageFile)
-	if err != nil {
-		return err
+	var logMessage func() (string, error)
+	logValue := *message
+	if *messageFile != "" {
+		value, err := cmd.logMessage(*message, *messageFile)
+		if err != nil {
+			return err
+		}
+		logValue = value
+	} else if !cmd.global.messageSet {
+		logMessage = func() (string, error) { return cmd.logMessage("", "") }
 	}
 	depth, err := svn.ParseDepth(*depthValue)
 	if err != nil {
@@ -320,7 +327,7 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 			}
 		}
 	}
-	info, err := cmd.client.CommitTargets(ctx, targets, wc.CommitOptions{RevisionProperties: revprops(logMessage), Depth: depth, KeepLocks: *keepLocks, KeepChangelists: *keepChangelists, IncludeExternals: *includeExternals, Changelists: changelists})
+	info, err := cmd.client.CommitTargets(ctx, targets, wc.CommitOptions{RevisionProperties: revprops(logValue), LogMessage: logMessage, Depth: depth, KeepLocks: *keepLocks, KeepChangelists: *keepChangelists, IncludeExternals: *includeExternals, Changelists: changelists})
 	if errors.Is(err, svn.ErrClientNoVersionedParent) {
 		return nil
 	}
@@ -677,6 +684,18 @@ func (cmd *command) lockTargets(ctx context.Context, targets []string, verb stri
 		return svn.ErrCLArgParsingError
 	}
 	if !isURL(targets[0]) {
+		valid := targets[:0]
+		for _, p := range targets {
+			if strings.EqualFold(filepath.Base(p), ".svn") {
+				fmt.Fprintf(cmd.stderr, "%s: Skipping argument: E200025: '%s' ends in a reserved name\n", diagnosticName(), p)
+				continue
+			}
+			valid = append(valid, p)
+		}
+		targets = valid
+		if len(targets) == 0 {
+			return svn.ErrCLInsufficientArgs
+		}
 		abs := make([]string, len(targets))
 		for i, p := range targets {
 			a, err := filepath.Abs(p)
@@ -701,7 +720,7 @@ func (cmd *command) lockTargets(ctx context.Context, targets []string, verb stri
 	for _, target := range targets {
 		if err := operation(target); err != nil {
 			code := errorCode(err)
-			if code < 160000 || code >= 170000 || code == int(svn.ErrReposPostLockHookFailed) || code == int(svn.ErrReposPostUnlockHookFailed) {
+			if code < 160000 || code >= 170000 && code != int(svn.ErrRANotAuthorized) || code == int(svn.ErrReposPostLockHookFailed) || code == int(svn.ErrReposPostUnlockHookFailed) {
 				return err
 			}
 			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), code, err)
@@ -845,6 +864,9 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	options := client.MergeOptions{IgnoreSpaceChange: x.IgnoreSpaceChange, IgnoreAllSpace: x.IgnoreAllSpace, IgnoreEOL: x.IgnoreEOL, Ranges: ranges, Depth: *depth, AllowMixedRevisions: *mixed, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
 	var summarize func()
 	options.Notify, summarize = cmd.conflictSummary()
+	options.Warn = func(err error) {
+		fmt.Fprintf(cmd.stderr, "%s: warning: E%06d: %s\n", diagnosticName(), errorCode(err), err)
+	}
 	defer summarize()
 	if flags.NArg() == 3 && len(ranges) > 0 {
 		return svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")

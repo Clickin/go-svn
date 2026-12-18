@@ -4,11 +4,13 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
@@ -20,7 +22,7 @@ func (db *Database) copyMovedBase(ctx context.Context, src, dst string, depth in
 	}
 	_, err := db.sql.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,moved_here,kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
  SELECT wc_id,?,?,?,repos_id,repos_path,revision,presence,1,kind,properties,depth,checksum,changed_revision,changed_date,changed_author FROM NODES_BASE WHERE wc_id=? AND local_relpath=?
- ON CONFLICT(wc_id,local_relpath,op_depth) DO UPDATE SET repos_id=excluded.repos_id,repos_path=excluded.repos_path,revision=excluded.revision,presence='normal',moved_here=1,kind=excluded.kind,properties=excluded.properties,depth=excluded.depth,checksum=excluded.checksum,changed_revision=excluded.changed_revision,changed_date=excluded.changed_date,changed_author=excluded.changed_author WHERE NODES.presence='base-deleted' OR ?`, dst, depth, parent, db.wcID, src, replace)
+ ON CONFLICT(wc_id,local_relpath,op_depth) DO UPDATE SET repos_id=excluded.repos_id,repos_path=excluded.repos_path,revision=excluded.revision,presence='normal',moved_here=1,kind=excluded.kind,properties=excluded.properties,depth=excluded.depth,checksum=excluded.checksum,changed_revision=excluded.changed_revision,changed_date=excluded.changed_date,changed_author=excluded.changed_author,translated_size=CASE WHEN NODES.checksum=excluded.checksum THEN NODES.translated_size END,last_mod_time=CASE WHEN NODES.checksum=excluded.checksum THEN NODES.last_mod_time END WHERE NODES.presence='base-deleted' OR ?`, dst, depth, parent, db.wcID, src, replace)
 	return err
 }
 
@@ -135,9 +137,29 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 			return svn.ErrClientConflictOptionNotApplicable
 		}
 		text := base.Kind == svn.NodeFile && (add || base.Checksum == nil || old.Checksum == nil || !old.Checksum.Equal(*base.Checksum))
+		merged := ""
 		if !add && text {
 			if status, err := db.filesystemStatus(ctx, old); err != nil {
 				return err
+			} else if status == StatusModified && old.Checksum != nil && base.Checksum != nil && len(old.WorkingProperties[props.Special]) == 0 && len(base.BaseProperties[props.Special]) == 0 {
+				reader, err := db.OpenPristine(ctx, *base.Checksum)
+				if err != nil {
+					return err
+				}
+				incoming, err := io.ReadAll(reader)
+				reader.Close()
+				if err != nil {
+					return err
+				}
+				editor := updateEditor{database: db, target: base.Revision, links: map[string]string{t: base.RepositoryPath}, original: map[string]nodeRow{t: {reposPath: old.CopyFromPath, revision: old.CopyFromRevision}}}
+				file := updateFile{editor: &editor, path: t, baseRevision: old.CopyFromRevision, baseChecksum: old.Checksum, props: base.BaseProperties, workingProps: old.WorkingProperties}
+				merged, err = file.mergeLocalChanges(ctx, incoming)
+				if err != nil {
+					return err
+				}
+				if merged == "" {
+					text = false
+				}
 			} else if status != StatusNormal {
 				return svn.ErrClientConflictOptionNotApplicable
 			}
@@ -155,10 +177,15 @@ func (db *Database) replayMovedUpdate(ctx context.Context, victim *Info, dst str
 		if add || text {
 			work := DirectoryInstallWork(t)
 			if text {
-				work = FileInstallWork(t, false, true, "")
+				work = FileInstallWork(t, false, merged == "", merged)
 			}
 			if _, err := db.Enqueue(ctx, work); err != nil {
 				return err
+			}
+			if merged != "" {
+				if _, err := db.Enqueue(ctx, FileRemoveWork(merged)); err != nil {
+					return err
+				}
 			}
 		}
 	}

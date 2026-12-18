@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -45,9 +46,10 @@ func FindRoot(ctx context.Context, targetPath string) (string, error) {
 	}
 	if info, statErr := os.Stat(absolute); statErr == nil && !info.IsDir() {
 		absolute = filepath.Dir(absolute)
-	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return "", statErr
-	} else if errors.Is(statErr, os.ErrNotExist) {
+	} else if statErr != nil {
+		if !errors.Is(statErr, os.ErrNotExist) && !errors.Is(statErr, syscall.ENOTDIR) {
+			return "", statErr
+		}
 		for {
 			parent := filepath.Dir(absolute)
 			if parent == absolute {

@@ -132,13 +132,16 @@ func (m *mergeDriver) emit(n notify.Notify) {
 }
 
 func (m *mergeDriver) skip(name string, state byte) error {
-	for parent := path.Dir(name); ; parent = path.Dir(parent) {
-		if p := m.paths[parent]; p != nil {
-			p.inheritable = false
-			break
-		}
-		if parent == "." {
-			break
+	// An unversioned obstruction has no mergeinfo inheritance to override.
+	if state != '~' {
+		for parent := path.Dir(name); ; parent = path.Dir(parent) {
+			if p := m.paths[parent]; p != nil {
+				p.inheritable = false
+				break
+			}
+			if parent == "." {
+				break
+			}
 		}
 	}
 	m.blocked[name] = "skip"
@@ -184,16 +187,24 @@ func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) (
 	m.paths = make(map[string]*mergePath)
 	var names []string
 	var nodes []*wc.Status
+	var missing []string
+	missingDirs := make(map[string]bool)
 	switchedParents := make(map[string]bool)
 	excludedParents := make(map[string]bool)
 	err := m.db.Status(ctx, m.root, wc.StatusOptions{Depth: m.options.Depth, Verbose: true, Excluded: func(local string) {
 		excludedParents[filepath.Dir(local)] = true
 	}}, func(s *wc.Status) error {
-		if s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored || s.NodeStatus == wc.StatusDeleted {
+		if s.FileExternal || s.NodeStatus == wc.StatusExternal || s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored || s.NodeStatus == wc.StatusDeleted {
 			return nil
 		}
 		if s.NodeStatus == wc.StatusMissing {
-			return svn.ErrClientNotReadyToMerge
+			if !missingDirs[filepath.Dir(s.Path)] {
+				missing = append(missing, s.Path)
+			}
+			if s.Kind == svn.NodeDir {
+				missingDirs[s.Path] = true
+			}
+			return nil
 		}
 		nodes = append(nodes, s)
 		if s.Switched && s.Path != target.Path {
@@ -203,6 +214,9 @@ func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) (
 	})
 	if err != nil {
 		return nil, err
+	}
+	if len(missing) > 0 {
+		return nil, svn.NewError(svn.ErrClientNotReadyToMerge, "Merge tracking not allowed with missing subtrees; try restoring these items first:\n"+strings.Join(missing, "\n"))
 	}
 	collect := func(s *wc.Status) error {
 		rel, err := filepath.Rel(target.Path, s.Path)
@@ -452,6 +466,15 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 		return svn.ErrClientNotReadyToMerge
 	}
 	m.sameRepository = target.RepositoryRoot == b.repositoryRoot
+	if !m.sameRepository && m.options.Warn != nil {
+		id, err := b.session.UUID(ctx)
+		if err != nil {
+			return err
+		}
+		if id == target.RepositoryUUID {
+			m.options.Warn(svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("The locations '%s' and '%s' point to repositories with the same repository UUID using different repository root URLs ('%s' and '%s')", b.url, target.Path, b.repositoryRoot, target.RepositoryRoot)))
+		}
+	}
 	track := !m.options.IgnoreAncestry && m.sameRepository && (single || m.cousin != nil)
 	var names []string
 	bounds := []svn.Revnum{m.start, m.end}
@@ -655,7 +678,7 @@ func (m *mergeDriver) recordRange(ctx context.Context, c *Client, names []string
 	}
 	for _, name := range names {
 		p := m.paths[name]
-		if m.deleted[name] || m.blocked[name] != "" || p.removed {
+		if m.deleted[name] || m.blocked[name] != "" && !(name == "." && m.blocked[name] == "obstructed") || p.removed {
 			continue
 		}
 		if name == "." || m.options.RecordOnly || p.touched || p.operative {
@@ -721,6 +744,9 @@ func (m *mergeDriver) record(ctx context.Context, c *Client, name string) error 
 	recordable := p.recordable
 	if m.cousin != nil {
 		recordable = m.cousin.sourceHistory[m.source]
+		if history, added := m.addedHistory[name]; added {
+			recordable = mergeinfo.IntersectRangelists(recordable, history, false)
+		}
 	}
 	r := mergeinfo.IntersectRangelists(recordable, mergeinfo.Rangelist{{Start: max(m.gapEnd, min(start, m.end)), End: max(start, m.end), Inheritable: true}}, false)
 	if len(r) == 0 {
@@ -751,7 +777,7 @@ func (m *mergeDriver) record(ctx context.Context, c *Client, name string) error 
 	}
 	value := mergeinfo.String(p.current)
 	_, explicit := info.WorkingProperties[props.Mergeinfo]
-	if value == old && start < m.end && (info.Kind == svn.NodeFile || name == "." && len(m.paths) == 1 && explicit) {
+	if value == old && start < m.end && info.Kind == svn.NodeFile {
 		return nil
 	}
 	state := byte('U')

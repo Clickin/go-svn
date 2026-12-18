@@ -297,6 +297,9 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 	if source.Schedule == ScheduleDelete {
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", source.Path))
 	}
+	if source.Presence == PresenceServerExcluded {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", source.Path))
+	}
 	if source.Presence != PresenceNormal {
 		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", sourcePath))
 	}
@@ -369,6 +372,9 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 	}
 	rows.Close()
 	for _, node := range nodes {
+		if node.presence == string(PresenceServerExcluded) {
+			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath))))
+		}
 		if node.presence == string(PresenceIncomplete) {
 			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", filepath.Join(database.wcRoot, node.relpath)))
 		}
@@ -514,6 +520,9 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 		if err := dst.syncFileFlags(ctx, rel); err != nil {
 			return err
 		}
+	}
+	if err := dst.repairTimestamps(ctx, dstAbs); err != nil {
+		return err
 	}
 	return dst.syncPristines(ctx)
 }
@@ -668,6 +677,19 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 	if info.FileExternal {
 		return svn.NewError(svn.ErrWCCannotDeleteFileExternal, fmt.Sprintf("Cannot remove the external at '%s'; please edit or delete the svn:externals property on '%s'", info.Path, filepath.Dir(info.Path)))
 	}
+	if info.Presence == PresenceServerExcluded {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot delete '%s' as it is excluded by server", info.Path))
+	}
+	if info.Kind == svn.NodeDir {
+		var hidden string
+		err := database.sql.QueryRowContext(ctx, `SELECT local_relpath FROM NODES_BASE WHERE wc_id=? AND presence='server-excluded' AND local_relpath LIKE ? ESCAPE '#' LIMIT 1`, database.wcID, descendantPattern(relpath)).Scan(&hidden)
+		if err == nil {
+			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot delete '%s' as '%s' is excluded by server", info.Path, filepath.Join(database.wcRoot, filepath.FromSlash(hidden))))
+		}
+		if err != sql.ErrNoRows {
+			return err
+		}
+	}
 	if info.RepositoryPath == "" && info.Schedule == ScheduleNormal {
 		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be deleted", targetPath))
 	}
@@ -743,6 +765,11 @@ func (database *Database) insertDeleteLayer(ctx context.Context, relpath string)
 	rollback := func() {
 		_, _ = database.sql.ExecContext(ctx, `ROLLBACK TO insert_delete_layer`)
 		_, _ = database.sql.ExecContext(ctx, `RELEASE insert_delete_layer`)
+	}
+	// Removing the destination breaks the move, not the source deletion.
+	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND (moved_to=? OR moved_to LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+		rollback()
+		return err
 	}
 	// Keep move-out links when an enclosing delete subsumes a child delete.
 	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES AS n SET op_depth=?1 WHERE wc_id=?2 AND local_relpath LIKE ?3 ESCAPE '#'

@@ -440,16 +440,16 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 			if err != nil {
 				return err
 			}
-			if options.RevProps == nil || containsString(options.RevProps, "svn:author") {
-				entry.RevProps["svn:author"] = []byte(entry.Author)
+			if options.RevProps != nil && !containsString(options.RevProps, "svn:author") {
+				delete(entry.RevProps, "svn:author")
 			}
 			if options.RevProps == nil || containsString(options.RevProps, "svn:date") {
 				if !entry.Date.IsZero() {
 					entry.RevProps["svn:date"] = []byte(svn.FormatDate(entry.Date))
 				}
 			}
-			if options.RevProps == nil || containsString(options.RevProps, "svn:log") {
-				entry.RevProps["svn:log"] = []byte(entry.Message)
+			if options.RevProps != nil && !containsString(options.RevProps, "svn:log") {
+				delete(entry.RevProps, "svn:log")
 			}
 			if handler != nil {
 				if err := handler(entry); err != nil {
@@ -724,6 +724,14 @@ func parseLogEntry(item Item) (*svn.LogEntry, error) {
 			return nil, err
 		}
 		entry.RevProps = props
+	}
+	// Empty strings are present revprops; an empty optional list means
+	// the server omitted the property (including for authz filtering).
+	if len(item.List[2].List) != 0 {
+		entry.RevProps["svn:author"] = []byte(entry.Author)
+	}
+	if len(item.List[4].List) != 0 {
+		entry.RevProps["svn:log"] = []byte(entry.Message)
 	}
 	if len(item.List) > 9 && item.List[9].Kind == WordKind {
 		entry.SubtractiveMerge = item.List[9].Word == "true"

@@ -196,6 +196,18 @@ func TestParseChangedPathNodeKind(t *testing.T) {
 	}
 }
 
+func TestLogOptionalProperties(t *testing.T) {
+	for _, p := range []Item{List(), List(String(nil))} {
+		entry, err := parseLogEntry(List(List(), Number(1), List(), List(), p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := entry.RevProps["svn:log"]; ok != (len(p.List) > 0) {
+			t.Errorf("message presence: %v", ok)
+		}
+	}
+}
+
 func TestParseLogEntryRejectsMalformedDate(t *testing.T) {
 	_, err := parseLogEntry(List(
 		List(), Number(1), List(String([]byte("author"))),

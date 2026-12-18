@@ -14,6 +14,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -218,7 +219,7 @@ func resolveExternalURL(repositoryRoot, location string) (string, error) {
 	case strings.HasPrefix(location, "/"):
 		return root.Scheme + "://" + root.Host + path.Clean(location), nil
 	default:
-		return url.JoinPath(repositoryRoot, location)
+		return svnpath.URICanonicalize(strings.TrimSuffix(repositoryRoot, "/") + "/" + location), nil
 	}
 }
 

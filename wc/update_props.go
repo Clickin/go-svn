@@ -80,7 +80,7 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 	if kind == svn.NodeDir {
 		baseName = path.Join(relpath, "dir_conflicts")
 	}
-	reject := propertyRejectContents(conflicted, original, mineConflict, theirsConflict)
+	reject := propertyRejectContents(conflicted, base, original, mineConflict, theirsConflict)
 	prejName, err := editor.writeMarker(baseName, ".prej", reject)
 	if err != nil {
 		return err
@@ -239,7 +239,11 @@ func (editor *updateEditor) conflictHeader(name string, base svn.Revnum, left, r
 		repo := editor.database.repository
 		return skel.NewList(skel.NewString("subversion"), skel.NewString(repo.Root), skel.NewString(repo.UUID), skel.NewString(reposPath), skel.NewString(strconv.FormatInt(int64(revision), 10)), skel.NewString(kind.String()))
 	}
-	return skel.NewList(skel.NewString(operation), skel.NewList(version(base, left, leftPath), version(editor.target, right, editor.repositoryPath(name))))
+	old := version(base, left, leftPath)
+	if left == svn.NodeNone {
+		old = skel.NewList()
+	}
+	return skel.NewList(skel.NewString(operation), skel.NewList(old, version(editor.target, right, editor.repositoryPath(name))))
 }
 
 func (database *Database) storeConflict(ctx context.Context, relpath string, conflict, record *skel.Node) error {
@@ -314,10 +318,11 @@ func propsEqual(left, right svn.Props) bool {
 	return true
 }
 
-func propertyRejectContents(names, original, mine, theirs svn.Props) []byte {
+func propertyRejectContents(names, pristine, original, mine, theirs svn.Props) []byte {
 	var output bytes.Buffer
 	for _, name := range propertyNames(names) {
 		_, baseOK := original[name]
+		wcValue, wcOK := pristine[name]
 		_, mineOK := mine[name]
 		_, theirsOK := theirs[name]
 		switch {
@@ -326,8 +331,21 @@ func propertyRejectContents(names, original, mine, theirs svn.Props) []byte {
 			continue
 		case !baseOK:
 			fmt.Fprintf(&output, "Trying to add new property '%s'\nbut the property already exists.\n", name)
+		case !theirsOK && !mineOK:
+			fmt.Fprintf(&output, "Trying to delete property '%s'\nbut the property has been locally deleted and had a different value.\n", name)
+			continue
+		case !theirsOK && !wcOK:
+			fmt.Fprintf(&output, "Trying to delete property '%s'\nbut the property has been locally added.\n", name)
+		case !theirsOK && !bytes.Equal(wcValue, original[name]):
+			fmt.Fprintf(&output, "Trying to delete property '%s'\nbut the local property value is different.\n", name)
 		case !theirsOK:
 			fmt.Fprintf(&output, "Trying to delete property '%s'\nbut the property has been locally modified.\n", name)
+		case !wcOK && !mineOK:
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the property does not exist locally.\n", name)
+		case !wcOK:
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the property has been locally added with a different value.\n", name)
+		case mineOK && bytes.Equal(wcValue, mine[name]):
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the local property value conflicts with the incoming change.\n", name)
 		case !mineOK:
 			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the property has been locally deleted.\n", name)
 		default:

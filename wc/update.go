@@ -124,6 +124,12 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
+	if !options.UseCommitTimes && database.callbacks != nil && database.callbacks.Config != nil {
+		options.UseCommitTimes, err = database.callbacks.Config.GetBool("miscellany", "use-commit-times", false)
+		if err != nil {
+			return svn.InvalidRevnum, err
+		}
+	}
 	// libsvn_client/update.c: exclusion is local, not an RA request depth.
 	if options.SetDepth != nil && *options.SetDepth == svn.DepthExclude {
 		info, err := database.Info(ctx, targetPath)
@@ -222,6 +228,26 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 		options.Depth = *options.SetDepth
 		if err := database.checkDepthPrune(ctx, target, options.Depth); err != nil {
 			return svn.InvalidRevnum, err
+		}
+	}
+	// update_editor.c:5239. A shallow drive omits additions that a later
+	// ambient-depth update would otherwise think were already present.
+	if options.SetDepth == nil && (options.Depth == svn.DepthEmpty || options.Depth == svn.DepthFiles) {
+		base, err := database.BaseInfo(ctx, targetPath)
+		if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+			return svn.InvalidRevnum, err
+		}
+		if base != nil && base.Presence == PresenceNormal && base.Kind == svn.NodeDir && base.Depth > options.Depth {
+			u := base.URL
+			if switchURL != "" {
+				u = switchURL
+			}
+			if rel, ok := svnpath.URISkipAncestor(session.URL(), u); ok {
+				options.dirents, _, _, err = session.GetDir(ctx, rel, revision, svn.DirentKind)
+				if err != nil && !errors.Is(err, svn.ErrFSNotFound) && !errors.Is(err, svn.ErrFSNotDirectory) {
+					return svn.InvalidRevnum, err
+				}
+			}
 		}
 	}
 	editor, err := NewUpdateEditor(ctx, database, editorAnchor, options)

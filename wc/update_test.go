@@ -239,6 +239,50 @@ func TestUpdateEntryMetadata(t *testing.T) {
 	}
 }
 
+func TestServerExcludedSubtree(t *testing.T) {
+	db := createTestWorkingCopy(t)
+	defer db.Close()
+	ctx := t.Context()
+	root := db.RootPath()
+	ed, err := NewUpdateEditor(ctx, db, root, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ed.AbortEdit(ctx)
+	if err := ed.SetTargetRevision(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := ed.OpenRoot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := parent.AddDirectory(ctx, "dir", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.AbsentDirectory(ctx, "dir/hidden"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ed.CloseEdit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "dir")
+	if err := db.Copy(ctx, target, filepath.Join(root, "copy")); !errors.Is(err, svn.ErrWCPathUnexpectedStatus) {
+		t.Errorf("copy: %v", err)
+	}
+	for _, p := range []string{filepath.Join(target, "hidden"), target} {
+		if err := db.Delete(ctx, p, DeleteOptions{Force: true}); !errors.Is(err, svn.ErrWCPathUnexpectedStatus) {
+			t.Errorf("delete %s: %v", p, err)
+		}
+	}
+}
+
 func TestUpdateEditorRejectsPathTraversal(t *testing.T) {
 	ctx := context.Background()
 	working := filepath.Join(t.TempDir(), "working")

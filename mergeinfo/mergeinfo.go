@@ -37,15 +37,18 @@ func Parse(value string) (Mergeinfo, error) {
 		}
 		separator := strings.LastIndexByte(line, ':')
 		if separator < 0 {
-			return nil, fmt.Errorf("%w: invalid mergeinfo line %d", svn.ErrMergeinfoParseError, lineNumber+1)
+			return nil, svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
 		}
 		path, ranges := line[:separator], line[separator+1:]
-		if !svnpath.FspathIsCanonical(path) || hasDotSegment(path) || path == "/" && strings.TrimSpace(ranges) == "" {
+		if strings.TrimSpace(ranges) == "" {
+			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Mergeinfo for '%s' maps to an empty revision range", path))
+		}
+		if !svnpath.FspathIsCanonical(path) || hasDotSegment(path) {
 			return nil, fmt.Errorf("%w: invalid mergeinfo line %d", svn.ErrMergeinfoParseError, lineNumber+1)
 		}
 		parsed, err := ParseRangelist(ranges)
 		if err != nil {
-			return nil, fmt.Errorf("line %d: %w", lineNumber+1, err)
+			return nil, err
 		}
 		result[path] = MergeRangelists(result[path], parsed)
 	}
@@ -73,7 +76,7 @@ func ParseRangelist(value string) (Rangelist, error) {
 				return nil, err
 			}
 			if end <= start {
-				return nil, fmt.Errorf("%w: reversed or empty textual range %q", svn.ErrMergeinfoParseError, field)
+				return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse reversed revision range '%s'", field))
 			}
 		}
 		ranges = append(ranges, Range{Start: start - 1, End: end, Inheritable: inheritable})
@@ -81,7 +84,7 @@ func ParseRangelist(value string) (Rangelist, error) {
 	for index, first := range ranges {
 		for _, second := range ranges[index+1:] {
 			if first.Start < second.End && second.Start < first.End && first.Inheritable != second.Inheritable {
-				return nil, fmt.Errorf("%w: overlapping ranges have different inheritance", svn.ErrMergeinfoParseError)
+				return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse overlapping revision ranges '%s' and '%s' with different inheritance types", Rangelist{first}, Rangelist{second}))
 			}
 		}
 	}
@@ -346,7 +349,7 @@ func covers(ranges Rangelist, start, end svn.Revnum) (bool, bool) {
 func parseRevision(value string) (svn.Revnum, error) {
 	number, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || number <= 0 {
-		return 0, fmt.Errorf("%w: invalid revision %q", svn.ErrMergeinfoParseError, value)
+		return 0, svn.Wrap(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", value), svn.NewError(svn.ErrRevnumParseFailure, fmt.Sprintf("Invalid revision number found parsing '%s'", value)))
 	}
 	return svn.Revnum(number), nil
 }

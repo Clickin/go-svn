@@ -124,6 +124,20 @@ func TestMergeinfoAndCatalogOperations(t *testing.T) {
 	}
 }
 
+func TestMergeinfoDiagnostics(t *testing.T) {
+	for value, want := range map[string]string{
+		"/a":      "Pathname not terminated by ':'",
+		"/a:one":  "Could not parse mergeinfo string 'one'",
+		"/a:4-1":  "Unable to parse reversed revision range '4-1'",
+		"/a:":     "Mergeinfo for '/a' maps to an empty revision range",
+		"/a:3,3*": "Unable to parse overlapping revision ranges '3' and '3*' with different inheritance types",
+	} {
+		if _, err := Parse(value); err == nil || err.Error() != want {
+			t.Errorf("%q: %v", value, err)
+		}
+	}
+}
+
 func TestParseRejectsInvalidMergeinfo(t *testing.T) {
 	for _, value := range []string{"trunk:1", "/trunk:0", "/trunk:3-1", "/trunk:3-3", "/trunk:3-7*,4-8", "/trunk:", "/a/../b:1"} {
 		if _, err := Parse(value); err == nil {

@@ -104,7 +104,7 @@ func driveRepositoryDiff(ctx context.Context, a, b *resolvedTarget, out io.Write
 			return err
 		}
 		if info.Kind != kind {
-			return svn.ErrClientUnrelatedResources
+			return merge.node(ctx, ".", diffNode{kind: kind}, diffNode{kind: right})
 		}
 	}
 	e.reverse = reverse

@@ -91,6 +91,19 @@ func TestMergeRangeAppliesChangesAndRecordsMergeinfo(t *testing.T) {
 	if err := instance.Merge(ctx, rootURL+"/source", working, client.MergeOptions{Ranges: ranges, Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("missing", func(t *testing.T) {
+		name := filepath.Join(working, "edited")
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+		err := instance.Merge(ctx, rootURL+"/source", working, client.MergeOptions{Ranges: ranges, Depth: svn.DepthInfinity, DryRun: true})
+		if !errors.Is(err, svn.ErrClientNotReadyToMerge) || !strings.Contains(err.Error(), name) {
+			t.Errorf("missing subtree: %v", err)
+		}
+		if err := os.WriteFile(name, []byte("two\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	})
 	for name, want := range map[string]string{"edited": "two\n", "added": "$Revision: 2 $\n"} {
 		contents, err := os.ReadFile(filepath.Join(working, name))
 		if err != nil || string(contents) != want {
@@ -115,6 +128,18 @@ func TestMergeRangeAppliesChangesAndRecordsMergeinfo(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(working, "added")); !os.IsNotExist(err) {
 		t.Fatal("reverse merge retained keyword-expanded file")
+	}
+}
+
+func checkMergeSources(t *testing.T, c *client.Client, file string) {
+	t.Helper()
+	i, err := c.WorkingInfo(t.Context(), file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := i.WorkingCopy.Conflict
+	if v == nil || v.Operation != "merge" || v.Left.Path != "source/file" || v.Right.Path != "source/file" || v.Left.Revision != 1 || v.Right.Revision != 2 {
+		t.Errorf("merge sources: %+v", v)
 	}
 }
 
@@ -157,6 +182,7 @@ func TestMergeRecordsAndResolvesTextConflict(t *testing.T) {
 	if err != nil || description == nil || !description.Text {
 		t.Fatalf("conflict = %#v, error = %v", description, err)
 	}
+	checkMergeSources(t, instance, file)
 	if got, err := os.ReadFile(file); err != nil || !strings.HasPrefix(string(got), "<<<<<<< .working\r\n") || !strings.Contains(string(got), "||||||| .merge-left.r1\r\n") {
 		t.Errorf("markers: %q %v", got, err)
 	}
@@ -930,8 +956,8 @@ func TestMergeEditor(t *testing.T) {
 			}
 			switch mode {
 			case "obstruction":
-				if mi.Mergeinfo["/src"].String() != "2*" {
-					t.Errorf("skip covered by %v", mi)
+				if mi.Mergeinfo["/src"].String() != "2" {
+					t.Errorf("unexpected non-inheritable range for unversioned obstruction: %v", mi)
 				}
 				if got, err := os.ReadFile(file); err != nil || string(got) != "mine" {
 					t.Fatalf("obstruction overwritten: %q, %v", got, err)
@@ -963,7 +989,7 @@ func TestMergeEditor(t *testing.T) {
 				}
 				if mode == "apply" {
 					events = nil
-					if err := c.Merge(ctx, source, root, opts); err != nil || len(events) != 0 {
+					if err := c.Merge(ctx, source, root, opts); err != nil || len(events) != 2 || events[0].Action != notify.ActionMergeRecordBegin || events[1].PropertyState != 'G' {
 						t.Fatalf("repeat: %v %v", events, err)
 					}
 				}
@@ -1232,6 +1258,7 @@ func TestMergeRecordsPropertyConflict(t *testing.T) {
 	if err != nil || description == nil || !description.Property {
 		t.Fatalf("property conflict = %#v, error = %v", description, err)
 	}
+	checkMergeSources(t, instance, file)
 	reject, err := os.ReadFile(description.PropertyRejectPath)
 	if err != nil || !strings.Contains(string(reject), "base=======\ntheirs") {
 		t.Errorf("property reject: %q %v", reject, err)
