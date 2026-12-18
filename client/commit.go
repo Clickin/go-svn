@@ -16,7 +16,7 @@ func (client *Client) Commit(ctx context.Context, targetPath string, options wc.
 	return client.CommitTargets(ctx, []string{targetPath}, options)
 }
 
-// CommitTargets commits the selected paths in one working copy as one revision.
+// CommitTargets commits selected paths sharing a checkout URL as one revision.
 func (client *Client) CommitTargets(ctx context.Context, targets []string, options wc.CommitOptions) (_ *ra.CommitInfo, resultErr error) {
 	if len(targets) == 0 {
 		return nil, svn.ErrIncorrectParams

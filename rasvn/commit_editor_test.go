@@ -192,6 +192,29 @@ func TestParseCommitInfoRejectsMalformedDate(t *testing.T) {
 	}
 }
 
+func TestDeltaPeerRejection(t *testing.T) {
+	for _, at := range []int{2, 3} { // header or first window
+		denied := svn.NewError(svn.ErrAuthzUnwritable, "denied")
+		calls := 0
+		editor := newEditor(NewWriter(io.Discard), 0, func() error {
+			calls++
+			if calls == at {
+				return denied
+			}
+			return nil
+		})
+		file := wireFile{editor: editor, token: "f"}
+		h, err := file.ApplyTextDelta(context.Background(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = h.Window(&delta.Window{TargetLength: 1, Ops: []delta.Op{{Kind: delta.OpNew, Length: 1}}, NewData: []byte("x")})
+		if err != denied {
+			t.Errorf("command %d: %v", at, err)
+		}
+	}
+}
+
 func TestCommitEditorEarlyErrorSendsAbort(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()

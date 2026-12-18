@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,11 +31,9 @@ func (client *Client) Mkdir(ctx context.Context, targetPath string, parents bool
 }
 
 func (client *Client) Delete(ctx context.Context, targetPath string, options wc.DeleteOptions) error {
-	err := withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Delete(ctx, targetPath, options) })
-	if err == nil {
-		client.notify(notify.Notify{Action: notify.ActionCommitDeleted, Path: targetPath})
-	}
-	return err
+	return withDatabase(ctx, targetPath, func(database *wc.Database) error {
+		return database.DeleteWithNotify(ctx, targetPath, options, client.notify)
+	})
 }
 
 func (client *Client) Copy(ctx context.Context, sourcePath, destinationPath string) error {
@@ -53,7 +52,7 @@ func (client *Client) CopyToWC(ctx context.Context, sources []string, destinatio
 	}
 	if len(sources) > 1 && !dir {
 		if !parents || stat != nil {
-			return svn.ErrWCNotDirectory
+			return svn.NewError(svn.ErrWCNotDirectory, fmt.Sprintf("Path '%s' is not a directory", destination))
 		}
 		if err := client.Mkdir(ctx, destination, true); err != nil {
 			return err
@@ -83,6 +82,9 @@ func (client *Client) CopyToWC(ctx context.Context, sources []string, destinatio
 			continue
 		}
 		dst := destination
+		if move && filepath.Clean(raw) == filepath.Clean(destination) {
+			return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into itself", raw))
+		}
 		if dir {
 			abs, err := filepath.Abs(raw)
 			if err != nil {

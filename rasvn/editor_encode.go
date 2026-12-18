@@ -3,6 +3,7 @@ package rasvn
 import (
 	"compress/zlib"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -205,7 +206,16 @@ func (deltaStream *wireDelta) Window(window *delta.Window) error {
 	if deltaStream.closed {
 		return fmt.Errorf("text delta is closed")
 	}
-	return deltaStream.handler.Window(window)
+	return deltaError(deltaStream.handler.Window(window))
+}
+
+// The pipelined peer can reject an earlier edit during any svndiff write.
+func deltaError(err error) error {
+	var peer *svn.Error
+	if errors.As(err, &peer) {
+		return peer
+	}
+	return err
 }
 
 func (deltaStream *wireDelta) Close() error {
@@ -214,7 +224,7 @@ func (deltaStream *wireDelta) Close() error {
 	}
 	deltaStream.closed = true
 	if err := deltaStream.handler.Close(); err != nil {
-		return err
+		return deltaError(err)
 	}
 	return deltaStream.file.editor.send(deltaStream.ctx, "textdelta-end", String([]byte(deltaStream.file.token)))
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -101,6 +102,7 @@ func (client *Client) ResolveConflicts(ctx context.Context, targetPath string, d
 		if err := client.ResolveWithChoice(ctx, description.Path, choice); err != nil {
 			return err
 		}
+		client.notify(notify.Notify{Action: notify.ActionResolved, Path: description.Path, Kind: description.Kind})
 	}
 	return nil
 }

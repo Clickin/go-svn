@@ -151,6 +151,9 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 					}
 					return svn.InvalidRevnum, nil
 				}
+				if node != nil && current != targetPath && node.MovedTo != "" && node.Schedule == ScheduleDelete && node.Revision != revision {
+					options.movedAncestor = current
+				}
 				if current == database.wcRoot {
 					break
 				}

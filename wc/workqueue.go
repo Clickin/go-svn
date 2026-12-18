@@ -409,6 +409,13 @@ func (database *Database) syncFileFlags(ctx context.Context, relpath string) err
 	if len(info.WorkingProperties[props.Special]) != 0 {
 		return nil
 	}
+	stat, err := os.Lstat(info.Path)
+	if err != nil {
+		return err
+	}
+	if !stat.Mode().IsRegular() {
+		return svn.ErrNodeUnexpectedKind
+	}
 	mode := os.FileMode(0o644)
 	if _, ok := info.WorkingProperties[props.Executable]; ok {
 		mode = 0o755

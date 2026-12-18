@@ -85,10 +85,13 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 		}
 	}
 	return against, db.Status(ctx, target, options, func(s *wc.Status) error {
+		if s.NodeStatus == wc.StatusExternal && !dirs[s.RelativePath] {
+			s.NodeStatus, s.TextStatus = wc.StatusUnversioned, wc.StatusUnversioned
+		}
 		if err := receive(s); err != nil {
 			return err
 		}
-		if s.NodeStatus != wc.StatusExternal || !dirs[s.RelativePath] {
+		if s.NodeStatus != wc.StatusExternal {
 			return nil
 		}
 		child := options
@@ -197,9 +200,15 @@ func (client *Client) List(ctx context.Context, targetValue string, options List
 		}
 	}
 	return target.listChildren(ctx, patterns, depth, fields, func(name string, entry *svn.Dirent) error {
+		url := target.url
+		if name == "" {
+			name = svnpath.URIBasename(target.url)
+		} else {
+			url = joinRepositoryURL(target.url, name)
+		}
 		copy := *entry
 		copy.Path = name
-		return callback(ListEntry{Path: name, URL: joinRepositoryURL(target.url, name), Entry: copy})
+		return callback(ListEntry{Path: name, URL: url, Entry: copy})
 	})
 }
 
@@ -214,7 +223,7 @@ func (target *resolvedTarget) listChildren(ctx context.Context, patterns []strin
 		if !ok {
 			return svn.ErrRASessionURLMismatch
 		}
-		if relative == "" || entry == nil {
+		if entry == nil || relative == "" && entry.Kind != svn.NodeFile {
 			return nil
 		}
 		return receive(relative, entry)

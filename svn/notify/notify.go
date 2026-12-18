@@ -47,6 +47,10 @@ const (
 	ActionUpdateShadowed
 	ActionPatchHunk
 	ActionFailedExternal
+	ActionResolved
+	ActionForeignCopyBegin
+	ActionResolvedText
+	ActionResolvedTree
 )
 
 type Notify struct {

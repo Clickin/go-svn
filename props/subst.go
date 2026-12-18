@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -39,8 +40,16 @@ func ParseKeywords(spec string, context KeywordContext) KeywordValues {
 		name, format, custom := strings.Cut(field, "=")
 		if custom {
 			values[name] = expandKeywordFormat(format, context)
-		} else if value, ok := standard[name]; ok {
-			values[name] = value
+		} else {
+			// libsvn_subr/subst.c enables every spelling in a standard keyword family.
+			for _, aliases := range [][]string{{"Rev", "Revision", "LastChangedRevision"}, {"Date", "LastChangedDate"}, {"Author", "LastChangedBy"}, {"URL", "HeadURL"}, {"Id"}, {"Header"}} {
+				if strings.EqualFold(name, aliases[0]) || slices.Contains(aliases[1:], name) {
+					for _, alias := range aliases {
+						values[alias] = standard[alias]
+					}
+					break
+				}
+			}
 		}
 	}
 	return values

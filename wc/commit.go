@@ -49,8 +49,9 @@ func (database *Database) Commit(ctx context.Context, session ra.Session, target
 	return database.CommitTargets(ctx, session, []string{targetPath}, options)
 }
 
-// CommitTargets harvests all targets before opening a single WC-rooted editor.
-func (database *Database) CommitTargets(ctx context.Context, session ra.Session, targets []string, options CommitOptions) (*ra.CommitInfo, error) {
+// CommitTargets harvests all targets sharing a checkout URL into a single
+// editor. As with Commit, the caller owns the primary working copy lock.
+func (database *Database) CommitTargets(ctx context.Context, session ra.Session, targets []string, options CommitOptions) (_ *ra.CommitInfo, resultErr error) {
 	if !database.writable {
 		return nil, svn.ErrWCNotLocked
 	}
@@ -63,104 +64,92 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
 	}
-	nodes := make(map[string]*commitNode)
-	selected := make(map[string]bool)
-	for _, changelist := range options.Changelists {
-		selected[changelist] = true
+	baseInfo, err := database.Info(ctx, database.wcRoot)
+	if err != nil {
+		return nil, err
 	}
+	type selection struct {
+		db    *Database
+		paths []string
+		nodes map[string]*commitNode
+		locks map[string]string
+	}
+	primary := &selection{db: database}
+	groups := []*selection{primary}
+	byRoot := map[string]*selection{database.wcRoot: primary}
 	for _, target := range targets {
-		if _, err := database.InfoIncludingConflicts(ctx, target); errors.Is(err, svn.ErrWCPathNotFound) {
-			return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not under version control", target))
-		} else if err != nil {
-			return nil, err
+		group := primary
+		if len(targets) > 1 {
+			root, err := FindRoot(ctx, target)
+			if err != nil {
+				return nil, err
+			}
+			group = byRoot[root]
+			if group == nil {
+				db, err := Open(ctx, root, Options{Writable: true})
+				if err != nil {
+					return nil, err
+				}
+				defer db.Close()
+				info, err := db.Info(ctx, root)
+				if err != nil {
+					return nil, err
+				}
+				if info.URL != baseInfo.URL || db.RepositoryUUID() != database.RepositoryUUID() {
+					return nil, svn.NewError(svn.ErrWCNotWorkingCopy, "Are all targets part of the same working copy?")
+				}
+				lock, err := db.AcquireLock(ctx, root, -1)
+				if err != nil {
+					return nil, err
+				}
+				defer func() {
+					if err := lock.Release(context.WithoutCancel(ctx)); resultErr == nil {
+						resultErr = err
+					}
+				}()
+				group = &selection{db: db}
+				groups = append(groups, group)
+				byRoot[root] = group
+			}
 		}
-		if err := database.harvestCommit(ctx, target, options, selected, nodes); err != nil {
-			return nil, err
-		}
+		group.paths = append(group.paths, target)
 	}
 	targetPath := targets[0]
 	if len(targets) > 1 {
 		targetPath = database.wcRoot
 	}
-	if len(nodes) == 0 {
-		return nil, fmt.Errorf("%w: no changes to commit", svn.ErrClientNoVersionedParent)
+	selected := make(map[string]bool)
+	for _, cl := range options.Changelists {
+		selected[cl] = true
 	}
-	baseInfo, err := database.Info(ctx, database.wcRoot)
-	if err != nil {
-		return nil, err
-	}
-	// The editor drives repository paths, whereas post-commit promotion uses WC paths.
 	edits := make(map[string]*commitNode)
 	directoryRevisions := map[string]svn.Revnum{"": baseInfo.Revision}
-	locals := make([]string, 0, len(nodes))
-	for local := range nodes {
-		locals = append(locals, local)
-	}
-	sort.Strings(locals)
-	for _, local := range locals {
-		node := nodes[local]
-		info := node.info
-		for _, move := range []struct{ direction, partner string }{{"from", info.MovedFrom}, {"to", info.MovedTo}} {
-			if move.partner == "" {
-				continue
-			}
-			other, err := database.localRelpath(move.partner)
-			if err != nil {
+	lockTokens := make(map[string]string)
+	for _, g := range groups {
+		g.nodes = make(map[string]*commitNode)
+		for _, target := range g.paths {
+			if _, err := g.db.InfoIncludingConflicts(ctx, target); errors.Is(err, svn.ErrWCPathNotFound) {
+				return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not under version control", target))
+			} else if err != nil {
 				return nil, err
 			}
-			if nodes[other] == nil {
-				return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Cannot commit '%s' because it was moved %s '%s' which is not part of the commit; both sides of the move must be committed together", info.Path, move.direction, move.partner))
-			}
-		}
-		// A separate operation under a copied parent may replace an inherited child.
-		if parent := nodes[svnpath.RelpathDirname(local)]; parent != nil && parent.info.Copied && node.status.NodeStatus == StatusAdded {
-			original := svnpath.RelpathJoin(parent.info.CopyFromPath, path.Base(local))
-			if rel, ok := svnpath.RelpathSkipAncestor(baseInfo.RepositoryPath, original); ok {
-				kind, err := session.CheckPath(ctx, rel, parent.info.CopyFromRevision)
-				if err != nil {
-					return nil, err
-				}
-				node.replaceInherited = kind != svn.NodeNone
-			}
-		}
-		if info.OperationDepth > 0 && (info.Schedule != ScheduleDelete || info.RepositoryPath == "" || info.Copied) {
-			parent := info
-			for parent.OperationDepth > 0 {
-				if parent != info && parent.OperationDepth == relpathDepth(parent.RelativePath) && nodes[parent.RelativePath] == nil {
-					return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not known to exist in the repository and is not part of the commit, yet its child '%s' is part of the commit", parent.Path, info.Path))
-				}
-				parent, err = database.Info(ctx, filepath.Dir(parent.Path))
-				if err != nil {
-					return nil, err
-				}
-			}
-			suffix, _ := svnpath.RelpathSkipAncestor(parent.RelativePath, local)
-			info.RepositoryPath = svnpath.RelpathJoin(parent.RepositoryPath, suffix)
-		}
-		name, ok := svnpath.RelpathSkipAncestor(baseInfo.RepositoryPath, info.RepositoryPath)
-		if !ok || name == "" && local != "" {
-			return nil, svn.ErrUnsupportedFeature
-		}
-		if other := edits[name]; other != nil {
-			return nil, svn.NewError(svn.ErrClientDuplicateCommitURL, fmt.Sprintf("Cannot commit both '%s' and '%s' as they refer to the same URL", other.info.Path, info.Path))
-		}
-		edits[name] = node
-		for p := path.Dir(local); p != "."; p = path.Dir(p) {
-			if _, ok := directoryRevisions[p]; ok {
-				break
-			}
-			dir, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(p)))
-			if err != nil {
+			if err := g.db.harvestCommit(ctx, target, options, selected, g.nodes); err != nil {
 				return nil, err
 			}
-			if key, ok := svnpath.RelpathSkipAncestor(baseInfo.RepositoryPath, dir.RepositoryPath); ok && dir.OperationDepth == 0 {
-				directoryRevisions[key] = dir.Revision
-			}
+		}
+		if err := g.db.collectEdits(ctx, session, baseInfo, g.nodes, edits, directoryRevisions); err != nil {
+			return nil, err
+		}
+		g.locks, err = g.db.commitLocks(ctx, baseInfo.RepositoryPath, g.paths, g.nodes, options, selected)
+		if err != nil {
+			return nil, err
+		}
+		for path, token := range g.locks {
+			lockTokens[path] = token
 		}
 	}
-	lockTokens, err := database.commitLocks(ctx, baseInfo.RepositoryPath, targets, nodes, options, selected)
-	if err != nil {
-		return nil, err
+	if len(edits) == 0 {
+		return nil, fmt.Errorf("%w: no changes to commit", svn.ErrClientNoVersionedParent)
 	}
 	var committed *ra.CommitInfo
 	editor, err := session.GetCommitEditor(ctx, options.RevisionProperties, lockTokens, options.KeepLocks, func(info *ra.CommitInfo) error {
@@ -175,7 +164,7 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 	if err != nil {
 		return nil, err
 	}
-	if rootNode := nodes[""]; rootNode != nil {
+	if rootNode := edits[""]; rootNode != nil {
 		rootNode.notify(options.Notify, notify.ActionCommitModified)
 		err = sendPropertyChanges(ctx, root.ChangeProp, rootNode.info.BaseProperties, rootNode.properties)
 	}
@@ -215,13 +204,87 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionCommitCompleted, Path: targetPath, Revision: committed.Revision})
 	}
-	if err := database.finalizeCommittedMetadata(ctx, nodes, baseInfo.RepositoryPath, lockTokens, committed, options); err != nil {
-		return committed, err
-	}
-	if err := database.RunWorkQueue(ctx); err != nil {
-		return committed, err
+	for _, g := range groups {
+		if err := g.db.finalizeCommittedMetadata(ctx, g.nodes, baseInfo.RepositoryPath, g.locks, committed, options); err != nil {
+			return committed, err
+		}
+		if err := g.db.RunWorkQueue(ctx); err != nil {
+			return committed, err
+		}
 	}
 	return committed, nil
+}
+
+func (database *Database) collectEdits(ctx context.Context, session ra.Session, baseInfo *Info, nodes, edits map[string]*commitNode, directoryRevisions map[string]svn.Revnum) error {
+	var err error
+	locals := make([]string, 0, len(nodes))
+	for local := range nodes {
+		locals = append(locals, local)
+	}
+	sort.Strings(locals)
+	for _, local := range locals {
+		node := nodes[local]
+		info := node.info
+		for _, move := range []struct{ direction, partner string }{{"from", info.MovedFrom}, {"to", info.MovedTo}} {
+			if move.partner == "" {
+				continue
+			}
+			other, err := database.localRelpath(move.partner)
+			if err != nil {
+				return err
+			}
+			if nodes[other] == nil {
+				return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Cannot commit '%s' because it was moved %s '%s' which is not part of the commit; both sides of the move must be committed together", info.Path, move.direction, move.partner))
+			}
+		}
+		// A separate operation under a copied parent may replace an inherited child.
+		if parent := nodes[svnpath.RelpathDirname(local)]; parent != nil && parent.info.Copied && node.status.NodeStatus == StatusAdded {
+			original := svnpath.RelpathJoin(parent.info.CopyFromPath, path.Base(local))
+			if rel, ok := svnpath.RelpathSkipAncestor(baseInfo.RepositoryPath, original); ok {
+				kind, err := session.CheckPath(ctx, rel, parent.info.CopyFromRevision)
+				if err != nil {
+					return err
+				}
+				node.replaceInherited = kind != svn.NodeNone
+			}
+		}
+		if info.OperationDepth > 0 && (info.Schedule != ScheduleDelete || info.RepositoryPath == "" || info.Copied) {
+			parent := info
+			for parent.OperationDepth > 0 {
+				if parent != info && parent.OperationDepth == relpathDepth(parent.RelativePath) && nodes[parent.RelativePath] == nil {
+					return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not known to exist in the repository and is not part of the commit, yet its child '%s' is part of the commit", parent.Path, info.Path))
+				}
+				parent, err = database.Info(ctx, filepath.Dir(parent.Path))
+				if err != nil {
+					return err
+				}
+			}
+			suffix, _ := svnpath.RelpathSkipAncestor(parent.RelativePath, local)
+			info.RepositoryPath = svnpath.RelpathJoin(parent.RepositoryPath, suffix)
+		}
+		name, ok := svnpath.RelpathSkipAncestor(baseInfo.RepositoryPath, info.RepositoryPath)
+		if !ok || name == "" && local != "" {
+			return svn.ErrUnsupportedFeature
+		}
+		if other := edits[name]; other != nil {
+			return svn.NewError(svn.ErrClientDuplicateCommitURL, fmt.Sprintf("Cannot commit both '%s' and '%s' as they refer to the same URL", other.info.Path, info.Path))
+		}
+		edits[name] = node
+		for p := path.Dir(local); p != "."; p = path.Dir(p) {
+			if _, ok := directoryRevisions[p]; ok {
+				break
+			}
+			dir, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(p)))
+			if err != nil {
+				return err
+			}
+			if key, ok := svnpath.RelpathSkipAncestor(baseInfo.RepositoryPath, dir.RepositoryPath); ok && dir.OperationDepth == 0 {
+				directoryRevisions[key] = dir.Revision
+			}
+		}
+	}
+
+	return nil
 }
 
 func commitError(info *Info, err error) error {
@@ -397,6 +460,10 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath string, 
 		node := &commitNode{path: relpath, info: info, status: difference.Status, properties: difference.WorkingProperties.Clone()}
 		if difference.Base != nil {
 			node.base, err = io.ReadAll(difference.Base)
+			if err == nil && info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, node.base)) {
+				return svn.Wrap(svn.ErrWCCorruptTextBase, "Working copy text base is corrupt",
+					svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("Checksum mismatch for text base of '%s':\n   expected:  %s\n     actual:  %s", info.Path, info.Checksum.Hex(), svn.Sum(info.Checksum.Kind, node.base).Hex())))
+			}
 		}
 		if err == nil && difference.Working != nil {
 			node.working, err = canonicalWorking(info, difference.Working)
@@ -552,6 +619,11 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 	checksums := make(map[string]svn.Checksum)
 	for _, node := range nodes {
 		if node.info.Kind != svn.NodeFile || node.status.NodeStatus == StatusDeleted {
+			continue
+		}
+		// A property-only commit sends no text, even if translation rules changed.
+		if node.info.Checksum != nil && node.status.TextStatus != StatusModified {
+			checksums[node.path] = *node.info.Checksum
 			continue
 		}
 		sum, err := database.installPristineBytes(ctx, node.working)

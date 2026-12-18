@@ -13,6 +13,29 @@ import (
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
 
+func TestTargetPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"add", "@tau"}, "just a peg"},
+		{[]string{"mkdir", "a@x"}, "peg revision is not allowed"},
+		{[]string{"rm", "iota", "^/"}, "Cannot mix"},
+		{[]string{"commit", "file:///"}, "not a local path"},
+		{[]string{"copy", "^/", "a", "b"}, "copy sources"},
+		{[]string{"add", "a\tb"}, "Invalid control"},
+		{[]string{"mkdir", "--with-revprop", "svn:author=x", "a"}, "Standard properties"},
+	} {
+		if _, _, err := parseGlobalOptions(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: %v", tc.args, err)
+		}
+	}
+	_, args, err := parseGlobalOptions([]string{"remove", "@/@@", "f@"})
+	if err != nil || strings.Join(args, " ") != "remove @/@ f" {
+		t.Fatalf("%q: %v", args, err)
+	}
+}
+
 func TestDisplayNotifications(t *testing.T) {
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -49,6 +72,63 @@ func TestDisplayWCPaths(t *testing.T) {
 	if got := runCLI(t, "st", ".", "--xml"); !strings.Contains(got, `<entry path="-new">`) {
 		t.Fatal(got)
 	}
+}
+
+func TestUpdateMoveAndConflicts(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := repo.URL()
+	runCLI(t, "co", url, "wc")
+	t.Chdir("wc")
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCLI(t, "mkdir", "dir")
+	write("a", "text\n")
+	runCLI(t, "add", "a")
+	runCLI(t, "ci", "-mseed")
+	runCLI(t, "up")
+	t.Run("relative", func(t *testing.T) {
+		if got := runCLI(t, "ls", "^//dir", url+"/a"); got != "a\n" {
+			t.Fatal(got)
+		}
+	})
+	t.Run("nestedMove", func(t *testing.T) {
+		runCLI(t, "mv", "dir", "dst")
+		runCLI(t, "mkdir", "-madd", url+"/dir/new")
+		got := runCLI(t, "up", "--accept=mine-conflict")
+		if !strings.Contains(got, "1 already resolved") {
+			t.Errorf("%s", got)
+		}
+		if _, err := os.Stat("dst/new"); err != nil {
+			t.Error(err)
+		}
+	})
+	runCLI(t, "co", url, "../other")
+	runCLI(t, "ps", "svn:eol-style", "CRLF", "../other/a")
+	runCLI(t, "ci", "-mprop", "../other")
+	write("a", "text\nmore\n")
+	t.Run("eol", func(t *testing.T) {
+		got := runCLI(t, "up", "a")
+		b, err := os.ReadFile("a")
+		if err != nil || !strings.Contains(got, "GU   a") || string(b) != "text\r\nmore\r\n" || !strings.HasPrefix(runCLI(t, "st", "a"), "M") {
+			t.Errorf("%s %q %v", got, b, err)
+		}
+	})
+	write("../other/a", "changed\n")
+	runCLI(t, "ci", "-mtext", "../other")
+	write("a", "mine\n")
+	t.Run("accepted", func(t *testing.T) {
+		if got := runCLI(t, "up", "--accept=mine-full", "a"); !strings.Contains(got, "Text conflicts: 0 remaining (and 1 already resolved)") {
+			t.Errorf("%s", got)
+		}
+	})
 }
 
 func TestCommitNotifications(t *testing.T) {

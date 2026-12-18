@@ -15,6 +15,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -170,7 +171,7 @@ func repositoryActionPath(root, value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if parsed.Scheme == "" {
+	if !svnpath.IsURL(value) {
 		name := strings.TrimPrefix(path.Clean("/"+value), "/")
 		if name == "." {
 			return "", nil
@@ -213,7 +214,7 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 			if node.kind == svn.NodeDir && action.AllowExisting {
 				directory, err = parent.OpenDirectory(ctx, name, base)
 			} else if node.kind != svn.NodeNone {
-				return nil, fmt.Errorf("%w: %s already exists", svn.ErrFSAlreadyExists, name)
+				return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("File already exists: path '/%s'", name))
 			} else {
 				directory, err = parent.AddDirectory(ctx, name, nil)
 			}

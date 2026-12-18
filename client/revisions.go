@@ -61,6 +61,48 @@ func (target *resolvedTarget) close() {
 	}
 }
 
+// ResolveRelativeTargets expands ^/ using the common explicit repository,
+// falling back to the current working copy (libsvn_client/cmdline.c).
+func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []string) error {
+	relative := false
+	for _, t := range targets {
+		if strings.HasPrefix(t, "^/") {
+			relative = true
+			break
+		}
+	}
+	if !relative {
+		return nil
+	}
+	root := ""
+	for _, t := range targets {
+		if strings.HasPrefix(t, "^/") {
+			continue
+		}
+		info, err := client.Info(ctx, t, InfoOptions{})
+		if err != nil {
+			return err
+		}
+		if root != "" && root != info.RepositoryRoot {
+			return svn.NewError(svn.ErrIllegalTarget, "All non-relative targets must have the same root URL")
+		}
+		root = info.RepositoryRoot
+	}
+	if root == "" {
+		info, err := client.WorkingInfo(ctx, ".")
+		if err != nil {
+			return err
+		}
+		root = info.RepositoryRoot
+	}
+	for i, t := range targets {
+		if suffix, ok := strings.CutPrefix(t, "^/"); ok {
+			targets[i] = strings.TrimSuffix(root, "/") + "/" + strings.TrimLeft(suffix, "/")
+		}
+	}
+	return nil
+}
+
 // SplitPegTarget separates a trailing revision or the literal-at escape.
 func SplitPegTarget(value string) (string, svn.Revision, error) { return splitPegTarget(value) }
 

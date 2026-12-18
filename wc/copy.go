@@ -117,6 +117,9 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 		}
 		return nil
 	}
+	if uuid != db.repository.UUID {
+		events = append(events, notify.Notify{Action: notify.ActionForeignCopyBegin, Path: session.URL()})
+	}
 	if err = visit("", *entry); err != nil {
 		return err
 	}
@@ -242,6 +245,12 @@ func (db *Database) prepareCopyDestination(ctx context.Context, dst string, pare
 			return err
 		}
 		if current == dst {
+			if info != nil && info.Presence == PresenceExcluded {
+				return svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("Path '%s' exists, but is excluded", file))
+			}
+			if stat == nil && info != nil && info.Kind == svn.NodeDir && info.Presence == PresenceNormal && info.Schedule != ScheduleDelete {
+				return svn.NewError(svn.ErrWCNotDirectory, fmt.Sprintf("Path '%s' is not a directory", file))
+			}
 			if stat != nil || info != nil && info.Presence != PresenceNotPresent && info.Schedule != ScheduleDelete {
 				return fmt.Errorf("%w: %s", svn.ErrEntryExists, file)
 			}

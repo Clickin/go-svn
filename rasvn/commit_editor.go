@@ -154,6 +154,10 @@ func (editor *commitEditor) finish(ctx context.Context, command string) (resultE
 			editor.response = nil
 		}
 	}
+	var peer *svn.Error
+	if errors.As(responseErr, &peer) {
+		return peer
+	}
 	return normalizeContextError(ctx, errors.Join(writeErr, responseErr))
 }
 

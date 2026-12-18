@@ -34,6 +34,7 @@ type command struct {
 	client           *client.Client
 	global           globalOptions
 	commitDeltas     int
+	commitBase       string
 	updateChanged    bool
 	shallowCopyDepth svn.Depth
 }
@@ -75,7 +76,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	cmd.client = client.New(callbacks)
 	if err := cmd.execute(ctx, remaining); err != nil {
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
-		if e, ok := err.(*svn.Error); ok && e.Code == svn.ErrWCNotUpToDate && e.Child != nil {
+		if e, ok := err.(*svn.Error); ok && (e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase) && e.Child != nil {
 			fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
 		}
 		return 1
@@ -328,12 +329,14 @@ func infoItem(ctx context.Context, i *client.Info, item string) (string, error) 
 		return formatXMLTime(i.ChangedDate), nil
 	case "last-changed-author":
 		return i.ChangedAuthor, nil
-	case "schedule", "depth", "changelist", "wc-root", "wc-format", "wc-compatible-version":
+	case "schedule", "depth", "changelist", "wc-root", "wc-format", "wc-compatible-version", "store-pristine":
 		w := i.WorkingCopy
 		if w == nil {
 			return "", nil
 		}
 		switch item {
+		case "store-pristine":
+			return makeInfoXMLEntry(i).WC.Store, nil
 		case "schedule":
 			return string(w.Schedule), nil
 		case "depth":
@@ -404,6 +407,9 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 		return err
 	}
 
+	if err := cmd.client.ResolveRelativeTargets(ctx, targets); err != nil {
+		return err
+	}
 	result := listXML{}
 	for _, target := range targets {
 		list := listXMLList{Path: target}

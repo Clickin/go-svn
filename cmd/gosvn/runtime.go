@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,15 +28,17 @@ const (
 )
 
 type globalOptions struct {
-	quiet          bool
-	messageSet     bool
-	configDir      string
-	configOptions  []string
-	username       string
-	password       string
-	nonInteractive bool
-	noAuthCache    bool
-	trustFailures  string
+	quiet            bool
+	messageSet       bool
+	configDir        string
+	configOptions    []string
+	username         string
+	password         string
+	nonInteractive   bool
+	forceInteractive bool
+	editor           string
+	noAuthCache      bool
+	trustFailures    string
 }
 
 func parseGlobalOptions(args []string) (globalOptions, []string, error) {
@@ -97,6 +100,8 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 			options.username = value
 		case "password":
 			options.password = value
+		case "force-interactive":
+			options.forceInteractive = true
 		case "non-interactive":
 			options.nonInteractive = true
 		case "no-auth-cache":
@@ -137,6 +142,35 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 			}
 		}
 	}
+	for _, f := range flags {
+		name, value, _ := strings.Cut(f, "=")
+		switch name {
+		case "--targets":
+			data, err := os.ReadFile(value)
+			if err != nil {
+				return options, nil, err
+			}
+			paths := strings.FieldsFunc(string(data), func(r rune) bool { return r == '\r' || r == '\n' })
+			if len(paths) == 0 && len(operands) == 1 {
+				return options, nil, svn.ErrCLInsufficientArgs
+			}
+			operands = append(operands, paths...)
+		case "--with-revprop":
+			if command != "log" {
+				prop, _, _ := strings.Cut(value, "=")
+				if value == "" {
+					return options, nil, svn.NewError(svn.ErrCLArgParsingError, "Revision property pair is empty")
+				}
+				if strings.HasPrefix(prop, "svn:") {
+					return options, nil, svn.NewError(svn.ErrClientPropertyName, "Standard properties can't be set explicitly as revision properties")
+				}
+			}
+		}
+	}
+	flags = slices.DeleteFunc(flags, func(f string) bool { return strings.HasPrefix(f, "--targets=") })
+	if err := validateTargets(command, operands[1:], flags); err != nil {
+		return options, nil, err
+	}
 	depthSet := false
 	for i, f := range flags {
 		switch f {
@@ -167,6 +201,118 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 		flags = append(flags, "--")
 	}
 	return options, append(append([]string{operands[0]}, flags...), operands[1:]...), nil
+}
+
+// cmdline.c canonicalizes the path before reattaching its peg.
+func canonicalPegTarget(t string, at int) string {
+	if isURL(t) {
+		return t
+	}
+	p := filepath.Clean(t[:at])
+	if p == "." {
+		p = ""
+	}
+	return p + t[at:]
+}
+
+// Normalize all operands before acting on the first one (svn/util.c).
+func validateTargets(command string, targets, flags []string) error {
+	local, homogeneous, noPeg, parsePeg := false, false, false, false
+	switch command {
+	case "changelist":
+		if !slices.Contains(flags, "--remove") && len(targets) > 0 {
+			targets = targets[1:]
+		}
+		fallthrough
+	case "add", "commit", "cleanup", "resolve", "resolved", "revert", "status", "update", "upgrade":
+		local, noPeg = true, true
+	case "delete", "mkdir", "lock", "unlock":
+		homogeneous, noPeg = true, true
+	case "cat", "blame", "list", "info", "log":
+		parsePeg = true
+	case "diff":
+		homogeneous = len(targets) > 2
+	case "copy", "move":
+		if len(targets) < 2 {
+			return nil
+		}
+		for _, src := range targets[:len(targets)-1] {
+			if isURL(src) != isURL(targets[0]) {
+				return svn.NewError(svn.ErrUnsupportedFeature, "Cannot mix repository and working copy sources")
+			}
+		}
+	case "relocate", "switch", "export":
+		start := 1
+		if command == "relocate" || slices.Contains(flags, "--relocate") {
+			start = 2
+		}
+		targets = targets[min(start, len(targets)):]
+		local = true
+	case "import":
+		if len(targets) != 2 {
+			return nil
+		}
+		if !isURL(targets[0]) && !isURL(targets[1]) {
+			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Invalid URL '%s'", targets[1]))
+		}
+		local = true
+		targets = targets[:1]
+	default:
+		return nil
+	}
+	if homogeneous && len(targets) > 0 {
+		for _, t := range targets[1:] {
+			if isURL(t) != isURL(targets[0]) {
+				return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
+			}
+		}
+	}
+	if len(targets) > 0 && (command == "delete" || command == "mkdir" || command == "move" || command == "copy") && !isURL(targets[len(targets)-1]) {
+		for _, f := range flags {
+			if strings.HasPrefix(f, "--message=") || strings.HasPrefix(f, "--with-revprop=") || strings.HasPrefix(f, "--file=") {
+				return svn.NewError(svn.ErrCLUnnecessaryLogMessage, "Local, non-commit operations do not take a log message or revision properties")
+			}
+		}
+	}
+	for i, t := range targets {
+		if local && isURL(t) {
+			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", t))
+		}
+
+		if command == "add" || command == "mkdir" || command == "copy" || command == "move" {
+			path := t
+			if isURL(t) {
+				if decoded, err := url.PathUnescape(t); err == nil {
+					path = decoded
+				}
+			}
+			for _, c := range path {
+				if c < 32 || c == 127 {
+					return svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("Invalid control character '0x%02x' in path '%s'", c, strings.ReplaceAll(path, string(c), fmt.Sprintf("\\%03o", c))))
+				}
+			}
+		}
+		at := strings.LastIndexByte(t, '@')
+		if at < 0 || at < strings.LastIndexByte(filepath.ToSlash(t), '/') {
+			continue
+		}
+		if at == 0 {
+			return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("'%s' is just a peg revision. Maybe try '%s@' instead?", t, t))
+		}
+		if !noPeg {
+			if parsePeg && at != len(t)-1 {
+				if _, err := svn.ParseRevision(t[at+1:]); err != nil {
+					return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error parsing peg revision '%s'", t[at+1:]))
+				}
+			}
+			continue
+		}
+		if at != len(t)-1 {
+			return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s': a peg revision is not allowed here", canonicalPegTarget(t, at)))
+		}
+		targets[i] = t[:at]
+	}
+	return nil
 }
 
 func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Writer) (*ra.Callbacks, error) {

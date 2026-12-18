@@ -78,8 +78,8 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 	}
 	*state = 'C'
 	prejName := relpath + ".prej"
-	if relpath == "" {
-		prejName = "dir_conflicts.prej"
+	if kind == svn.NodeDir {
+		prejName = path.Join(relpath, "dir_conflicts.prej")
 	}
 	reject := propertyRejectContents(conflicted, original, mineConflict, theirsConflict)
 	root, err := os.OpenRoot(database.wcRoot)
@@ -237,11 +237,15 @@ func (editor *updateEditor) conflictHeader(name string, base svn.Revnum, left, r
 	if editor.options.SwitchURL != "" {
 		operation = "switch"
 	}
-	version := func(revision svn.Revnum, kind svn.NodeKind) *skel.Node {
-		repo := editor.database.repository
-		return skel.NewList(skel.NewString("subversion"), skel.NewString(repo.Root), skel.NewString(repo.UUID), skel.NewString(editor.repositoryPath(name)), skel.NewString(strconv.FormatInt(int64(revision), 10)), skel.NewString(kind.String()))
+	leftPath := editor.repositoryPath(name)
+	if old, ok := editor.original[name]; ok {
+		base, leftPath = old.revision, old.reposPath
 	}
-	return skel.NewList(skel.NewString(operation), skel.NewList(version(base, left), version(editor.target, right)))
+	version := func(revision svn.Revnum, kind svn.NodeKind, reposPath string) *skel.Node {
+		repo := editor.database.repository
+		return skel.NewList(skel.NewString("subversion"), skel.NewString(repo.Root), skel.NewString(repo.UUID), skel.NewString(reposPath), skel.NewString(strconv.FormatInt(int64(revision), 10)), skel.NewString(kind.String()))
+	}
+	return skel.NewList(skel.NewString(operation), skel.NewList(version(base, left, leftPath), version(editor.target, right, editor.repositoryPath(name))))
 }
 
 func (database *Database) storeConflict(ctx context.Context, relpath string, conflict, record *skel.Node) error {
@@ -319,14 +323,26 @@ func propsEqual(left, right svn.Props) bool {
 func propertyRejectContents(names, original, mine, theirs svn.Props) []byte {
 	var output bytes.Buffer
 	for _, name := range propertyNames(names) {
-		fmt.Fprintf(&output, "Conflict for property '%s':\n", name)
+		_, baseOK := original[name]
+		_, mineOK := mine[name]
+		_, theirsOK := theirs[name]
+		switch {
+		case !baseOK:
+			fmt.Fprintf(&output, "Trying to add new property '%s'\nbut the property already exists.\n", name)
+		case !theirsOK:
+			fmt.Fprintf(&output, "Trying to delete property '%s'\nbut the property has been locally modified.\n", name)
+		case !mineOK:
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the property has been locally deleted.\n", name)
+		default:
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the property has already been locally changed to a different value.\n", name)
+		}
 		output.WriteString("<<<<<<< (local property value)\n")
 		output.Write(mine[name])
-		output.WriteString("\n||||||| (incoming 'changed from' value)\n")
+		output.WriteString("||||||| (incoming 'changed from' value)\n")
 		output.Write(original[name])
-		output.WriteString("\n=======\n")
+		output.WriteString("=======\n")
 		output.Write(theirs[name])
-		output.WriteString("\n>>>>>>> (incoming 'changed to' value)\n")
+		output.WriteString(">>>>>>> (incoming 'changed to' value)\n")
 	}
 	return output.Bytes()
 }

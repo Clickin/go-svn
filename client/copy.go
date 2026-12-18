@@ -129,7 +129,7 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 				return nil, err
 			}
 			if source == "" || dst == source || strings.HasPrefix(dst, source+"/") {
-				return nil, svn.ErrIllegalTarget
+				return nil, svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into its own child '%s'", raw, joinRepositoryURL(root, destination)))
 			}
 			actions = append(actions, Action{Kind: ActionDelete, Path: source, Revision: head})
 		}

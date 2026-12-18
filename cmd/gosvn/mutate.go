@@ -19,7 +19,9 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
+	"golang.org/x/term"
 )
 
 func (cmd *command) checkout(ctx context.Context, args []string) error {
@@ -66,8 +68,13 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 
 func (cmd *command) conflictSummary() (notify.Func, func()) {
 	var texts, properties, trees, skipped int
+	var resolved, resolvedTrees []string
 	count := func(n notify.Notify) {
 		switch n.Action {
+		case notify.ActionResolvedTree:
+			resolvedTrees = append(resolvedTrees, displayPath(n.Path))
+		case notify.ActionResolvedText:
+			resolved = append(resolved, displayPath(n.Path))
 		case notify.ActionUpdateUpdate:
 			if n.ContentState == 'C' {
 				texts++
@@ -85,14 +92,24 @@ func (cmd *command) conflictSummary() (notify.Func, func()) {
 		if texts+properties+trees+skipped == 0 {
 			return
 		}
+		for _, p := range resolved {
+			fmt.Fprintf(cmd.stdout, "Merge conflicts in '%s' marked as resolved.\n", p)
+		}
+		for _, p := range resolvedTrees {
+			fmt.Fprintf(cmd.stdout, "Tree conflict at '%s' marked as resolved.\n", p)
+		}
 		fmt.Fprintln(cmd.stdout, "Summary of conflicts:")
-		if texts != 0 {
+		if len(resolved) > 0 {
+			fmt.Fprintf(cmd.stdout, "  Text conflicts: %d remaining (and %d already resolved)\n", texts-len(resolved), len(resolved))
+		} else if texts != 0 {
 			fmt.Fprintf(cmd.stdout, "  Text conflicts: %d\n", texts)
 		}
 		if properties != 0 {
 			fmt.Fprintf(cmd.stdout, "  Property conflicts: %d\n", properties)
 		}
-		if trees != 0 {
+		if len(resolvedTrees) > 0 {
+			fmt.Fprintf(cmd.stdout, "  Tree conflicts: %d remaining (and %d already resolved)\n", trees-len(resolvedTrees), len(resolvedTrees))
+		} else if trees != 0 {
 			fmt.Fprintf(cmd.stdout, "  Tree conflicts: %d\n", trees)
 		}
 		if skipped != 0 {
@@ -127,14 +144,26 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 	count, summarize := cmd.conflictSummary()
 	defer summarize()
 	var summary strings.Builder
+	missing := 0
 	for _, target := range targets {
-		target = strings.TrimSuffix(target, "@")
-		if options.SetDepth == nil || *options.SetDepth != svn.DepthExclude {
-			fmt.Fprintf(cmd.stdout, "Updating '%s':\n", displayPath(target))
-		}
+		started := false
 		cmd.updateChanged = false
-		options.Notify = count
+		options.Notify = func(n notify.Notify) {
+			if !started && n.Action != notify.ActionSkip && (options.SetDepth == nil || *options.SetDepth != svn.DepthExclude) {
+				fmt.Fprintf(cmd.stdout, "Updating '%s':\n", displayPath(target))
+				started = true
+			}
+			count(n)
+		}
 		updated, err := cmd.client.Update(ctx, target, rev, options)
+		if errors.Is(err, svn.ErrWCNotWorkingCopy) && !started {
+			fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", displayPath(target))
+			missing++
+			if len(targets) > 1 {
+				count(notify.Notify{Action: notify.ActionSkip})
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -149,6 +178,9 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 		if len(targets) > 1 {
 			fmt.Fprintf(&summary, "  Updated '%s' to r%d.\n", displayPath(target), updated)
 		}
+	}
+	if missing == len(targets) {
+		return svn.NewError(svn.ErrWCNotWorkingCopy, "None of the targets are working copies")
 	}
 	if summary.Len() > 0 {
 		fmt.Fprintf(cmd.stdout, "Summary of updates:\n%s", summary.String())
@@ -206,6 +238,7 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	flags.StringVar(message, "m", "", "log message")
 	messageFile := flags.String("file", "", "read log message from file")
 	flags.StringVar(messageFile, "F", "", "read log message from file")
+	flags.StringVar(&cmd.global.editor, "editor-cmd", "", "log message editor")
 	forceLog := flags.Bool("force-log", false, "allow a versioned log message file")
 	depthValue := flags.String("depth", "infinity", "commit depth")
 	keepLocks := flags.Bool("no-unlock", false, "keep locks")
@@ -232,13 +265,25 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 		return err
 	}
 	targets := defaultTargets(flags.Args())
-	for i := range targets {
-		targets[i] = strings.TrimSuffix(targets[i], "@")
-	}
 	cmd.shallowCopyDepth = depth
-	_, err = cmd.client.CommitTargets(ctx, targets, wc.CommitOptions{RevisionProperties: revprops(logMessage), Depth: depth, KeepLocks: *keepLocks, KeepChangelists: *keepChangelists, IncludeExternals: *includeExternals, Changelists: changelists})
+	if len(targets) == 1 {
+		if cwd, err := os.Getwd(); err == nil {
+			if base, err := filepath.Abs(targets[0]); err == nil {
+				if rel, err := filepath.Rel(base, cwd); err == nil && filepath.IsLocal(rel) {
+					cmd.commitBase = base
+				}
+			}
+		}
+	}
+	info, err := cmd.client.CommitTargets(ctx, targets, wc.CommitOptions{RevisionProperties: revprops(logMessage), Depth: depth, KeepLocks: *keepLocks, KeepChangelists: *keepChangelists, IncludeExternals: *includeExternals, Changelists: changelists})
 	if errors.Is(err, svn.ErrClientNoVersionedParent) {
 		return nil
+	}
+	if err != nil {
+		fmt.Fprintf(cmd.stderr, "%s: E%06d: Commit failed (details follow):\n", diagnosticName(), errorCode(err))
+	}
+	if info != nil && info.PostCommitError != "" {
+		fmt.Fprintf(cmd.stdout, "\nWarning: %s\n", info.PostCommitError)
 	}
 	return err
 }
@@ -285,17 +330,9 @@ func (cmd *command) add(ctx context.Context, args []string) error {
 		return err
 	}
 	opts.Depth, opts.Force, opts.Parents, opts.NoIgnore = depth, *force, *parents, *noIgnore
-	for _, target := range flags.Args() {
-		if isURL(target) {
-			return svn.ErrIllegalTarget
-		}
-	}
 	var failure error
 	for _, target := range flags.Args() {
-		if target == "@" {
-			return svn.NewError(svn.ErrBadFilename, "'@' is not a valid path")
-		}
-		if err := cmd.client.Add(ctx, strings.TrimSuffix(target, "@"), opts); err != nil {
+		if err := cmd.client.Add(ctx, target, opts); err != nil {
 			code, _ := svn.ErrorCode(err)
 			switch code {
 			case svn.ErrEntryExists:
@@ -390,10 +427,10 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 			return svn.ErrIllegalTarget
 		}
 	}
+	if move && len(sources) == 1 && sources[0] == dst && isURL(dst) {
+		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move URL '%s' into itself", dst))
+	}
 	if !isURL(dst) {
-		if *message != "" {
-			return svn.NewError(svn.ErrCLUnnecessaryLogMessage, "Local, non-commit operations do not take a log message or revision properties")
-		}
 		return cmd.client.CopyToWC(ctx, sources, dst, rev, *parents, move)
 	}
 	msg, err := cmd.logMessage(*message, "")
@@ -433,13 +470,19 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 			return err
 		}
 		info, err := cmd.client.MkdirURL(ctx, root, paths, *parents, revprops(logMessage))
+		if errors.Is(err, svn.ErrFSNotDirectory) && !*parents {
+			return svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("Try 'svn mkdir --parents' instead? %v", err))
+		}
 		if err == nil {
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", info.Revision)
 		}
 		return err
 	}
 	for _, target := range flags.Args() {
-		if err := cmd.client.Mkdir(ctx, strings.TrimSuffix(target, "@"), *parents); err != nil {
+		if err := cmd.client.Mkdir(ctx, target, *parents); err != nil {
+			if os.IsNotExist(err) {
+				return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Try 'svn mkdir --parents' instead: %v", err))
+			}
 			return err
 		}
 	}
@@ -487,6 +530,9 @@ func (cmd *command) resolve(ctx context.Context, args []string) error {
 	depthValue := flags.String("depth", "empty", "operation depth")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *acceptValue == "postpone" || *acceptValue == "edit" || *acceptValue == "launch" {
+		return svn.NewError(svn.ErrCLArgParsingError, "invalid 'accept' ARG")
 	}
 	if flags.NArg() == 0 {
 		return fmt.Errorf("resolve requires a target")
@@ -593,6 +639,9 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 		return err
 	}
 	rev, err := cmd.client.Export(ctx, flags.Arg(0), flags.Arg(1), client.ExportOptions{Depth: depth, InfoOptions: client.InfoOptions{Revision: parsed}, Force: *force, IgnoreExternals: *ignoreExternals, NativeEOL: *native, IgnoreKeywords: *ignoreKeywords})
+	if errors.Is(err, os.ErrExist) {
+		return svn.NewError(svn.Code(17), fmt.Sprintf("Can't create directory '%s': File exists", flags.Arg(1)))
+	}
 	if err == nil {
 		if rev.IsValid() && isURL(flags.Arg(0)) {
 			fmt.Fprintf(cmd.stdout, "Exported revision %d.\n", rev)
@@ -687,6 +736,44 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	var summarize func()
 	options.Notify, summarize = cmd.conflictSummary()
 	defer summarize()
+	if flags.NArg() == 3 && len(ranges) > 0 {
+		return svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")
+	}
+	if flags.NArg() >= 2 {
+		_, peg, err := client.SplitPegTarget(flags.Arg(1))
+		if err != nil {
+			return err
+		}
+		two := flags.NArg() == 3 || isURL(flags.Arg(1)) || peg.Kind != svn.RevisionUnspecified
+		if two && isURL(flags.Arg(0)) != isURL(flags.Arg(1)) {
+			return svn.NewError(svn.ErrCLArgParsingError, "Merge sources must both be either paths or URLs")
+		}
+		if two && len(ranges) > 0 {
+			return svn.NewError(svn.ErrCLArgParsingError, "Cannot specify a revision range with two URLs")
+		}
+		if two && !isURL(flags.Arg(0)) {
+			for _, arg := range flags.Args()[:2] {
+				src, r, err := client.SplitPegTarget(arg)
+				if err != nil {
+					return err
+				}
+				switch r.Kind {
+				case svn.RevisionHead, svn.RevisionNumber, svn.RevisionDate:
+				default:
+					return svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("Invalid merge source '%s'; a working copy path can only be used with a repository revision (a number, a date, or head)", src))
+				}
+			}
+		}
+		if !two || flags.NArg() == 3 {
+			p := flags.Arg(flags.NArg() - 1)
+			if _, err := os.Lstat(p); os.IsNotExist(err) {
+				return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", p))
+			}
+		}
+		if two && flags.NArg() == 2 {
+			return cmd.client.MergeTwoSources(ctx, client.DiffTarget{Target: flags.Arg(0)}, client.DiffTarget{Target: flags.Arg(1)}, ".", options)
+		}
+	}
 	if flags.NArg() == 3 {
 		left := client.DiffTarget{Target: flags.Arg(0)}
 		right := client.DiffTarget{Target: flags.Arg(1)}
@@ -824,7 +911,7 @@ func parseAccept(value string) (wc.ConflictChoice, error) {
 	case "theirs-conflict":
 		return wc.ConflictTheirsConflict, nil
 	default:
-		return wc.ConflictPostpone, fmt.Errorf("unknown conflict choice %q", value)
+		return wc.ConflictPostpone, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --accept value", value))
 	}
 }
 
@@ -850,8 +937,7 @@ func defaultTargets(values []string) []string {
 }
 
 func isURL(value string) bool {
-	parsed, err := url.Parse(value)
-	return err == nil && parsed.Scheme != ""
+	return svnpath.IsURL(value) || strings.HasPrefix(value, "^/")
 }
 
 func allURLs(values []string) bool {
@@ -945,10 +1031,11 @@ func (cmd *command) logMessage(value, filename string) (string, error) {
 	if cmd.global.messageSet {
 		return value, nil
 	}
-	if cmd.global.nonInteractive {
-		return "", fmt.Errorf("log message required in non-interactive mode")
+	input, _ := cmd.stdin.(*os.File)
+	if cmd.global.nonInteractive || !cmd.global.forceInteractive && (input == nil || !term.IsTerminal(int(input.Fd()))) {
+		return "", svn.NewError(svn.ErrCLInsufficientArgs, "Cannot invoke editor to get log message when non-interactive")
 	}
-	editor := firstNonempty(os.Getenv("SVN_EDITOR"), os.Getenv("VISUAL"), os.Getenv("EDITOR"))
+	editor := firstNonempty(cmd.global.editor, os.Getenv("SVN_EDITOR"), os.Getenv("VISUAL"), os.Getenv("EDITOR"))
 	if editor == "" {
 		return "", fmt.Errorf("no editor configured; use --message or --file")
 	}
@@ -965,7 +1052,7 @@ func (cmd *command) logMessage(value, filename string) (string, error) {
 	process := exec.Command(parts[0], append(parts[1:], name)...)
 	process.Stdin, process.Stdout, process.Stderr = cmd.stdin, cmd.stdout, cmd.stderr
 	if err := process.Run(); err != nil {
-		return "", err
+		return "", svn.NewError(svn.ErrExternalProgram, fmt.Sprintf("Commit failed (details follow): %v", err))
 	}
 	contents, err := os.ReadFile(name)
 	if err != nil {

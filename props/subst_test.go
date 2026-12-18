@@ -63,7 +63,7 @@ func TestTranslatePreservesEOLWithoutStyle(t *testing.T) {
 func TestParseKeywordsCustomFormats(t *testing.T) {
 	context := KeywordContext{Author: "alice", Basename: "f", Date: time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC), Path: "trunk/f", Revision: 7, RootURL: "https://host/repo", URL: "https://host/repo/trunk/f"}
 	values := ParseKeywords("Rev Id Custom=%a%_%r%_%%", context)
-	if values["Rev"] != "7" || values["Custom"] != "alice 7 %" || !strings.HasPrefix(values["Id"], "f 7 ") {
+	if values["Rev"] != "7" || values["LastChangedRevision"] != "7" || values["Revision"] != "7" || values["Custom"] != "alice 7 %" || !strings.HasPrefix(values["Id"], "f 7 ") {
 		t.Fatalf("values = %#v", values)
 	}
 }

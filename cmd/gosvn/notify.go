@@ -34,6 +34,11 @@ func displayPath(path string) string {
 }
 
 func (cmd *command) notify(event notify.Notify) {
+	if cmd.commitBase != "" && filepath.IsAbs(event.Path) {
+		if rel, err := filepath.Rel(cmd.commitBase, event.Path); err == nil && filepath.IsLocal(rel) {
+			event.Path = rel
+		}
+	}
 	event.Path = displayPath(event.Path)
 	switch event.Action {
 	case notify.ActionUpdateAdd, notify.ActionUpdateDelete, notify.ActionUpdateUpdate, notify.ActionUpdateReplace, notify.ActionUpdateShadowed:
@@ -46,6 +51,10 @@ func (cmd *command) notify(event notify.Notify) {
 	switch event.Action {
 	case notify.ActionUpdateShadowed:
 		fmt.Fprintf(cmd.stdout, "   %c %s\n", event.ContentState, event.Path)
+	case notify.ActionResolved:
+		fmt.Fprintf(cmd.stdout, "Resolved conflicted state of '%s'\n", event.Path)
+	case notify.ActionForeignCopyBegin:
+		fmt.Fprintf(cmd.stdout, "--- Copying from foreign repository URL '%s':\n", event.Path)
 	case notify.ActionRestore:
 		fmt.Fprintf(cmd.stdout, "Restored '%s'\n", event.Path)
 	case notify.ActionCommitCopied:

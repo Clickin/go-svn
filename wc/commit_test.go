@@ -97,14 +97,27 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 	if err := database.SetProperty(ctx, working, "root-property", []byte("root-value"), false); err != nil {
 		t.Fatal(err)
 	}
-	info, err := database.Commit(ctx, session, working, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("mixed")}, Depth: svn.DepthInfinity})
+	second := filepath.Join(t.TempDir(), "second")
+	other, err := Checkout(ctx, session, second, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	child := filepath.Join(second, "directory", "child")
+	if err := os.WriteFile(child, []byte("other\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := database.CommitTargets(ctx, session, []string{working, second}, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("mixed")}, Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Revision != 2 {
 		t.Fatalf("commit revision = %d", info.Revision)
 	}
-	for name, want := range map[string]string{"modified": "new\n", "added": "added\n"} {
+	if i, err := other.Info(ctx, child); err != nil || i.Revision != info.Revision {
+		t.Fatalf("second WC: %+v %v", i, err)
+	}
+	for name, want := range map[string]string{"modified": "new\n", "added": "added\n", "directory/child": "other\n"} {
 		var contents bytes.Buffer
 		if _, _, err := session.GetFile(ctx, name, 2, &contents, false); err != nil || contents.String() != want {
 			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)

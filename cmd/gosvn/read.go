@@ -93,6 +93,11 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 			return svn.NewError(svn.ErrCLArgParsingError, "When specifying working copy paths, only one target may be given")
 		}
 		paths = targets[1:]
+		for _, p := range paths {
+			if filepath.IsAbs(p) || isURL(p) {
+				return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Only relative paths can be specified after a URL for 'svn log', but '%s' is not a relative path", p))
+			}
+		}
 		targets = targets[:1]
 	}
 	result := logXML{}
@@ -208,6 +213,9 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := cmd.client.ResolveRelativeTargets(ctx, flags.Args()); err != nil {
+		return err
+	}
 	result := blameXML{}
 	for _, target := range flags.Args() {
 		targetResult := blameXMLTarget{Path: target}
@@ -217,7 +225,7 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 			} else if *verbose {
 				fmt.Fprintf(cmd.stdout, "%6d %-10s %s %s\n", line.Revision, line.Author, formatXMLTime(line.Date), line.Line)
 			} else {
-				fmt.Fprintf(cmd.stdout, "%6d %-10s %s\n", line.Revision, line.Author, line.Line)
+				fmt.Fprintf(cmd.stdout, "%6d %10s %s\n", line.Revision, line.Author, strings.TrimRight(line.Line, "\r\n"))
 			}
 			return nil
 		})

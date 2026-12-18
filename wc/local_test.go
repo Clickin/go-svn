@@ -167,6 +167,9 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	if err := database.Copy(context.Background(), filepath.Join(working, "copy-source"), copied); err != nil {
 		t.Fatal(err)
 	}
+	if st, err := os.Stat(copied); err != nil || st.Mode().Perm()&0200 == 0 {
+		t.Errorf("copied file not writable: %v %v", st, err)
+	}
 	moved := filepath.Join(working, "moved")
 	moveSource := filepath.Join(working, "move-source")
 	if err := os.WriteFile(filepath.Join(moveSource, "child"), []byte("locally moved\n"), 0o644); err != nil {
