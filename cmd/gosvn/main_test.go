@@ -82,6 +82,17 @@ func TestWriteXMLEscapesValues(t *testing.T) {
 	}
 }
 
+func TestListXMLLayout(t *testing.T) {
+	var out bytes.Buffer
+	list := listXMLList{Path: "a&b", Entries: []listXMLEntry{{Kind: "file", Name: "a><b"}}}
+	if err := writeXML(&out, listXML{Lists: []listXMLList{list}}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "<list\n   path=\"a&amp;b\">\n<entry\n   kind=\"file\">\n<name>a&gt;&lt;b</name>\n<commit\n") {
+		t.Error(out.String())
+	}
+}
+
 func TestParseGlobalOptions(t *testing.T) {
 	options, args, err := parseGlobalOptions([]string{"status", "--username", "alice", "--config-option=config:miscellany:global-ignores=*.tmp", "--non-interactive", "."})
 	if err != nil {

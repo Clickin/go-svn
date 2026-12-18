@@ -263,8 +263,7 @@ type mergeSegment struct {
 // merge.c:combine_range_with_segments. The copy revision belongs to the
 // new name; its left endpoint is the last revision of the copy source.
 func (client *Client) splitMergeRange(ctx context.Context, source string, r svn.RevisionRange) ([]mergeSegment, error) {
-	if r.Start.Kind != svn.RevisionNumber || r.End.Kind != svn.RevisionNumber ||
-		r.Start.Number+1 == r.End.Number || r.End.Number+1 == r.Start.Number {
+	if r.Start.Kind != svn.RevisionNumber || r.End.Kind != svn.RevisionNumber {
 		return []mergeSegment{{RevisionRange: r}}, nil
 	}
 	lo, hi := min(r.Start.Number, r.End.Number), max(r.Start.Number, r.End.Number)
@@ -283,8 +282,28 @@ func (client *Client) splitMergeRange(ctx context.Context, source string, r svn.
 	if err != nil {
 		return nil, err
 	}
+	// If the older endpoint falls in a copy gap, obtain the last live
+	// source, not an unrelated node at the requested revision.
+	if len(segments) > 0 && segments[len(segments)-1].RangeStart > lo && lo > 0 {
+		var previous *ra.LocationSegment
+		err = tip.session.GetLocationSegments(ctx, tip.path, hi, lo, 0, func(s ra.LocationSegment) error {
+			if previous == nil && s.Path != "" {
+				previous = &s
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if previous != nil {
+			segments = append(segments, *previous)
+		}
+	}
 	var ranges []mergeSegment
 	for i, s := range segments {
+		if s.RangeEnd <= lo {
+			break
+		}
 		start := s.RangeStart
 		if i+1 < len(segments) {
 			start = segments[i+1].RangeEnd
@@ -532,7 +551,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		return nil
 	}
 	if before.kind == svn.NodeNone {
-		if replacing && options.DryRun {
+		if options.DryRun && (replacing || m.added[path.Dir(name)]) {
 			info, stat = nil, nil
 		}
 		existingDir := stat != nil && stat.IsDir() && after.kind == svn.NodeDir
@@ -755,6 +774,12 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		if err != nil {
 			return err
 		}
+		if style := string(after.properties[props.EOLStyle]); !binary && style != "" && eol != style && eol == string(before.properties[props.EOLStyle]) {
+			eol = style
+			if err := internaldiff3.TranslateEOL(eol, &mine); err != nil {
+				return err
+			}
+		}
 		if err := internaldiff3.TranslateEOL(eol, &before.content, &after.content); err != nil {
 			return err
 		}
@@ -875,7 +900,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			}
 		}
 	}
-	if parent := m.paths[path.Dir(name)]; name != "." && parent != nil && parent.nonInheritable && event.PropertyState == 'U' && !bytes.Equal(before.properties[props.Mergeinfo], after.properties[props.Mergeinfo]) {
+	if parent := m.paths[path.Dir(name)]; options.Depth != svn.DepthFiles && name != "." && parent != nil && parent.nonInheritable && event.PropertyState == 'U' && !bytes.Equal(before.properties[props.Mergeinfo], after.properties[props.Mergeinfo]) {
 		event.PropertyState = 'G'
 	}
 	m.trackMergeinfo(name, before.properties, after.properties, event.PropertyState)
@@ -976,6 +1001,12 @@ func (m *mergeDriver) applyMergedProperties(ctx context.Context, rel, targetPath
 		mine, present := info.WorkingProperties[name]
 		modified := was != present || !bytes.Equal(mine, before[name])
 		_, base := info.BaseProperties[name]
+		// libsvn_wc/props.c:1060: without a local property, take only additions.
+		if name == props.Mergeinfo && was && now && !base && !present {
+			if added, ok := mergeinfo.CombineForked(before[name], nil, value); ok {
+				value, modified = added, false
+			}
+		}
 		if state != 'C' && (modified || !now && !base) {
 			state = 'G'
 		}

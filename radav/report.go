@@ -16,6 +16,7 @@ import (
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func (session *Session) report(ctx context.Context, rawURL string, body []byte, decode func(*xml.Decoder) error) error {
@@ -310,10 +311,6 @@ func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Dep
 	if err := validateRelpath(name); err != nil {
 		return nil, err
 	}
-	var body strings.Builder
-	body.WriteString(`<S:get-locks-report xmlns:S="svn:" depth="`)
-	body.WriteString(depth.String())
-	body.WriteString(`"></S:get-locks-report>`)
 	rawURL := appendURLPath(session.url, name)
 	var response struct {
 		Locks []struct {
@@ -326,7 +323,22 @@ func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Dep
 			Expires string `xml:"expirationdate"`
 		} `xml:"lock"`
 	}
-	err := session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error { return decoder.Decode(&response) })
+	report := func(u string, d svn.Depth) error {
+		body := `<S:get-locks-report xmlns:S="svn:" depth="` + d.String() + `"></S:get-locks-report>`
+		return session.report(ctx, u, []byte(body), func(decoder *xml.Decoder) error { return decoder.Decode(&response) })
+	}
+	err := report(rawURL, depth)
+	// A deleted file may still have a lock after commit --no-unlock.
+	if errors.Is(err, svn.ErrFSNotFound) && depth == svn.DepthEmpty && svnpath.URIIsAncestor(session.info.RepositoryRoot, svnpath.URIDirname(rawURL)) {
+		err = report(svnpath.URIDirname(rawURL), svn.DepthFiles)
+		if errors.Is(err, svn.ErrRADAVForbidden) {
+			return nil, nil
+		}
+	}
+	// libsvn_ra_serf/getlocks.c: a historical target may be gone at HEAD.
+	if errors.Is(err, svn.ErrFSNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

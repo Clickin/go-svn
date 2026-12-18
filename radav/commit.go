@@ -358,7 +358,7 @@ func (directory *commitDir) AddFile(ctx context.Context, name string, source *de
 		}
 		defer drainAndClose(response.Body)
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
-			return nil, fmt.Errorf("%w: file %s already exists", svn.ErrFSAlreadyExists, name)
+			return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("File '%s' already exists", name))
 		}
 		if response.StatusCode != http.StatusNotFound {
 			return nil, responseError(response)
@@ -641,7 +641,8 @@ type proppatchMultiStatus struct {
 	Responses []struct {
 		Status    string `xml:"status"`
 		Propstats []struct {
-			Status string `xml:"status"`
+			Status      string `xml:"status"`
+			Description string `xml:"responsedescription"`
 		} `xml:"propstat"`
 	} `xml:"response"`
 }
@@ -668,6 +669,9 @@ func checkProppatchResponse(response *http.Response) error {
 	for _, item := range multistatus.Responses {
 		statuses := []string{item.Status}
 		for _, propstat := range item.Propstats {
+			if propstat.Status != "" && !davStatusSuccessful(propstat.Status) && strings.TrimSpace(propstat.Description) != "" {
+				return svn.NewError(svn.ErrRADAVProppatchFailed, strings.TrimSpace(propstat.Description))
+			}
 			statuses = append(statuses, propstat.Status)
 		}
 		for _, status := range statuses {

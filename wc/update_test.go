@@ -18,6 +18,33 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestCrawlSubtreeBeforeSibling(t *testing.T) {
+	ctx := t.Context()
+	repo := inmem.NewRepository("memory://order", "uuid")
+	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{"A": inmem.Directory(map[string]*inmem.Node{"f": inmem.File(nil)}), "A-b": inmem.File(nil)})})
+	s, err := repo.Open("memory://order")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	root := filepath.Join(t.TempDir(), "wc")
+	db, err := Checkout(ctx, s, root, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.sql.Exec("UPDATE NODES SET revision=2 WHERE local_relpath IN ('A','A-b')"); err != nil {
+		t.Fatal(err)
+	}
+	r := &reportRecorder{}
+	if err := db.Crawl(ctx, root, svn.DepthInfinity, r); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.calls) != 4 || r.calls[2].path != "A/f" {
+		t.Fatalf("report: %+v", r.calls)
+	}
+}
+
 func TestEmptyUpdateBumpsBase(t *testing.T) {
 	ctx := t.Context()
 	repo := inmem.NewRepository("memory://bump", "uuid")

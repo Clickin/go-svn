@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -68,7 +69,7 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 	}
 	defer drainAndClose(response.Body)
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusCreated {
-		return nil, lockStatusError(response, name)
+		return nil, lockStatusError(response, path.Join("/", session.sessionAnchor(), name))
 	}
 	var parsed lockResponse
 	if err := xml.NewDecoder(response.Body).Decode(&parsed); err != nil {
@@ -111,7 +112,7 @@ func (session *Session) unlock(ctx context.Context, pathTokens map[string]string
 			var lock *svn.Lock
 			lock, err = session.GetLock(ctx, name)
 			if err == nil && lock == nil {
-				err = fmt.Errorf("%w: %s", svn.ErrRANotLocked, name)
+				err = svn.NewError(svn.ErrFSNoSuchLock, fmt.Sprintf("No lock on path '%s'", path.Join("/", session.sessionAnchor(), name)))
 			} else if err == nil {
 				token = lock.Token
 			}
@@ -144,24 +145,24 @@ func (session *Session) unlockPath(ctx context.Context, name, token string, brea
 	}
 	defer drainAndClose(response.Body)
 	if response.StatusCode != http.StatusNoContent && response.StatusCode != http.StatusOK {
-		return lockStatusError(response, name)
+		return lockStatusError(response, path.Join("/", session.sessionAnchor(), name))
 	}
 	return nil
 }
 
 func lockStatusError(response *http.Response, name string) error {
 	err := responseError(response)
-	if !errors.Is(err, svn.ErrRADAVRequestFailed) && !errors.Is(err, svn.ErrRANotAuthorized) && !errors.Is(err, svn.ErrRADAVMethodNotAllowed) && !errors.Is(err, svn.ErrFSNoLockToken) {
+	if !errors.Is(err, svn.ErrRADAVRequestFailed) && !errors.Is(err, svn.ErrRADAVForbidden) && !errors.Is(err, svn.ErrRADAVMethodNotAllowed) && !errors.Is(err, svn.ErrFSNoLockToken) {
 		return err
 	}
 	var code svn.Code
 	switch response.StatusCode {
 	case http.StatusBadRequest:
-		code = svn.ErrFSNoSuchLock
+		return svn.NewError(svn.ErrFSNoSuchLock, fmt.Sprintf("No lock on path '%s' (%s)", name, response.Status))
 	case http.StatusForbidden:
 		code = svn.ErrFSLockOwnerMismatch
 	case http.StatusMethodNotAllowed:
-		code = svn.ErrFSOutOfDate
+		return svn.NewError(svn.ErrFSOutOfDate, fmt.Sprintf("Path '%s' doesn't exist in HEAD revision (%s)", name, response.Status))
 	case http.StatusLocked:
 		code = svn.ErrFSPathAlreadyLocked
 	default:

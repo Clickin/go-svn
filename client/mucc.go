@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -59,7 +60,7 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 	if len(actions) == 0 {
 		return nil, fmt.Errorf("%w: no repository actions", svn.ErrIncorrectParams)
 	}
-	session, _, err := ra.Open(ctx, repositoryURL, client.Callbacks)
+	session, err := client.openEditorSession(ctx, repositoryURL, actions[0].Path)
 	if err != nil {
 		return nil, err
 	}
@@ -344,6 +345,45 @@ func (client *Client) MkdirURL(ctx context.Context, repositoryURL string, paths 
 	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: revprops, BaseRevision: svn.InvalidRevnum})
 }
 
+// ResolveCommitURL returns an editor root, repository-relative path and HEAD.
+// Unlike read operations, mutations must not silently follow a moved repository.
+func (client *Client) ResolveCommitURL(ctx context.Context, value string) (string, string, svn.Revnum, error) {
+	value = svnpath.URICanonicalize(value)
+	session, err := client.openEditorSession(ctx, value, "")
+	if err != nil {
+		return "", "", svn.InvalidRevnum, err
+	}
+	defer session.Close()
+	root, err := session.RepositoryRoot(ctx)
+	if err != nil {
+		return "", "", svn.InvalidRevnum, err
+	}
+	rel, err := repositoryActionPath(root, value)
+	if err != nil {
+		return "", "", svn.InvalidRevnum, err
+	}
+	rev, err := session.LatestRevision(ctx)
+	return root, rel, rev, err
+}
+
+func (client *Client) openEditorSession(ctx context.Context, anchor, change string) (ra.Session, error) {
+	session, _, err := ra.Open(ctx, anchor, client.Callbacks)
+	if errors.Is(err, svn.ErrRADAVForbidden) && change != "" {
+		name, pathErr := repositoryActionPath(anchor, change)
+		if pathErr == nil && svnpath.RelpathDirname(name) != "" {
+			session, err = client.openBelow(ctx, anchor, svnpath.URIJoin(anchor, svnpath.RelpathDirname(name)))
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if u := redirectedURL(session); u != "" {
+		session.Close()
+		return nil, svn.NewError(svn.ErrRASessionURLMismatch, fmt.Sprintf("Repository moved permanently to '%s'", u))
+	}
+	return session, nil
+}
+
 // DeleteURLs preflights all targets, then commits once per repository.
 // A failure in a later repository cannot roll back earlier commits.
 func (client *Client) DeleteURLs(ctx context.Context, targets []string, revprops svn.Props, committed func(*ra.CommitInfo)) error {
@@ -354,27 +394,12 @@ func (client *Client) DeleteURLs(ctx context.Context, targets []string, revprops
 	groups := map[string]*group{}
 	var roots []string
 	for _, target := range targets {
-		value := svnpath.URICanonicalize(target)
-		session, _, err := ra.Open(ctx, value, client.Callbacks)
-		if err != nil {
-			return err
-		}
-		root, err := session.RepositoryRoot(ctx)
-		if err != nil {
-			session.Close()
-			return err
-		}
-		rev, err := session.LatestRevision(ctx)
-		session.Close()
-		if err != nil {
-			return err
-		}
-		name, err := repositoryActionPath(root, value)
+		root, name, rev, err := client.ResolveCommitURL(ctx, target)
 		if err != nil {
 			return err
 		}
 		if name == "" {
-			return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' not within a repository", value))
+			return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' not within a repository", target))
 		}
 		if groups[root] == nil {
 			groups[root] = &group{revision: rev}

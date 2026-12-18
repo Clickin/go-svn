@@ -493,7 +493,7 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 	if err != nil {
 		return err
 	}
-	root, dest, _, err := cmd.repositoryTarget(ctx, dst)
+	root, dest, _, err := cmd.client.ResolveCommitURL(ctx, dst)
 	if err != nil {
 		return err
 	}
@@ -526,7 +526,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 			return err
 		}
 		info, err := cmd.client.MkdirURL(ctx, root, paths, *parents, revprops(logMessage))
-		if errors.Is(err, svn.ErrFSNotDirectory) && !*parents {
+		if (errors.Is(err, svn.ErrFSNotDirectory) || errors.Is(err, svn.ErrFSNotFound)) && !*parents {
 			return svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("Try 'svn mkdir --parents' instead? %v", err))
 		}
 		if err == nil {
@@ -801,7 +801,7 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	root, destination, _, err := cmd.repositoryTarget(ctx, flags.Arg(1))
+	root, destination, _, err := cmd.client.ResolveCommitURL(ctx, flags.Arg(1))
 	if err != nil {
 		return err
 	}
@@ -873,12 +873,13 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	if flags.NArg() == 3 && len(ranges) > 0 {
 		return svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")
 	}
+	two := false
 	if flags.NArg() >= 2 {
 		_, peg, err := client.SplitPegTarget(flags.Arg(1))
 		if err != nil {
 			return err
 		}
-		two := flags.NArg() == 3 || isURL(flags.Arg(1)) || peg.Kind != svn.RevisionUnspecified
+		two = flags.NArg() == 3 || isURL(flags.Arg(1)) || peg.Kind != svn.RevisionUnspecified
 		if two && isURL(flags.Arg(0)) != isURL(flags.Arg(1)) {
 			return svn.NewError(svn.ErrCLArgParsingError, "Merge sources must both be either paths or URLs")
 		}
@@ -907,27 +908,17 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 				return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", p))
 			}
 		}
-		if two && flags.NArg() == 2 {
-			return cmd.client.MergeTwoSources(ctx, client.DiffTarget{Target: flags.Arg(0)}, client.DiffTarget{Target: flags.Arg(1)}, ".", options)
-		}
-	}
-	if flags.NArg() == 3 {
-		left := client.DiffTarget{Target: flags.Arg(0)}
-		right := client.DiffTarget{Target: flags.Arg(1)}
-		return cmd.client.MergeTwoSources(ctx, left, right, flags.Arg(2), options)
 	}
 	target := "."
-	if flags.NArg() == 2 {
-		target = flags.Arg(1)
+	if two && flags.NArg() == 3 || !two && flags.NArg() == 2 {
+		target = flags.Arg(flags.NArg() - 1)
 	} else {
-		// svn/merge-cmd.c:425-477: a file source can imply the WC target.
-		candidate := flags.Arg(0)
-		if i := strings.LastIndexByte(candidate, '@'); i >= 0 {
-			if _, err := svn.ParseRevision(candidate[i+1:]); err == nil || i == len(candidate)-1 {
-				candidate = candidate[:i]
-			}
+		// svn/merge-cmd.c:425-477: matching file basenames can imply the target.
+		candidate, _, err := client.SplitPegTarget(flags.Arg(0))
+		if err != nil {
+			return err
 		}
-		if isURL(candidate) || strings.HasPrefix(candidate, "^/") {
+		if isURL(candidate) {
 			base, err := url.PathUnescape(path.Base(candidate))
 			if err != nil {
 				return err
@@ -940,9 +931,27 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 				candidate = "."
 			}
 		}
+		if two {
+			other, _, err := client.SplitPegTarget(flags.Arg(1))
+			if err != nil {
+				return err
+			}
+			if isURL(other) {
+				other, err = url.PathUnescape(path.Base(other))
+				if err != nil {
+					return err
+				}
+			}
+			if other != candidate {
+				candidate = "."
+			}
+		}
 		if stat, err := os.Stat(candidate); err == nil && stat.Mode().IsRegular() {
 			target = candidate
 		}
+	}
+	if two {
+		return cmd.client.MergeTwoSources(ctx, client.DiffTarget{Target: flags.Arg(0)}, client.DiffTarget{Target: flags.Arg(1)}, target, options)
 	}
 	if *reintegrate {
 		return cmd.client.Reintegrate(ctx, flags.Arg(0), target, options)
@@ -1104,39 +1113,12 @@ func allURLs(values []string) bool {
 	return true
 }
 
-func (cmd *command) repositoryTarget(ctx context.Context, value string) (string, string, svn.Revnum, error) {
-	value = svnpath.URICanonicalize(value)
-	session, _, err := ra.Open(ctx, value, cmd.client.Callbacks)
-	if err != nil {
-		return "", "", svn.InvalidRevnum, err
-	}
-	defer session.Close()
-	root, err := session.RepositoryRoot(ctx)
-	if err != nil {
-		return "", "", svn.InvalidRevnum, err
-	}
-	revision, err := session.LatestRevision(ctx)
-	if err != nil {
-		return "", "", svn.InvalidRevnum, err
-	}
-	parsedRoot, err := url.Parse(root)
-	if err != nil {
-		return "", "", svn.InvalidRevnum, err
-	}
-	parsedValue, err := url.Parse(value)
-	if err != nil {
-		return "", "", svn.InvalidRevnum, err
-	}
-	relative := strings.TrimPrefix(strings.TrimPrefix(path.Clean(parsedValue.Path), strings.TrimSuffix(parsedRoot.Path, "/")), "/")
-	return root, relative, revision, nil
-}
-
 func (cmd *command) repositoryTargets(ctx context.Context, values []string) (string, []string, svn.Revnum, error) {
 	var root string
 	var revision svn.Revnum
 	paths := make([]string, 0, len(values))
 	for _, value := range values {
-		itemRoot, itemPath, itemRevision, err := cmd.repositoryTarget(ctx, value)
+		itemRoot, itemPath, itemRevision, err := cmd.client.ResolveCommitURL(ctx, value)
 		if err != nil {
 			return "", nil, svn.InvalidRevnum, err
 		}

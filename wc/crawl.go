@@ -34,7 +34,8 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 			_ = reporter.AbortReport(ctx)
 		}
 	}()
-	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE WHERE wc_id = ? ORDER BY local_relpath`, database.wcID)
+	// Reports are depth first: A/child must precede siblings such as A-copy.
+	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE WHERE wc_id = ? ORDER BY replace(local_relpath,'/',char(0))`, database.wcID)
 	if err != nil {
 		return err
 	}

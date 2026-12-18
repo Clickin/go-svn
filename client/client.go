@@ -2,12 +2,15 @@ package client
 
 import (
 	"context"
+	"errors"
 
 	"github.com/otuschhoff/go-svn/ra"
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
-	_ "github.com/otuschhoff/go-svn/radav"
+	"github.com/otuschhoff/go-svn/radav"
 	_ "github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -23,6 +26,29 @@ func (client *Client) notify(event notify.Notify) {
 	}
 }
 
+func redirectedURL(session ra.Session) string {
+	if dav, ok := session.(*radav.Session); ok {
+		return dav.RedirectedURL()
+	}
+	return ""
+}
+
+// Discover via a readable child when DAV denies OPTIONS on the editor anchor.
+func (client *Client) openBelow(ctx context.Context, anchor, child string) (ra.Session, error) {
+	if _, ok := svnpath.URIIsChild(anchor, child); !ok {
+		return nil, svn.ErrRADAVForbidden
+	}
+	session, _, err := ra.Open(ctx, child, client.Callbacks)
+	if err != nil {
+		return nil, err
+	}
+	if err := session.Reparent(ctx, anchor); err != nil {
+		session.Close()
+		return nil, err
+	}
+	return session, nil
+}
+
 func (client *Client) openWorkingCopy(ctx context.Context, targetPath string) (*wc.Database, ra.Session, error) {
 	database, err := wc.Open(ctx, targetPath, wc.Options{Callbacks: client.Callbacks, Writable: true})
 	if err != nil {
@@ -34,6 +60,11 @@ func (client *Client) openWorkingCopy(ctx context.Context, targetPath string) (*
 		return nil, nil, err
 	}
 	session, _, err := ra.Open(ctx, info.URL, client.Callbacks)
+	if errors.Is(err, svn.ErrRADAVForbidden) {
+		if target, infoErr := database.Info(ctx, targetPath); infoErr == nil && svnpath.URIIsAncestor(info.URL, target.URL) {
+			session, err = client.openBelow(ctx, info.URL, svnpath.URIDirname(target.URL))
+		}
+	}
 	if err != nil {
 		database.Close()
 		return nil, nil, err

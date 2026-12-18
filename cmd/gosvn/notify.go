@@ -49,6 +49,8 @@ func (cmd *command) notify(event notify.Notify) {
 		cmd.shallowCopyDepth = svn.DepthInfinity
 	}
 	switch event.Action {
+	case notify.ActionURLRedirect:
+		fmt.Fprintf(cmd.stdout, "Redirecting to URL '%s':\n", event.Path)
 	case notify.ActionUpdateShadowed:
 		fmt.Fprintf(cmd.stdout, "   %c %s\n", event.ContentState, event.Path)
 	case notify.ActionMoveBroken:

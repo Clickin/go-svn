@@ -882,9 +882,31 @@ func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targe
 	if !ok {
 		return nil, svn.ErrRAIllegalURL
 	}
-	sourcePath = "/" + sourcePath
+	// Segment and log callbacks both run youngest first. Use the source's
+	// name at each revision, including history before a rename.
+	var history []ra.LocationSegment
+	if start > source.revision {
+		return nil, nil
+	}
+	err = source.session.GetLocationSegments(ctx, source.path, source.revision, source.revision, start, func(s ra.LocationSegment) error {
+		history = append(history, s)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
 	result := make([]svn.Revnum, 0)
-	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: end, End: start, StrictNodeHistory: true, DiscoverChangedPaths: recursive}, func(entry *svn.LogEntry) error {
+	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: start, DiscoverChangedPaths: recursive}, func(entry *svn.LogEntry) error {
+		if entry.Revision > end {
+			return nil
+		}
+		for len(history) > 0 && entry.Revision < history[0].RangeStart {
+			history = history[1:]
+		}
+		if len(history) == 0 || entry.Revision > history[0].RangeEnd || history[0].Path == "" && sourcePath != "" {
+			return nil
+		}
+		sourcePath := "/" + strings.Trim(history[0].Path, "/")
 		anyMerged, anyEligible := false, false
 		check := func(name string) {
 			for parent := name; ; parent = path.Dir(parent) {
@@ -892,9 +914,7 @@ func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targe
 				if exists || parent == "." {
 					for _, span := range info[path.Join(sourcePath, parent)] {
 						if span.Start < entry.Revision && entry.Revision <= span.End {
-							if span.Inheritable || name == parent {
-								anyMerged = true
-							}
+							anyMerged = true
 							if !span.Inheritable && (!recursive || name != parent) {
 								anyEligible = true
 							}
@@ -909,8 +929,14 @@ func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targe
 		if recursive {
 			for _, change := range entry.ChangedPaths {
 				if rel, ok := svnpath.FspathSkipAncestor(sourcePath, change.Path); ok {
-					check(path.Clean(rel))
+					// mergeinfo.c:1360: a source cannot merge its own creation or deletion.
+					if rel != "" || change.Action == svn.LogModified {
+						check(path.Clean(rel))
+					}
 				}
+			}
+			if !anyMerged && !anyEligible && len(entry.ChangedPaths) > 0 {
+				return nil
 			}
 		}
 		if !anyMerged && !anyEligible {

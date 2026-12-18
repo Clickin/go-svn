@@ -1035,6 +1035,22 @@ func TestMergeAcrossCopyGap(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "f")); !os.IsNotExist(err) {
 		t.Fatalf("intermediate addition not removed: %v", err)
 	}
+	t.Run("copy-revision", func(t *testing.T) {
+		w := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, url+"/src", w, 5, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Merge(ctx, url+"/branch", w, client.MergeOptions{Depth: svn.DepthInfinity, Ranges: []svn.RevisionRange{{Start: rev(3), End: rev(4)}}}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := c.WorkingInfo(ctx, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(info.WorkingCopy.WorkingProperties[props.Mergeinfo]); got != "/branch:4" {
+			t.Error(got)
+		}
+	})
 	t.Run("deleted-subtree", func(t *testing.T) {
 		w := filepath.Join(t.TempDir(), "wc")
 		if _, err := c.Checkout(ctx, url+"/src", w, 5, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {

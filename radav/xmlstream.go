@@ -13,6 +13,18 @@ import (
 )
 
 func responseError(response *http.Response) error {
+	if response.StatusCode >= 300 && response.StatusCode < 400 {
+		location, err := response.Location()
+		if err != nil {
+			return svn.NewError(svn.ErrRADAVResponseHeaderBadness, "Invalid or missing Location header on redirect response")
+		}
+		location.User = nil
+		how := "temporarily"
+		if response.StatusCode == http.StatusMovedPermanently {
+			how = "permanently"
+		}
+		return svn.NewError(svn.ErrRASessionURLMismatch, fmt.Sprintf("Repository moved %s to '%s'", how, location))
+	}
 	data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	code := statusCode(response.StatusCode)
 	message := strings.TrimSpace(string(data))
@@ -22,6 +34,8 @@ func responseError(response *http.Response) error {
 	if message == "" && response.Request != nil && response.Request.URL != nil {
 		path := response.Request.URL.Path
 		switch response.StatusCode {
+		case http.StatusForbidden:
+			message = fmt.Sprintf("Access to '%s' forbidden", path)
 		case http.StatusLocked:
 			message = fmt.Sprintf("'%s': no lock token available", path)
 		case http.StatusNotFound:
@@ -43,7 +57,9 @@ func responseError(response *http.Response) error {
 
 func statusCode(status int) svn.Code {
 	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusForbidden:
+		return svn.ErrRADAVForbidden
+	case http.StatusUnauthorized:
 		return svn.ErrRANotAuthorized
 	case http.StatusNotFound:
 		// libsvn_ra_serf/util.c:1868; a DAV errcode still takes precedence.

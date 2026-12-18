@@ -177,6 +177,13 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 				event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: destination, Kind: kind}
 				if old.Checksum == nil || !old.Checksum.Equal(svn.Sum(old.Checksum.Kind, contents.Bytes())) {
 					event.ContentState = 'U'
+					updated, err := parent.Info(ctx, destination)
+					if err != nil {
+						return err
+					}
+					if updated.Conflict != nil {
+						event.ContentState = 'C'
+					}
 				}
 				if !equalProps(old.BaseProperties, regularProps(properties)) {
 					event.PropertyState = 'U'

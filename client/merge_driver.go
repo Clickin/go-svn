@@ -52,10 +52,10 @@ func (v mergeSourceVersion) child(name string, kind svn.NodeKind) wc.ConflictVer
 }
 
 type mergePath struct {
-	current                                      mergeinfo.Mergeinfo
-	remaining, recordable                        mergeinfo.Rangelist
-	children, operative, removed, nonInheritable bool
-	inheritable, switched, touched, explicit     bool
+	current                                             mergeinfo.Mergeinfo
+	remaining, recordable                               mergeinfo.Rangelist
+	children, operative, removed, nonInheritable        bool
+	inheritable, switched, touched, explicit, inherited bool
 }
 
 func (m *mergeDriver) header(action notify.Action, local string) {
@@ -244,10 +244,12 @@ func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) (
 		if err != nil {
 			return err
 		}
-		if s.Switched && !explicit {
+		// Record-only drives do not materialize inherited mergeinfo (merge.c:5111).
+		if !explicit && (s.Switched || m.options.RecordOnly || m.cousin != nil) {
+			wcInfo.Inherited = false
 			wcInfo.Mergeinfo = make(mergeinfo.Mergeinfo)
 		}
-		p := &mergePath{current: wcInfo.Mergeinfo, touched: m.touched[name], explicit: explicit, inheritable: !limited || sparse && m.options.Depth == svn.DepthInfinity, switched: s.Switched}
+		p := &mergePath{current: wcInfo.Mergeinfo, inherited: wcInfo.Inherited, touched: m.touched[name], explicit: explicit, inheritable: !limited || sparse && m.options.Depth == svn.DepthInfinity, switched: s.Switched}
 		p.nonInheritable = explicit && strings.Contains(string(info.WorkingProperties[props.Mergeinfo]), "*")
 		p.children = sparse || p.nonInheritable
 		if excludedParents[s.Path] {
@@ -787,10 +789,12 @@ func (m *mergeDriver) record(ctx context.Context, c *Client, name string) error 
 		if explicit && old != string(info.WorkingProperties[props.Mergeinfo]) {
 			state = 'G'
 		}
-	} else if pristine != explicit || !bytes.Equal(base, info.WorkingProperties[props.Mergeinfo]) || !explicit && (old != "" || name != "." && parent != nil && parent.nonInheritable) {
+	} else if pristine != explicit || !bytes.Equal(base, info.WorkingProperties[props.Mergeinfo]) || !explicit && (p.inherited || old != "" || name != "." && parent != nil && parent.nonInheritable) {
 		state = 'G'
 	}
-	m.header(notify.ActionMergeRecordBegin, local)
+	if !m.added[name] {
+		m.header(notify.ActionMergeRecordBegin, local)
+	}
 	if name == "." {
 		// Preserve skipped paths' pre-merge inheritance before changing the root.
 		for child, reason := range m.blocked {

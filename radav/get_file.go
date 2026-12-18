@@ -26,7 +26,11 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 		if len(responses) != 1 {
 			return svn.InvalidRevnum, nil, malformed("file PROPFIND returned %d responses", len(responses))
 		}
-		props, err = versionedProps(successfulProperties(responses[0]))
+		properties := successfulProperties(responses[0])
+		if resourceType, ok := findProperty(properties, nsDAV, "resourcetype"); ok && strings.Contains(resourceType.Inner, "collection") {
+			return svn.InvalidRevnum, nil, svn.ErrFSNotFile
+		}
+		props, err = versionedProps(properties)
 		if err != nil {
 			return svn.InvalidRevnum, nil, err
 		}

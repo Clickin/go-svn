@@ -29,6 +29,16 @@ type ExportOptions struct {
 }
 
 func (client *Client) Export(ctx context.Context, source, destination string, options ExportOptions) (svn.Revnum, error) {
+	if options.Revision.Kind == svn.RevisionUnspecified {
+		options.Revision = options.PegRevision
+		if options.Revision.Kind == svn.RevisionUnspecified {
+			_, peg, err := splitPegTarget(source)
+			if err != nil {
+				return svn.InvalidRevnum, err
+			}
+			options.Revision = peg
+		}
+	}
 	target, err := client.resolveTarget(ctx, source, options.InfoOptions)
 	if err != nil {
 		return svn.InvalidRevnum, err

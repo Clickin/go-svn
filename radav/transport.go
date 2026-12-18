@@ -21,6 +21,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -275,10 +276,16 @@ func proxyExcluded(host, patterns string) bool {
 func installRedirectPolicy(client *http.Client) {
 	policy := client.CheckRedirect
 	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
-		if len(via) >= 10 {
-			return fmt.Errorf("stopped after 10 redirects")
-		}
 		previous := via[len(via)-1]
+		// libsvn_ra_serf/options.c and libsvn_client/ra.c: only discovery can move.
+		if previous.Method != "OPTIONS" || request.Response.StatusCode != http.StatusMovedPermanently || len(via) >= 3 || request.URL.User != nil {
+			return http.ErrUseLastResponse
+		}
+		for _, prior := range via {
+			if prior.URL.String() == request.URL.String() {
+				return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("Redirect cycle detected for URL '%s'", request.URL))
+			}
+		}
 		request.Method = previous.Method
 		request.ContentLength = previous.ContentLength
 		if previous.GetBody != nil {
@@ -333,6 +340,7 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	request.ContentLength = length
 	request.GetBody = getBody
 	request.Header.Set("User-Agent", userAgent)
+	request.Header.Set(davxml.DAVHeader, davxml.DAVSVN+"svn/depth, "+davxml.DAVSVN+"svn/mergeinfo")
 	for name, values := range headers {
 		for _, value := range values {
 			request.Header.Add(name, value)
@@ -342,6 +350,10 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
+		}
+		var redirect *svn.Error
+		if errors.As(err, &redirect) {
+			return nil, redirect
 		}
 		return nil, fmt.Errorf("%w: %v", svn.ErrRADAVRequestFailed, err)
 	}

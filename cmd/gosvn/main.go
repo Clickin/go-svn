@@ -79,7 +79,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
 		}
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
-		if e, ok := err.(*svn.Error); ok && (e.Code == svn.ErrMergeinfoParseError || e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
+		if e, ok := err.(*svn.Error); ok && (e.Code == svn.ErrRACannotCreateSession || e.Code == svn.ErrMergeinfoParseError || e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
 			fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
 		}
 		return 1
@@ -715,6 +715,17 @@ func errorCode(err error) int {
 
 func writeXML(output io.Writer, value any) error {
 	if _, err := io.WriteString(output, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"); err != nil {
+		return err
+	}
+	// svn/list-cmd.c: list output puts each element and attribute on a line.
+	if _, ok := value.(listXML); ok {
+		data, err := xml.Marshal(value)
+		if err != nil {
+			return err
+		}
+		lines := strings.ReplaceAll(string(data), "><", ">\n<")
+		tags := strings.NewReplacer("<list path=", "<list\n   path=", "<entry kind=", "<entry\n   kind=", "<commit revision=", "<commit\n   revision=", "<external parent_url=", "<external\n   parent_url=", `" target="`, "\"\n   target=\"")
+		_, err = fmt.Fprintln(output, tags.Replace(lines))
 		return err
 	}
 	encoder := xml.NewEncoder(output)

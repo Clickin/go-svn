@@ -46,6 +46,9 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	}
 	defer drainAndClose(response.Body)
 	corrected := response.Request.URL.String()
+	if response.StatusCode == http.StatusMethodNotAllowed {
+		return ServerInfo{}, corrected, noDAV(corrected)
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return ServerInfo{}, corrected, responseError(response)
 	}
@@ -87,6 +90,10 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 		}
 	}
 	return info, corrected, nil
+}
+
+func noDAV(corrected string) error {
+	return svn.Wrap(svn.ErrRACannotCreateSession, fmt.Sprintf("Unable to connect to a repository at URL '%s'", corrected), svn.NewError(svn.ErrRADAVOptionsReqFailed, fmt.Sprintf("The server at '%s' does not support the HTTP/DAV protocol", corrected)))
 }
 
 func resolveURL(base, reference string) (string, error) {

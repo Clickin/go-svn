@@ -32,10 +32,10 @@ type logRevPropXML struct {
 
 type logItemXML struct {
 	Revision         int64           `xml:"version-name"`
-	Author           string          `xml:"creator-displayname"`
+	Author           logRevPropXML   `xml:"creator-displayname"`
 	Date             string          `xml:"date"`
 	CreationDate     string          `xml:"creationdate"`
-	Comment          string          `xml:"comment"`
+	Comment          logRevPropXML   `xml:"comment"`
 	Paths            []logPathXML    `xml:",any"`
 	RevProps         []logRevPropXML `xml:"revprop"`
 	HasChildren      *struct{}       `xml:"has-children"`
@@ -130,13 +130,13 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 
 func decodeLogItem(item logItemXML, nested bool) (*svn.LogEntry, error) {
 	// ra_serf/log.c: an empty log item terminates a merged revision group.
-	if nested && item.Revision == int64(svn.InvalidRevnum) && item.HasChildren == nil && len(item.Paths) == 0 && len(item.RevProps) == 0 && item.Author == "" && item.Comment == "" && item.Date == "" && item.CreationDate == "" && item.SubtractiveMerge == nil {
+	if nested && item.Revision == int64(svn.InvalidRevnum) && item.HasChildren == nil && len(item.Paths) == 0 && len(item.RevProps) == 0 && item.Author.Value == "" && item.Comment.Value == "" && item.Date == "" && item.CreationDate == "" && item.SubtractiveMerge == nil {
 		return &svn.LogEntry{Revision: svn.InvalidRevnum}, nil
 	}
 	if !svn.Revnum(item.Revision).IsValid() {
 		return nil, malformed("log item omitted a valid revision")
 	}
-	entry := &svn.LogEntry{Revision: svn.Revnum(item.Revision), Author: item.Author, Message: item.Comment, RevProps: make(svn.Props), HasChildren: item.HasChildren != nil, SubtractiveMerge: item.SubtractiveMerge != nil}
+	entry := &svn.LogEntry{Revision: svn.Revnum(item.Revision), RevProps: make(svn.Props), HasChildren: item.HasChildren != nil, SubtractiveMerge: item.SubtractiveMerge != nil}
 	date := item.Date
 	if date == "" {
 		date = item.CreationDate
@@ -148,14 +148,16 @@ func decodeLogItem(item logItemXML, nested bool) (*svn.LogEntry, error) {
 		}
 		entry.Date = parsed
 	}
-	if item.Author != "" {
-		entry.RevProps["svn:author"] = []byte(item.Author)
+	if item.Author.Value != "" {
+		item.Author.Name = "svn:author"
+		item.RevProps = append(item.RevProps, item.Author)
 	}
 	if date != "" {
 		entry.RevProps["svn:date"] = []byte(date)
 	}
-	if item.Comment != "" {
-		entry.RevProps["svn:log"] = []byte(item.Comment)
+	if item.Comment.Value != "" {
+		item.Comment.Name = "svn:log"
+		item.RevProps = append(item.RevProps, item.Comment)
 	}
 	for _, value := range item.RevProps {
 		data := []byte(value.Value)
@@ -171,6 +173,8 @@ func decodeLogItem(item logItemXML, nested bool) (*svn.LogEntry, error) {
 		}
 		entry.RevProps[value.Name] = data
 	}
+	entry.Author = string(entry.RevProps["svn:author"])
+	entry.Message = string(entry.RevProps["svn:log"])
 	for _, value := range item.Paths {
 		var action svn.LogChangeAction
 		switch value.XMLName.Local {

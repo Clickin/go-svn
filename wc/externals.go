@@ -27,6 +27,7 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	if err != nil {
 		return err
 	}
+	var modified *Info
 	if info, err := database.Info(ctx, targetPath); err == nil {
 		if !info.FileExternal {
 			return fmt.Errorf("%w: The file external '%s' cannot overwrite a versioned node", svn.ErrWCObstructedUpdate, targetPath)
@@ -35,8 +36,14 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 		if err != nil {
 			return err
 		}
-		if st.TextStatus == StatusModified || st.PropertyStatus == StatusModified || st.Conflicted {
+		if st.PropertyStatus == StatusModified || st.Conflicted {
 			return svn.ErrWCLeftLocalMod
+		}
+		if st.TextStatus == StatusModified {
+			if info.Checksum == nil || repositoryUUID != database.RepositoryUUID() || info.RepositoryUUID != repositoryUUID || !propsEqual(info.BaseProperties, properties) || len(properties["svn:special"]) != 0 {
+				return svn.ErrWCLeftLocalMod
+			}
+			modified = info
 		}
 	} else if !errors.Is(err, svn.ErrWCPathNotFound) {
 		return err
@@ -49,26 +56,29 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "file-external-")
+	sha1Checksum, err := database.installPristineBytes(ctx, contents)
 	if err != nil {
 		return err
 	}
-	name := temporary.Name()
-	defer os.Remove(name)
-	if _, err = temporary.Write(contents); err == nil {
-		err = temporary.Close()
-	} else {
-		temporary.Close()
-	}
-	if err != nil {
+	if _, err := database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
-	sha1Checksum, md5Checksum, size, err := checksumsForFile(name)
-	if err != nil {
-		return err
-	}
-	if err := database.installPristine(ctx, name, sha1Checksum, md5Checksum, size); err != nil {
-		return err
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = database.sql.Exec("ROLLBACK")
+		}
+	}()
+	// A file external switches independently of its defining directory.
+	var source string
+	if modified != nil && !modified.Checksum.Equal(sha1Checksum) {
+		editor := &updateEditor{database: database, target: revision, repositoryTarget: relpath, repositoryBase: strings.TrimPrefix(repositoryPath, "/"), original: map[string]nodeRow{relpath: {reposPath: modified.RepositoryPath, revision: modified.Revision}}}
+		editor.options.SwitchURL = repositoryRoot + "/" + editor.repositoryBase
+		file := updateFile{editor: editor, path: relpath, baseChecksum: modified.Checksum, baseRevision: modified.Revision, baseProps: modified.BaseProperties, workingProps: modified.WorkingProperties, props: properties}
+		source, err = file.mergeLocalChanges(ctx, contents)
+		if err != nil {
+			return err
+		}
 	}
 	parent := path.Dir(relpath)
 	if parent == "." {
@@ -101,9 +111,20 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	if _, err := database.sql.ExecContext(ctx, `UPDATE EXTERNALS SET kind='file', repos_id=? WHERE wc_id=? AND local_relpath=?`, repositoryID, database.wcID, relpath); err != nil {
 		return err
 	}
-	if _, err := database.Enqueue(ctx, WorkItem(workFileInstall, relpath, "0", "1")); err != nil {
+	if modified == nil || source != "" {
+		if _, err := database.Enqueue(ctx, FileInstallWork(relpath, false, source == "", source)); err != nil {
+			return err
+		}
+		if source != "" {
+			if _, err := database.Enqueue(ctx, FileRemoveWork(source)); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := database.sql.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}
+	committed = true
 	return database.RunWorkQueue(ctx)
 }
 

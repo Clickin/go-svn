@@ -10,6 +10,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -47,6 +48,9 @@ func (client *Client) Checkout(ctx context.Context, repositoryURL, destination s
 }
 func (client *Client) checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
 	options.Notify = client.combineNotify(options.Notify)
+	if u := redirectedURL(session); u != "" {
+		options.Notify(notify.Notify{Action: notify.ActionURLRedirect, Path: u})
+	}
 	if options.Format == 0 {
 		format, err := client.WorkingCopyFormat("")
 		if err != nil {
@@ -90,6 +94,29 @@ func (client *Client) Update(ctx context.Context, targetPath string, revision sv
 	}
 	if uuid != database.RepositoryUUID() {
 		return svn.InvalidRevnum, svn.ErrRAUUIDMismatch
+	}
+	if u := redirectedURL(session); u != "" {
+		root, err := session.RepositoryRoot(ctx)
+		if err != nil {
+			return svn.InvalidRevnum, err
+		}
+		info, err := database.Info(ctx, database.RootPath())
+		if err != nil {
+			return svn.InvalidRevnum, err
+		}
+		rel, ok := svnpath.URISkipAncestor(root, u)
+		if !ok || rel != strings.TrimPrefix(info.RepositoryPath, "/") {
+			return svn.InvalidRevnum, svn.ErrClientInvalidRelocation
+		}
+		options.Notify(notify.Notify{Action: notify.ActionURLRedirect, Path: u})
+		if err := database.Relocate(ctx, root); err != nil {
+			return svn.InvalidRevnum, err
+		}
+		if !options.IgnoreExternals {
+			if err := client.relocateExternals(ctx, database, info.RepositoryRoot, root); err != nil {
+				return svn.InvalidRevnum, err
+			}
+		}
 	}
 	updated, err := database.Update(ctx, session, targetPath, revision, options)
 	if err == nil && updated.IsValid() && !options.IgnoreExternals {

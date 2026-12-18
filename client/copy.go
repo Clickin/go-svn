@@ -23,7 +23,7 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 	if len(sources) == 0 {
 		return nil, svn.ErrIllegalTarget
 	}
-	session, _, err := ra.Open(ctx, root, client.Callbacks)
+	session, err := client.openEditorSession(ctx, root, destination)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +118,16 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 		if err != nil {
 			return nil, err
 		}
+		if u := redirectedURL(target.session); u != "" {
+			target.close()
+			return nil, svn.NewError(svn.ErrRASessionURLMismatch, fmt.Sprintf("Repository moved permanently to '%s'", u))
+		}
 		kind, err := target.session.CheckPath(ctx, target.path, target.revision)
+		var catalog map[string]mergeinfo.Mergeinfo
+		if err == nil && kind != svn.NodeNone && target.repositoryRoot == root {
+			// Ask the source itself: its parent may not be readable.
+			catalog, err = target.session.GetMergeinfo(ctx, []string{target.path}, target.revision, mergeinfo.InheritanceInherited, false)
+		}
 		target.close()
 		if err != nil {
 			return nil, err
@@ -142,14 +151,6 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 		actions = append(actions, Action{Kind: ActionCopy, Path: dst, Source: target.url, Revision: target.revision, NodeKind: kind})
 		// libsvn_client/copy.c:1501. A repository copy preserves source
 		// inheritance even when its new parent has different mergeinfo.
-		srcPath, err := repositoryActionPath(root, target.url)
-		if err != nil {
-			return nil, err
-		}
-		catalog, err := session.GetMergeinfo(ctx, []string{srcPath}, target.revision, mergeinfo.InheritanceInherited, false)
-		if err != nil {
-			return nil, err
-		}
 		for _, info := range catalog {
 			actions = append(actions, Action{Kind: ActionSetProperty, Path: dst, PropertyName: props.Mergeinfo, PropertyValue: []byte(mergeinfo.String(info)), NodeKind: kind})
 		}

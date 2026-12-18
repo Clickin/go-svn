@@ -155,6 +155,10 @@ func (client *Client) RelocatePrefix(ctx context.Context, target, from, to strin
 	if ignoreExternals {
 		return nil
 	}
+	return client.relocateExternals(ctx, db, info.RepositoryRoot, root)
+}
+
+func (client *Client) relocateExternals(ctx context.Context, db *wc.Database, oldRoot, root string) error {
 	externals, err := db.Externals(ctx)
 	if err != nil {
 		return err
@@ -172,7 +176,7 @@ func (client *Client) RelocatePrefix(ctx context.Context, target, from, to strin
 			continue
 		}
 		childRoot := child.RepositoryRoot()
-		match := p != db.RootPath() && child.RootPath() == p && child.RepositoryUUID() == info.RepositoryUUID
+		match := p != db.RootPath() && child.RootPath() == p && child.RepositoryUUID() == db.RepositoryUUID() && childRoot == oldRoot
 		child.Close()
 		if match {
 			if err := client.RelocatePrefix(ctx, p, childRoot, root, false); err != nil {
@@ -202,7 +206,11 @@ func (client *Client) Relocate(ctx context.Context, targetPath, repositoryRoot s
 	if err != nil {
 		return err
 	}
-	if strings.TrimSuffix(repositoryRoot, "/") != root && !(strings.HasPrefix(repositoryRoot, "file://localhost/") && strings.Replace(repositoryRoot, "file://localhost/", "file:///", 1) == root) {
+	expected := repositoryRoot
+	if u := redirectedURL(session); u != "" {
+		expected = u
+	}
+	if strings.TrimSuffix(expected, "/") != root && !(strings.HasPrefix(repositoryRoot, "file://localhost/") && strings.Replace(repositoryRoot, "file://localhost/", "file:///", 1) == root) {
 		return svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("'%s' is not the root of the repository", repositoryRoot))
 	}
 	if uuid != database.RepositoryUUID() {

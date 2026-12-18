@@ -20,6 +20,7 @@ type Session struct {
 	transport *transport
 	url       string
 	info      ServerInfo
+	redirect  string
 }
 
 func init() {
@@ -38,8 +39,14 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 		return nil, corrected, err
 	}
 	session := &Session{transport: transport, url: corrected, info: info}
+	if parsed.String() != corrected {
+		session.redirect = corrected
+	}
 	if info.RevRootStub == "" {
 		if err := session.completeLegacyIdentity(ctx); err != nil {
+			if errors.Is(err, svn.ErrRADAVMethodNotAllowed) {
+				err = noDAV(corrected)
+			}
 			return nil, corrected, err
 		}
 	}
@@ -96,13 +103,19 @@ func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 	return nil
 }
 
+// RedirectedURL is the final OPTIONS redirect destination, or empty if not redirected.
+func (session *Session) RedirectedURL() string { return session.redirect }
+
 func (session *Session) URL() string { return session.url }
 func (session *Session) Reparent(_ context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	root, rootErr := url.Parse(session.info.RepositoryRoot)
+	if err != nil || rootErr != nil {
+		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+	}
 	rootPath := strings.TrimSuffix(path.Clean(root.Path), "/")
 	parsedPath := path.Clean(parsed.Path)
-	if err != nil || rootErr != nil || parsed.Scheme != root.Scheme || parsed.Host != root.Host || parsed.User != nil || parsedPath != rootPath && !strings.HasPrefix(parsedPath, rootPath+"/") {
+	if parsed.Scheme != root.Scheme || parsed.Host != root.Host || parsed.User != nil || parsedPath != rootPath && !strings.HasPrefix(parsedPath, rootPath+"/") {
 		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
 	}
 	session.url = rawURL
@@ -226,8 +239,25 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	return entries, resolved, props, nil
 }
 func (session *Session) List(ctx context.Context, name string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
-	if depth == svn.DepthEmpty {
-		return nil
+	entry, err := session.Stat(ctx, name, revision)
+	if err != nil {
+		return err
+	}
+	if entry == nil {
+		return svn.NewError(svn.ErrFSNotFound, name)
+	}
+	anchor := session.sessionAnchor()
+	emit := func(current string, d svn.Dirent) error {
+		p := path.Join("/", anchor, current)
+		if !svnutf.Matches(patterns, p) {
+			return nil
+		}
+		d = maskDirent(d, fields)
+		d.Path = p
+		return handler(p, &d)
+	}
+	if err := emit(name, *entry); err != nil || entry.Kind != svn.NodeDir || depth == svn.DepthEmpty {
+		return err
 	}
 	var walk func(string) error
 	walk = func(current string) error {
@@ -236,13 +266,11 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 			return err
 		}
 		for _, entry := range entries {
-			relative := strings.TrimPrefix(path.Join(strings.TrimPrefix(current, name), entry.Path), "/")
-			if svnutf.Matches(patterns, relative) {
-				masked := maskDirent(entry, fields)
-				masked.Path = relative
-				if err := handler(relative, &masked); err != nil {
-					return err
-				}
+			if depth == svn.DepthFiles && entry.Kind == svn.NodeDir {
+				continue
+			}
+			if err := emit(path.Join(current, entry.Path), entry); err != nil {
+				return err
 			}
 			if entry.Kind == svn.NodeDir && (depth == svn.DepthInfinity || depth == svn.DepthUnknown) {
 				if err := walk(path.Join(current, entry.Path)); err != nil {

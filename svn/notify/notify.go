@@ -52,6 +52,7 @@ const (
 	ActionResolvedText
 	ActionResolvedTree
 	ActionMoveBroken
+	ActionURLRedirect
 )
 
 type Notify struct {

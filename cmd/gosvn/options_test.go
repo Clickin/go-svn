@@ -208,6 +208,162 @@ func TestRepositoryTargetsAndMoves(t *testing.T) {
 	})
 }
 
+func TestImplicitFileMergeAndPegExport(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := repo.URL()
+	runCLI(t, "co", u, "wc")
+	t.Chdir("wc")
+	runCLI(t, "mkdir", "a", "b")
+	for p, v := range map[string]string{"f": "old", "a/f": "old", "b/f": "new"} {
+		if err := os.WriteFile(p, []byte(v), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", p)
+	}
+	runCLI(t, "ci", "-mseed")
+	runCLI(t, "up")
+	t.Run("merge", func(t *testing.T) {
+		runCLI(t, "merge", u+"/a/f", u+"/b/f")
+		if data, err := os.ReadFile("f"); err != nil || string(data) != "new" {
+			t.Fatalf("f=%q %v", data, err)
+		}
+	})
+	runCLI(t, "rm", "-mgone", u+"/a")
+	runCLI(t, "export", u+"/a@1", "old")
+}
+
+func TestMergeinfoRenamedSource(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := repo.URL()
+	runCLI(t, "mkdir", "-mseed", u+"/src")
+	runCLI(t, "cp", "-mbranch", u+"/src", u+"/branch")
+	runCLI(t, "mkdir", "-mchange", u+"/src/d")
+	runCLI(t, "mv", "-mrename", u+"/src", u+"/new")
+	if got := runCLI(t, "mergeinfo", "-R", "--show-revs", "eligible", u+"/new", u+"/branch"); got != "r3\n" {
+		t.Error(got)
+	}
+	runCLI(t, "co", u+"/branch", "wc")
+	runCLI(t, "ps", "svn:mergeinfo", "/src:3", "wc")
+	if got := runCLI(t, "mergeinfo", "--show-revs", "merged", u+"/new", "wc"); got != "r3\n" {
+		t.Error(got)
+	}
+}
+
+func TestMergeinfoDeltas(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := repo.URL()
+	runCLI(t, "co", u, "wc")
+	runCLI(t, "mkdir", "wc/src", "wc/dst", "wc/src/sub", "wc/dst/sub")
+	runCLI(t, "ps", "svn:mergeinfo", "/other:1", "wc/src/sub")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "ps", "svn:mergeinfo", "/other:1-2", "wc/src/sub")
+	runCLI(t, "ci", "-mchange", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "merge", "-c2", u+"/src", "wc/dst")
+	if out := runCLI(t, "pg", "svn:mergeinfo", "wc/dst/sub"); !strings.Contains(out, "/other:2\n") {
+		t.Error(out)
+	}
+	runCLI(t, "revert", "-R", "wc/dst")
+	runCLI(t, "ps", "svn:mergeinfo", "/src:1-2", "wc/dst")
+	runCLI(t, "merge", "--record-only", "-c2", u+"/src/sub", "wc/dst/sub")
+	if out := runCLI(t, "pg", "svn:mergeinfo", "wc/dst/sub"); !strings.Contains(out, "/src/sub:2") {
+		t.Error(out)
+	}
+}
+
+func TestMergeChangedEOL(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", repo.URL(), "wc")
+	if err := os.WriteFile("wc/f", []byte("original\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "add", "wc/f")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "co", repo.URL(), "other")
+	runCLI(t, "ps", "svn:eol-style", "CRLF", "wc/f")
+	runCLI(t, "ci", "-meol", "wc")
+	if err := os.WriteFile("other/f", []byte("original\nlocal\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "merge", "-c2", repo.URL(), "other")
+	if data, err := os.ReadFile("other/f"); err != nil || string(data) != "original\r\nlocal\r\n" {
+		t.Fatalf("%q %v", data, err)
+	}
+}
+
+func TestFileExternalRefresh(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", repo.URL(), "wc")
+	for _, p := range []string{"a", "b"} {
+		if err := os.WriteFile("wc/"+p, []byte(p+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", "wc/"+p)
+	}
+	runCLI(t, "ps", "svn:externals", "^/a x", "wc")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	if err := os.WriteFile("wc/x", []byte("mine\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "mkdir", "-mnext", repo.URL()+"/d")
+	runCLI(t, "up", "wc")
+	if data, err := os.ReadFile("wc/x"); err != nil || string(data) != "mine\n" {
+		t.Fatalf("edited %q %v", data, err)
+	}
+	runCLI(t, "ps", "svn:externals", "^/b x", "wc")
+	runCLI(t, "ci", "-mswitch", "wc")
+	if out := runCLI(t, "up", "wc"); !strings.Contains(out, "C    wc/x") {
+		t.Error(out)
+	}
+	if out := runCLI(t, "info", "wc/x"); !strings.Contains(out, "incoming file edit upon switch") || !strings.Contains(out, "^/a@2") || !strings.Contains(out, "^/b@3") {
+		t.Error(out)
+	}
+}
+
+func TestNestedExternalCommit(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", repo.URL(), "wc")
+	runCLI(t, "mkdir", "wc/a", "wc/b", "wc/c")
+	runCLI(t, "ps", "svn:externals", "^/b x", "wc/a")
+	runCLI(t, "ps", "svn:externals", "^/c y", "wc/b")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	for _, p := range []string{"wc/a", "wc/a/x", "wc/a/x/y"} {
+		runCLI(t, "ps", "custom", "test", p)
+	}
+	runCLI(t, "ci", "--include-externals", "-mexternal", "wc")
+	for _, p := range []string{"a", "b", "c"} {
+		if v := runCLI(t, "pg", "-r2", "custom", repo.URL()+"/"+p); strings.TrimSpace(v) != "test" {
+			t.Errorf("%s: %q", p, v)
+		}
+	}
+}
+
 func TestCheckoutAndDiffEdges(t *testing.T) {
 	t.Chdir(t.TempDir())
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
