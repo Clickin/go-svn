@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
@@ -292,8 +293,7 @@ func movePath(source, destination string) error {
 	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
 		return err
 	}
-	_ = os.RemoveAll(destination)
-	return os.Rename(source, destination)
+	return svnio.Rename(source, destination)
 }
 
 // Like libsvn_wc/workqueue.c, don't overwrite or cache edits made during commit.
@@ -376,6 +376,7 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 		})
 		err = props.Translate(source, temporary, string(info.WorkingProperties[props.EOLStyle]), keywords, true, true)
 	}
+	// EOL retranslation reads the working file we are about to replace.
 	if closeErr := source.Close(); err == nil {
 		err = closeErr
 	}
@@ -400,7 +401,7 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 			}
 		}
 	}
-	if err := os.Rename(temporaryName, info.Path); err != nil {
+	if err := svnio.Rename(temporaryName, info.Path); err != nil {
 		return err
 	}
 	if useCommitTimes && !info.ChangedDate.IsZero() && !special {

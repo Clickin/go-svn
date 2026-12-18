@@ -1,4 +1,4 @@
-package fsfs
+package svnio
 
 import (
 	"errors"
@@ -9,7 +9,7 @@ import (
 )
 
 // libsvn_subr/io.c:92-138,4533-4614. Never unlink the destination first.
-func renameFile(from, to string) error {
+func Rename(from, to string) error {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
 		err := renameOnce(from, to)

@@ -369,7 +369,7 @@ func TestExternalCommands(t *testing.T) {
 	url := repo.URL()
 	runCLI(t, "co", url, "wc")
 	t.Run("parents", func(t *testing.T) {
-		if out := runCLI(t, "mkdir", "--parents", "wc/lib/sub"); !strings.Contains(out, "wc/lib\n") {
+		if out := runCLI(t, "mkdir", "--parents", "wc/lib/sub"); !strings.Contains(out, filepath.FromSlash("wc/lib")+"\n") {
 			t.Error(out)
 		}
 	})

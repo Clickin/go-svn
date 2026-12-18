@@ -14,6 +14,7 @@ import (
 	"time"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -326,7 +327,7 @@ func replaceFile(name string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	return renameFile(temporaryName, name)
+	return svnio.Rename(temporaryName, name)
 }
 
 func syncDirectory(dir string) error {
