@@ -30,7 +30,7 @@ func (client *Client) DescribeConflict(ctx context.Context, targetPath string) (
 		return nil, err
 	}
 	defer database.Close()
-	info, err := database.Info(ctx, targetPath)
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +52,7 @@ func (client *Client) DescribeConflicts(ctx context.Context, targetPath string, 
 		if !status.Conflicted && !status.TreeConflicted {
 			return nil
 		}
-		info, err := database.Info(ctx, status.Path)
+		info, err := database.InfoIncludingConflicts(ctx, status.Path)
 		if err != nil {
 			return err
 		}

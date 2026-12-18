@@ -82,6 +82,27 @@ const nodeColumns = `local_relpath, op_depth, COALESCE(repos_id, 0), COALESCE(re
 	COALESCE(changed_revision, -1), COALESCE(changed_date, 0), COALESCE(changed_author, ''),
 	COALESCE(translated_size, -1), COALESCE(last_mod_time, 0), COALESCE(file_external, 0)`
 
+// InfoIncludingConflicts also returns tree-conflict victims with no NODES row.
+func (database *Database) InfoIncludingConflicts(ctx context.Context, targetPath string) (*Info, error) {
+	info, err := database.Info(ctx, targetPath)
+	if !errors.Is(err, svn.ErrWCPathNotFound) {
+		return info, err
+	}
+	rel, pathErr := database.localRelpath(targetPath)
+	if pathErr != nil {
+		return nil, pathErr
+	}
+	row, readErr := database.readActual(ctx, rel)
+	if readErr != nil {
+		return nil, readErr
+	}
+	if row == nil || row.conflict == nil || !row.conflict.Tree {
+		return nil, err
+	}
+	return &Info{Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel, Presence: PresenceNotPresent,
+		Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum, Kind: svn.NodeNone, Conflict: row.conflict}, nil
+}
+
 func (database *Database) Info(ctx context.Context, targetPath string) (*Info, error) {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
@@ -141,7 +162,8 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		return nil, err
 	}
 	baseProperties := properties.Clone()
-	if base != nil {
+	copied := current.opDepth > 0 && current.revision.IsValid()
+	if base != nil && !copied {
 		baseProperties, err = parseProperties([]byte(base.properties))
 		if err != nil {
 			return nil, err
@@ -155,7 +177,6 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 			return nil, err
 		}
 	}
-	copied := current.opDepth > 0 && current.revision.IsValid()
 	info := &Info{
 		Path: filepath.Join(database.wcRoot, filepath.FromSlash(current.relpath)), RelativePath: current.relpath,
 		Kind: kind, Presence: Presence(current.presence), Revision: metadata.revision,
@@ -233,6 +254,9 @@ func scheduleFor(current, base *nodeRow) Schedule {
 	}
 	if current.opDepth == 0 {
 		return ScheduleNormal
+	}
+	if current.revision.IsValid() && current.opDepth < relpathDepth(current.relpath) {
+		return ScheduleAdd
 	}
 	if base != nil && base.presence != string(PresenceNotPresent) {
 		return ScheduleReplace

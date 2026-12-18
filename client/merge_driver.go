@@ -18,13 +18,25 @@ import (
 )
 
 type mergeDriver struct {
-	db                      *wc.Database
-	options                 MergeOptions
-	root, source            string
-	start, end              svn.Revnum
-	paths                   map[string]*mergePath
-	blocked, added, deleted map[string]bool
-	began, single           bool
+	base                          ra.Session
+	left, right                   mergeSourceVersion
+	db                            *wc.Database
+	options                       MergeOptions
+	root, source                  string
+	start, end                    svn.Revnum
+	paths                         map[string]*mergePath
+	blocked, added, deleted       map[string]bool
+	began, single, sameRepository bool
+}
+
+type mergeSourceVersion wc.ConflictVersion
+
+func (v mergeSourceVersion) child(name string, kind svn.NodeKind) wc.ConflictVersion {
+	if name != "." {
+		v.Path = path.Join(v.Path, name)
+	}
+	v.Kind = kind
+	return wc.ConflictVersion(v)
 }
 
 type mergePath struct {
@@ -49,9 +61,9 @@ func (m *mergeDriver) notify(n notify.Notify) {
 	m.options.Notify(n)
 }
 
-func (m *mergeDriver) skip(name string) error {
+func (m *mergeDriver) skip(name string, state byte) error {
 	m.blocked[name] = true
-	m.notify(notify.Notify{Action: notify.ActionSkip, Path: mergeLocalPath(m.root, name)})
+	m.notify(notify.Notify{Action: notify.ActionSkip, ContentState: state, Path: mergeLocalPath(m.root, name)})
 	return nil
 }
 
@@ -163,7 +175,8 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 	if stat.IsDir() != (target.Kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() {
 		return svn.ErrClientNotReadyToMerge
 	}
-	track := !m.options.IgnoreAncestry && target.RepositoryRoot == b.repositoryRoot && m.start != m.end
+	m.sameRepository = target.RepositoryRoot == b.repositoryRoot
+	track := !m.options.IgnoreAncestry && m.sameRepository && m.start != m.end
 	var names []string
 	bounds := []svn.Revnum{m.start, m.end}
 	if track {

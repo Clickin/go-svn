@@ -164,6 +164,10 @@ func (database *Database) appendConflictRecord(ctx context.Context, editor *upda
 			skel.NewList(),
 		)
 	}
+	return database.storeConflict(ctx, relpath, conflict, record)
+}
+
+func (database *Database) storeConflict(ctx context.Context, relpath string, conflict, record *skel.Node) error {
 	if len(conflict.Children) != 2 || !conflict.Children[1].IsList() {
 		return fmt.Errorf("%w: invalid conflict skeleton", svn.ErrWCCorrupt)
 	}

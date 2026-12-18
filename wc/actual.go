@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
@@ -18,6 +19,8 @@ type Conflict struct {
 	Text         bool
 	Property     bool
 	Tree         bool
+	Operation    string
+	Left, Right  ConflictVersion
 	TreeReason   string
 	TreeAction   string
 }
@@ -51,10 +54,31 @@ func (database *Database) readActual(ctx context.Context, relpath string) (*actu
 			}
 			conflict.Data = parsed
 			decodeConflictRecords(parsed, conflict)
+			if len(parsed.Children) == 2 {
+				header := parsed.Children[0].Children
+				if len(header) == 2 && len(header[1].Children) == 2 {
+					conflict.Operation = string(header[0].Atom)
+					conflict.Left = conflictVersion(header[1].Children[0])
+					conflict.Right = conflictVersion(header[1].Children[1])
+				}
+			}
 		}
 		actual.conflict = conflict
 	}
 	return actual, nil
+}
+
+func conflictVersion(node *skel.Node) ConflictVersion {
+	fields := node.Children
+	if len(fields) < 6 || string(fields[0].Atom) != "subversion" {
+		return ConflictVersion{}
+	}
+	rev, err := strconv.ParseInt(string(fields[4].Atom), 10, 64)
+	if err != nil {
+		return ConflictVersion{}
+	}
+	kind, _ := svn.ParseNodeKind(string(fields[len(fields)-1].Atom))
+	return ConflictVersion{Root: string(fields[1].Atom), UUID: string(fields[2].Atom), Path: string(fields[3].Atom), Revision: svn.Revnum(rev), Kind: kind}
 }
 
 func decodeConflictRecords(node *skel.Node, conflict *Conflict) {

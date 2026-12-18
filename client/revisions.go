@@ -214,7 +214,7 @@ func (client *Client) WorkingInfo(ctx context.Context, target string) (*Info, er
 		return nil, err
 	}
 	defer db.Close()
-	w, err := db.Info(ctx, target)
+	w, err := db.InfoIncludingConflicts(ctx, target)
 	if err != nil {
 		return nil, err
 	}

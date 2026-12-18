@@ -16,6 +16,7 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -545,6 +546,27 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 		*depth = svn.DepthInfinity
 	}
 	options := client.MergeOptions{Ranges: ranges, Depth: *depth, AllowMixedRevisions: *mixed, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
+	var trees, skipped int
+	options.Notify = func(n notify.Notify) {
+		switch n.Action {
+		case notify.ActionTreeConflict:
+			trees++
+		case notify.ActionSkip:
+			skipped++
+		}
+	}
+	defer func() {
+		if trees+skipped == 0 {
+			return
+		}
+		fmt.Fprintln(cmd.stdout, "Summary of conflicts:")
+		if trees != 0 {
+			fmt.Fprintf(cmd.stdout, "  Tree conflicts: %d\n", trees)
+		}
+		if skipped != 0 {
+			fmt.Fprintf(cmd.stdout, "  Skipped paths: %d\n", skipped)
+		}
+	}()
 	if flags.NArg() == 3 {
 		left := client.DiffTarget{Target: flags.Arg(0)}
 		right := client.DiffTarget{Target: flags.Arg(1)}

@@ -81,6 +81,13 @@ func driveRepositoryDiff(ctx context.Context, a, b *resolvedTarget, out io.Write
 	defer e.cleanup()
 	e.merge = merge
 	if merge != nil {
+		rightRel, ok := svnpath.URISkipAncestor(root, b.url)
+		if !ok {
+			return svn.ErrRAIllegalURL
+		}
+		merge.base = e.base
+		merge.left = mergeSourceVersion{Root: root, UUID: id, Path: rel, Revision: a.revision}
+		merge.right = mergeSourceVersion{Root: root, UUID: id, Path: rightRel, Revision: b.revision}
 		info, err := merge.db.Info(ctx, merge.root)
 		if err != nil {
 			return err
@@ -212,7 +219,13 @@ type diffFile struct {
 	props          svn.Props
 }
 
-func (d *diffDir) OpenDirectory(_ context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
+func (d *diffDir) OpenDirectory(ctx context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
+	if d.e.merge != nil && d.e.directory {
+		dir := diffNode{kind: svn.NodeDir}
+		if err := d.e.merge.node(ctx, name, dir, dir); err != nil {
+			return nil, err
+		}
+	}
 	return &diffDir{diffItem{e: d.e, name: name}}, nil
 }
 func (d *diffDir) AddDirectory(ctx context.Context, name string, c *delta.CopySource) (delta.DirEditor, error) {

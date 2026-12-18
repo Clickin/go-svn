@@ -112,7 +112,16 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionTreeConflict:
 		fmt.Fprintf(cmd.stdout, "   C %s\n", event.Path)
 	case notify.ActionSkip:
-		fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", event.Path)
+		switch event.ContentState {
+		case '!':
+			fmt.Fprintf(cmd.stdout, "Skipped missing target: '%s'\n", event.Path)
+		case '~':
+			fmt.Fprintf(cmd.stdout, "Skipped '%s' -- obstructed by unversioned node\n", event.Path)
+		case 'C':
+			fmt.Fprintf(cmd.stdout, "Skipped '%s' -- Node remains in conflict\n", event.Path)
+		default:
+			fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", event.Path)
+		}
 	case notify.ActionMergeElide:
 		fmt.Fprintf(cmd.stdout, "--- Eliding mergeinfo from '%s':\n", event.Path)
 	case notify.ActionMergeBegin, notify.ActionMergeRecordBegin:

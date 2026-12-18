@@ -231,6 +231,9 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 				info, err = cmd.client.WorkingInfo(ctx, target)
 			} else {
 				info, err = cmd.client.Info(ctx, target, client.InfoOptions{Revision: parsedRevision})
+				if errors.Is(err, svn.ErrWCPathNotFound) && *revision == "" && !isURL(target) {
+					info, err = cmd.client.WorkingInfo(ctx, target)
+				}
 			}
 			if err != nil {
 				return err
@@ -565,6 +568,29 @@ func makeInfoXMLEntry(info *client.Info) infoXMLEntry {
 	return entry
 }
 
+func treeDescription(c *wc.Conflict, kind svn.NodeKind) string {
+	if kind == svn.NodeNone {
+		kind = c.Left.Kind
+	}
+	local := kind.String() + " " + map[string]string{"added": "add", "deleted": "delete", "edited": "edit", "obstructed": "obstruction", "replaced": "replace", "moved-away": "moved away", "moved-here": "moved here"}[c.TreeReason]
+	switch c.TreeReason {
+	case "missing":
+		local = "missing or deleted or moved away"
+	case "unversioned":
+		local = "unversioned"
+	}
+	incoming := c.Right.Kind.String() + " edit"
+	switch c.TreeAction {
+	case "added":
+		incoming = c.Right.Kind.String() + " add"
+	case "deleted":
+		incoming = c.Left.Kind.String() + " delete or move"
+	case "replaced":
+		incoming = "replace with " + c.Right.Kind.String()
+	}
+	return fmt.Sprintf("local %s, incoming %s upon %s", local, incoming, c.Operation)
+}
+
 func printInfo(output io.Writer, info *client.Info) {
 	fmt.Fprintf(output, "Path: %s\n", info.Path)
 	fmt.Fprintf(output, "Name: %s\n", filepath.Base(info.Path))
@@ -578,6 +604,12 @@ func printInfo(output io.Writer, info *client.Info) {
 	fmt.Fprintf(output, "Last Changed Rev: %d\n", info.ChangedRevision)
 	if !info.ChangedDate.IsZero() {
 		fmt.Fprintf(output, "Last Changed Date: %s\n", info.ChangedDate.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"))
+	}
+	if w := info.WorkingCopy; w != nil && w.Conflict != nil && w.Conflict.Tree {
+		c := w.Conflict
+		fmt.Fprintf(output, "Tree conflict: %s\n", treeDescription(c, info.Kind))
+		fmt.Fprintf(output, "  Source  left: (%s) ^/%s@%d\n", c.Left.Kind, c.Left.Path, c.Left.Revision)
+		fmt.Fprintf(output, "  Source right: (%s) ^/%s@%d\n", c.Right.Kind, c.Right.Path, c.Right.Revision)
 	}
 	if info.Size >= 0 && info.Kind == svn.NodeFile {
 		fmt.Fprintf(output, "Size in Repository: %d\n", info.Size)
@@ -715,8 +747,11 @@ func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 	if status.Switched {
 		line[4] = 'S'
 	}
-	if status.Conflicted || status.TreeConflicted {
+	if status.TreeConflicted {
 		line[6] = 'C'
+		if status.Conflict != nil {
+			defer fmt.Fprintf(output, "      >   %s\n", treeDescription(status.Conflict, status.Kind))
+		}
 	}
 	if !verbose && !updates {
 		fmt.Fprintf(output, "%s %s\n", line, status.Path)
@@ -740,6 +775,9 @@ func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 		if author == "" {
 			author = " ? "
 		}
+	}
+	if status.TreeConflicted && status.Kind == svn.NodeNone {
+		working, changed, author = "", "", ""
 	}
 	if verbose {
 		fmt.Fprintf(output, "%s %c %8s %8s %-12s %s\n", line, star, working, changed, author, status.Path)

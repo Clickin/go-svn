@@ -92,7 +92,7 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 				delete(properties, key)
 			}
 		}
-		var reposID, reposPath, rev, date any
+		var reposID, reposPath, rev any
 		opDepth := relpathDepth(dst)
 		if uuid == db.repository.UUID {
 			reposID, reposPath, rev = db.repository.ID, path.Join(source, name), revision
@@ -100,17 +100,7 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 			delete(properties, props.Mergeinfo)
 			opDepth = relpathDepth(local)
 		}
-		if !item.Time.IsZero() {
-			date = item.Time.UnixMicro()
-		}
-		if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted'`, db.wcID, local, opDepth); err != nil {
-			return err
-		}
-		_, err = db.sql.ExecContext(ctx, `INSERT INTO NODES
- (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,
- kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
- VALUES (?,?,?,?,?,?,?,'normal',?,?,?,?,NULLIF(?,-1),?,NULLIF(?,''))`, db.wcID, local, opDepth, svnpath.RelpathDirname(local), reposID, reposPath, rev, item.Kind.String(), propertyBytes(properties), depth, checksum, item.CreatedRev, date, item.LastAuthor)
-		if err != nil {
+		if err := db.insertCopyNode(ctx, local, opDepth, reposID, reposPath, rev, item, properties, depth, checksum); err != nil {
 			return err
 		}
 		if _, err = db.Enqueue(ctx, work); err != nil {
@@ -146,6 +136,89 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 		}
 	}
 	return nil
+}
+
+func (db *Database) insertCopyNode(ctx context.Context, local string, opDepth int, reposID, reposPath, rev any, item svn.Dirent, properties svn.Props, depth, checksum any) error {
+	var date any
+	if !item.Time.IsZero() {
+		date = item.Time.UnixMicro()
+	}
+	if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted'`, db.wcID, local, opDepth); err != nil {
+		return err
+	}
+	_, err := db.sql.ExecContext(ctx, `INSERT INTO NODES
+ (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,
+ kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
+ VALUES (?,?,?,?,?,?,?,'normal',?,?,?,?,NULLIF(?,-1),?,NULLIF(?,''))`, db.wcID, local, opDepth, svnpath.RelpathDirname(local), reposID, reposPath, rev, item.Kind.String(), propertyBytes(properties), depth, checksum, item.CreatedRev, date, item.LastAuthor)
+	return err
+}
+
+// AddMergeCopy schedules one node already written by the merge editor.
+// Descendants of a copied directory share the operation root's layer.
+func (db *Database) AddMergeCopy(ctx context.Context, destination string, source ConflictVersion, entry svn.Dirent, properties svn.Props, contents []byte) error {
+	if !db.writable {
+		return svn.ErrWCNotLocked
+	}
+	if source.Kind != svn.NodeFile && source.Kind != svn.NodeDir || source.Kind != entry.Kind ||
+		source.UUID != db.repository.UUID || source.Root != db.repository.Root ||
+		!source.Revision.IsValid() || !svnpath.RelpathIsCanonical(source.Path) {
+		return svn.ErrIncorrectParams
+	}
+	local, err := db.localRelpath(destination)
+	if err != nil {
+		return err
+	}
+	stat, err := os.Lstat(destination)
+	if err != nil {
+		return err
+	}
+	if stat.IsDir() != (source.Kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() {
+		return svn.ErrIncorrectParams
+	}
+	parent, err := db.Info(ctx, filepath.Dir(destination))
+	if err != nil {
+		return err
+	}
+	opDepth := relpathDepth(local)
+	if parent.Copied && parent.CopyFromRevision == source.Revision && path.Join(parent.CopyFromPath, path.Base(local)) == source.Path {
+		opDepth = parent.OperationDepth
+	}
+	if parent.Kind != svn.NodeDir || parent.Schedule == ScheduleDelete || parent.Presence != PresenceNormal || !validCopyName(path.Base(local)) {
+		return svn.ErrWCNotDirectory
+	}
+	var checksum, depth any
+	if source.Kind == svn.NodeFile {
+		sum, err := db.installPristineBytes(ctx, contents)
+		if err != nil {
+			return err
+		}
+		checksum = sum.Serialize()
+	} else {
+		depth = "infinity"
+	}
+	if _, err := db.sql.ExecContext(ctx, "SAVEPOINT merge_copy"); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_, _ = db.sql.Exec("ROLLBACK TO merge_copy")
+			_, _ = db.sql.Exec("RELEASE merge_copy")
+		}
+	}()
+	existing, err := db.Info(ctx, destination)
+	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+		return err
+	}
+	if existing != nil && existing.Schedule != ScheduleDelete && existing.Presence != PresenceNotPresent {
+		err = svn.ErrEntryExists
+		return err
+	}
+	err = db.insertCopyNode(ctx, local, opDepth, db.repository.ID, source.Path, source.Revision, entry, properties, depth, checksum)
+	if err != nil {
+		return err
+	}
+	_, err = db.sql.ExecContext(ctx, "RELEASE merge_copy")
+	return err
 }
 
 func validCopyName(name string) bool {

@@ -520,7 +520,7 @@ func (database *Database) Resolve(ctx context.Context, targetPath string) error 
 }
 
 func (database *Database) ResolveWithChoice(ctx context.Context, targetPath string, choice ConflictChoice) error {
-	info, err := database.Info(ctx, targetPath)
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
 	if err != nil {
 		return err
 	}
@@ -529,6 +529,9 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 			switch choice {
 			case ConflictWorking, ConflictMine:
 			case ConflictTheirs:
+				if info.Conflict.Operation == "merge" || info.Presence == PresenceNotPresent {
+					return svn.ErrClientConflictOptionNotApplicable
+				}
 				if err := database.resolveTreeWithIncoming(ctx, info); err != nil {
 					return err
 				}

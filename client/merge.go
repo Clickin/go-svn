@@ -99,6 +99,26 @@ func (client *Client) mergeRange(ctx context.Context, database *wc.Database, lef
 		}
 		return client.resolveTarget(ctx, value, InfoOptions{Revision: t.Revision})
 	}
+	// merge.c:normalize_merge_sources_internal trims ranges older than
+	// the source's first location. Don't bridge gaps between copies.
+	if !checkAncestry && left.Target == right.Target && left.Revision.Kind == svn.RevisionNumber && left.Revision.Number == 0 {
+		tip, err := resolve(right)
+		if err != nil {
+			return err
+		}
+		origin := tip.revision
+		err = tip.session.GetLocationSegments(ctx, tip.path, tip.revision, tip.revision, 0, func(s ra.LocationSegment) error {
+			if s.Path != "" || tip.url == tip.repositoryRoot {
+				origin = min(origin, s.RangeStart)
+			}
+			return nil
+		})
+		tip.close()
+		if err != nil || origin == tip.revision {
+			return err
+		}
+		left.Revision = numericRevision(origin)
+	}
 	a, err := resolve(left)
 	if err != nil {
 		return err
@@ -252,7 +272,7 @@ func youngestCommonLocation(ctx context.Context, source, target *resolvedTarget)
 func requireSingleRevision(ctx context.Context, database *wc.Database, targetPath string, depth svn.Depth) error {
 	var revision svn.Revnum = svn.InvalidRevnum
 	return database.Status(ctx, targetPath, wc.StatusOptions{Depth: depth, Verbose: true}, func(status *wc.Status) error {
-		if status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusIgnored || status.NodeStatus == wc.StatusAdded || !status.Revision.IsValid() {
+		if status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusIgnored || status.NodeStatus == wc.StatusAdded || status.Copied || !status.Revision.IsValid() {
 			return nil
 		}
 		if !revision.IsValid() {
@@ -291,15 +311,15 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			return err
 		}
 		if err != nil || !stat.IsDir() {
-			return m.skip(parent)
+			return m.skip(parent, '!')
 		}
 	}
-	info, err := database.Info(ctx, local)
+	info, err := database.InfoIncludingConflicts(ctx, local)
 	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
 		return err
 	}
 	if info != nil && info.Conflict != nil {
-		return m.skip(name)
+		return m.skip(name, 'C')
 	}
 	stat, err := os.Lstat(local)
 	if err != nil && !os.IsNotExist(err) {
@@ -308,7 +328,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 	conflict := func(reason, action string, kind svn.NodeKind) error {
 		m.blocked[name] = true
 		if !options.DryRun {
-			if err := database.RecordTreeConflict(ctx, local, kind, reason, action, rightRevision); err != nil {
+			if err := database.RecordMergeTreeConflict(ctx, local, reason, action, m.left.child(name, before.kind), m.right.child(name, after.kind)); err != nil {
 				return err
 			}
 		}
@@ -317,14 +337,47 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 	}
 	if before.kind == svn.NodeNone {
 		existingDir := stat != nil && stat.IsDir() && after.kind == svn.NodeDir
-		if stat != nil && !existingDir || info != nil && info.Schedule != wc.ScheduleDelete && info.Presence != wc.PresenceNotPresent {
-			reason := "unversioned"
-			if info != nil {
+		if info != nil && info.Schedule != wc.ScheduleDelete && info.Presence != wc.PresenceNotPresent {
+			if stat == nil {
+				return m.skip(name, '!')
+			}
+			reason := "obstructed"
+			if info.Schedule == wc.ScheduleAdd || info.Schedule == wc.ScheduleReplace {
 				reason = "added"
 			}
-			return conflict(reason, "added", after.kind)
+			return conflict(reason, "added", info.Kind)
+		}
+		if stat != nil && !existingDir {
+			return m.skip(name, '~')
 		}
 		if !options.DryRun {
+			source := m.right.child(name, after.kind)
+			var entry *svn.Dirent
+			// Never commit unseen children by copying a shallow or obstructed tree.
+			copyNode := m.sameRepository && (after.kind == svn.NodeFile || options.Depth == svn.DepthInfinity || options.Depth == svn.DepthUnknown)
+			if copyNode && existingDir {
+				children, err := os.ReadDir(local)
+				if err != nil {
+					return err
+				}
+				copyNode = len(children) == 0
+			}
+			if copyNode {
+				entry, err = m.base.Stat(ctx, source.Path, source.Revision)
+				if err != nil {
+					return err
+				}
+				if entry == nil || entry.Kind != source.Kind {
+					return svn.ErrFSNotFound
+				}
+				if source.Kind == svn.NodeDir && entry.HasProps {
+					_, _, p, err := m.base.GetDir(ctx, source.Path, source.Revision, 0)
+					if err != nil {
+						return err
+					}
+					after.properties = regularProps(p)
+				}
+			}
 			if after.kind == svn.NodeDir {
 				if !existingDir {
 					err = os.Mkdir(local, 0755)
@@ -342,10 +395,14 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			if err != nil {
 				return err
 			}
-			if err := database.Add(ctx, local, wc.AddOptions{Depth: svn.DepthEmpty, NoIgnore: true, Force: options.Force || info != nil && info.Schedule == wc.ScheduleDelete}); err != nil {
+			if copyNode {
+				if err := database.AddMergeCopy(ctx, local, source, *entry, after.properties, after.content); err != nil {
+					return err
+				}
+			} else if err := database.Add(ctx, local, wc.AddOptions{Depth: svn.DepthEmpty, NoIgnore: true, Force: info != nil && info.Schedule == wc.ScheduleDelete}); err != nil {
 				return err
 			}
-			if len(after.properties) > 0 {
+			if !copyNode && len(after.properties) > 0 {
 				if _, err := applyMergedProperties(ctx, database, local, nil, after.properties, options); err != nil {
 					return err
 				}
@@ -360,7 +417,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		action = "deleted"
 	}
 	if m.added[name] && before.kind == svn.NodeDir && after.kind == svn.NodeDir {
-		if options.DryRun {
+		if options.DryRun || info != nil && info.Copied && equalProps(info.WorkingProperties, after.properties) {
 			return nil
 		}
 		_, err := applyMergedProperties(ctx, database, local, before.properties, after.properties, options)
@@ -369,28 +426,46 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 	if options.DryRun && m.added[name] {
 		return nil
 	}
-	if info == nil || info.Schedule == wc.ScheduleDelete {
+	if info == nil || info.Schedule == wc.ScheduleDelete || info.Presence == wc.PresenceNotPresent {
 		reason := "missing"
-		if info != nil {
+		if info != nil && info.Schedule == wc.ScheduleDelete {
 			reason = "deleted"
 		} else if stat != nil {
-			reason = "unversioned"
+			return m.skip(name, '~')
 		}
 		return conflict(reason, action, before.kind)
 	}
-	if stat == nil || info.Kind != before.kind || stat.IsDir() != (before.kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() {
-		return m.skip(name)
+	if stat == nil {
+		return m.skip(name, '!')
+	}
+	if stat.IsDir() != (info.Kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() {
+		return m.skip(name, '~')
+	}
+	if info.Kind != before.kind {
+		reason := "obstructed"
+		if info.Schedule == wc.ScheduleAdd || info.Schedule == wc.ScheduleReplace {
+			reason = "added"
+		}
+		return conflict(reason, action, info.Kind)
 	}
 	if after.kind == svn.NodeNone {
 		if name == "." {
 			return svn.ErrClientNotReadyToMerge
+		}
+		if !options.Force && before.kind == svn.NodeDir {
+			if err := m.checkDirDelete(ctx, name, info.Path); err != nil {
+				if errors.Is(err, svn.ErrClientModified) {
+					return conflict("edited", "deleted", before.kind)
+				}
+				return err
+			}
 		}
 		if !options.Force && before.kind == svn.NodeFile {
 			mine, err := os.ReadFile(local)
 			if err != nil {
 				return err
 			}
-			if !bytes.Equal(mine, before.content) || !equalProps(info.WorkingProperties, before.properties) {
+			if !bytes.Equal(mine, before.content) || !sameDeleteProps(info.WorkingProperties, before.properties) {
 				return conflict("edited", "deleted", before.kind)
 			}
 		}
@@ -458,6 +533,70 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		m.notify(event)
 	}
 	return nil
+}
+
+func sameDeleteProps(working, left svn.Props) bool {
+	delete(working, props.Mergeinfo)
+	delete(left, props.Mergeinfo)
+	return equalProps(working, left)
+}
+
+// merge.c:merge_dir_deleted. A clean WC may still differ from the left
+// source. Compare before removing anything, including on a dry run.
+func (m *mergeDriver) checkDirDelete(ctx context.Context, name, local string) error {
+	expected := map[string]svn.NodeKind{".": svn.NodeDir}
+	err := m.db.Status(ctx, local, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true, NoIgnore: true}, func(s *wc.Status) error {
+		rel, err := filepath.Rel(local, s.Path)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if s.NodeStatus != wc.StatusNormal || s.Conflicted || s.Switched || expected[rel] != s.Kind {
+			return svn.ErrClientModified
+		}
+		delete(expected, rel)
+		info, err := m.db.Info(ctx, s.Path)
+		if err != nil {
+			return err
+		}
+		src := path.Join(m.left.Path, name, rel)
+		var left svn.Props
+		switch s.Kind {
+		case svn.NodeDir:
+			entries, _, p, err := m.base.GetDir(ctx, src, m.start, svn.DirentKind)
+			if err != nil {
+				return err
+			}
+			left = p
+			for _, entry := range entries {
+				expected[path.Join(rel, entry.Path)] = entry.Kind
+			}
+		case svn.NodeFile:
+			var buf bytes.Buffer
+			_, p, err := m.base.GetFile(ctx, src, m.start, &buf, true)
+			if err != nil {
+				return err
+			}
+			left = p
+			mine, err := os.ReadFile(s.Path)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(mine, buf.Bytes()) {
+				return svn.ErrClientModified
+			}
+		default:
+			return svn.ErrClientModified
+		}
+		if !sameDeleteProps(info.WorkingProperties, regularProps(left)) {
+			return svn.ErrClientModified
+		}
+		return nil
+	})
+	if err == nil && len(expected) != 0 {
+		return svn.ErrClientModified
+	}
+	return err
 }
 
 func applyMergedProperties(ctx context.Context, database *wc.Database, targetPath string, before, after svn.Props, options MergeOptions) (byte, error) {

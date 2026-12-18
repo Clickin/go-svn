@@ -39,6 +39,29 @@ func (database *Database) RecordPropertyConflict(ctx context.Context, targetPath
 	return database.appendConflictRecord(ctx, editor, relpath, info.Kind, record)
 }
 
+// ConflictVersion identifies one repository endpoint of a merge conflict.
+type ConflictVersion struct {
+	Root, UUID, Path string
+	Revision         svn.Revnum
+	Kind             svn.NodeKind
+}
+
+// RecordMergeTreeConflict stores both source locations, not the WC target's
+// location (libsvn_wc/conflicts.c:conflict__prepend_location).
+func (database *Database) RecordMergeTreeConflict(ctx context.Context, targetPath, reason, action string, left, right ConflictVersion) error {
+	relpath, err := database.localRelpath(targetPath)
+	if err != nil {
+		return err
+	}
+	version := func(v ConflictVersion) *skel.Node {
+		return skel.NewList(skel.NewString("subversion"), skel.NewString(v.Root), skel.NewString(v.UUID),
+			skel.NewString(v.Path), skel.NewString(strconv.FormatInt(int64(v.Revision), 10)), skel.NewString(v.Kind.String()))
+	}
+	header := skel.NewList(skel.NewString("merge"), skel.NewList(version(left), version(right)))
+	record := skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(reason), skel.NewString(action))
+	return database.storeConflict(ctx, relpath, skel.NewList(header, skel.NewList()), record)
+}
+
 func (database *Database) RecordTreeConflict(ctx context.Context, targetPath string, kind svn.NodeKind, reason, action string, revision svn.Revnum) error {
 	root, err := database.Info(ctx, database.wcRoot)
 	if err != nil {

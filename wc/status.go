@@ -68,6 +68,7 @@ type Status struct {
 	MovedFrom                string
 	MovedTo                  string
 	WCInfoLocked             bool
+	Conflict                 *Conflict
 	TreeConflicted           bool
 	Conflicted               bool
 	Changelist               string
@@ -118,6 +119,9 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	if err := database.addUnversioned(ctx, targetRelpath, options, statuses); err != nil {
 		return err
 	}
+	if err := database.addConflictVictims(ctx, targetRelpath, options.Depth, statuses); err != nil {
+		return err
+	}
 	if options.ShowUpdates {
 		if options.Session == nil {
 			return fmt.Errorf("show updates requires an RA session")
@@ -133,7 +137,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	sort.Strings(paths)
 	for _, relpath := range paths {
 		status := statuses[relpath]
-		if !options.Verbose && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal && !status.WCInfoLocked && !status.Switched && status.Lock == nil && status.RepositoryStatus == StatusNone && status.RepositoryLock == nil {
+		if !options.Verbose && !status.Conflicted && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal && !status.WCInfoLocked && !status.Switched && status.Lock == nil && status.RepositoryStatus == StatusNone && status.RepositoryLock == nil {
 			continue
 		}
 		if err := callback(status); err != nil {
@@ -314,6 +318,46 @@ func (database *Database) versionedPaths(ctx context.Context, target string, dep
 	return result, rows.Err()
 }
 
+// A merge can conflict on a path which never existed in this working copy.
+func (database *Database) addConflictVictims(ctx context.Context, target string, depth svn.Depth, statuses map[string]*Status) error {
+	rows, err := database.sql.QueryContext(ctx, "SELECT local_relpath FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL", database.wcID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var victims []string
+	for rows.Next() {
+		var rel string
+		if err := rows.Scan(&rel); err != nil {
+			return err
+		}
+		if s := statuses[rel]; (s == nil || s.NodeStatus == StatusUnversioned || s.NodeStatus == StatusIgnored) && withinDepth(target, rel, depth, true) {
+			victims = append(victims, rel)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, rel := range victims {
+		row, err := database.readActual(ctx, rel)
+		if err != nil {
+			return err
+		}
+		if row == nil || row.conflict == nil || !row.conflict.Tree {
+			continue
+		}
+		c := row.conflict
+		if !withinDepth(target, rel, depth, c.Left.Kind != svn.NodeDir && c.Right.Kind != svn.NodeDir) {
+			continue
+		}
+		statuses[rel] = &Status{Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel,
+			Kind: svn.NodeNone, Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum,
+			NodeStatus: StatusMissing, TextStatus: StatusNone, PropertyStatus: StatusNone, RepositoryStatus: StatusNone,
+			Conflict: c, TreeConflicted: true, Conflicted: true}
+	}
+	return nil
+}
+
 func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Status, error) {
 	status := &Status{
 		Path: info.Path, RelativePath: info.RelativePath, Kind: info.Kind,
@@ -340,7 +384,8 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 	if info.Conflict != nil {
 		status.Conflicted = true
 		status.TreeConflicted = info.Conflict.Tree
-		if status.NodeStatus == StatusNormal {
+		status.Conflict = info.Conflict
+		if status.NodeStatus == StatusNormal && (!info.Conflict.Tree || info.Conflict.Text || info.Conflict.Property) {
 			status.NodeStatus = StatusConflicted
 		}
 	}

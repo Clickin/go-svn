@@ -232,12 +232,12 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath string, 
 		if len(selected) != 0 && !selected[difference.Status.Changelist] {
 			return nil
 		}
+		if difference.Status.Conflicted {
+			return fmt.Errorf("%w: Aborting commit: '%s' remains in conflict", svn.ErrWCFoundConflict, difference.Path)
+		}
 		info, err := database.Info(ctx, difference.Path)
 		if err != nil {
 			return err
-		}
-		if info.Conflict != nil {
-			return fmt.Errorf("%w: %s", svn.ErrWCFoundConflict, difference.Path)
 		}
 		node := &commitNode{path: relpath, info: info, status: difference.Status, properties: difference.WorkingProperties.Clone()}
 		if difference.Base != nil {
@@ -365,6 +365,23 @@ func sendTextDelta(ctx context.Context, file delta.FileEditor, base, working []b
 	return file.Close(ctx, &result)
 }
 
+func (database *Database) installPristineBytes(ctx context.Context, contents []byte) (svn.Checksum, error) {
+	f, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "pristine-")
+	if err != nil {
+		return svn.Checksum{}, err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(contents)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return svn.Checksum{}, err
+	}
+	sum := svn.Sum(svn.ChecksumSHA1, contents)
+	return sum, database.installPristine(ctx, f.Name(), sum, svn.Sum(svn.ChecksumMD5, contents), int64(len(contents)))
+}
+
 // Collapse only harvested layers into BASE, as in libsvn_wc/wc_db.c global_commit.
 func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes map[string]*commitNode, repositoryBase string, committed *ra.CommitInfo, options CommitOptions) error {
 	checksums := make(map[string]svn.Checksum)
@@ -372,26 +389,11 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 		if node.info.Kind != svn.NodeFile || node.status.NodeStatus == StatusDeleted {
 			continue
 		}
-		temporary, err := os.CreateTemp("", "go-svn-committed-pristine-*")
+		sum, err := database.installPristineBytes(ctx, node.working)
 		if err != nil {
 			return err
 		}
-		name := temporary.Name()
-		if _, err = temporary.Write(node.working); err == nil {
-			err = temporary.Close()
-		} else {
-			_ = temporary.Close()
-		}
-		if err == nil {
-			sha1Checksum := svn.Sum(svn.ChecksumSHA1, node.working)
-			md5Checksum := svn.Sum(svn.ChecksumMD5, node.working)
-			err = database.installPristine(ctx, name, sha1Checksum, md5Checksum, int64(len(node.working)))
-			checksums[node.info.RelativePath] = sha1Checksum
-		}
-		_ = os.Remove(name)
-		if err != nil {
-			return err
-		}
+		checksums[node.info.RelativePath] = sum
 	}
 	transaction, err := database.sql.BeginTx(ctx, nil)
 	if err != nil {

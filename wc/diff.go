@@ -28,13 +28,13 @@ type DiffCallback func(context.Context, *Difference) error
 
 func (database *Database) Diff(ctx context.Context, targetPath string, depth svn.Depth, callback DiffCallback) error {
 	return database.Status(ctx, targetPath, StatusOptions{Depth: depth, Verbose: true}, func(status *Status) error {
-		if !status.Copied && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal {
+		if !status.Conflicted && !status.Copied && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal {
 			return nil
 		}
 		if status.NodeStatus == StatusUnversioned || status.NodeStatus == StatusIgnored || status.NodeStatus == StatusExternal {
 			return nil
 		}
-		info, err := database.Info(ctx, status.Path)
+		info, err := database.InfoIncludingConflicts(ctx, status.Path)
 		if err != nil {
 			return err
 		}
