@@ -224,6 +224,7 @@ func (target *resolvedTarget) listChildren(ctx context.Context, patterns []strin
 type LogOptions struct {
 	InfoOptions
 	Ranges               []svn.RevisionRange
+	Paths                []string // Repository-relative paths below the log anchor.
 	Limit                int
 	DiscoverChangedPaths bool
 	StopOnCopy           bool
@@ -244,9 +245,31 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 		return err
 	}
 	defer target.close()
+	paths := options.Paths
+	if len(paths) == 0 {
+		paths = []string{target.path}
+	}
+	for _, p := range paths {
+		if !svnpath.RelpathIsCanonical(p) || p == ".." || strings.HasPrefix(p, "../") {
+			return svn.ErrBadFilename
+		}
+	}
+	resolve := func(rev svn.Revision) (svn.Revnum, error) {
+		if target.workingInfo != nil {
+			return resolveWCRevision(ctx, target.session, target.workingInfo, rev)
+		}
+		return resolveRARevision(ctx, target.session, rev)
+	}
 	ranges := options.Ranges
 	if len(ranges) == 0 {
-		ranges = []svn.RevisionRange{{Start: numericRevision(target.revision), End: numericRevision(0)}}
+		start := numericRevision(target.revision)
+		if _, peg, _ := splitPegTarget(targetValue); peg.Kind != svn.RevisionUnspecified {
+			start = peg
+		}
+		if options.PegRevision.Kind != svn.RevisionUnspecified {
+			start = options.PegRevision
+		}
+		ranges = []svn.RevisionRange{{Start: start, End: numericRevision(0)}}
 	}
 	var search svnutf.LogSearch
 	for _, pattern := range options.Search {
@@ -256,17 +279,17 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 	}
 	searched := 0
 	for _, revisionRange := range ranges {
-		start, err := resolveRARevision(ctx, target.session, revisionRange.Start)
+		start, err := resolve(revisionRange.Start)
 		if err != nil {
 			return err
 		}
-		end, err := resolveRARevision(ctx, target.session, revisionRange.End)
+		end, err := resolve(revisionRange.End)
 		if err != nil {
 			return err
 		}
 		var parents []bool // Whether each open merge was delivered after search filtering.
 		err = target.session.Log(ctx, ra.LogOptions{
-			Paths: []string{target.path}, Start: start, End: end, DiscoverChangedPaths: options.DiscoverChangedPaths,
+			Paths: paths, Start: start, End: end, DiscoverChangedPaths: options.DiscoverChangedPaths,
 			StrictNodeHistory: options.StopOnCopy, IncludeMerged: options.IncludeMerged, RevProps: options.RevisionProperties,
 		}, func(entry *svn.LogEntry) error {
 			depth := len(parents)
@@ -354,6 +377,62 @@ func (client *Client) WalkTargets(ctx context.Context, value string, revision sv
 		return err
 	}
 	return client.List(ctx, value, ListOptions{InfoOptions: InfoOptions{Revision: revision}, Depth: depth}, func(entry ListEntry) error { return visit(entry.URL) })
+}
+
+// InheritedProperties returns ancestor properties from the root down, with
+// local source paths inside the WC and URLs for repository sources.
+func (client *Client) InheritedProperties(ctx context.Context, value string, revision svn.Revision) ([]ra.InheritedProps, error) {
+	if svnpath.IsURL(value) || (revision.Kind != svn.RevisionUnspecified && revision.Kind != svn.RevisionWorking && revision.Kind != svn.RevisionBase) {
+		t, err := client.resolveTarget(ctx, value, InfoOptions{Revision: revision})
+		if err != nil {
+			return nil, err
+		}
+		defer t.close()
+		items, err := t.session.GetInheritedProps(ctx, t.path, t.revision)
+		if err != nil {
+			return nil, err
+		}
+		for i := range items {
+			items[i].Path = svnpath.URIJoin(t.repositoryRoot, strings.TrimPrefix(items[i].Path, "/"))
+		}
+		return items, nil
+	}
+	db, err := wc.Open(ctx, value, wc.Options{})
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	info, err := db.Info(ctx, value)
+	if err != nil {
+		return nil, err
+	}
+	var items []ra.InheritedProps
+	for info.Path != db.RootPath() {
+		parent, err := db.Info(ctx, filepath.Dir(info.Path))
+		if err != nil {
+			return nil, err
+		}
+		if info.OperationDepth == 0 && parent.URL != "" && svnpath.URIDirname(info.URL) != parent.URL {
+			break
+		}
+		p := parent.WorkingProperties
+		if revision.Kind == svn.RevisionBase {
+			p = parent.BaseProperties
+		}
+		if len(p) > 0 {
+			items = append(items, ra.InheritedProps{Path: parent.Path, Props: p})
+		}
+		info = parent
+	}
+	cached, err := db.InheritedPropList(ctx, info.Path)
+	if err != nil {
+		return nil, err
+	}
+	for _, item := range slices.Backward(cached) {
+		items = append(items, ra.InheritedProps{Path: svnpath.URIJoin(db.RepositoryRoot(), strings.TrimPrefix(item.RepositoryPath, "/")), Props: item.Properties})
+	}
+	slices.Reverse(items)
+	return items, nil
 }
 
 func (client *Client) PropList(ctx context.Context, targetValue string, options PropertyOptions) (svn.Props, error) {

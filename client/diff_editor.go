@@ -104,12 +104,7 @@ func driveRepositoryDiff(ctx context.Context, a, b *resolvedTarget, out io.Write
 		e.r1, e.r2 = e.r2, e.r1
 	}
 	e.directory = kind != svn.NodeFile && right != svn.NodeFile
-	if a.workingInfo != nil {
-		e.display = a.workingInfo.Path
-	}
-	if b.workingInfo != nil {
-		e.display = b.workingInfo.Path
-	}
+	e.display = o.display
 	if !e.directory || kind == svn.NodeNone || right == svn.NodeNone {
 		parent, target := svnpath.URISplit(a.url)
 		e.target = target
@@ -523,9 +518,12 @@ func (e *diffEditor) emit(ctx context.Context, name string, a, b diffNode, chang
 		kind = a.kind
 	}
 	if e.summary != nil {
-		props := status == 'M' && !equalProps(a.properties, b.properties)
+		props := !e.options.IgnoreProperties && status == 'M' && !equalProps(a.properties, b.properties)
 		if status == 'M' && !changed && !props {
 			return nil
+		}
+		if !e.directory && e.display == "" {
+			display = "."
 		}
 		return e.summary(DiffSummary{Path: display, Kind: kind, NodeStatus: status, TextModified: changed || status != 'M', PropertiesChanged: props})
 	}

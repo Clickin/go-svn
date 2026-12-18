@@ -151,7 +151,7 @@ func (session *Session) unlockPath(ctx context.Context, name, token string, brea
 
 func lockStatusError(response *http.Response, name string) error {
 	err := responseError(response)
-	if !errors.Is(err, svn.ErrRADAVRequestFailed) && !errors.Is(err, svn.ErrRANotAuthorized) && !errors.Is(err, svn.ErrRADAVMethodNotAllowed) {
+	if !errors.Is(err, svn.ErrRADAVRequestFailed) && !errors.Is(err, svn.ErrRANotAuthorized) && !errors.Is(err, svn.ErrRADAVMethodNotAllowed) && !errors.Is(err, svn.ErrFSNoLockToken) {
 		return err
 	}
 	var code svn.Code

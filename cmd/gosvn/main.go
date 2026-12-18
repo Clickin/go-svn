@@ -21,18 +21,20 @@ import (
 
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
 const version = "0.1.0"
 
 type command struct {
-	stdin        io.Reader
-	stdout       io.Writer
-	stderr       io.Writer
-	client       *client.Client
-	global       globalOptions
-	commitDeltas int
+	stdin            io.Reader
+	stdout           io.Writer
+	stderr           io.Writer
+	client           *client.Client
+	global           globalOptions
+	commitDeltas     int
+	shallowCopyDepth svn.Depth
 }
 
 func diagnosticName() string {
@@ -452,6 +454,7 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 		return errors.New("--revision (-r) option valid only with --show-updates (-u) option")
 	}
 	result := statusXML{}
+	count, summarize := cmd.conflictSummary()
 	for _, target := range targets {
 		targetAbs, err := filepath.Abs(target)
 		if err != nil {
@@ -489,6 +492,19 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 				targetXML.Entries = append(targetXML.Entries, makeStatusXMLEntry(status))
 			} else {
 				printStatus(cmd.stdout, status, *verbose, *updates)
+				if c := status.Conflict; c != nil {
+					if c.Tree {
+						count(notify.Notify{Action: notify.ActionTreeConflict})
+					}
+					n := notify.Notify{Action: notify.ActionUpdateUpdate}
+					if c.Text {
+						n.ContentState = 'C'
+					}
+					if c.Property {
+						n.PropertyState = 'C'
+					}
+					count(n)
+				}
 			}
 		}
 		if *updates {
@@ -501,6 +517,9 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	}
 	if *xmlOutput {
 		return writeXML(cmd.stdout, result)
+	}
+	if !*quiet {
+		summarize()
 	}
 	return nil
 }

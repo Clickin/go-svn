@@ -11,13 +11,40 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+// CheckoutAt follows the source's peg revision to the requested operative revision.
+func (client *Client) CheckoutAt(ctx context.Context, source, destination string, revision svn.Revision, options wc.UpdateOptions) (svn.Revnum, error) {
+	url, peg, err := splitPegTarget(source)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	if peg.Kind == svn.RevisionUnspecified && (revision.Kind == svn.RevisionUnspecified || revision.Kind == svn.RevisionNumber || revision.Kind == svn.RevisionHead) {
+		rev := svn.InvalidRevnum
+		if revision.Kind == svn.RevisionNumber {
+			rev = revision.Number
+		}
+		return client.Checkout(ctx, url, destination, rev, options)
+	}
+	if revision.Kind == svn.RevisionUnspecified {
+		revision = peg
+	}
+	target, err := client.resolveTarget(ctx, source, InfoOptions{Revision: revision})
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	defer target.close()
+	return client.checkout(ctx, target.session, destination, target.revision, options)
+}
+
 func (client *Client) Checkout(ctx context.Context, repositoryURL, destination string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
-	options.Notify = client.combineNotify(options.Notify)
 	session, _, err := ra.Open(ctx, repositoryURL, client.Callbacks)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
 	defer session.Close()
+	return client.checkout(ctx, session, destination, revision, options)
+}
+func (client *Client) checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
+	options.Notify = client.combineNotify(options.Notify)
 	database, err := wc.Checkout(ctx, session, destination, revision, options)
 	if err != nil {
 		return svn.InvalidRevnum, err

@@ -26,7 +26,7 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 	flags := newFlagSet("checkout", cmd.stderr)
 	revision := flags.String("revision", "", "revision")
 	flags.StringVar(revision, "r", "", "revision")
-	depthValue := flags.String("depth", "infinity", "checkout depth")
+	depthValue := flags.String("depth", "unknown", "checkout depth")
 	ignoreExternals := flags.Bool("ignore-externals", false, "ignore externals")
 	force := flags.Bool("force", false, "force obstructions")
 	if err := flags.Parse(args); err != nil {
@@ -35,19 +35,29 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 	if flags.NArg() < 1 || flags.NArg() > 2 {
 		return fmt.Errorf("checkout requires a URL and optional destination")
 	}
-	destination := filepath.Base(strings.TrimSuffix(flags.Arg(0), "/"))
+	source, peg, err := client.SplitPegTarget(flags.Arg(0))
+	if err != nil {
+		return err
+	}
+	destination := filepath.Base(strings.TrimSuffix(source, "/"))
 	if flags.NArg() == 2 {
 		destination = flags.Arg(1)
 	}
-	rev, err := parseRevnum(*revision)
+	operative, err := parseRevision(*revision)
 	if err != nil {
 		return err
 	}
-	depth, err := svn.ParseDepth(*depthValue)
+	if operative.Kind == svn.RevisionUnspecified {
+		operative = peg
+	}
+	depth := svn.DepthUnknown
+	if *depthValue != "unknown" {
+		depth, err = svn.ParseDepth(*depthValue)
+	}
 	if err != nil {
 		return err
 	}
-	rev, err = cmd.client.Checkout(ctx, flags.Arg(0), destination, rev, wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force})
+	rev, err := cmd.client.CheckoutAt(ctx, flags.Arg(0), destination, operative, wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force})
 	if err == nil {
 		fmt.Fprintf(cmd.stdout, "Checked out revision %d.\n", rev)
 	}
@@ -223,6 +233,7 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	for i := range targets {
 		targets[i] = strings.TrimSuffix(targets[i], "@")
 	}
+	cmd.shallowCopyDepth = depth
 	_, err = cmd.client.CommitTargets(ctx, targets, wc.CommitOptions{RevisionProperties: revprops(logMessage), Depth: depth, KeepLocks: *keepLocks, KeepChangelists: *keepChangelists, IncludeExternals: *includeExternals, Changelists: changelists})
 	if errors.Is(err, svn.ErrClientNoVersionedParent) {
 		return nil
@@ -417,7 +428,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, target := range flags.Args() {
-		if err := cmd.client.Mkdir(ctx, target, *parents); err != nil {
+		if err := cmd.client.Mkdir(ctx, strings.TrimSuffix(target, "@"), *parents); err != nil {
 			return err
 		}
 	}

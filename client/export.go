@@ -99,7 +99,7 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 				visited[key] = true
 				revision := definition.OperativeRevision
 				if revision.Kind == svn.RevisionUnspecified {
-					revision = svn.Revision{Kind: svn.RevisionHead}
+					revision = peg
 				}
 				resolved, err := client.resolveTarget(ctx, externalURL, InfoOptions{PegRevision: peg, Revision: revision})
 				if err != nil {
@@ -240,7 +240,7 @@ func resolveExportExternalURL(repositoryRoot, definingURL, value string) (string
 	}
 	switch {
 	case strings.HasPrefix(value, "^/"):
-		return joinRepositoryURL(repositoryRoot, strings.TrimPrefix(value, "^/")), nil
+		return url.JoinPath(repositoryRoot, strings.TrimPrefix(value, "^/"))
 	case strings.HasPrefix(value, "//"):
 		return root.Scheme + ":" + value, nil
 	case strings.HasPrefix(value, "/"):

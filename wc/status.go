@@ -138,6 +138,9 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	sort.Strings(paths)
 	for _, relpath := range paths {
 		status := statuses[relpath]
+		if status.NodeStatus == StatusIgnored && !options.NoIgnore && relpath != targetRelpath && status.RepositoryStatus == StatusNone {
+			continue
+		}
 		if !options.Verbose && !status.Conflicted && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal && !status.WCInfoLocked && !status.Switched && status.Lock == nil && status.RepositoryStatus == StatusNone && status.RepositoryLock == nil {
 			continue
 		}
@@ -575,7 +578,7 @@ func (database *Database) addUnversioned(ctx context.Context, target string, opt
 		if err != nil {
 			return err
 		}
-		if ignored && !options.NoIgnore {
+		if ignored && !options.NoIgnore && relpath != target && !options.ShowUpdates {
 			if entry.IsDir() {
 				return filepath.SkipDir
 			}

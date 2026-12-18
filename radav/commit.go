@@ -273,9 +273,35 @@ func (directory *commitDir) DeleteEntry(ctx context.Context, name string, revisi
 	if err := directory.validateChild(name); err != nil {
 		return err
 	}
-	headers := directory.editor.mutationHeaders(name, revision)
-	if err := directory.editor.expectEmpty(ctx, http.MethodDelete, directory.editor.nodeURL(name), nil, headers, http.StatusNoContent); err != nil {
+	headers := directory.editor.recursiveLockHeaders(name)
+	if revision.IsValid() {
+		headers.Set(davxml.VersionName, strconv.FormatInt(int64(revision), 10))
+	}
+	editor := directory.editor
+	resource := editor.nodeURL(name)
+	resp, err := editor.session.transport.request(ctx, http.MethodDelete, resource, nil, headers)
+	if err != nil {
 		return err
+	}
+	// libsvn_ra_serf/commit.c: retry overlong If headers with a token-list body.
+	if resp.StatusCode == http.StatusBadRequest && headers.Get("If") != "" {
+		drainAndClose(resp.Body)
+		var body bytes.Buffer
+		body.WriteString(xml.Header)
+		editor.writeLockTokens(&body, name)
+		headers = editor.mutationHeaders(name, revision)
+		headers.Set("Content-Type", "text/xml")
+		if editor.keepLocks {
+			headers.Set(davxml.Options, "keep-locks")
+		}
+		resp, err = editor.session.transport.request(ctx, http.MethodDelete, resource, body.Bytes(), headers)
+		if err != nil {
+			return err
+		}
+	}
+	defer drainAndClose(resp.Body)
+	if resp.StatusCode != http.StatusNoContent {
+		return responseError(resp)
 	}
 	directory.editor.deleted[name] = true
 	return nil
@@ -582,6 +608,9 @@ func (editor *commitEditor) recursiveLockHeaders(name string) http.Header {
 	sort.Strings(conditions)
 	if len(conditions) > 0 {
 		headers.Set("If", strings.Join(conditions, " "))
+		if editor.keepLocks {
+			headers.Set(davxml.Options, "keep-locks")
+		}
 	}
 	return headers
 }
@@ -693,20 +722,27 @@ func (editor *commitEditor) mergeBody() []byte {
 	output.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:merge xmlns:D="DAV:" xmlns:S="svn:"><D:source><D:href>`)
 	_ = xml.EscapeText(&output, []byte(editor.txnURL))
 	output.WriteString(`</D:href></D:source><D:no-auto-merge/><D:no-checkout/><D:prop><D:checked-in/><D:version-name/><D:resourcetype/><D:creationdate/><D:creator-displayname/></D:prop>`)
+	editor.writeLockTokens(&output, "")
+	output.WriteString(`</D:merge>`)
+	return output.Bytes()
+}
+
+func (editor *commitEditor) writeLockTokens(output *bytes.Buffer, parent string) {
 	if len(editor.lockTokens) > 0 {
-		output.WriteString(`<S:lock-token-list>`)
+		output.WriteString(`<S:lock-token-list xmlns:S="svn:">`)
 		paths := sortedDAVKeys(editor.lockTokens)
 		for _, name := range paths {
+			if parent != "" && name != parent && !strings.HasPrefix(name, parent+"/") {
+				continue
+			}
 			output.WriteString(`<S:lock><S:lock-path>`)
-			_ = xml.EscapeText(&output, []byte(name))
+			_ = xml.EscapeText(output, []byte(name))
 			output.WriteString(`</S:lock-path><S:lock-token>`)
-			_ = xml.EscapeText(&output, []byte(editor.lockTokens[name]))
+			_ = xml.EscapeText(output, []byte(editor.lockTokens[name]))
 			output.WriteString(`</S:lock-token></S:lock>`)
 		}
 		output.WriteString(`</S:lock-token-list>`)
 	}
-	output.WriteString(`</D:merge>`)
-	return output.Bytes()
 }
 
 func parseMergeResponse(response *http.Response, repositoryRoot string) (*ra.CommitInfo, error) {

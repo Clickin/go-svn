@@ -16,6 +16,18 @@ func responseError(response *http.Response) error {
 	data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	code := statusCode(response.StatusCode)
 	message := strings.TrimSpace(string(data))
+	if strings.HasPrefix(message, "<") || strings.HasPrefix(response.Header.Get("Content-Type"), "text/html") {
+		message = ""
+	}
+	if message == "" && response.Request != nil && response.Request.URL != nil {
+		path := response.Request.URL.Path
+		switch response.StatusCode {
+		case http.StatusLocked:
+			message = fmt.Sprintf("'%s': no lock token available", path)
+		case http.StatusNotFound:
+			message = fmt.Sprintf("'%s' path not found", path)
+		}
+	}
 	var parsed davxml.Error
 	if xml.Unmarshal(data, &parsed) == nil && strings.TrimSpace(parsed.Human.Text) != "" {
 		message = strings.TrimSpace(parsed.Human.Text)
@@ -36,6 +48,8 @@ func statusCode(status int) svn.Code {
 	case http.StatusNotFound:
 		// libsvn_ra_serf/util.c:1868; a DAV errcode still takes precedence.
 		return svn.ErrFSNotFound
+	case http.StatusLocked:
+		return svn.ErrFSNoLockToken
 	case http.StatusPreconditionFailed:
 		return svn.ErrRADAVPreconditionFailed
 	case http.StatusMethodNotAllowed:

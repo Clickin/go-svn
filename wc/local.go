@@ -472,13 +472,101 @@ func (database *Database) insertDeleteLayer(ctx context.Context, relpath string)
 	return err
 }
 
+// libsvn_wc/props.c: force skips MIME/EOL checks, not kind or structural validation.
+func canonicalWCProperty(info *Info, name string, value []byte, force bool) ([]byte, error) {
+	if !props.ValidPropertyName(name) {
+		return nil, svn.ErrClientPropertyName
+	}
+	if name == props.Externals && info.Kind == svn.NodeDir {
+		definitions, err := ParseExternals(string(value))
+		if err != nil {
+			return nil, svn.Wrap(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("Error parsing svn:externals property on '%s'", info.Path), err)
+		}
+		seen := map[string]bool{}
+		for _, d := range definitions {
+			if seen[d.LocalPath] {
+				return nil, svn.NewError(svn.ErrWCDuplicateExternalsTarget, fmt.Sprintf("Invalid svn:externals property on '%s': target '%s' appears more than once", info.Path, d.LocalPath))
+			}
+			seen[d.LocalPath] = true
+		}
+		return lineProperty(value), nil
+	}
+	if force && info.Kind == svn.NodeFile && (name == props.MIMEType || name == props.EOLStyle) {
+		return value, nil
+	}
+	if name == props.Mergeinfo {
+		lines := strings.Split(string(value), "\n")
+		for i, line := range lines {
+			if line != "" && !strings.HasPrefix(line, "/") {
+				lines[i] = "/" + line
+			}
+		}
+		value = []byte(strings.Join(lines, "\n"))
+	}
+	canonical, err := props.Canonicalize(name, value, info.Kind)
+	if errors.Is(err, svn.ErrClientPropertyName) {
+		if force {
+			return value, nil
+		}
+		return nil, svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("'%s' is not a valid svn: property name; use '--force' to set it", name))
+	}
+	if errors.Is(err, svn.ErrBadPropKind) {
+		kind := "file"
+		if info.Kind == svn.NodeDir {
+			kind = "directory"
+		}
+		return nil, svn.Wrap(svn.ErrIllegalTarget, fmt.Sprintf("Cannot set '%s' on a %s ('%s')", name, kind, info.Path), err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch name {
+	case props.Ignore, props.GlobalIgnores, props.AutoProps:
+		return lineProperty(canonical), nil
+	case props.Keywords, props.MIMEType:
+		return []byte(strings.TrimSpace(string(value))), nil
+	case props.EOLStyle:
+		if props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+			return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Can't set '%s': file '%s' has binary mime type property", name, info.Path))
+		}
+		f, err := os.Open(info.Path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if err = props.Translate(f, io.Discard, "LF", nil, false, false); err != nil {
+			if errors.Is(err, svn.ErrIOInconsistentEol) {
+				return nil, svn.Wrap(svn.ErrIllegalTarget, fmt.Sprintf("File '%s' has inconsistent newlines", info.Path), err)
+			}
+			return nil, err
+		}
+	case props.Mergeinfo:
+		if info.Kind != svn.NodeDir && strings.ContainsAny(string(canonical), "*") {
+			for _, line := range strings.Split(string(canonical), "\n") {
+				if strings.Contains(line[strings.LastIndexByte(line, ':')+1:], "*") {
+					return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Cannot set non-inheritable mergeinfo on a non-directory ('%s')", info.Path))
+				}
+			}
+		}
+	}
+	return canonical, nil
+}
+
+func lineProperty(value []byte) []byte {
+	text := strings.ReplaceAll(strings.ReplaceAll(string(value), "\r\n", "\n"), "\r", "\n")
+	if !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	return []byte(text)
+}
+
 func (database *Database) SetProperty(ctx context.Context, targetPath, name string, value []byte, force bool) error {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
 	}
-	if value != nil && !force {
-		value, err = props.Canonicalize(name, value, info.Kind)
+	if value != nil {
+		value, err = canonicalWCProperty(info, name, value, force)
 		if err != nil {
 			return err
 		}

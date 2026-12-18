@@ -61,6 +61,9 @@ func (target *resolvedTarget) close() {
 	}
 }
 
+// SplitPegTarget separates a trailing revision or the literal-at escape.
+func SplitPegTarget(value string) (string, svn.Revision, error) { return splitPegTarget(value) }
+
 func splitPegTarget(value string) (string, svn.Revision, error) {
 	index := strings.LastIndex(value, "@")
 	if index < 0 {

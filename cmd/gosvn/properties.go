@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/props"
@@ -39,6 +41,16 @@ func invalidPropertyName(name string) error {
 	return svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("'%s' is not a valid Subversion property name", name))
 }
 
+func xmlProperty(key string, value []byte) propertyXML {
+	s := string(value)
+	item := propertyXML{Name: key, Value: &s}
+	if !utf8.Valid(value) || strings.IndexFunc(s, func(r rune) bool { return r < 32 && r != '\r' && r != '\n' && r != '\t' || r == 0xfffe || r == 0xffff }) >= 0 {
+		item.Encoding = "base64"
+		s = base64.StdEncoding.EncodeToString(value)
+	}
+	return item
+}
+
 func (cmd *command) readProps(ctx context.Context, args []string, get bool) error {
 	command := "proplist"
 	if get {
@@ -50,6 +62,7 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 	depth := depthFlag(f, svn.DepthEmpty)
 	xmlOut := f.Bool("xml", false, "XML output")
 	quiet := f.Bool("quiet", false, "omit headings")
+	inherit := f.Bool("show-inherited-props", false, "show ancestor properties")
 	verbose := f.Bool("verbose", false, "show values")
 	raw := f.Bool("no-newline", false, "omit newline")
 	f.BoolVar(raw, "strict", false, "omit newline")
@@ -68,7 +81,10 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		name, targets = targets[0], targets[1:]
 	}
 	targets = defaultTargets(targets)
-	multi := len(targets) > 1 || *depth > svn.DepthEmpty
+	if *inherit && *revprop {
+		return svn.ErrCLMutuallyExclusiveArgs
+	}
+	multi := len(targets) > 1 || *depth > svn.DepthEmpty || *inherit
 	if *raw && (multi || *xmlOut) || get && *verbose && (*raw || *revprop || *xmlOut) {
 		return svn.ErrCLArgParsingError
 	}
@@ -83,14 +99,14 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		}
 	}
 	result := propertiesXML{}
-	printProps := func(target string, p svn.Props) error {
+	printProps := func(target string, p svn.Props, inheritedBy string) error {
 		if get {
 			v, ok := p[name]
 			if !ok {
 				if *revprop {
 					return svn.NewError(svn.ErrPropertyNotFound, fmt.Sprintf("Property '%s' not found on revision %s", name, *r))
 				}
-				if *depth > svn.DepthEmpty {
+				if *depth > svn.DepthEmpty || *inherit {
 					return nil
 				}
 				return fmt.Errorf("property %q not found on %s", name, target)
@@ -103,6 +119,8 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		if !*xmlOut && !*quiet && (!get || *verbose) {
 			if *revprop {
 				fmt.Fprintf(cmd.stdout, "Unversioned properties on revision %d:\n", rev.Number)
+			} else if inheritedBy != "" {
+				fmt.Fprintf(cmd.stdout, "Inherited properties on '%s',\nfrom '%s':\n", inheritedBy, target)
 			} else {
 				fmt.Fprintf(cmd.stdout, "Properties on '%s':\n", target)
 			}
@@ -113,8 +131,7 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			if *xmlOut {
 				item := propertyXML{Name: key}
 				if get || *verbose {
-					s := string(v)
-					item.Value = &s
+					item = xmlProperty(key, v)
 				}
 				entries = append(entries, item)
 				continue
@@ -140,7 +157,11 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			if *revprop {
 				result.Revision = &revisionXML{rev.Number, entries}
 			} else {
-				result.Targets = append(result.Targets, propertiesXMLTarget{Path: target, Properties: entries})
+				item := propertiesXMLTarget{Path: target, Properties: entries}
+				if inheritedBy != "" {
+					item.Inherited, item.Properties = entries, nil
+				}
+				result.Targets = append(result.Targets, item)
 			}
 		}
 		return nil
@@ -151,7 +172,7 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			if err != nil {
 				return err
 			}
-			if err = printProps(target, p); err != nil {
+			if err = printProps(target, p, ""); err != nil {
 				return err
 			}
 			continue
@@ -161,7 +182,18 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			if err != nil {
 				return err
 			}
-			return printProps(displayPath(path), p)
+			if *inherit {
+				items, err := cmd.client.InheritedProperties(ctx, path, rev)
+				if err != nil {
+					return err
+				}
+				for _, item := range items {
+					if err := printProps(item.Path, item.Props, displayPath(path)); err != nil {
+						return err
+					}
+				}
+			}
+			return printProps(displayPath(path), p, "")
 		})
 		if !get && multi && errors.Is(err, svn.ErrWCPathNotFound) {
 			continue
@@ -220,6 +252,18 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 			return err
 		}
 		return cmd.client.ChangeRevisionProperty(ctx, targets[0], rev, name, value, nil, *force)
+	}
+	// svn/props.c: a near-miss prefix only matters for a known suffix.
+	if !remove && !*force && len(name) > 4 && name[3] == ':' && !svn.IsSVNProp(name) {
+		suggestion := "svn:" + name[4:]
+		prefix := name[:3]
+		if props.KnownNodeProperty(suggestion) {
+			for _, pair := range []string{prefix[:2], prefix[1:], prefix[:1] + prefix[2:]} {
+				if pair == "sv" || pair == "sn" || pair == "vn" {
+					return svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("'%s' is not a valid svn: property name; did you mean '%s'?", name, suggestion))
+				}
+			}
+		}
 	}
 	if *r != "" || len(targets) == 0 && !remove {
 		return svn.ErrCLArgParsingError

@@ -38,7 +38,52 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", svn.ErrRAIllegalURL, session.URL())
 	}
-	// Matches libsvn_client/checkout.c: initialize_area seeds the incomplete root at pathrev->rev.
+	kind, err := session.CheckPath(ctx, "", revision)
+	if err != nil {
+		return nil, err
+	}
+	if kind == svn.NodeNone {
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' doesn't exist", session.URL()))
+	}
+	if kind != svn.NodeDir {
+		return nil, svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("URL '%s' refers to a file, not a directory", session.URL()))
+	}
+	// libsvn_client/checkout.c: resume a matching WC instead of reinitializing it.
+	if stat, err := os.Lstat(destination); err == nil {
+		if !stat.IsDir() {
+			return nil, svn.NewError(svn.ErrWCNodeKindChange, fmt.Sprintf("'%s' already exists and is not a directory", destination))
+		}
+		db, err := Open(ctx, destination, Options{Writable: true})
+		if err == nil {
+			info, err := db.Info(ctx, destination)
+			if err == nil {
+				if info.URL != strings.TrimSuffix(session.URL(), "/") || info.RepositoryUUID != uuid {
+					db.Close()
+					return nil, svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("'%s' is already a working copy for a different URL", destination))
+				}
+				if options.Depth != svn.DepthUnknown {
+					depth := options.Depth
+					options.SetDepth = &depth
+				}
+				if _, err = db.Update(ctx, session, destination, revision, options); err != nil {
+					db.Close()
+					return nil, err
+				}
+				return db, nil
+			}
+			db.Close()
+			if !errors.Is(err, svn.ErrWCPathNotFound) {
+				return nil, err
+			}
+		} else if !errors.Is(err, svn.ErrWCNotWorkingCopy) {
+			return nil, err
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if options.Depth == svn.DepthUnknown {
+		options.Depth = svn.DepthInfinity
+	}
 	database, err := Create(ctx, destination, CreateOptions{
 		RepositoryRoot: root, RepositoryUUID: uuid, RepositoryPath: reposPath,
 		Revision: revision, Depth: options.Depth,
@@ -83,7 +128,7 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 		if target == "" || info.FileExternal || database.isSwitched(ctx, info) {
 			return svn.InvalidRevnum, svn.ErrUnsupportedFeature
 		}
-		if err := database.checkDepthPrune(ctx, target, svn.DepthExclude, false); err != nil {
+		if err := database.checkDepthPrune(ctx, target, svn.DepthExclude); err != nil {
 			return svn.InvalidRevnum, err
 		}
 		return svn.InvalidRevnum, database.pruneDepth(ctx, target, svn.DepthExclude, options.Notify)
@@ -123,7 +168,7 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	}
 	if options.SetDepth != nil {
 		options.Depth = *options.SetDepth
-		if err := database.checkDepthPrune(ctx, target, options.Depth, options.Force); err != nil {
+		if err := database.checkDepthPrune(ctx, target, options.Depth); err != nil {
 			return svn.InvalidRevnum, err
 		}
 	}
@@ -180,10 +225,8 @@ func (database *Database) depthPruneCandidates(ctx context.Context, target strin
 	return result, rows.Err()
 }
 
-func (database *Database) checkDepthPrune(ctx context.Context, target string, depth svn.Depth, force bool) error {
-	if force {
-		return nil
-	}
+// --force permits matching obstructions, not loss of edits when cropping.
+func (database *Database) checkDepthPrune(ctx context.Context, target string, depth svn.Depth) error {
 	candidates, err := database.depthPruneCandidates(ctx, target, depth)
 	if err != nil || len(candidates) == 0 {
 		return err
@@ -193,7 +236,7 @@ func (database *Database) checkDepthPrune(ctx context.Context, target string, de
 		removed[relpath] = true
 	}
 	return database.Status(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(target)), StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}, func(status *Status) error {
-		if (removed[status.RelativePath] || depth == svn.DepthExclude) && (status.FileExternal || status.NodeStatus != StatusNormal || status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted) {
+		if (removed[status.RelativePath] || removed[svnpath.RelpathDirname(status.RelativePath)] || depth == svn.DepthExclude) && (status.FileExternal || status.NodeStatus != StatusNormal || status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted) {
 			return fmt.Errorf("%w: %s has local modifications", svn.ErrClientModified, status.Path)
 		}
 		return nil
@@ -229,7 +272,7 @@ func (database *Database) pruneDepth(ctx context.Context, target string, depth s
 			return err
 		}
 	}
-	if depth == svn.DepthExclude {
+	if len(candidates) > 0 {
 		// Remove only versioned paths, children first. Never recurse into unknown content.
 		root, err := os.OpenRoot(database.wcRoot)
 		if err != nil {
@@ -261,11 +304,6 @@ func (database *Database) pruneDepth(ctx context.Context, target string, depth s
 	}
 	for _, relpath := range removed {
 		name := filepath.Join(database.wcRoot, filepath.FromSlash(relpath))
-		if depth != svn.DepthExclude {
-			if err := os.RemoveAll(name); err != nil {
-				return err
-			}
-		}
 		if fn != nil {
 			fn(notify.Notify{Action: notify.ActionUpdateDelete, Path: name})
 		}

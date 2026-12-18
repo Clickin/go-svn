@@ -41,7 +41,7 @@ type commitNode struct {
 
 func (node *commitNode) notify(fn notify.Func, action notify.Action) {
 	if fn != nil {
-		fn(notify.Notify{Action: action, Path: node.info.Path, Kind: node.info.Kind, Revision: svn.InvalidRevnum, MimeType: string(node.properties[props.MIMEType])})
+		fn(notify.Notify{Action: action, Path: node.info.Path, Kind: node.info.Kind, Copied: node.info.Copied, Revision: svn.InvalidRevnum, MimeType: string(node.properties[props.MIMEType])})
 	}
 }
 
@@ -229,7 +229,12 @@ func commitError(info *Info, err error) error {
 		return nil
 	}
 	switch code, _ := svn.ErrorCode(err); code {
-	case svn.ErrFSBadLockToken, svn.ErrFSNoLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrRANotLocked:
+	case svn.ErrFSNoLockToken:
+		if info.Lock == nil && info.Kind == svn.NodeFile {
+			return svn.Wrap(svn.ErrClientNoLockToken, fmt.Sprintf("File '%s' is locked in another working copy", info.Path), err)
+		}
+		fallthrough
+	case svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrRANotLocked:
 		var cause *svn.Error
 		if errors.As(err, &cause) {
 			return cause
@@ -613,6 +618,22 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 			}
 		} else if _, err := transaction.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath); err != nil {
 			return err
+		}
+	}
+	// A shallow commit still copies the entire directory in the repository.
+	// Promote only the inherited layer, preserving local edits and nested operations.
+	if options.Depth != svn.DepthInfinity {
+		for _, node := range nodes {
+			if node.status.NodeStatus != StatusAdded || !node.info.Copied || node.info.Kind != svn.NodeDir {
+				continue
+			}
+			if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET op_depth=0,revision=?,
+repos_path=? || substr(local_relpath,length(?)+1),moved_here=NULL,translated_size=NULL,last_mod_time=NULL
+WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND op_depth=? AND presence='normal'
+AND NOT EXISTS (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=NODES.wc_id AND b.local_relpath=NODES.local_relpath)`,
+				committed.Revision, node.info.RepositoryPath, node.path, database.wcID, descendantPattern(node.path), node.info.OperationDepth); err != nil {
+				return err
+			}
 		}
 	}
 	for name := range lockTokens {

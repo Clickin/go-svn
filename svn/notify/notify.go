@@ -61,6 +61,7 @@ type Notify struct {
 	HunkOffset, HunkFuzz        int
 	SkipReason                  string
 	MimeType                    string
+	Copied                      bool
 	Lock                        *svn.Lock
 }
 

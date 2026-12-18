@@ -125,21 +125,23 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 		return ExternalDefinition{}, err
 	}
 	var operative svn.Revision
-	for index := 0; index < len(fields); {
+	revIndex := -1
+	for index := 0; index < len(fields) && index < 2; index++ {
 		if fields[index] == "-r" {
 			if index+1 >= len(fields) {
 				return ExternalDefinition{}, fmt.Errorf("-r requires a revision")
 			}
+			revIndex = index
 			operative, err = svn.ParseRevision(fields[index+1])
 			fields = append(fields[:index], fields[index+2:]...)
 			break
 		}
 		if strings.HasPrefix(fields[index], "-r") && len(fields[index]) > 2 {
+			revIndex = index
 			operative, err = svn.ParseRevision(fields[index][2:])
 			fields = append(fields[:index], fields[index+1:]...)
 			break
 		}
-		index++
 	}
 	if err != nil {
 		return ExternalDefinition{}, err
@@ -148,8 +150,16 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 		return ExternalDefinition{}, fmt.Errorf("expected URL and local path")
 	}
 	remote, local := fields[0], fields[1]
-	if !externalURLLike(remote) && externalURLLike(local) {
+	// libsvn_wc/externals.c: -r position disambiguates legacy DIR URL.
+	if strings.Contains(remote, "://") && strings.Contains(local, "://") {
+		return ExternalDefinition{}, fmt.Errorf("cannot use two absolute URLs in an external")
+	}
+	legacy := revIndex == 1 || revIndex < 0 && strings.Contains(local, "://")
+	if legacy {
 		local, remote = remote, local
+	}
+	if strings.Contains(local, "://") {
+		return ExternalDefinition{}, fmt.Errorf("cannot use a URL '%s' as the target directory for an external definition", local)
 	}
 	local = path.Clean(local)
 	for _, part := range strings.Split(local, "/") {
@@ -159,6 +169,9 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 	}
 	if local == "." || path.IsAbs(local) || local == ".." || strings.HasPrefix(local, "../") {
 		return ExternalDefinition{}, fmt.Errorf("invalid local path %q", local)
+	}
+	if legacy && strings.Contains(remote, "://") {
+		return ExternalDefinition{LocalPath: local, URL: remote, OperativeRevision: operative, PegRevision: operative}, nil
 	}
 	remote, peg, err := splitExternalPeg(remote)
 	if err != nil {
@@ -226,10 +239,6 @@ func splitExternalPeg(remote string) (string, svn.Revision, error) {
 		return "", svn.Revision{}, fmt.Errorf("invalid peg revision: %w", err)
 	}
 	return remote[:index], peg, nil
-}
-
-func externalURLLike(value string) bool {
-	return strings.Contains(value, "://") || strings.HasPrefix(value, "^") || strings.HasPrefix(value, "/") || strings.HasPrefix(value, "../") || strings.HasPrefix(value, "./")
 }
 
 type External struct {

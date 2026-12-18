@@ -1,6 +1,7 @@
 package radav
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -321,6 +322,27 @@ func TestCommitLockTokenHeaders(t *testing.T) {
 	editor.deleted["dir/file"] = true
 	if got := editor.mutationHeaders("dir/file", 7).Get("If"); got != "" {
 		t.Fatalf("deleted path lock header=%q", got)
+	}
+}
+
+func TestDeleteLockTokenBody(t *testing.T) {
+	editor := commitEditor{lockTokens: map[string]string{"a/x&y": "token1", "ab/z": "token2"}}
+	var body bytes.Buffer
+	editor.writeLockTokens(&body, "a")
+	if !strings.Contains(body.String(), "a/x&amp;y") || strings.Contains(body.String(), "token2") {
+		t.Fatal(body.String())
+	}
+}
+
+func TestLockedDAVError(t *testing.T) {
+	req, _ := http.NewRequest("DELETE", "https://example.test/repo/f", nil)
+	err := responseError(&http.Response{Request: req, StatusCode: 423, Status: "423 Locked", Body: io.NopCloser(strings.NewReader("<html>locked</html>"))})
+	if !errors.Is(err, svn.ErrFSNoLockToken) || strings.Contains(err.Error(), "<html>") {
+		t.Fatal(err)
+	}
+	err = responseError(&http.Response{Request: req, StatusCode: 404, Body: io.NopCloser(strings.NewReader("<html>missing</html>"))})
+	if !errors.Is(err, svn.ErrFSNotFound) || !strings.Contains(err.Error(), "path not found") {
+		t.Fatal(err)
 	}
 }
 

@@ -42,6 +42,7 @@ type DiffOptions struct {
 	PatchCompatible   bool
 	ShowCopiesAsAdds  bool
 	workingCopy       bool
+	display           string
 }
 
 type DiffSummary struct {
@@ -100,6 +101,12 @@ func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out i
 	if a.repositoryRoot == b.repositoryRoot {
 		switch {
 		case !aw && !bw:
+			if a.workingInfo != nil {
+				o.display, _, _ = splitPegTarget(left.Target)
+			}
+			if b.workingInfo != nil {
+				o.display, _, _ = splitPegTarget(right.Target)
+			}
 			return repositoryDiff(ctx, a, b, out, o, summary)
 		case !aw:
 			return workingDiff(ctx, a, b, right.Target, false, left.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
@@ -176,7 +183,7 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 	} else if !newExists {
 		status = 'D'
 	}
-	propertiesChanged := !equalProps(oldNode.properties, newNode.properties)
+	propertiesChanged := !options.IgnoreProperties && !equalProps(oldNode.properties, newNode.properties)
 	textChanged := !bytes.Equal(oldNode.content, newNode.content) || oldExists != newExists || options.Git && (oldNode.incomingText || newNode.incomingText)
 	if !textChanged && !propertiesChanged && !(newNode.copied && (options.Git || options.NoDiffAdded)) {
 		if options.workingCopy && newNode.copied && !options.PropertiesOnly {

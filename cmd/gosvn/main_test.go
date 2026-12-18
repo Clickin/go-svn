@@ -249,6 +249,29 @@ func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
 	}
 }
 
+func TestCLIMergedLog(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dump, err := os.Open("../../testdata/repos/mergeinfo.dump")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dump.Close()
+	if err := repo.Load(t.Context(), dump, repos.LoadOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	branch := repo.URL() + "/branches/feature"
+	if got := runCLI(t, "log", "-g", "-l1", branch); !strings.Contains(got, "Merged via: r4") || strings.Count(got, " | 1 line") != 2 {
+		t.Fatal(got)
+	}
+	var result logXML
+	if got := runCLI(t, "log", "-g", "-l1", "--xml", branch); xml.Unmarshal([]byte(got), &result) != nil || len(result.Entries) != 1 || len(result.Entries[0].Children) != 1 || result.Entries[0].Children[0].Revision != 2 {
+		t.Fatal(got)
+	}
+}
+
 func TestCLIUpdateAddCopy(t *testing.T) {
 	ctx := context.Background()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
@@ -278,13 +301,120 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, test := range []string{"subdir", "sticky", "staleLock", "partial", "mixedCopy", "infoWC", "exclude", "nestedAdd", "obstruct", "missing", "noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete", "switchCommit"} {
+	for _, test := range []string{"safeCrop", "targetDelete", "logPeg", "logPaths", "relativeProps", "summaryWC", "recheckout", "pegCheckout", "mkdirPeg", "propChecks", "legacyExternal", "forceUpdate", "summary", "logEnd", "inherit", "ignoredTarget", "subdir", "sticky", "staleLock", "partial", "mixedCopy", "infoWC", "exclude", "nestedAdd", "obstruct", "missing", "noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete", "switchCommit", "shallowCopy"} {
 		t.Run(test, func(t *testing.T) {
 			w := filepath.Join(t.TempDir(), "wc")
 			runCLI(t, "co", "-r1", url, w)
 			src := filepath.Join(w, "src")
 			a, b := filepath.Join(src, "a"), filepath.Join(src, "b")
 			switch test {
+			case "shallowCopy":
+				branch := filepath.Join(w, "branch")
+				runCLI(t, "cp", url+"/src@1", branch)
+				file := filepath.Join(branch, "a")
+				write(file, "local edit")
+				if got := runCLI(t, "ci", "--depth", "immediates", "-m", "shallow", w); !strings.Contains(got, "copies are always performed recursively") {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "st", file); got != "M       "+file+"\n" {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "cat", url+"/branch/a"); got != "a\n" {
+					t.Fatal(got)
+				}
+			case "safeCrop":
+				write(a, "edit")
+				if _, err := client.New(nil).Checkout(ctx, url, w, 1, wc.UpdateOptions{Depth: svn.DepthEmpty, Force: true}); !errors.Is(err, svn.ErrClientModified) {
+					t.Fatalf("forced crop: %v", err)
+				}
+				write(a, "a\n")
+				write(a+".local", "unversioned")
+				if _, err := client.New(nil).Checkout(ctx, url, w, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); !errors.Is(err, svn.ErrClientModified) {
+					t.Fatalf("unversioned crop: %v", err)
+				}
+				if data, _ := os.ReadFile(a + ".local"); string(data) != "unversioned" {
+					t.Fatal("lost unversioned child")
+				}
+			case "targetDelete":
+				runCLI(t, "up", "-r0", a)
+				if got := runCLI(t, "up", "-r1", src); !strings.Contains(got, "A    "+a) {
+					t.Fatal(got)
+				}
+			case "logPeg":
+				runCLI(t, "up", "-r2", w)
+				if got := runCLI(t, "log", a+"@1"); strings.Contains(got, "r2 |") {
+					t.Fatal(got)
+				}
+			case "logPaths":
+				if got := runCLI(t, "log", url, "src/b", "dst"); strings.Contains(got, "r2 |") || strings.Count(got, "r1 |") != 1 {
+					t.Fatal(got)
+				}
+			case "relativeProps":
+				t.Chdir(w)
+				runCLI(t, "ps", "custom", "value", "src")
+				if got := runCLI(t, "pl", "--xml", "--show-inherited-props", "src/a"); !strings.Contains(got, src) {
+					t.Fatal(got)
+				}
+			case "summaryWC":
+				runCLI(t, "ps", "custom", "value", src)
+				if got := runCLI(t, "di", "--summarize", "--ignore-properties", src); got != "" {
+					t.Fatal(got)
+				}
+			case "recheckout":
+				write(b, "local")
+				runCLI(t, "co", url, w)
+				if data, _ := os.ReadFile(b); string(data) != "local" {
+					t.Fatal(string(data))
+				}
+			case "pegCheckout":
+				runCLI(t, "co", url+"/src@1", filepath.Join(t.TempDir(), "wc"))
+			case "mkdirPeg":
+				runCLI(t, "mkdir", a+"2@")
+				if _, err := os.Stat(a + "2"); err != nil {
+					t.Fatal(err)
+				}
+			case "propChecks":
+				c := client.New(nil)
+				write(a, "a\nb\r\n")
+				if err := c.SetProperty(ctx, a, props.EOLStyle, []byte("LF"), false); !errors.Is(err, svn.ErrIllegalTarget) {
+					t.Errorf("mixed: %v", err)
+				}
+				runCLI(t, "ps", "svn:mime-type", "image/png", b)
+				if err := c.SetProperty(ctx, b, props.EOLStyle, []byte("LF"), false); !errors.Is(err, svn.ErrIllegalTarget) {
+					t.Errorf("binary: %v", err)
+				}
+				runCLI(t, "ps", "--force", "svn:executable", "yes", b)
+				if got := runCLI(t, "pg", "svn:executable", b); got != "*\n" {
+					t.Fatal(got)
+				}
+			case "legacyExternal":
+				runCLI(t, "ps", "svn:externals", "vendor -r 1 "+url+"/dst\n^/src \"other dir\"", src)
+				if got := runCLI(t, "pg", "--strict", "svn:externals", src); !strings.HasSuffix(got, "\n") {
+					t.Fatal(got)
+				}
+			case "forceUpdate":
+				write(filepath.Join(src, "new"), "local")
+				if got := runCLI(t, "up", "--force", src); !strings.Contains(got, "E    "+filepath.Join(src, "new")) {
+					t.Fatal(got)
+				}
+			case "summary":
+				if got := runCLI(t, "di", "--summarize", "-r1:2", url+"/src"); !strings.Contains(got, " M      "+url+"/src\n") {
+					t.Fatal(got)
+				}
+			case "logEnd":
+				if got := runCLI(t, "log", "-l1", url); !strings.HasSuffix(got, strings.Repeat("-", 72)+"\n") {
+					t.Fatal(got)
+				}
+			case "inherit":
+				runCLI(t, "ps", "custom", "value", src)
+				if got := runCLI(t, "pl", "--show-inherited-props", "-v", a); !strings.Contains(got, "from '"+src+"'") {
+					t.Fatal(got)
+				}
+			case "ignoredTarget":
+				write(a+".o", "object")
+				if got := runCLI(t, "st", a+".o"); !strings.HasPrefix(got, "I       ") {
+					t.Fatal(got)
+				}
 			case "subdir":
 				t.Chdir(src)
 				runCLI(t, "up", "-r2")

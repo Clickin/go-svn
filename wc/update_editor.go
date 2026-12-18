@@ -82,6 +82,7 @@ type updateDirectory struct {
 	localAdded   bool
 	conflicted   bool
 	obstructed   bool
+	existed      bool
 	shadowed     bool
 	shadowDepth  int
 }
@@ -489,6 +490,15 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 	if _, err := directory.editor.database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id = ? AND (local_relpath = ? OR local_relpath LIKE ? ESCAPE '#') AND op_depth = 0`, directory.editor.database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		return err
 	}
+	// The unchanged parent must report a deleted update target on its next crawl.
+	if name == directory.editor.repositoryTarget && infoErr == nil {
+		db := directory.editor.database
+		if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES
+(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
+VALUES (?,?,0,?,?,?,?,'not-present',?)`, db.wcID, relpath, svnpath.RelpathDirname(relpath), db.repository.ID, info.RepositoryPath, directory.editor.target, info.Kind.String()); err != nil {
+			return err
+		}
+	}
 	if _, err := directory.editor.database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')`, directory.editor.database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		return err
 	}
@@ -503,7 +513,7 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 		if err := db.recordTreeConflict(ctx, directory.editor, name, info.Kind, "deleted", "deleted"); err != nil {
 			return err
 		}
-		directory.editor.notifyChange(name, info.Kind, false, true, false, 0, 0)
+		directory.editor.notifyChange(name, info.Kind, false, false, true, false, 0, 0)
 		return nil
 	}
 	if locallyModified {
@@ -588,8 +598,8 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 			return child, nil
 		}
 	}
-	if _, err := os.Lstat(directory.editor.localPath(name)); err == nil && !directory.editor.deleted[name] {
-		child := &updateDirectory{editor: directory.editor, path: name, added: true, props: make(svn.Props), depth: depth, obstructed: !directory.editor.options.Force}
+	if st, err := os.Lstat(directory.editor.localPath(name)); err == nil && !directory.editor.deleted[name] {
+		child := &updateDirectory{editor: directory.editor, path: name, added: true, props: make(svn.Props), depth: depth, existed: true, obstructed: !directory.editor.options.Force || !st.IsDir()}
 		if err := child.writeNode(ctx, PresenceIncomplete); err != nil {
 			return nil, err
 		}
@@ -677,8 +687,8 @@ func (directory *updateDirectory) AddFile(ctx context.Context, name string, sour
 			return &updateFile{editor: directory.editor, path: name, added: true, props: make(svn.Props), localAdded: true}, nil
 		}
 	}
-	if _, err := os.Lstat(directory.editor.localPath(name)); err == nil && !directory.editor.deleted[name] {
-		return &updateFile{editor: directory.editor, path: name, added: true, props: make(svn.Props), localModified: true, obstructed: !directory.editor.options.Force}, nil
+	if st, err := os.Lstat(directory.editor.localPath(name)); err == nil && !directory.editor.deleted[name] {
+		return &updateFile{editor: directory.editor, path: name, added: true, props: make(svn.Props), localModified: true, obstructed: !directory.editor.options.Force || !st.Mode().IsRegular()}, nil
 	}
 	if sourceNode, err := directory.editor.copySourceNode(ctx, source); err == nil && sourceNode != nil {
 		properties, err := parseProperties([]byte(sourceNode.properties))
@@ -746,7 +756,7 @@ func validateEditorPath(name string) error {
 		return fmt.Errorf("%w: unsafe editor path %q", svn.ErrBadFilename, name)
 	}
 	for _, component := range strings.Split(name, "/") {
-		if component == ".." {
+		if component == ".." || strings.EqualFold(component, ".svn") {
 			return fmt.Errorf("%w: unsafe editor path %q", svn.ErrBadFilename, name)
 		}
 	}
@@ -804,7 +814,7 @@ func (directory *updateDirectory) Close(ctx context.Context) error {
 			}
 		}
 	}
-	directory.editor.notifyChange(directory.path, svn.NodeDir, directory.added, directory.localDeleted || directory.localAdded || directory.obstructed, directory.shadowed || directory.conflicted, 0, prop)
+	directory.editor.notifyChange(directory.path, svn.NodeDir, directory.added, directory.existed, directory.localDeleted || directory.localAdded || directory.obstructed, directory.shadowed || directory.conflicted, 0, prop)
 	return nil
 }
 
@@ -1048,11 +1058,11 @@ func (file *updateFile) Close(ctx context.Context, expected *svn.Checksum) error
 	if file.temporary != nil && file.textState == 0 {
 		file.textState = 'U'
 	}
-	file.editor.notifyChange(file.path, svn.NodeFile, file.added, file.localDeleted && (file.temporary != nil || prop != 0) || file.localAdded || file.obstructed, file.shadowed || file.conflicted, file.textState, prop)
+	file.editor.notifyChange(file.path, svn.NodeFile, file.added, file.localModified, file.localDeleted && (file.temporary != nil || prop != 0) || file.localAdded || file.obstructed, file.shadowed || file.conflicted, file.textState, prop)
 	return nil
 }
 
-func (editor *updateEditor) notifyChange(name string, kind svn.NodeKind, added, tree, shadowed bool, text, prop byte) {
+func (editor *updateEditor) notifyChange(name string, kind svn.NodeKind, added, existed, tree, shadowed bool, text, prop byte) {
 	if editor.options.Notify == nil || shadowed {
 		return
 	}
@@ -1060,6 +1070,8 @@ func (editor *updateEditor) notifyChange(name string, kind svn.NodeKind, added, 
 	switch {
 	case tree:
 		n.Action = notify.ActionTreeConflict
+	case added && existed:
+		n.Action, n.ContentState = notify.ActionUpdateUpdate, 'E'
 	case added:
 		n.Action = notify.ActionUpdateAdd
 	case text != 0 || prop != 0:

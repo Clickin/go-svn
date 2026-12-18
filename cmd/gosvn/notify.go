@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
 
@@ -34,6 +35,10 @@ func displayPath(path string) string {
 
 func (cmd *command) notify(event notify.Notify) {
 	event.Path = displayPath(event.Path)
+	if event.Copied && event.Kind == svn.NodeDir && (event.Action == notify.ActionCommitAdded || event.Action == notify.ActionCommitReplaced) && cmd.shallowCopyDepth >= svn.DepthEmpty && cmd.shallowCopyDepth < svn.DepthInfinity {
+		defer fmt.Fprintf(cmd.stdout, "%s: The depth of this commit is '%s', but copies are always performed recursively in the repository.\n", diagnosticName(), cmd.shallowCopyDepth)
+		cmd.shallowCopyDepth = svn.DepthInfinity
+	}
 	switch event.Action {
 	case notify.ActionUpdateShadowed:
 		fmt.Fprintf(cmd.stdout, "   %c %s\n", event.ContentState, event.Path)

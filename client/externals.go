@@ -83,7 +83,7 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, external wc.External, repositoryURL, destination string, options wc.UpdateOptions, visited map[string]bool) error {
 	operative := external.Operative
 	if operative.Kind == svn.RevisionUnspecified {
-		operative = svn.Revision{Kind: svn.RevisionHead}
+		operative = external.Peg
 	}
 	target, err := client.resolveTarget(ctx, repositoryURL, InfoOptions{PegRevision: external.Peg, Revision: operative})
 	if err != nil {
@@ -153,7 +153,7 @@ func resolveExternalURL(repositoryRoot, location string) (string, error) {
 	case strings.HasPrefix(location, "/"):
 		return root.Scheme + "://" + root.Host + path.Clean(location), nil
 	default:
-		return joinRepositoryURL(repositoryRoot, location), nil
+		return url.JoinPath(repositoryRoot, location)
 	}
 }
 
