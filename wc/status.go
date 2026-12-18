@@ -87,6 +87,7 @@ type Status struct {
 }
 
 func (database *Database) Status(ctx context.Context, targetPath string, options StatusOptions, callback func(*Status) error) error {
+	reportDepth := options.Depth
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
 	}
@@ -150,6 +151,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 		if options.Session == nil {
 			return fmt.Errorf("show updates requires an RA session")
 		}
+		options.Depth = reportDepth
 		if err := database.remoteStatus(ctx, targetPath, targetRelpath, options, statuses); err != nil {
 			return err
 		}
@@ -214,7 +216,11 @@ func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRe
 	if status := statuses[targetRelpath]; target != "" && status != nil && status.RepositoryStatus == StatusDeleted {
 		return nil
 	}
-	locks, err := options.Session.GetLocks(ctx, target, options.Depth)
+	depth := options.Depth
+	if depth == svn.DepthUnknown {
+		depth = svn.DepthInfinity
+	}
+	locks, err := options.Session.GetLocks(ctx, target, depth)
 	if err != nil {
 		return err
 	}
@@ -407,6 +413,20 @@ func (database *Database) addConflictVictims(ctx context.Context, target string,
 		c := row.conflict
 		if !withinDepth(target, rel, depth, c.Left.Kind != svn.NodeDir && c.Right.Kind != svn.NodeDir) {
 			continue
+		}
+		// A replacement file hides ordinary children, but not their tree conflicts.
+		if statuses[rel] == nil {
+			info, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(rel)))
+			if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+				return err
+			}
+			if info != nil && info.Schedule == ScheduleDelete {
+				statuses[rel], err = database.statusForInfo(ctx, info)
+				if err != nil {
+					return err
+				}
+				continue
+			}
 		}
 		item := StatusMissing
 		if statuses[rel] != nil {

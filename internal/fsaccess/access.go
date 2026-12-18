@@ -39,6 +39,10 @@ func WithUser(ctx context.Context, user string) context.Context {
 }
 
 func CheckOwner(ctx context.Context, lock *svn.Lock) error {
+	return CheckUnlockOwner(ctx, lock, "")
+}
+
+func CheckUnlockOwner(ctx context.Context, lock *svn.Lock, unlockUUID string) error {
 	user, set := ctx.Value(userKey{}).(string)
 	if !set { // Legacy callers only supply a token.
 		return nil
@@ -47,6 +51,9 @@ func CheckOwner(ctx context.Context, lock *svn.Lock) error {
 		return svn.ErrFSNoUser
 	}
 	if user != lock.Owner {
+		if unlockUUID != "" {
+			return svn.NewError(svn.ErrFSLockOwnerMismatch, fmt.Sprintf("User '%s' is trying to use a lock owned by '%s' in filesystem '%s'", user, lock.Owner, unlockUUID))
+		}
 		// libsvn_fs_fs/lock.c: verify_lock.
 		return svn.NewError(svn.ErrFSLockOwnerMismatch, fmt.Sprintf("User '%s' does not own lock on path '%s' (currently locked by '%s')", user, lock.Path, lock.Owner))
 	}

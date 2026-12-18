@@ -20,11 +20,12 @@ import (
 // libsvn_client/diff.c:785-980. The server describes BASE -> URL. Only the
 // reconstructed URL side is compared with disk, never used as a delta base.
 type wcDiff struct {
-	db       *wc.Database
-	pending  map[string]*wc.Status
-	children map[string][]string
-	deleted  map[string]bool
-	local    bool
+	db        *wc.Database
+	pending   map[string]*wc.Status
+	children  map[string][]string
+	deleted   map[string]bool
+	additions []string
+	local     bool
 }
 
 func workingDiff(ctx context.Context, repo, work *resolvedTarget, display string, reverse, local bool, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
@@ -38,6 +39,7 @@ func workingDiff(ctx context.Context, repo, work *resolvedTarget, display string
 	}
 	w := &wcDiff{db: work.workingCopy, pending: make(map[string]*wc.Status), children: make(map[string][]string), deleted: make(map[string]bool), local: local}
 	o.workingCopy = true
+	o.tempDir = filepath.Join(w.db.RootPath(), ".svn", "tmp")
 	e := &diffEditor{wc: w, reverse: reverse, directory: info.Kind == svn.NodeDir, display: filepath.Clean(strings.TrimSuffix(display, "@")), r1: repo.revision, r2: svn.InvalidRevnum, options: o, text: !o.PropertiesOnly || summary != nil, summary: summary, out: diffWriter{ctx, out}, files: make(map[*os.File]bool)}
 	defer e.cleanup()
 	if reverse {
@@ -246,6 +248,12 @@ func (e *diffEditor) compareWorking(ctx context.Context, name string, remote dif
 		if err := e.emit(ctx, name, remote, diffNode{}, true); err != nil {
 			return err
 		}
+		if ancestry && !w.local && !e.reverse && !s.Copied && s.NodeStatus == wc.StatusReplaced && s.Kind == svn.NodeFile {
+			// Emit all deletions before re-adding files in a replaced tree (diff.c).
+			w.deleted[name] = true
+			w.additions = append(w.additions, name)
+			return nil
+		}
 		if w.deleted[name] || s.Copied {
 			// Let localNode replay the WC side with its own copy source and revision.
 			w.deleted[name] = true
@@ -285,6 +293,9 @@ func (e *diffEditor) compareWorking(ctx context.Context, name string, remote dif
 		}
 		disk = diffNode{kind: info.Kind, properties: info.WorkingProperties, copied: copyBase, moved: copyBase && info.MovedFrom != "", copyFromPath: info.CopyFromPath}
 		if disk.kind == svn.NodeFile && e.text {
+			if len(e.options.ExternalDiff) > 0 && len(info.WorkingProperties["svn:keywords"]) == 0 && len(info.WorkingProperties["svn:eol-style"]) == 0 && len(info.WorkingProperties["svn:special"]) == 0 {
+				disk.workingPath = info.Path
+			}
 			disk.content, err = canonicalDiffWorking(info)
 			if err != nil {
 				return err

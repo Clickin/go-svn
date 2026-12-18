@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -113,12 +114,23 @@ func driveRepositoryDiff(ctx context.Context, a, b *resolvedTarget, out io.Write
 	}
 	e.directory = kind != svn.NodeFile && right != svn.NodeFile
 	e.display = o.display
-	if !e.directory || kind == svn.NodeNone || right == svn.NodeNone {
+	// diff.c: anchor above the target so a replacement can delete it.
+	if !e.directory || kind == svn.NodeNone || right == svn.NodeNone || merge == nil && o.NoticeAncestry && a.url != root && b.url != root {
 		parent, target := svnpath.URISplit(a.url)
 		e.target = target
 		e.anchor, _ = svnpath.URISkipAncestor(root, parent)
 		if err := a.session.Reparent(ctx, parent); err != nil {
 			return err
+		}
+		if e.directory && kind != svn.NodeNone && right != svn.NodeNone {
+			_, err := a.session.CheckPath(ctx, "", a.revision)
+			if errors.Is(err, svn.ErrRADAVForbidden) || errors.Is(err, svn.ErrRANotAuthorized) {
+				e.target, e.anchor = "", rel
+				err = a.session.Reparent(ctx, a.url)
+			}
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if !e.directory {
@@ -199,7 +211,14 @@ func (e *diffEditor) CloseEdit(ctx context.Context) error {
 		if err := e.localChildren(ctx, ""); err != nil {
 			return err
 		}
-		return e.localNode(ctx, "")
+		if err := e.localNode(ctx, ""); err != nil {
+			return err
+		}
+		for _, name := range e.wc.additions {
+			if err := e.localNode(ctx, name); err != nil {
+				return err
+			}
+		}
 	}
 	return ctx.Err()
 }

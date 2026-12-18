@@ -52,10 +52,10 @@ func (v mergeSourceVersion) child(name string, kind svn.NodeKind) wc.ConflictVer
 }
 
 type mergePath struct {
-	current                                             mergeinfo.Mergeinfo
-	remaining, recordable                               mergeinfo.Rangelist
-	children, operative, removed, nonInheritable        bool
-	inheritable, switched, touched, explicit, inherited bool
+	current                                                     mergeinfo.Mergeinfo
+	remaining, recordable                                       mergeinfo.Rangelist
+	children, operative, removed, nonInheritable, excludedChild bool
+	inheritable, switched, touched, explicit, inherited         bool
 }
 
 func (m *mergeDriver) header(action notify.Action, local string) {
@@ -252,9 +252,8 @@ func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) (
 		p := &mergePath{current: wcInfo.Mergeinfo, inherited: wcInfo.Inherited, touched: m.touched[name], explicit: explicit, inheritable: !limited || sparse && m.options.Depth == svn.DepthInfinity, switched: s.Switched}
 		p.nonInheritable = explicit && strings.Contains(string(info.WorkingProperties[props.Mergeinfo]), "*")
 		p.children = sparse || p.nonInheritable
-		if excludedParents[s.Path] {
-			p.inheritable = false
-		}
+		// An excluded child only blocks inheritance if this merge skips it (issue 4056).
+		p.excludedChild = excludedParents[s.Path]
 		p.recordable = mergeinfo.Rangelist{{Start: min(m.start, m.end), End: max(m.start, m.end), Inheritable: true}}
 		if m.single && !m.options.RecordOnly {
 			lo := min(m.start, m.end)
@@ -289,8 +288,8 @@ func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) (
 				p.remaining = mergeinfo.IntersectRangelists(merged, p.recordable, false)
 			} else {
 				p.recordable = mergeinfo.RemoveRangelist(implicit, p.recordable, false)
-				// A shallow merge did not cover the descendants of a later full merge.
-				p.remaining = mergeinfo.RemoveRangelist(p.current[key], p.recordable, p.inheritable)
+				// merge.c:4678: children of non-inheritable paths have their own ranges.
+				p.remaining = mergeinfo.RemoveRangelist(p.current[key], p.recordable, false)
 			}
 		} else {
 			p.remaining = p.recordable
@@ -302,6 +301,13 @@ func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) (
 	for _, s := range nodes {
 		if err := collect(s); err != nil {
 			return nil, err
+		}
+	}
+	// An empty directory has no child report to drive incoming additions.
+	if len(names) == 1 && m.single && !m.options.RecordOnly && m.start < m.end {
+		root := m.paths["."]
+		if root != nil && root.nonInheritable && root.inheritable {
+			root.remaining = mergeinfo.RemoveRangelist(root.current[m.source], root.recordable, true)
 		}
 	}
 	return names, nil
@@ -647,20 +653,39 @@ func (m *mergeDriver) recordRange(ctx context.Context, c *Client, names []string
 		return nil
 	}
 	m.start = start
+	// An added sibling may precede the skipped path in the editor drive.
+	for name := range m.addedHistory {
+		if parent := m.paths[path.Dir(name)]; parent != nil && parent.excludedChild && !parent.inheritable && !slices.Contains(m.newMergeinfo, name) {
+			m.newMergeinfo = append(m.newMergeinfo, name)
+		}
+	}
 	// merge.c:process_children_with_new_mergeinfo. Snapshot inheritance before
 	// recording the parent, including for newly explicit subtrees.
 	for _, name := range m.newMergeinfo {
 		if m.deleted[name] || m.blocked[name] != "" {
 			continue
 		}
-		local := mergeLocalPath(m.root, name)
-		parent, err := c.WorkingCopyMergeinfo(ctx, filepath.Dir(local), mergeinfo.InheritanceInherited)
+		// Inherit from the pre-merge tree, not another newly added directory.
+		ancestor := path.Dir(name)
+		for ancestor != "." && m.added[ancestor] {
+			ancestor = path.Dir(ancestor)
+		}
+		parent, err := c.WorkingCopyMergeinfo(ctx, mergeLocalPath(m.root, ancestor), mergeinfo.InheritanceInherited)
 		if err != nil {
 			return err
 		}
-		inherited := adjustInheritedMergeinfo(parent.Mergeinfo, filepath.Base(local), true)
+		suffix := name
+		if ancestor != "." {
+			suffix = strings.TrimPrefix(name, ancestor+"/")
+		}
+		inherited := adjustInheritedMergeinfo(parent.Mergeinfo, suffix, true)
 		if existing := m.paths[name]; existing != nil {
 			existing.current, existing.explicit = inherited, false
+			if history, ok := m.addedHistory[name]; ok {
+				existing.recordable = history
+				existing.inheritable = true
+				existing.removed = false
+			}
 			continue
 		}
 		recordable := m.paths["."].recordable

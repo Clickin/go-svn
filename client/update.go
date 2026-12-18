@@ -69,7 +69,7 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		return svn.InvalidRevnum, err
 	}
 	if !options.IgnoreExternals {
-		if err := client.processExternals(ctx, database, destination, options, make(map[string]bool)); err != nil {
+		if err := client.processExternals(ctx, database, destination, options, make(map[string]bool), false); err != nil {
 			return svn.InvalidRevnum, err
 		}
 	}

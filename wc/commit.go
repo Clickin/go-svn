@@ -560,7 +560,7 @@ func commitPaths(nodes map[string]*commitNode) []string {
 func deletedAncestor(nodes map[string]*commitNode, relpath string) bool {
 	for parent := path.Dir(relpath); parent != "."; parent = path.Dir(parent) {
 		if node := nodes[parent]; node != nil && (node.status.NodeStatus == StatusDeleted ||
-			node.status.NodeStatus == StatusReplaced && nodes[relpath].status.NodeStatus == StatusDeleted) {
+			node.status.NodeStatus == StatusReplaced && nodes[relpath].status.NodeStatus == StatusDeleted && nodes[relpath].info.OperationDepth <= node.info.OperationDepth) {
 			return true
 		}
 	}

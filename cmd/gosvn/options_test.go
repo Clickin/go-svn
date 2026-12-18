@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -556,6 +557,398 @@ func TestMoveRevisionGap(t *testing.T) {
 	var out bytes.Buffer
 	if run(t.Context(), []string{"log", "-r2", "wc/copy"}, nil, &out, &out) == 0 || !strings.Contains(out.String(), "E195012") {
 		t.Error(out.String())
+	}
+}
+
+func TestIncomingReplacementOverLocalReplacement(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/d", "wc/d/old")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "co", r.URL(), "other")
+	for _, w := range []string{"wc", "other"} {
+		runCLI(t, "rm", w+"/d")
+		runCLI(t, "mkdir", w+"/d", w+"/d/"+w)
+	}
+	runCLI(t, "ci", "-mincoming", "other")
+	runCLI(t, "up", "wc")
+	runCLI(t, "st", "-u", "wc/d")
+	if got := runCLI(t, "st", "wc"); strings.Contains(filepath.ToSlash(got), "wc/d/old") {
+		t.Error(got)
+	}
+}
+
+func TestReplacedSubtree(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/d", "wc/d/a")
+	for _, p := range []string{"wc/d/a/f", "wc/d/a/g"} {
+		if err := os.WriteFile(p, []byte("one\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", p)
+	}
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "rm", "--keep-local", "wc/d")
+	runCLI(t, "add", "wc/d")
+	got := runCLI(t, "diff", "-r1", "--notice-ancestry", "--show-copies-as-adds", "--no-diff-added", "--no-diff-deleted", "wc")
+	if strings.Index(got, "(added)") < strings.LastIndex(got, "(deleted)") {
+		t.Error(got)
+	}
+	runCLI(t, "ci", "-mreplace", "wc")
+	if got := runCLI(t, "up", "-r1", "wc"); strings.Contains(got, "conflict") {
+		t.Error(got)
+	}
+	if got := runCLI(t, "st", "wc"); got != "" {
+		t.Error(got)
+	}
+}
+
+func TestUpdateExternalConflict(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX helper")
+	}
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := filepath.Join(t.TempDir(), "tool")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho edited >> \"\u0024{4:-\u00241}\"\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SVN_EDITOR", tool)
+	t.Setenv("SVN_MERGE", tool)
+	runCLI(t, "co", r.URL(), "wc")
+	const f = "wc/p; i"
+	write := func(p, v string) {
+		if err := os.WriteFile(p, []byte(v+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(f, "base")
+	runCLI(t, "add", f)
+	runCLI(t, "ci", "-mseed", "wc")
+	write(f, "incoming")
+	runCLI(t, "ci", "-mchange", "wc")
+	for _, mode := range []string{"edit", "launch"} {
+		runCLI(t, "co", "-r1", r.URL(), mode)
+		p := mode + "/p; i"
+		write(p, "local")
+		var out, diag bytes.Buffer
+		if run(t.Context(), []string{"up", "--accept=" + mode, "--force-interactive", p}, nil, &out, &diag) != 0 {
+			t.Fatal(diag.String())
+		}
+		data, err := os.ReadFile(p)
+		if err != nil || !bytes.HasSuffix(data, []byte("edited\n")) || strings.Contains(out.String(), "already resolved") != (mode == "edit") {
+			t.Errorf("%s: %s / %s / %s / %v", mode, out.String(), diag.String(), data, err)
+		}
+	}
+}
+
+func TestMergeExcludedSibling(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/a", "wc/a/b", "wc/a/c")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "cp", r.URL()+"/a", r.URL()+"/branch", "-mbranch")
+	runCLI(t, "ps", "p", "changed", "wc/a/b")
+	runCLI(t, "ci", "-mchange", "wc")
+	runCLI(t, "mkdir", "wc/a/z")
+	runCLI(t, "ci", "-madd", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "up", "--set-depth=exclude", "wc/branch/c")
+	runCLI(t, "merge", "-r2:4", r.URL()+"/a", "wc/branch")
+	if got := runCLI(t, "pg", "svn:mergeinfo", "wc/branch"); strings.TrimSpace(got) != "/a:3-4" {
+		t.Error(got)
+	}
+}
+
+func TestRepeatShallowMerge(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/a", "wc/a/b", "wc/a/c")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "cp", r.URL()+"/a", r.URL()+"/branch", "-mbranch")
+	runCLI(t, "mkdir", "wc/a/b/n", "wc/a/b/n/transient")
+	runCLI(t, "ci", "-madd", "wc")
+	runCLI(t, "mkdir", "wc/a/c/other")
+	runCLI(t, "ci", "-mother", "wc")
+	runCLI(t, "rm", "wc/a/b/n/transient")
+	runCLI(t, "ci", "-mdelete", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "ps", "svn:mergeinfo", "/a:2-5*", "wc/branch")
+	runCLI(t, "ps", "svn:mergeinfo", "/a/c:2-5", "wc/branch/c")
+	runCLI(t, "ci", "-mshallow", "wc")
+	runCLI(t, "up", "wc")
+	got := runCLI(t, "merge", r.URL()+"/a", "wc/branch")
+	if strings.Count(got, "transient") != 2 {
+		t.Error(got)
+	}
+}
+
+func TestMergeReplacementHistory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/a", "wc/a/d")
+	runCLI(t, "ps", "svn:mergeinfo", "/other:1*", "wc/a/d")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "cp", r.URL()+"/a", r.URL()+"/branch", "-mbranch")
+	runCLI(t, "rm", r.URL()+"/branch/d", "-mrm")
+	runCLI(t, "mkdir", r.URL()+"/branch/ignore", "-mgap")
+	runCLI(t, "up", "wc")
+	runCLI(t, "mkdir", "wc/branch/d", "wc/branch/d/sub")
+	for _, p := range []string{"d", "d/sub"} {
+		runCLI(t, "ps", "svn:mergeinfo", "/new:1*", "wc/branch/"+p)
+	}
+	runCLI(t, "ci", "-mreplace", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "ps", "svn:mergeinfo", "/branch:4", "wc/a")
+	runCLI(t, "merge", r.URL()+"/branch", "wc/a")
+	if got := runCLI(t, "pg", "svn:mergeinfo", "wc/a/d"); !strings.Contains(got, "/branch/d:4-5") {
+		t.Error(got)
+	}
+}
+
+func TestMovedOutOfDeletedTree(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/d", "wc/d/sub")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "ps", "p", "v", "wc/d/sub")
+	runCLI(t, "ci", "-mchange", "wc")
+	runCLI(t, "co", r.URL(), "other")
+	runCLI(t, "co", r.URL(), "dir")
+	for _, w := range []string{"other", "dir", "wc"} {
+		runCLI(t, "mv", w+"/d/sub", w+"/sub")
+		runCLI(t, "rm", w+"/d")
+		if w == "other" {
+			runCLI(t, "up", "-r1", w)
+			if got := runCLI(t, "revert", w+"/d", "--depth=empty"); !strings.Contains(filepath.ToSlash(got), "C other/d/sub") {
+				t.Error(got)
+			}
+		} else {
+			runCLI(t, "up", "-r1", w+"/d", "--accept=postpone")
+			runCLI(t, "resolve", "--accept=mine-conflict", w+"/d")
+		}
+		if got := runCLI(t, "info", w+"/d/sub"); !strings.Contains(got, "Tree conflict:") {
+			t.Error(got)
+		}
+		if w == "dir" {
+			runCLI(t, "mkdir", "dir/d")
+			runCLI(t, "rm", "dir/d", "dir/sub")
+			runCLI(t, "revert", "-R", "dir/d")
+		}
+		if w == "wc" {
+			if err := os.WriteFile("wc/d", []byte("replacement"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			runCLI(t, "add", "wc/d")
+			if got := runCLI(t, "st", "-v", "wc"); !strings.Contains(filepath.ToSlash(got), "D     C") {
+				t.Error(got)
+			}
+			runCLI(t, "rm", "--force", "wc/d", "wc/sub")
+			runCLI(t, "revert", "-R", "wc/d")
+		}
+	}
+}
+
+func TestNestedMoveSource(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/b", "wc/b/e")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "mv", "wc/b/e", "wc/e")
+	runCLI(t, "mv", "wc/b", "wc/e/b")
+	if got := runCLI(t, "st", "wc"); !strings.Contains(filepath.ToSlash(got), "moved from wc/e/b/e") {
+		t.Error(got)
+	}
+}
+
+func TestPinnedWCCopy(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/a", "wc/b", "wc/b/sub", "wc/b/hash#+t")
+	runCLI(t, "ps", "svn:externals", `^/b "ext/a b"`+"\n"+r.URL()+"/b/hash%23+t ext/hash#+t", "wc/a")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "cp", "--pin-externals", "wc/a", "wc/c")
+	runCLI(t, "cp", "--pin-externals", r.URL()+"/a", "wc/d")
+	if _, err := os.Stat("wc/d/ext/hash#+t/.svn/wc.db"); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Stat("wc/c/ext/a b/.svn/wc.db"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestCopyMetadataAndExternalDiff(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", r.URL(), "wc")
+	runCLI(t, "mkdir", "wc/d", "wc/d/sub")
+	if err := os.WriteFile("wc/d/f", []byte("original\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "add", "wc/d/f")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	other, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", other.URL(), "foreign")
+	runCLI(t, "cp", r.URL()+"/d", "foreign")
+	if s := runCLI(t, "info", "foreign/d"); strings.Contains(s, "Last Changed Rev:") {
+		t.Error(s)
+	}
+	runCLI(t, "rm", "wc/d/sub")
+	if err := os.WriteFile("wc/d/f", []byte("changed\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := runCLI(t, "cp", "wc/d", r.URL()+"/tag", "-mtag"); !strings.Contains(got, "Deleting copy of") || !strings.Contains(got, "Transmitting file data .done") {
+		t.Error(got)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := os.WriteFile("show", []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 1\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	abs, _ := filepath.Abs("wc/d/f")
+	if got := runCLI(t, "diff", "--diff-cmd", "./show", "wc/d/f"); !strings.Contains(got, "-u\n-L\nwc/d/f\t(revision 1)\n-L\nwc/d/f\t(working copy)\n") || !strings.HasSuffix(got, abs+"\n") {
+		t.Error(got)
+	}
+}
+
+func TestLocalHistoryAndLockUpdate(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := r.URL()
+	runCLI(t, "co", url, "wc")
+	runCLI(t, "mkdir", "wc/a", "wc/b")
+	runCLI(t, "ps", "p", "old", "wc/a")
+	runCLI(t, "ps", "p", "new", "wc/b")
+	if err := os.WriteFile("wc/a/f", []byte("original\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "add", "wc/a/f")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	runCLI(t, "cp", url, url+"/branch", "-mbranch")
+	runCLI(t, "rm", "wc/b")
+	runCLI(t, "cp", "wc/a", "wc/b")
+	runCLI(t, "ci", "-mreplace", "wc")
+	if diff := runCLI(t, "diff", "--notice-ancestry", url+"/b@1", url+"/b@3"); !strings.Contains(diff, "Deleted: p") || !strings.Contains(diff, "Added: p") {
+		t.Error(diff)
+	}
+	runCLI(t, "lock", "wc/a/f", "--username=alice")
+	runCLI(t, "rm", "wc/a")
+	runCLI(t, "lock", url+"/a/f", "--force", "--username=bob")
+	if got := runCLI(t, "up", "wc"); !strings.Contains(got, "B") || strings.Contains(got, "conflict") {
+		t.Error(got)
+	}
+	runCLI(t, "co", url, "other", "-r1")
+	runCLI(t, "switch", url+"/branch", "other")
+}
+
+func TestLocalParity(t *testing.T) {
+	t.Chdir(t.TempDir())
+	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := r.URL()
+	runCLI(t, "co", url, "wc")
+	runCLI(t, "mkdir", "wc/a", "wc/b", "wc/a/sub")
+	if err := os.WriteFile("wc/a/f", []byte("one\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "add", "wc/a/f")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "up", "wc")
+	fail := func(want string, args ...string) string {
+		t.Helper()
+		var out, diag bytes.Buffer
+		if run(t.Context(), args, strings.NewReader(""), &out, &diag) == 0 || !strings.Contains(diag.String(), want) {
+			t.Errorf("%v: %s / %s", args, out.String(), diag.String())
+		}
+		return out.String()
+	}
+	runCLI(t, "co", url+"/a", "sparse", "--depth=empty")
+	if st := runCLI(t, "st", "-u", "sparse"); strings.Contains(st, "sparse/f") {
+		t.Error(st)
+	}
+	fail("Invalid relocation destination", "relocate", url+"/a", url+"/b", "sparse")
+	runCLI(t, "mkdir", "wc/new", "wc/new/sub")
+	fail("Unknown node kind for '"+url+"/new/sub'", "pl", "--show-inherited-props", "wc/new/sub@HEAD")
+	runCLI(t, "rm", "wc/b")
+	fail("does not exist in revision 1", "pg", "p", "wc/new/sub@HEAD")
+	fail("E155023", "ps", "p", "v", "wc/b")
+	for _, peg := range []string{"COMMITTED", "BASE"} {
+		if got := runCLI(t, "pl", "--xml", "--show-inherited-props", "wc/new/sub@"+peg); strings.Contains(got, "<target") {
+			t.Error(got)
+		}
+	}
+	runCLI(t, "cp", "wc/a", "wc/b")
+	runCLI(t, "rm", "wc/b/sub")
+	if got := runCLI(t, "ci", "wc/b", "-mreplace"); !strings.Contains(got, "Deleting") {
+		t.Error(got)
+	}
+	if ls := runCLI(t, "ls", url+"/b"); strings.Contains(ls, "sub/") {
+		t.Error(ls)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	for _, op := range []string{"lock", "unlock"} {
+		if err := os.WriteFile(filepath.Join(r.Path(), "hooks", "post-"+op), []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if out := fail("post-"+op, op, "wc/a/f", "--username=alice", "--non-interactive"); !strings.Contains(out, op+"ed") {
+			t.Error("missing notification", op, out)
+		}
 	}
 }
 

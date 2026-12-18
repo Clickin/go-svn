@@ -79,7 +79,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
 		}
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
-		if e, ok := err.(*svn.Error); ok && (e.Code == svn.ErrRACannotCreateSession || e.Code == svn.ErrMergeinfoParseError || e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
+		var e *svn.Error
+		if errors.As(err, &e) && (e.Code == svn.ErrRACannotCreateSession || e.Code == svn.ErrMergeinfoParseError || e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
 			fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
 		}
 		return 1
@@ -534,7 +535,7 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 
 func (cmd *command) status(ctx context.Context, args []string) error {
 	flags := newFlagSet("status", cmd.stderr)
-	depth := depthFlag(flags, svn.DepthInfinity)
+	depth := depthFlag(flags, svn.DepthUnknown)
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	verbose := flags.Bool("verbose", false, "show revision information")
 	flags.BoolVar(verbose, "v", false, "show revision information")

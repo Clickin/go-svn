@@ -28,7 +28,60 @@ func (db *Database) copyMovedBase(ctx context.Context, src, dst string, depth in
 
 // wc_db_update_move.c: replay a postponed edit from the updated BASE onto
 // the copy layer. Roll back the whole replay if a local change cannot be merged.
+// wc_db_update_move.c: raise conflicts on moves hidden by an enclosing delete.
+func (db *Database) movedChildren(ctx context.Context, root string, revision svn.Revnum, fn notify.Func) (bool, error) {
+	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath FROM NODES_CURRENT n
+ WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND moved_to IS NOT NULL
+ AND presence='base-deleted' AND op_depth=? ORDER BY local_relpath`, db.wcID, descendantPattern(root), relpathDepth(root))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	var children []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		children = append(children, name)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	for _, name := range children {
+		info, err := db.Info(ctx, filepath.Join(db.wcRoot, filepath.FromSlash(name)))
+		if err != nil {
+			return false, err
+		}
+		if info.Conflict != nil {
+			continue
+		}
+		dst, err := db.Info(ctx, info.MovedTo)
+		if err != nil {
+			return false, err
+		}
+		editor := updateEditor{database: db, target: revision, repositoryBase: info.RepositoryPath, anchor: name, original: map[string]nodeRow{"": {revision: dst.CopyFromRevision, reposPath: dst.CopyFromPath}}}
+		if err := db.recordTreeConflict(ctx, &editor, "", info.Kind, "moved-away", "edited"); err != nil {
+			return false, err
+		}
+		if fn != nil {
+			fn(notify.Notify{Action: notify.ActionTreeConflict, Path: info.Path, Kind: info.Kind})
+		}
+	}
+	return len(children) > 0, nil
+}
+
 func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakMove bool) error {
+	if !breakMove && victim.Kind == svn.NodeDir && victim.Conflict.Operation == "update" && victim.Conflict.TreeReason == "deleted" && victim.Conflict.TreeAction == "edited" && !victim.Conflict.Property && !victim.Conflict.Text {
+		found, err := db.movedChildren(ctx, victim.RelativePath, victim.Revision, nil)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return svn.ErrClientConflictOptionNotApplicable
+		}
+		return db.clearConflict(ctx, victim.RelativePath)
+	}
 	if victim.Conflict.Operation != "update" || victim.Conflict.TreeReason != "moved-away" || victim.MovedTo == "" || victim.Conflict.Property || victim.Conflict.Text {
 		return svn.ErrClientConflictOptionNotApplicable
 	}

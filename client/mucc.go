@@ -57,6 +57,10 @@ type muccNode struct {
 }
 
 func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []Action, options MuccOptions) (*ra.CommitInfo, error) {
+	return client.mucc(ctx, repositoryURL, actions, options, nil)
+}
+
+func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []Action, options MuccOptions, localPaths map[string]string) (*ra.CommitInfo, error) {
 	if len(actions) == 0 {
 		return nil, fmt.Errorf("%w: no repository actions", svn.ErrIncorrectParams)
 	}
@@ -155,6 +159,26 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 		return nil, fmt.Errorf("commit completed without revision information")
 	}
 	for i, action := range actions {
+		if local, ok := localPaths[action.Path]; ok {
+			// A WC copy reports one source path even for delete/add replacements.
+			if action.Kind == ActionPut {
+				client.notify(notify.Notify{Action: notify.ActionCommitPostfixTxdelta, Path: local, Revision: svn.InvalidRevnum})
+			}
+			if i > 0 && actions[i-1].Path == action.Path {
+				continue
+			}
+			kind := notify.ActionCommitCopied
+			if action.Kind == ActionDelete {
+				kind = notify.ActionCommitDeleted
+				if i+1 < len(actions) && actions[i+1].Path == action.Path {
+					kind = notify.ActionCommitReplaced
+				}
+			} else if action.Kind == ActionSetProperty || action.Kind == ActionPut && !action.RequireNew {
+				kind = notify.ActionCommitModified
+			}
+			client.notify(notify.Notify{Action: kind, Path: local, Copied: true, Revision: committed.Revision})
+			continue
+		}
 		// A copied node's inherited mergeinfo is part of the add.
 		if i > 0 && action.Kind == ActionSetProperty && action.PropertyName == props.Mergeinfo && actions[i-1].Kind == ActionCopy && actions[i-1].Path == action.Path {
 			continue

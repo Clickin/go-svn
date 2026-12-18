@@ -111,7 +111,16 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 			if len(pins) == 0 {
 				return nil
 			}
-			return client.withDatabase(ctx, dst, func(dest *wc.Database) error { return applyPins(ctx, dest, dst, pins) })
+			return client.withDatabase(ctx, dst, func(dest *wc.Database) error {
+				if err := applyPins(ctx, dest, dst, pins); err != nil || opts.IgnoreExternals {
+					return err
+				}
+				if err := dest.RefreshExternals(ctx, dst); err != nil {
+					return err
+				}
+				// A WC copy carries directory externals, not file externals.
+				return client.processExternals(ctx, dest, dst, wc.UpdateOptions{Depth: svn.DepthInfinity}, make(map[string]bool), true)
+			})
 		})
 		if err != nil {
 			return err
@@ -182,7 +191,7 @@ func (client *Client) copyURLToWC(ctx context.Context, source, destination strin
 				n.Copied = true
 			}
 			client.notify(n)
-		}}, make(map[string]bool))
+		}}, make(map[string]bool), false)
 	})
 }
 

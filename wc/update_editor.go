@@ -107,6 +107,8 @@ type updateDirectory struct {
 }
 
 type updateFile struct {
+	parent        *updateDirectory
+	lockBroken    bool
 	entry         entryMetadata
 	editor        *updateEditor
 	path          string
@@ -463,6 +465,10 @@ func (editor *updateEditor) rememberCopySources(ctx context.Context, relpath str
 		}
 		editor.copySources[copySourceKey(row.reposPath, row.revision)] = row
 		if row.presence == string(PresenceNormal) {
+			// A replacement can re-add these paths before the removal queue runs.
+			if name, ok := svnpath.RelpathSkipAncestor(editor.anchor, row.relpath); ok {
+				editor.deleted[name] = true
+			}
 			item := FileRemoveWork(row.relpath)
 			if row.kind == "dir" {
 				item = DirectoryRemoveWork(row.relpath, false)
@@ -689,6 +695,14 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 	}
 	if _, err := directory.editor.database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id = ? AND (local_relpath = ? OR local_relpath LIKE ? ESCAPE '#') AND op_depth = 0`, directory.editor.database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		return err
+	}
+	// A replacement's delete markers no longer hide anything once BASE is gone.
+	if infoErr == nil && info.Schedule == ScheduleReplace && info.Kind == svn.NodeDir {
+		db := directory.editor.database
+		if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#'
+ AND op_depth=? AND presence='base-deleted' AND moved_to IS NULL`, db.wcID, descendantPattern(relpath), info.OperationDepth); err != nil {
+			return err
+		}
 	}
 	// The unchanged parent must report a deleted update target on its next crawl.
 	if infoErr == nil && (name == directory.editor.repositoryTarget || directory.editor.database.isSwitched(ctx, info)) {
@@ -1073,7 +1087,6 @@ func (directory *updateDirectory) AddFile(ctx context.Context, name string, sour
 }
 
 func (directory *updateDirectory) OpenFile(ctx context.Context, name string, _ svn.Revnum) (delta.FileEditor, error) {
-	directory.childEdited = true
 	if err := validateEditorPath(name); err != nil {
 		return nil, err
 	}
@@ -1122,7 +1135,7 @@ func (directory *updateDirectory) OpenFile(ctx context.Context, name string, _ s
 		}
 		return &updateFile{editor: directory.editor, path: name, added: true, props: baseProps.Clone(), baseProps: baseProps, workingProps: info.WorkingProperties.Clone(), baseChecksum: checksum, baseRevision: base.revision, localAdded: true, conflicted: info.Conflict != nil && info.Conflict.Tree}, nil
 	}
-	return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), baseChecksum: info.Checksum, baseRevision: info.Revision, localModified: status.TextStatus == StatusModified, localDeleted: info.Schedule == ScheduleDelete, shadowDepth: directory.deletedAncestor()}, nil
+	return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), baseChecksum: info.Checksum, baseRevision: info.Revision, parent: directory, localModified: status.TextStatus == StatusModified, localDeleted: info.Schedule == ScheduleDelete, shadowDepth: directory.deletedAncestor()}, nil
 }
 
 func validateEditorPath(name string) error {
@@ -1196,6 +1209,11 @@ func (directory *updateDirectory) Close(ctx context.Context) error {
 		}
 	}
 	directory.editor.notifyChange(directory.path, svn.NodeDir, directory.added, directory.existed, directory.localDeleted || directory.localAdded || directory.obstructed, directory.shadowed || directory.conflicted, 0, prop)
+	if directory.localDeleted && directory.path == directory.editor.repositoryTarget && directory.editor.options.SwitchURL == "" {
+		if _, err := directory.editor.database.movedChildren(ctx, directory.editor.relpath(directory.path), directory.editor.target, directory.editor.options.Notify); err != nil {
+			return err
+		}
+	}
 	if directory.localDeleted && prop == 0 && directory.editor.options.Accept == ConflictMineConflict {
 		return directory.editor.replayMovedAdds(ctx, directory.path)
 	}
@@ -1364,7 +1382,13 @@ func (windows *updateWindows) Close() error {
 
 func (file *updateFile) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if name == "svn:entry:lock-token" && value == nil {
-		return file.editor.database.RemoveLock(ctx, file.editor.repositoryPath(file.path))
+		reposPath := file.editor.repositoryPath(file.path)
+		// Switching away from a lock does not invalidate the original lock.
+		if old, ok := file.editor.original[file.path]; ok && old.reposPath != reposPath {
+			return nil
+		}
+		file.lockBroken = true
+		return file.editor.database.RemoveLock(ctx, reposPath)
 	}
 	return file.entry.changeProperty(file.props, name, value)
 }
@@ -1437,6 +1461,21 @@ func (file *updateFile) Close(ctx context.Context, expected *svn.Checksum) error
 	}
 	if err := file.writeNode(ctx, checksum); err != nil {
 		return err
+	}
+	// A lock-token invalidation alone is not an incoming edit.
+	if file.lockBroken && file.temporary == nil && !file.added && propsEqual(file.props, file.baseProps) {
+		if !file.localDeleted && file.shadowDepth == 0 && len(file.props[props.NeedsLock]) > 0 {
+			if _, err := file.editor.database.Enqueue(ctx, SyncFileFlagsWork(file.editor.relpath(file.path))); err != nil {
+				return err
+			}
+		}
+		if fn := file.editor.options.Notify; fn != nil {
+			fn(notify.Notify{Action: notify.ActionUpdateBrokenLock, Path: file.editor.localPath(file.path), Kind: svn.NodeFile})
+		}
+		return nil
+	}
+	if file.parent != nil {
+		file.parent.childEdited = true
 	}
 	if specialChange {
 		if err := file.editor.database.recordTreeConflict(ctx, file.editor, file.path, svn.NodeFile, "edited", "replaced"); err != nil {

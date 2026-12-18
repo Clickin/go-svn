@@ -326,7 +326,8 @@ func (client *Client) splitMergeRange(ctx context.Context, source string, r svn.
 func branchHistory(ctx context.Context, value *resolvedTarget, start svn.Revnum) (mergeinfo.Mergeinfo, error) {
 	result := make(mergeinfo.Mergeinfo)
 	err := value.session.GetLocationSegments(ctx, value.path, value.revision, value.revision, start, func(s ra.LocationSegment) error {
-		if s.Path == "" && value.url != value.repositoryRoot {
+		// An empty segment starting at r0 is the repository root, not a copy gap.
+		if s.Path == "" && s.RangeStart != 0 && value.url != value.repositoryRoot {
 			return nil
 		}
 		key := "/" + strings.Trim(s.Path, "/")
@@ -466,6 +467,16 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 	}
 	if before.kind == svn.NodeNone && after.kind == svn.NodeNone {
 		// An absent editor entry is unreadable, not a deletion.
+		// When both sides are inaccessible we cannot install an override on the child.
+		if parent := m.paths[path.Dir(name)]; parent != nil && parent.excludedChild {
+			info, err := database.Info(ctx, mergeLocalPath(m.root, name))
+			if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
+				return err
+			}
+			if info != nil && (info.Presence == wc.PresenceServerExcluded || info.Presence == wc.PresenceExcluded) {
+				parent.inheritable = false
+			}
+		}
 		m.blocked[name] = "absent"
 		m.notify(notify.Notify{Action: notify.ActionSkip, Path: mergeLocalPath(m.root, name), ContentState: '!'})
 		return nil
@@ -628,7 +639,8 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		}
 		parent := m.paths[path.Dir(name)]
 		_, explicit := after.properties[props.Mergeinfo]
-		if (explicit || parent != nil && parent.nonInheritable) && m.paths != nil && m.start < m.end && !options.DryRun {
+		recordAdded := explicit || parent != nil && parent.nonInheritable
+		if (recordAdded || parent != nil && parent.excludedChild) && m.paths != nil && m.start < m.end && !options.DryRun {
 			// Added subtrees can only record revisions in which that path existed.
 			key := m.right.child(name, after.kind).Path
 			var history mergeinfo.Rangelist
@@ -645,7 +657,9 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 				m.addedHistory = make(map[string]mergeinfo.Rangelist)
 			}
 			m.addedHistory[name] = history
-			m.newMergeinfo = append(m.newMergeinfo, name)
+			if recordAdded {
+				m.newMergeinfo = append(m.newMergeinfo, name)
+			}
 		}
 		m.added[name] = true
 		m.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: local, Kind: after.kind})

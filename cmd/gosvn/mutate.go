@@ -165,7 +165,15 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	options, err := updateOptions(*depthValue, *setDepthValue, *acceptValue)
+	accept := *acceptValue
+	external := accept == "edit" || accept == "launch"
+	if external {
+		if cmd.global.nonInteractive {
+			return svn.NewError(svn.ErrCLArgParsingError, "Cannot use an external conflict tool in non-interactive mode")
+		}
+		accept = "postpone"
+	}
+	options, err := updateOptions(*depthValue, *setDepthValue, accept)
 	if err != nil {
 		return err
 	}
@@ -193,7 +201,11 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 	for _, target := range targets {
 		started := false
 		cmd.updateChanged = false
+		var conflicts []string
 		options.Notify = func(n notify.Notify) {
+			if external && n.Action == notify.ActionUpdateUpdate && n.ContentState == 'C' {
+				conflicts = append(conflicts, n.Path)
+			}
 			if !started && n.Action != notify.ActionSkip && (options.SetDepth == nil || *options.SetDepth != svn.DepthExclude) {
 				fmt.Fprintf(cmd.stdout, "Updating '%s':\n", displayPath(target))
 				started = true
@@ -219,6 +231,11 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 			fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", updated)
 		} else {
 			fmt.Fprintf(cmd.stdout, "At revision %d.\n", updated)
+		}
+		for _, p := range conflicts {
+			if err := cmd.externalConflict(ctx, p, *acceptValue, count); err != nil {
+				return err
+			}
 		}
 		if len(targets) > 1 {
 			fmt.Fprintf(&summary, "  Updated '%s' to r%d.\n", displayPath(target), updated)
@@ -499,7 +516,8 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 	}
 	commit, err := cmd.client.CopyToURL(ctx, root, sources, dest, rev, *parents, move, client.CopyURLOptions{RevisionProperties: revprops(msg), PinExternals: *pin})
 	if err == nil {
-		fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
+		cmd.notify(notify.Notify{Action: notify.ActionCommitFinalizing})
+		cmd.notify(notify.Notify{Action: notify.ActionCommitCompleted, Revision: commit.Revision})
 	}
 	return err
 }
@@ -1036,6 +1054,53 @@ func parseChangeRanges(values []string) ([]svn.RevisionRange, error) {
 		}
 	}
 	return ranges, nil
+}
+
+// conflict-callbacks.c: edit accepts the result, launch leaves exit 1 unresolved.
+func (cmd *command) externalConflict(ctx context.Context, p, mode string, count notify.Func) error {
+	c, err := cmd.client.DescribeConflict(ctx, p)
+	if err != nil || c == nil || !c.Text || c.Property || c.Tree {
+		return err
+	}
+	tool := firstNonempty(cmd.global.editor, os.Getenv("SVN_EDITOR"), os.Getenv("VISUAL"), os.Getenv("EDITOR"))
+	args := []string{filepath.Base(c.Path)}
+	if mode == "launch" {
+		if c.BasePath == "" || c.TheirsPath == "" || c.MinePath == "" {
+			return nil
+		}
+		tool = os.Getenv("SVN_MERGE")
+		args = []string{c.BasePath, c.TheirsPath, c.MinePath, c.Path, c.Path}
+	}
+	parts := strings.Fields(tool)
+	if len(parts) == 0 {
+		return svn.NewError(svn.ErrExternalProgram, "No external conflict tool configured")
+	}
+	process := exec.CommandContext(ctx, parts[0], append(parts[1:], args...)...)
+	if mode == "edit" {
+		process.Dir = filepath.Dir(c.Path)
+	}
+	process.Stdin, process.Stdout, process.Stderr = cmd.stdin, cmd.stdout, cmd.stderr
+	if err := process.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		exit, ok := err.(*exec.ExitError)
+		if !ok || exit.ExitCode() < 0 {
+			return fmt.Errorf("%w: %v", svn.ErrExternalProgram, err)
+		}
+		if mode == "launch" {
+			if exit.ExitCode() == 1 {
+				return nil
+			}
+			return fmt.Errorf("%w: %v", svn.ErrExternalProgram, err)
+		}
+		fmt.Fprintf(cmd.stderr, "system('%s') returned %d\n", strings.Join(process.Args, " "), exit.ExitCode()<<8)
+	}
+	if err := cmd.client.Resolve(ctx, p); err != nil {
+		return err
+	}
+	count(notify.Notify{Action: notify.ActionResolvedText, Path: p})
+	return nil
 }
 
 func updateOptions(depthValue, setDepthValue, acceptValue string) (wc.UpdateOptions, error) {

@@ -98,6 +98,7 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 			reposID, reposPath, rev = db.repository.ID, path.Join(source, name), revision
 		} else {
 			delete(properties, props.Mergeinfo)
+			item = svn.Dirent{Kind: item.Kind, CreatedRev: svn.InvalidRevnum}
 			opDepth = relpathDepth(local)
 		}
 		if err := db.insertCopyNode(ctx, local, opDepth, reposID, reposPath, rev, item, properties, depth, checksum); err != nil {
@@ -153,6 +154,9 @@ func (db *Database) insertCopyNode(ctx context.Context, local string, opDepth in
  (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,
  kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
  VALUES (?,?,?,?,?,?,?,'normal',?,?,?,?,NULLIF(?,-1),?,NULLIF(?,''))`, db.wcID, local, opDepth, svnpath.RelpathDirname(local), reposID, reposPath, rev, item.Kind.String(), propertyBytes(properties), depth, checksum, item.CreatedRev, date, item.LastAuthor)
+	if err == nil && item.Kind == svn.NodeDir {
+		err = db.SetChangelist(ctx, filepath.Join(db.wcRoot, filepath.FromSlash(local)), "")
+	}
 	return err
 }
 

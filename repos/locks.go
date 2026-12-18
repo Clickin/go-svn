@@ -176,6 +176,13 @@ func (repository *Repository) checkLockTarget(ctx context.Context, target lockTa
 	if err != nil {
 		return err
 	}
+	if kind == svn.NodeNone {
+		code := svn.ErrFSNotFound
+		if target.revision.IsValid() {
+			code = svn.ErrFSOutOfDate
+		}
+		return svn.NewError(code, fmt.Sprintf("Path '%s' doesn't exist in HEAD revision", target.path))
+	}
 	if kind != svn.NodeFile {
 		return fmt.Errorf("%w: %s", svn.ErrFSNotFile, target.name)
 	}
@@ -185,7 +192,7 @@ func (repository *Repository) checkLockTarget(ctx context.Context, target lockTa
 			return err
 		}
 		if created > target.revision {
-			return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, target.name)
+			return svn.NewError(svn.ErrFSOutOfDate, fmt.Sprintf("Lock failed: newer version of '%s' exists", target.path))
 		}
 	}
 	return nil

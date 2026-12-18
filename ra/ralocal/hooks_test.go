@@ -65,6 +65,57 @@ func hookCommit(t *testing.T, s *Session, base svn.Revnum, tokens map[string]str
 	return ed.CloseEdit(ctx)
 }
 
+func TestLocalDiagnostics(t *testing.T) {
+	ctx := t.Context()
+	s := hookSession(t)
+	s.SetUser("alice")
+	hookCheck(t, hookCommit(t, s, 0, nil))
+	check := func(err error, want string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("got %v, want %q", err, want)
+		}
+	}
+	_, _, err := s.GetFile(ctx, "gone", 1, nil, false)
+	check(err, "File not found")
+	check(s.GetFileRevs(ctx, "gone", 0, 1, false, nil), "'/gone' is not a file")
+	_, err = s.GetLocations(ctx, "gone", 1, []svn.Revnum{0})
+	check(err, "File not found")
+	_, err = s.CheckPath(ctx, "", 99)
+	check(err, "No such revision 99")
+	check(s.Lock(ctx, map[string]svn.Revnum{hookFile: 0}, "", false, nil), "newer version of '/a b' exists")
+	check(s.Lock(ctx, map[string]svn.Revnum{"gone": 1}, "", false, nil), "doesn't exist in HEAD")
+	targets := map[string]svn.Revnum{hookFile: 1}
+	hookCheck(t, s.Lock(ctx, targets, "", false, nil))
+	check(s.Lock(ctx, targets, "", false, nil), "already locked by user 'alice'")
+	check(s.Unlock(ctx, map[string]string{hookFile: "wrong"}, false, nil), "No lock on path")
+	lock, err := s.GetLock(ctx, hookFile)
+	hookCheck(t, err)
+	tokens := map[string]string{hookFile: lock.Token}
+	s.SetUser("bob")
+	check(s.Unlock(ctx, tokens, false, nil), "is trying to use a lock owned by 'alice'")
+}
+
+func TestReleaseUnmodifiedLock(t *testing.T) {
+	ctx := t.Context()
+	s := hookSession(t)
+	s.SetUser("alice")
+	hookCheck(t, hookCommit(t, s, 0, nil))
+	hookCheck(t, s.Lock(ctx, map[string]svn.Revnum{hookFile: 1}, "", false, nil))
+	lock, err := s.GetLock(ctx, hookFile)
+	hookCheck(t, err)
+	ed, err := s.GetCommitEditor(ctx, nil, map[string]string{hookFile: lock.Token}, false, nil)
+	hookCheck(t, err)
+	root, err := ed.OpenRoot(ctx, 1)
+	hookCheck(t, err)
+	hookCheck(t, root.ChangeProp(ctx, "p", []byte("v")))
+	hookCheck(t, root.Close(ctx))
+	hookCheck(t, ed.CloseEdit(ctx))
+	if l, err := s.GetLock(ctx, hookFile); err != nil || l != nil {
+		t.Fatalf("remaining lock: %v, %v", l, err)
+	}
+}
+
 func TestSessionUser(t *testing.T) {
 	ctx := t.Context()
 	original := hookSession(t)

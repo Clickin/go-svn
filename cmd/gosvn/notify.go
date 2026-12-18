@@ -49,6 +49,8 @@ func (cmd *command) notify(event notify.Notify) {
 		cmd.shallowCopyDepth = svn.DepthInfinity
 	}
 	switch event.Action {
+	case notify.ActionUpdateBrokenLock:
+		fmt.Fprintf(cmd.stdout, "B    %s\n", event.Path)
 	case notify.ActionURLRedirect:
 		fmt.Fprintf(cmd.stdout, "Redirecting to URL '%s':\n", event.Path)
 	case notify.ActionUpdateShadowed:
@@ -120,15 +122,25 @@ func (cmd *command) notify(event notify.Notify) {
 			}
 		}
 	case notify.ActionCommitDeleted:
-		if event.Revision == 0 {
+		if event.Copied && event.Revision > 0 {
+			fmt.Fprintf(cmd.stdout, "Deleting copy of      %s\n", event.Path)
+		} else if event.Revision == 0 {
 			fmt.Fprintf(cmd.stdout, "D         %s\n", event.Path)
 		} else if !event.Revision.IsValid() {
 			fmt.Fprintf(cmd.stdout, "Deleting       %s\n", event.Path)
 		}
 	case notify.ActionCommitModified:
-		fmt.Fprintf(cmd.stdout, "Sending        %s\n", event.Path)
+		if event.Copied && event.Revision > 0 {
+			fmt.Fprintf(cmd.stdout, "Sending copy of       %s\n", event.Path)
+		} else {
+			fmt.Fprintf(cmd.stdout, "Sending        %s\n", event.Path)
+		}
 	case notify.ActionCommitReplaced:
-		fmt.Fprintf(cmd.stdout, "Replacing      %s\n", event.Path)
+		if event.Copied && event.Revision > 0 {
+			fmt.Fprintf(cmd.stdout, "Replacing copy of     %s\n", event.Path)
+		} else {
+			fmt.Fprintf(cmd.stdout, "Replacing      %s\n", event.Path)
+		}
 
 	case notify.ActionCommitPostfixTxdelta:
 		if !event.Revision.IsValid() {

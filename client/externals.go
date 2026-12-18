@@ -18,7 +18,7 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
-func (client *Client) processExternals(ctx context.Context, database *wc.Database, targetPath string, options wc.UpdateOptions, visited map[string]bool) error {
+func (client *Client) processExternals(ctx context.Context, database *wc.Database, targetPath string, options wc.UpdateOptions, visited map[string]bool, dirsOnly bool) error {
 	if options.Depth != svn.DepthInfinity && options.Depth != svn.DepthUnknown {
 		return nil
 	}
@@ -53,7 +53,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 			return fmt.Errorf("%w: recursive external %s", svn.ErrClientCycleDetected, destination)
 		}
 		visited[key] = true
-		if err := client.updateExternal(ctx, database, external, repositoryURL, destination, options, visited); err != nil {
+		if err := client.updateExternal(ctx, database, external, repositoryURL, destination, options, visited, dirsOnly); err != nil {
 			if !errors.Is(err, svn.ErrRAIllegalURL) && !errors.Is(err, svn.ErrWCBadPath) && !errors.Is(err, svn.ErrWCPathFound) && !errors.Is(err, svn.ErrWCPathUnexpectedStatus) && !errors.Is(err, svn.ErrWCNotWorkingCopy) {
 				return err
 			}
@@ -104,10 +104,10 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 			}
 		}
 	}
-	return client.processExternals(ctx, database, targetPath, options, make(map[string]bool))
+	return client.processExternals(ctx, database, targetPath, options, make(map[string]bool), false)
 }
 
-func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, external wc.External, repositoryURL, destination string, options wc.UpdateOptions, visited map[string]bool) error {
+func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, external wc.External, repositoryURL, destination string, options wc.UpdateOptions, visited map[string]bool, dirsOnly bool) error {
 	operative := external.Operative
 	if operative.Kind == svn.RevisionUnspecified {
 		operative = external.Peg
@@ -130,6 +130,9 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' at revision %d doesn't exist", repositoryURL, revision))
 	}
 	if kind == svn.NodeFile {
+		if dirsOnly {
+			return nil
+		}
 		root, err := wc.FindRoot(ctx, filepath.Dir(destination))
 		if err != nil {
 			return err
@@ -280,7 +283,7 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 		} else if _, err := database.Update(ctx, session, destination, revision, externalOptions); err != nil {
 			return err
 		}
-		return client.processExternals(ctx, database, destination, externalOptions, visited)
+		return client.processExternals(ctx, database, destination, externalOptions, visited, false)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -294,5 +297,5 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 		return err
 	}
 	defer database.Close()
-	return client.processExternals(ctx, database, destination, externalOptions, visited)
+	return client.processExternals(ctx, database, destination, externalOptions, visited, false)
 }

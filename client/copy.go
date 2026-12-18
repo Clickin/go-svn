@@ -12,7 +12,6 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
-	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
@@ -44,6 +43,7 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 		return nil, svn.ErrFSNotDirectory
 	}
 	var actions []Action
+	localPaths := make(map[string]string)
 	if parents {
 		p := destination
 		if !child {
@@ -100,8 +100,9 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 			if err != nil {
 				return nil, err
 			}
-			if len(changes) > 0 && changes[0].Kind == ActionCopy {
-				client.notify(notify.Notify{Action: notify.ActionCommitCopied, Path: raw})
+			for _, change := range changes {
+				rel, _ := svnpath.RelpathSkipAncestor(dst, change.Path)
+				localPaths[change.Path] = filepath.Join(raw, filepath.FromSlash(rel))
 			}
 			actions = append(actions, changes...)
 			if opts.PinExternals {
@@ -162,7 +163,7 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 			actions = append(actions, pinned...)
 		}
 	}
-	return client.Mucc(ctx, root, actions, MuccOptions{RevisionProperties: opts.RevisionProperties, BaseRevision: head})
+	return client.mucc(ctx, root, actions, MuccOptions{RevisionProperties: opts.RevisionProperties, BaseRevision: head}, localPaths)
 }
 
 func workingCopyActions(ctx context.Context, session ra.Session, root, src, dst string) ([]Action, error) {

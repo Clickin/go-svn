@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -39,7 +40,7 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 		result = lock
 		return lockErr
 	})
-	if err != nil {
+	if err != nil && (result == nil || !errors.Is(err, svn.ErrReposPostLockHookFailed)) {
 		return nil, err
 	}
 	if result == nil {
@@ -54,7 +55,7 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 		}
 	}
 	client.notify(notify.Notify{Action: notify.ActionLocked, Path: targetValue, Lock: result})
-	return result, nil
+	return result, err
 }
 
 func (client *Client) Unlock(ctx context.Context, targetValue string, force bool) error {
@@ -88,7 +89,7 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 		token = lock.Token
 	}
 	err = target.session.Unlock(ctx, map[string]string{target.path: token}, force, func(_ string, _ *svn.Lock, unlockErr error) error { return unlockErr })
-	if err != nil {
+	if err != nil && !errors.Is(err, svn.ErrReposPostUnlockHookFailed) {
 		return err
 	}
 	if target.workingCopy != nil {
@@ -100,7 +101,7 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 		}
 	}
 	client.notify(notify.Notify{Action: notify.ActionUnlocked, Path: targetValue})
-	return nil
+	return err
 }
 
 func setNeedsLockWritable(info *wc.Info, writable bool) error {
@@ -146,7 +147,7 @@ func (client *Client) RelocatePrefix(ctx context.Context, target, from, to strin
 	suffix := strings.TrimPrefix(info.URL, info.RepositoryRoot)
 	next := strings.TrimSuffix(to+strings.TrimPrefix(info.URL, from), "/")
 	if !strings.HasSuffix(next, suffix) {
-		return svn.ErrClientInvalidRelocation
+		return svn.NewError(svn.ErrWCInvalidRelocation, fmt.Sprintf("Invalid relocation destination: '%s' (does not point to target)", next))
 	}
 	root := strings.TrimSuffix(next, suffix)
 	if err := client.Relocate(ctx, target, root); err != nil {

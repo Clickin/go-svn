@@ -388,7 +388,8 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 	flags.StringVar(revision, "r", "", "revision range")
 	git := flags.Bool("git", false, "use git diff format")
 	extensions := flags.String("extensions", "", "diff options")
-	flags.Bool("internal-diff", false, "use built-in diff")
+	internal := flags.Bool("internal-diff", false, "use built-in diff")
+	external := flags.String("diff-cmd", "", "external diff executable")
 	var opts client.DiffOptions
 	var changelists stringListFlag
 	flags.Var(&changelists, "changelist", "restrict to changelist")
@@ -417,6 +418,14 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 				return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' not valid with '--summarize' option", arg))
 			}
 		}
+	}
+	if *external != "" && !*internal {
+		if *summarize {
+			return svn.ErrCLArgParsingError
+		}
+		opts.ExternalDiff = append([]string{*external}, strings.Fields(*extensions)...)
+		opts.ExternalStderr = cmd.stderr
+		*extensions = ""
 	}
 	x, err := diffExtensions(*extensions)
 	if err != nil {

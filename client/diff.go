@@ -12,6 +12,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -29,6 +30,10 @@ type DiffTarget struct {
 }
 
 type DiffOptions struct {
+	// ExternalDiff is an explicitly trusted executable and arguments, run without a shell.
+	ExternalDiff          []string
+	ExternalStderr        io.Writer
+	tempDir               string
 	Depth                 svn.Depth
 	IgnoreAllSpace        bool
 	IgnoreSpaceChange     bool
@@ -58,6 +63,7 @@ type DiffSummary struct {
 }
 
 type diffNode struct {
+	workingPath    string
 	kind           svn.NodeKind
 	content        []byte
 	properties     svn.Props
@@ -345,7 +351,14 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 				newNode.content = bytes.TrimPrefix(newNode.content, []byte("link "))
 			}
 		}
-		if !binary {
+		if !binary && len(options.ExternalDiff) > 0 {
+			if err := start(); err != nil {
+				return err
+			}
+			if err := options.externalDiff(ctx, output, oldLabel, newLabel, oldNode, newNode); err != nil {
+				return err
+			}
+		} else if !binary {
 			if err := internaldiff.WriteUnified(ctx, output, oldNode.content, newNode.content, oldLabel, newLabel, diffOptions, start); err != nil {
 				return err
 			}
@@ -383,6 +396,47 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 		if err := emitPropertyDiff(ctx, output, propName, oldNode.properties, newNode.properties); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// libsvn_subr/io.c: svn_io_run_diff2. Status 1 means differences.
+func (o DiffOptions) externalDiff(ctx context.Context, out io.Writer, left, right string, a, b diffNode) error {
+	args := slices.Clone(o.ExternalDiff[1:])
+	if len(args) == 0 {
+		args = []string{"-u"}
+	}
+	args = append(args, "-L", left, "-L", right)
+	for _, node := range []*diffNode{&a, &b} {
+		if node.workingPath != "" {
+			args = append(args, node.workingPath)
+			continue
+		}
+		f, err := os.CreateTemp(o.tempDir, "svn-diff-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		_, err = f.Write(node.content)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+		args = append(args, f.Name())
+	}
+	cmd := exec.CommandContext(ctx, o.ExternalDiff[0], args...)
+	cmd.Stdout, cmd.Stderr = out, o.ExternalStderr
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", svn.ErrExternalProgram, err)
 	}
 	return nil
 }

@@ -88,7 +88,7 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 			return err
 		}
 		if existing != nil && !steal {
-			return fmt.Errorf("%w: %s", svn.ErrFSPathAlreadyLocked, canonical)
+			return svn.NewError(svn.ErrFSPathAlreadyLocked, fmt.Sprintf("Path '%s' is already locked by user '%s' in filesystem '%s'", canonical, existing.Owner, filesystem.currentUUID()))
 		}
 		result = &svn.Lock{Path: canonical, Token: token, Owner: owner, Comment: comment, IsDAVComment: target.DAVComment, CreationDate: time.Now().UTC(), ExpirationDate: expiration}
 		values := svn.Props{
@@ -127,14 +127,11 @@ func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakL
 		if err != nil {
 			return err
 		}
-		if lock == nil {
-			return fmt.Errorf("%w: %s", svn.ErrFSNoSuchLock, canonical)
+		if lock == nil || !breakLock && token != lock.Token {
+			return svn.NewError(svn.ErrFSNoSuchLock, fmt.Sprintf("No lock on path '%s' in filesystem '%s'", canonical, filesystem.currentUUID()))
 		}
 		if !breakLock {
-			if token != lock.Token {
-				return fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, canonical)
-			}
-			if err := fsaccess.CheckOwner(ctx, lock); err != nil {
+			if err := fsaccess.CheckUnlockOwner(ctx, lock, filesystem.currentUUID()); err != nil {
 				return err
 			}
 		}

@@ -503,9 +503,15 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 		if err := transaction.QueryRowContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted' RETURNING moved_to`, dst.wcID, relpath, depth).Scan(&movedTo); err != nil && err != sql.ErrNoRows {
 			return err
 		}
-		// Moves entirely inside the relocated subtree keep both endpoints.
-		if moving && strings.HasPrefix(node.movedTo, sourceRelpath+"/") {
-			movedTo = sql.NullString{String: destinationRelpath + strings.TrimPrefix(node.movedTo, sourceRelpath), Valid: true}
+		// Move the source of nested moves too, even when the destination stays outside.
+		if moving && node.relpath != sourceRelpath && node.movedTo != "" {
+			movedTo = sql.NullString{String: node.movedTo, Valid: true}
+			if strings.HasPrefix(node.movedTo, sourceRelpath+"/") {
+				movedTo.String = destinationRelpath + strings.TrimPrefix(node.movedTo, sourceRelpath)
+			}
+			if _, err := transaction.ExecContext(ctx, "UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND local_relpath=? AND moved_to=?", database.wcID, node.relpath, node.movedTo); err != nil {
+				return err
+			}
 		}
 		_, err = transaction.ExecContext(ctx, `INSERT INTO NODES
 			(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, moved_here,moved_to,
@@ -770,7 +776,9 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 
 func (database *Database) checkDeleteSafe(ctx context.Context, targetPath string) error {
 	return database.Status(ctx, targetPath, StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}, func(status *Status) error {
-		unsafe := status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted ||
+		// delete.c: a deleted node can still carry a tree conflict.
+		deletedTree := status.NodeStatus == StatusDeleted && status.TreeConflicted && !status.Conflict.Text && !status.Conflict.Property
+		unsafe := status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted && !deletedTree ||
 			(status.NodeStatus == StatusAdded || status.NodeStatus == StatusReplaced) && !status.Copied && status.Kind != svn.NodeDir ||
 			status.NodeStatus == StatusObstructed || status.NodeStatus == StatusUnversioned || status.NodeStatus == StatusExternal || status.NodeStatus == StatusIgnored
 		if unsafe {
@@ -913,6 +921,9 @@ func (database *Database) SetProperty(ctx context.Context, targetPath, name stri
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
+	}
+	if info.Schedule == ScheduleDelete {
+		return svn.NewError(svn.ErrWCInvalidSchedule, fmt.Sprintf("Can't set properties on '%s': invalid status for updating properties.", info.Path))
 	}
 	if value != nil {
 		value, err = canonicalWCProperty(info, name, value, force)
@@ -1064,7 +1075,19 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 		}
 	}
 	paths = selected
+	var raised []notify.Notify
 	for _, p := range conflicts {
+		if options.Depth == svn.DepthEmpty {
+			info, err := database.InfoIncludingConflicts(ctx, p)
+			if err != nil {
+				return err
+			}
+			if info.Kind == svn.NodeDir && info.Conflict.TreeReason == "deleted" && info.Conflict.Operation == "update" {
+				if _, err := database.movedChildren(ctx, info.RelativePath, info.Revision, func(n notify.Notify) { raised = append(raised, n) }); err != nil {
+					return err
+				}
+			}
+		}
 		if err := database.ResolveWithChoice(ctx, p, ConflictWorking); err != nil {
 			return err
 		}
@@ -1145,6 +1168,11 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	}
 	for _, p := range changed {
 		options.Notify(p)
+	}
+	if database.callbacks != nil && database.callbacks.Notify != nil {
+		for _, n := range raised {
+			database.callbacks.Notify(n)
+		}
 	}
 	return nil
 }

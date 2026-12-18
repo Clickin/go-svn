@@ -51,6 +51,11 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 					return against, err
 				}
 			}
+			if anchor.URL == "" && anchor.OperationDepth > 0 {
+				if _, err := workingInfo(ctx, db, anchor); err != nil {
+					return against, err
+				}
+			}
 			options.Session, _, err = ra.Open(ctx, anchor.URL, client.Callbacks)
 			if err != nil {
 				return against, err
@@ -694,6 +699,10 @@ func (client *Client) InheritedProperties(ctx context.Context, value string, rev
 }
 
 func (client *Client) PropList(ctx context.Context, targetValue string, options PropertyOptions) (svn.Props, error) {
+	return client.readProperties(ctx, targetValue, options, false)
+}
+
+func (client *Client) readProperties(ctx context.Context, targetValue string, options PropertyOptions, get bool) (svn.Props, error) {
 	if !svnpath.IsURL(targetValue) && (options.Revision.Kind == svn.RevisionUnspecified || options.Revision.Kind == svn.RevisionWorking || options.Revision.Kind == svn.RevisionBase) {
 		db, err := wc.Open(ctx, targetValue, wc.Options{})
 		if err != nil {
@@ -726,11 +735,14 @@ func (client *Client) PropList(ctx context.Context, targetValue string, options 
 		_, _, properties, err := target.session.GetDir(ctx, target.path, target.revision, 0)
 		return regularProps(properties), err
 	}
-	return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, targetValue)
+	if get && kind == svn.NodeNone {
+		return nil, svn.NewError(svn.ErrEntryNotFound, fmt.Sprintf("'%s' does not exist in revision %d", target.url, target.revision))
+	}
+	return nil, svn.NewError(svn.ErrNodeUnknownKind, fmt.Sprintf("Unknown node kind for '%s'", target.url))
 }
 
 func (client *Client) PropGet(ctx context.Context, targetValue, name string, options PropertyOptions) ([]byte, bool, error) {
-	properties, err := client.PropList(ctx, targetValue, options)
+	properties, err := client.readProperties(ctx, targetValue, options, true)
 	if err != nil {
 		return nil, false, err
 	}

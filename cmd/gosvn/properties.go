@@ -156,7 +156,11 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 				if multi && !*revprop {
 					fmt.Fprintf(cmd.stdout, "%s - ", target)
 				}
-				if _, err := cmd.stdout.Write(v); err != nil {
+				if strings.HasPrefix(key, "svn:") && bytes.ContainsRune(v, '\r') {
+					if err := props.Translate(bytes.NewReader(v), cmd.stdout, "native", nil, false, false); err != nil {
+						return err
+					}
+				} else if _, err := cmd.stdout.Write(v); err != nil {
 					return err
 				}
 				if !*raw {
@@ -201,12 +205,17 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		if operative.Kind == svn.RevisionUnspecified {
 			operative = peg
 		}
-		if operative.Kind == svn.RevisionBase && *inherit && !isURL(plain) {
+		if (operative.Kind == svn.RevisionBase || operative.Kind == svn.RevisionCommitted) && *inherit && !isURL(plain) {
 			info, err := cmd.client.WorkingInfo(ctx, plain)
 			if err != nil {
 				return err
 			}
-			operative = svn.Revision{Kind: svn.RevisionNumber, Number: info.Revision}
+			if !info.Revision.IsValid() && !info.ChangedRevision.IsValid() {
+				continue
+			}
+			if operative.Kind == svn.RevisionBase {
+				operative = svn.Revision{Kind: svn.RevisionNumber, Number: info.Revision}
+			}
 		}
 		if operative.Kind == svn.RevisionUnspecified || operative.Kind == svn.RevisionWorking || operative.Kind == svn.RevisionBase {
 			target = plain
@@ -222,7 +231,19 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			if path == target {
 				label = plain
 			}
-			p, err := cmd.client.PropList(ctx, path, client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: operative}})
+			opts := client.PropertyOptions{InfoOptions: client.InfoOptions{Revision: operative}}
+			var p svn.Props
+			var err error
+			if get {
+				var v []byte
+				var ok bool
+				v, ok, err = cmd.client.PropGet(ctx, path, name, opts)
+				if ok {
+					p = svn.Props{name: v}
+				}
+			} else {
+				p, err = cmd.client.PropList(ctx, path, opts)
+			}
 			if err != nil {
 				return err
 			}

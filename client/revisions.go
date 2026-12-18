@@ -141,7 +141,7 @@ func resolveWCRevision(ctx context.Context, session ra.Session, info *wc.Info, r
 		return info.Revision, nil
 	case svn.RevisionCommitted, svn.RevisionPrevious:
 		if !info.ChangedRevision.IsValid() {
-			return svn.InvalidRevnum, svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("'%s' has no committed revision", info.Path))
+			return svn.InvalidRevnum, svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("Path '%s' has no committed revision", info.Path))
 		}
 		if revision.Kind == svn.RevisionCommitted {
 			return info.ChangedRevision, nil
@@ -233,6 +233,14 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 		return nil, err
 	}
 	infoURL := info.URL
+	if infoURL == "" && info.OperationDepth > 0 {
+		working, err := workingInfo(ctx, database, info)
+		if err != nil {
+			_ = database.Close()
+			return nil, err
+		}
+		infoURL = working.URL
+	}
 	if infoURL == "" {
 		infoURL = joinRepositoryURL(info.RepositoryRoot, info.RepositoryPath)
 	}
