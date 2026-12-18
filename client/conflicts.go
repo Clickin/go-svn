@@ -103,8 +103,8 @@ func (client *Client) ResolveConflicts(ctx context.Context, targetPath string, d
 			return err
 		}
 		action := notify.ActionResolved
-		if description.Tree && description.LocalChange == "moved-away" && (choice == wc.ConflictMineConflict || choice == wc.ConflictWorking) {
-			if choice == wc.ConflictWorking {
+		if description.Tree && (choice == wc.ConflictMineConflict || choice == wc.ConflictWorking) {
+			if description.LocalChange == "moved-away" && choice == wc.ConflictWorking {
 				client.notify(notify.Notify{Action: notify.ActionMoveBroken, Path: description.Path, Kind: description.Kind})
 			}
 			action = notify.ActionResolvedTree

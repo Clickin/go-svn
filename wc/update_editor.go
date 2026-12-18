@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/diff"
 	"github.com/otuschhoff/go-svn/internal/diff3"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
@@ -27,21 +28,22 @@ import (
 )
 
 type UpdateOptions struct {
-	Format          int
-	StorePristine   *bool
-	Callbacks       *ra.Callbacks
-	Depth           svn.Depth
-	SetDepth        *svn.Depth
-	Parents         bool
-	IgnoreExternals bool
-	IgnoreAncestry  bool
-	Force           bool
-	Accept          ConflictChoice
-	SwitchURL       string
-	switchTarget    string
-	movedAncestor   string
-	UseCommitTimes  bool
-	Notify          notify.Func
+	Format             int
+	StorePristine      *bool
+	Callbacks          *ra.Callbacks
+	Depth              svn.Depth
+	SetDepth           *svn.Depth
+	Parents            bool
+	IgnoreExternals    bool
+	IgnoreAncestry     bool
+	Force              bool
+	AddsAsModification bool
+	Accept             ConflictChoice
+	SwitchURL          string
+	switchTarget       string
+	movedAncestor      string
+	UseCommitTimes     bool
+	Notify             notify.Func
 }
 
 type ConflictChoice uint8
@@ -66,6 +68,7 @@ type updateEditor struct {
 	target               svn.Revnum
 	aborted              bool
 	deleted              map[string]bool
+	shadowDeleted        map[string]bool
 	copySources          map[string]nodeRow
 	original             map[string]nodeRow
 	transactionOpen      bool
@@ -92,6 +95,7 @@ type updateDirectory struct {
 	depth        svn.Depth
 	localDeleted bool
 	localAdded   bool
+	adopted      bool
 	conflicted   bool
 	obstructed   bool
 	existed      bool
@@ -115,6 +119,7 @@ type updateFile struct {
 	localModified bool
 	localDeleted  bool
 	localAdded    bool
+	adopted       bool
 	obstructed    bool
 	conflicted    bool
 	shadowed      bool
@@ -601,6 +606,11 @@ VALUES (?,?,0,?,?,?,?,'not-present',?)`, db.wcID, relpath, svnpath.RelpathDirnam
 		if err := db.recordTreeConflict(ctx, directory.editor, name, info.Kind, "deleted", "deleted"); err != nil {
 			return err
 		}
+		// The add half of a replacement must remain below the local deletion.
+		if directory.editor.shadowDeleted == nil {
+			directory.editor.shadowDeleted = make(map[string]bool)
+		}
+		directory.editor.shadowDeleted[name] = true
 		directory.editor.notifyChange(name, info.Kind, false, false, true, false, 0, 0)
 		return nil
 	}
@@ -625,6 +635,13 @@ VALUES (?,?,0,?,?,?,?,'not-present',?)`, db.wcID, relpath, svnpath.RelpathDirnam
 	return nil
 }
 
+func (directory *updateDirectory) addShadowDepth(name string) int {
+	if directory.editor.shadowDeleted[name] {
+		return relpathDepth(directory.editor.relpath(name))
+	}
+	return directory.deletedAncestor()
+}
+
 func (directory *updateDirectory) deletedAncestor() int {
 	if directory.shadowDepth != 0 {
 		return directory.shadowDepth
@@ -640,7 +657,7 @@ func (editor *updateEditor) closeShadow(ctx context.Context, name string, kind s
 	if editor.options.Accept == ConflictMineConflict && (action != 'U' || kind != svn.NodeDir) {
 		editor.shadowChanges = append(editor.shadowChanges, notify.Notify{ContentState: action, Path: editor.relpath(name), Kind: kind})
 	}
-	if action == 'A' {
+	if action == 'A' && !editor.shadowDeleted[name] {
 		db := editor.database
 		if _, err := db.sql.ExecContext(ctx, `INSERT OR IGNORE INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,presence,kind)
  SELECT wc_id,local_relpath,?,parent_relpath,'base-deleted',kind FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, depth, db.wcID, editor.relpath(name)); err != nil {
@@ -672,7 +689,23 @@ func (editor *updateEditor) skipConflictedAdd(ctx context.Context, name string, 
 	return true, err
 }
 
+// A plain local add can become a modification against an empty base.
+func (editor *updateEditor) adoptAdd(ctx context.Context, info *Info, kind svn.NodeKind) (bool, error) {
+	if !editor.options.AddsAsModification || info.Copied || info.Kind != kind || len(info.WorkingProperties[props.Special]) != 0 {
+		return false, nil
+	}
+	st, err := os.Lstat(info.Path)
+	if err != nil || !(st.IsDir() && kind == svn.NodeDir || st.Mode().IsRegular() && kind == svn.NodeFile) {
+		return false, nil
+	}
+	_, err = editor.database.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND op_depth>0", editor.database.wcID, info.RelativePath, info.OperationDepth)
+	return err == nil, err
+}
+
 func (directory *updateDirectory) AddDirectory(ctx context.Context, name string, source *delta.CopySource) (delta.DirEditor, error) {
+	if strings.EqualFold(path.Base(name), ".svn") {
+		return nil, svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("Failed to add directory '%s': object of the same name as the administrative directory", directory.editor.localPath(name)))
+	}
 	if err := validateEditorPath(name); err != nil {
 		return nil, err
 	}
@@ -687,7 +720,7 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 	} else if directory.depth == svn.DepthImmediates || directory.path == directory.editor.repositoryTarget && directory.editor.options.Depth == svn.DepthImmediates {
 		depth = svn.DepthEmpty
 	}
-	if d := directory.deletedAncestor(); d != 0 {
+	if d := directory.addShadowDepth(name); d != 0 {
 		directory.childEdited = true
 		return &updateDirectory{editor: directory.editor, path: name, added: true, props: make(svn.Props), depth: depth, shadowDepth: d}, nil
 	}
@@ -703,7 +736,11 @@ func (directory *updateDirectory) AddDirectory(ctx context.Context, name string,
 		case ScheduleDelete:
 			return &updateDirectory{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), depth: directory.editor.directoryDepth(name, info.Depth), localDeleted: true}, nil
 		case ScheduleAdd:
-			child := &updateDirectory{editor: directory.editor, path: name, added: true, localAdded: true, props: make(svn.Props), depth: depth}
+			adopt, err := directory.editor.adoptAdd(ctx, info, svn.NodeDir)
+			if err != nil {
+				return nil, err
+			}
+			child := &updateDirectory{editor: directory.editor, path: name, added: true, localAdded: !adopt, adopted: adopt, existed: adopt, workingProps: info.WorkingProperties, props: make(svn.Props), depth: depth}
 			if err := child.writeNode(ctx, PresenceIncomplete); err != nil {
 				return nil, err
 			}
@@ -828,7 +865,7 @@ func (directory *updateDirectory) AddFile(ctx context.Context, name string, sour
 	} else if skip {
 		return noopUpdateFile(ctx)
 	}
-	if d := directory.deletedAncestor(); d != 0 {
+	if d := directory.addShadowDepth(name); d != 0 {
 		directory.childEdited = true
 		return &updateFile{editor: directory.editor, path: name, added: true, props: make(svn.Props), shadowDepth: d}, nil
 	}
@@ -847,7 +884,11 @@ func (directory *updateDirectory) AddFile(ctx context.Context, name string, sour
 		case ScheduleDelete:
 			return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), baseChecksum: info.Checksum, baseRevision: info.Revision, localDeleted: true}, nil
 		case ScheduleAdd:
-			return &updateFile{editor: directory.editor, path: name, added: true, props: make(svn.Props), localAdded: true}, nil
+			adopt, err := directory.editor.adoptAdd(ctx, info, svn.NodeFile)
+			if err != nil {
+				return nil, err
+			}
+			return &updateFile{editor: directory.editor, path: name, added: true, props: make(svn.Props), localAdded: !adopt, adopted: adopt, localModified: adopt, workingProps: info.WorkingProperties}, nil
 		}
 	}
 	if st, err := os.Lstat(directory.editor.localPath(name)); err == nil && !directory.editor.deleted[name] {
@@ -957,7 +998,7 @@ func (directory *updateDirectory) Close(ctx context.Context) error {
 		return directory.editor.closeShadow(ctx, directory.path, svn.NodeDir, action, directory.shadowDepth)
 	}
 	var prop byte
-	if !directory.added {
+	if !directory.added || directory.adopted {
 		if err := directory.editor.database.reconcileUpdateProperties(ctx, directory.editor, directory.path, svn.NodeDir, directory.baseProps, directory.workingProps, directory.props, &prop); err != nil {
 			return err
 		}
@@ -1094,7 +1135,7 @@ func (file *updateFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) 
 	file.temporary, err = os.CreateTemp(filepath.Join(file.editor.database.wcRoot, ".svn", "tmp"), "update-")
 	if err != nil {
 		file.source.Close()
-		return nil, err
+		return nil, svn.Wrap(svn.ErrFSGeneral, "Unable to create pristine install stream: "+err.Error(), err)
 	}
 	return &updateWindows{file: file}, nil
 }
@@ -1163,7 +1204,7 @@ func (file *updateFile) Close(ctx context.Context, expected *svn.Checksum) error
 			return err
 		}
 		checksum, md5Checksum, size = &sha1Value, md5Value, fileSize
-		if file.localModified && file.baseChecksum != nil {
+		if file.localModified && (file.baseChecksum != nil || file.adopted) {
 			mergedSource, err := file.mergeLocalChanges(ctx, name)
 			if err != nil {
 				return err
@@ -1198,7 +1239,7 @@ func (file *updateFile) Close(ctx context.Context, expected *svn.Checksum) error
 		return file.editor.closeShadow(ctx, file.path, svn.NodeFile, action, file.shadowDepth)
 	}
 	var prop byte
-	if !file.added {
+	if !file.added || file.adopted {
 		if err := file.editor.database.reconcileUpdateProperties(ctx, file.editor, file.path, svn.NodeFile, file.baseProps, file.workingProps, file.props, &prop); err != nil {
 			return err
 		}
@@ -1261,7 +1302,10 @@ func (editor *updateEditor) notifyChange(name string, kind svn.NodeKind, added, 
 	case tree:
 		n.Action = notify.ActionTreeConflict
 	case added && existed:
-		n.Action, n.ContentState = notify.ActionUpdateUpdate, 'E'
+		n.Action, n.ContentState, n.PropertyState = notify.ActionUpdateUpdate, 'E', prop
+		if text == 'C' {
+			n.ContentState = text
+		}
 	case added:
 		n.Action = notify.ActionUpdateAdd
 	case text != 0 || prop != 0:
@@ -1273,16 +1317,19 @@ func (editor *updateEditor) notifyChange(name string, kind svn.NodeKind, added, 
 }
 
 func (file *updateFile) mergeLocalChanges(ctx context.Context, incomingName string) (string, error) {
-	baseReader, err := file.editor.database.OpenPristine(ctx, *file.baseChecksum)
-	if err != nil {
-		return "", err
+	var base, mine []byte
+	var err error
+	if !file.adopted {
+		baseReader, err := file.editor.database.OpenPristine(ctx, *file.baseChecksum)
+		if err != nil {
+			return "", err
+		}
+		base, err = io.ReadAll(baseReader)
+		baseReader.Close()
+		if err != nil {
+			return "", err
+		}
 	}
-	base, err := io.ReadAll(baseReader)
-	baseReader.Close()
-	if err != nil {
-		return "", err
-	}
-	var mine []byte
 	local := file.editor.localPath(file.path)
 	if len(file.workingProps[props.Special]) != 0 {
 		var target string
@@ -1299,6 +1346,10 @@ func (file *updateFile) mergeLocalChanges(ctx context.Context, incomingName stri
 		return "", err
 	}
 	binary := props.IsBinaryMIMEType(string(file.workingProps[props.MIMEType])) || props.IsBinaryMIMEType(string(file.props[props.MIMEType]))
+	ext := file.editor.database.ConflictExtension(local)
+	oldLabel := ".r" + strconv.FormatInt(int64(file.baseRevision), 10) + ext
+	newLabel := ".r" + strconv.FormatInt(int64(file.editor.target), 10) + ext
+	mineLabel := ".mine" + ext
 	var result diff3.Result
 	if binary {
 		result = diff3.Result{Contents: mine, Conflicted: !bytes.Equal(base, theirs) && !bytes.Equal(mine, theirs)}
@@ -1306,7 +1357,14 @@ func (file *updateFile) mergeLocalChanges(ctx context.Context, incomingName stri
 		if err := diff3.TranslateEOL(string(file.workingProps[props.EOLStyle]), &base, &theirs); err != nil {
 			return "", err
 		}
-		result = diff3.Merge(base, mine, theirs, ".r"+strconv.FormatInt(int64(file.baseRevision), 10), ".r"+strconv.FormatInt(int64(file.editor.target), 10))
+		favor := diff3.Markers
+		switch file.editor.options.Accept {
+		case ConflictMineConflict:
+			favor = diff3.Mine
+		case ConflictTheirsConflict:
+			favor = diff3.Theirs
+		}
+		result = diff3.MergeWithFavor(base, mine, theirs, mineLabel, oldLabel, newLabel, diff.Options{}, favor)
 	}
 	file.textState = 'G'
 	if result.Conflicted {
@@ -1318,41 +1376,35 @@ func (file *updateFile) mergeLocalChanges(ctx context.Context, incomingName stri
 			result.Contents, result.Conflicted = base, false
 		case ConflictTheirs:
 			result.Contents, result.Conflicted = theirs, false
-		case ConflictMineConflict:
-			if !binary {
-				result.Contents, result.Conflicted = ResolveConflictHunks(result.Contents, true), false
-			}
-		case ConflictTheirsConflict:
-			if !binary {
-				result.Contents, result.Conflicted = ResolveConflictHunks(result.Contents, false), false
-			}
+		case ConflictMineConflict, ConflictTheirsConflict:
+			result.Conflicted = binary
 		}
 	}
 	if file.textState == 'C' && !result.Conflicted && file.editor.options.Notify != nil {
 		file.editor.options.Notify(notify.Notify{Action: notify.ActionResolvedText, Path: local})
 	}
 	if result.Conflicted {
-		basename := filepath.Base(file.editor.localPath(file.path))
-		oldMarker := basename + ".r" + strconv.FormatInt(int64(file.baseRevision), 10)
-		newMarker := basename + ".r" + strconv.FormatInt(int64(file.editor.target), 10)
-		mineMarker := basename + ".mine"
-		markers := map[string][]byte{oldMarker: base, newMarker: theirs}
+		relpath := file.editor.relpath(file.path)
+		oldMarker, err := file.editor.writeMarker(relpath, oldLabel, base)
+		if err != nil {
+			return "", err
+		}
+		newMarker, err := file.editor.writeMarker(relpath, newLabel, theirs)
+		if err != nil {
+			return "", err
+		}
 		minePath := ""
 		if !binary {
-			markers[mineMarker] = mine
-			minePath = path.Join(path.Dir(file.editor.relpath(file.path)), mineMarker)
-		}
-		for name, contents := range markers {
-			if err := file.queueMarker(ctx, name, contents); err != nil {
+			minePath, err = file.editor.writeMarker(relpath, mineLabel, mine)
+			if err != nil {
 				return "", err
 			}
 		}
-		relpath := file.editor.relpath(file.path)
 		parent := path.Dir(relpath)
 		if parent == "." {
 			parent = ""
 		}
-		conflictData, marshalErr := file.textConflictSkel(path.Join(parent, oldMarker), minePath, path.Join(parent, newMarker)).MarshalBinary()
+		conflictData, marshalErr := file.textConflictSkel(oldMarker, minePath, newMarker).MarshalBinary()
 		if marshalErr != nil {
 			return "", marshalErr
 		}
@@ -1398,29 +1450,34 @@ func (file *updateFile) textConflictSkel(oldMarker, mineMarker, newMarker string
 	return skel.NewList(operation, conflicts)
 }
 
-func (file *updateFile) queueMarker(ctx context.Context, basename string, contents []byte) error {
-	temporary, err := os.CreateTemp(filepath.Join(file.editor.database.wcRoot, ".svn", "tmp"), "marker-")
+// Reserve names exclusively: a conflict must not overwrite a user's file.
+func (editor *updateEditor) writeMarker(base, suffix string, contents []byte) (string, error) {
+	root, err := os.OpenRoot(editor.database.wcRoot)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err = temporary.Write(contents); err == nil {
-		err = temporary.Close()
-	} else {
-		temporary.Close()
+	defer root.Close()
+	name := base + suffix
+	for n := 2; ; n++ {
+		local := filepath.FromSlash(name)
+		f, err := root.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+		if os.IsExist(err) {
+			name = base + "." + strconv.Itoa(n) + suffix
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, err = f.Write(contents)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			_ = root.Remove(local)
+			return "", err
+		}
+		return name, nil
 	}
-	if err != nil {
-		return err
-	}
-	source, err := file.editor.database.localRelpath(temporary.Name())
-	if err != nil {
-		return err
-	}
-	destination, err := file.editor.database.localRelpath(filepath.Join(filepath.Dir(file.editor.localPath(file.path)), basename))
-	if err != nil {
-		return err
-	}
-	_, err = file.editor.database.Enqueue(ctx, WorkItem(workFileMove, source, destination))
-	return err
 }
 
 func (file *updateFile) writeNode(ctx context.Context, checksum *svn.Checksum) error {

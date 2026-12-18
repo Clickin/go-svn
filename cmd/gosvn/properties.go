@@ -236,6 +236,12 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			}
 			return printProps(displayPath(label), p, "")
 		})
+		if !get && errors.Is(err, svn.ErrUnversionedResource) {
+			if multi {
+				continue
+			}
+			return svn.NewError(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned")
+		}
 		if !get && multi && errors.Is(err, svn.ErrWCPathNotFound) {
 			continue
 		}

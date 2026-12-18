@@ -653,7 +653,8 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 	if stat == nil {
 		return m.skip(name, '!')
 	}
-	if stat.IsDir() != (info.Kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() {
+	special := stat.Mode()&os.ModeSymlink != 0 && len(info.WorkingProperties[props.Special]) != 0
+	if stat.IsDir() != (info.Kind == svn.NodeDir) || !stat.IsDir() && !stat.Mode().IsRegular() && !special {
 		return m.skip(name, '~')
 	}
 	if info.Kind != before.kind {
@@ -663,9 +664,23 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		}
 		return conflict(reason, action, info.Kind)
 	}
+	kw := props.KeywordContext{Author: info.ChangedAuthor, Basename: filepath.Base(local), Date: info.ChangedDate, Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL}
+	contract := func(mine []byte) ([]byte, error) {
+		spec := info.WorkingProperties[props.Keywords]
+		if len(spec) == 0 || special {
+			return mine, nil
+		}
+		var contracted bytes.Buffer
+		err := props.Translate(bytes.NewReader(mine), &contracted, "", props.ParseKeywords(string(spec), kw), false, true)
+		return contracted.Bytes(), err
+	}
 	readMine := func() ([]byte, error) {
 		if contents, ok := m.dryContents[name]; ok {
 			return contents, nil
+		}
+		if special {
+			target, err := os.Readlink(local)
+			return props.EncodeSpecial(target), err
 		}
 		return os.ReadFile(local)
 	}
@@ -683,6 +698,10 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 		}
 		if !options.Force && before.kind == svn.NodeFile {
 			mine, err := readMine()
+			if err != nil {
+				return err
+			}
+			mine, err = contract(mine)
 			if err != nil {
 				return err
 			}
@@ -711,13 +730,32 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			return err
 		}
 		eol := string(info.WorkingProperties[props.EOLStyle])
-		if props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+		binary := props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType]))
+		if binary {
 			eol = ""
+		}
+		working := mine
+		mine, err = contract(mine)
+		if err != nil {
+			return err
 		}
 		if err := internaldiff3.TranslateEOL(eol, &before.content, &after.content); err != nil {
 			return err
 		}
-		merged := internaldiff3.MergeWithOptions(before.content, mine, after.content, ".working", ".merge-left.r"+revisionString(leftRevision), ".merge-right.r"+revisionString(rightRevision), diff.Options{IgnoreAllSpace: options.IgnoreAllSpace, IgnoreEOL: options.IgnoreEOL, IgnoreSpaceChange: options.IgnoreSpaceChange})
+		var merged internaldiff3.Result
+		if binary && !bytes.Equal(mine, before.content) {
+			merged = internaldiff3.Result{Contents: mine, Conflicted: !bytes.Equal(mine, after.content)}
+		} else {
+			ext := database.ConflictExtension(local)
+			favor := internaldiff3.Markers
+			switch options.Accept {
+			case wc.ConflictMineConflict:
+				favor = internaldiff3.Mine
+			case wc.ConflictTheirsConflict:
+				favor = internaldiff3.Theirs
+			}
+			merged = internaldiff3.MergeWithFavor(before.content, mine, after.content, ".working"+ext, ".merge-left.r"+revisionString(leftRevision)+ext, ".merge-right.r"+revisionString(rightRevision)+ext, diff.Options{IgnoreAllSpace: options.IgnoreAllSpace, IgnoreEOL: options.IgnoreEOL, IgnoreSpaceChange: options.IgnoreSpaceChange}, favor)
+		}
 		if merged.Conflicted {
 			if err := internaldiff3.TranslateEOL(eol, &merged.Contents); err != nil {
 				return err
@@ -731,6 +769,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			event.ContentState = 'G'
 		}
 		if merged.Conflicted {
+			event.ContentState = 'C'
 			switch options.Accept {
 			case wc.ConflictWorking:
 				merged.Contents = mine
@@ -740,12 +779,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 				merged.Contents = mine
 			case wc.ConflictTheirs:
 				merged.Contents = after.content
-			case wc.ConflictMineConflict:
-				merged.Contents = wc.ResolveConflictHunks(merged.Contents, true)
-			case wc.ConflictTheirsConflict:
-				merged.Contents = wc.ResolveConflictHunks(merged.Contents, false)
 			case wc.ConflictPostpone:
-				event.ContentState = 'C'
 				if options.DryRun {
 					break
 				}
@@ -754,13 +788,43 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 				}
 			}
 		}
+		spec := info.WorkingProperties[props.Keywords]
+		if bytes.Equal(spec, before.properties[props.Keywords]) {
+			spec = after.properties[props.Keywords]
+		}
+		if len(spec) > 0 && !special {
+			var expanded bytes.Buffer
+			if err := props.Translate(bytes.NewReader(merged.Contents), &expanded, "", props.ParseKeywords(string(spec), kw), true, true); err != nil {
+				return err
+			}
+			merged.Contents = expanded.Bytes()
+		}
 		if options.DryRun {
 			if m.dryContents == nil {
 				m.dryContents = make(map[string][]byte)
 			}
 			m.dryContents[name] = merged.Contents
-		} else if !bytes.Equal(mine, merged.Contents) {
-			if err := os.WriteFile(local, merged.Contents, 0644); err != nil {
+		} else if !bytes.Equal(working, merged.Contents) {
+			if special {
+				if !merged.Conflicted || options.Accept == wc.ConflictTheirs || options.Accept == wc.ConflictBase {
+					target, err := props.DecodeSpecial(merged.Contents)
+					if err != nil {
+						return err
+					}
+					dir, err := os.MkdirTemp(filepath.Join(database.RootPath(), ".svn", "tmp"), "link-")
+					if err != nil {
+						return err
+					}
+					defer os.RemoveAll(dir)
+					link := filepath.Join(dir, "link")
+					if err := os.Symlink(target, link); err != nil {
+						return err
+					}
+					if err := os.Rename(link, local); err != nil {
+						return err
+					}
+				}
+			} else if err := os.WriteFile(local, merged.Contents, 0644); err != nil {
 				return err
 			}
 		}
@@ -775,7 +839,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			return err
 		}
 	}
-	if before.kind == svn.NodeFile && event.PropertyState == 'U' && event.ContentState == 0 && !bytes.Equal(before.properties[props.EOLStyle], after.properties[props.EOLStyle]) {
+	if !special && before.kind == svn.NodeFile && event.PropertyState == 'U' && event.ContentState == 0 && !bytes.Equal(before.properties[props.EOLStyle], after.properties[props.EOLStyle]) {
 		mine, err := os.ReadFile(local)
 		if err != nil {
 			return err
@@ -895,7 +959,7 @@ func applyMergedProperties(ctx context.Context, database *wc.Database, targetPat
 		mine, present := info.WorkingProperties[name]
 		modified := was != present || !bytes.Equal(mine, before[name])
 		_, base := info.BaseProperties[name]
-		if modified || !now && !base {
+		if state != 'C' && (modified || !now && !base) {
 			state = 'G'
 		}
 		conflict := modified && (now != present || !bytes.Equal(mine, value))
@@ -909,6 +973,7 @@ func applyMergedProperties(ctx context.Context, database *wc.Database, targetPat
 			}
 		}
 		if conflict {
+			state = 'C'
 			switch options.Accept {
 			case wc.ConflictBase:
 				value = before[name]

@@ -32,6 +32,9 @@ func (database *Database) PropList(ctx context.Context, targetPath string, layer
 	if layer == PropertiesBase {
 		return info.BaseProperties.Clone(), nil
 	}
+	if info.Schedule == ScheduleDelete || info.Presence == PresenceNotPresent {
+		return nil, svn.ErrUnversionedResource
+	}
 	return info.WorkingProperties.Clone(), nil
 }
 
@@ -144,6 +147,9 @@ func (database *Database) propWalk(ctx context.Context, targetPath string, depth
 	}
 	for _, name := range paths {
 		properties, err := database.PropList(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(name)), layer)
+		if err == svn.ErrUnversionedResource {
+			continue
+		}
 		if err != nil {
 			return err
 		}

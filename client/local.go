@@ -257,6 +257,7 @@ func (client *Client) Cleanup(ctx context.Context, targetPath string) error {
 }
 
 func (client *Client) CleanupWithOptions(ctx context.Context, targetPath string, options wc.CleanupOptions) error {
+	options.Target = targetPath
 	return client.withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.CleanupWithOptions(ctx, options) })
 }
 

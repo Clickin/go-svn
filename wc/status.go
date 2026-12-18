@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/otuschhoff/go-svn/config"
@@ -92,6 +93,8 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 		clientConfig := options.Config
 		if clientConfig == nil {
 			clientConfig = config.New()
+		} else if _, ok := clientConfig.File("config").Lookup("miscellany", "global-ignores"); !ok {
+			clientConfig = config.New()
 		}
 		options.GlobalIgnores = clientConfig.GetList("miscellany", "global-ignores", nil)
 	}
@@ -109,6 +112,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 		return err
 	}
 	statuses := make(map[string]*Status, len(versioned))
+	targetBelowDelete := false
 	for _, relpath := range versioned {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -126,6 +130,9 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 		status, err := database.statusForInfo(ctx, info)
 		if err != nil {
 			return err
+		}
+		if relpath == targetRelpath && info.Schedule == ScheduleDelete {
+			targetBelowDelete = info.OperationDepth < relpathDepth(relpath)
 		}
 		statuses[relpath] = status
 	}
@@ -150,6 +157,11 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	sort.Strings(paths)
 	for _, relpath := range paths {
 		status := statuses[relpath]
+		if !options.Verbose && options.ShowUpdates && (relpath != targetRelpath || targetBelowDelete) && status.NodeStatus == StatusDeleted && !status.Conflicted && status.RepositoryStatus == StatusNone {
+			if parent := statuses[targetRelpath]; parent != nil && parent.NodeStatus == StatusDeleted {
+				continue
+			}
+		}
 		if status.NodeStatus == StatusIgnored && !options.NoIgnore && relpath != targetRelpath && status.RepositoryStatus == StatusNone {
 			continue
 		}
@@ -173,6 +185,19 @@ func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRe
 	if status := statuses[targetRelpath]; status == nil || status.Kind != svn.NodeDir || status.NodeStatus == StatusUnversioned {
 		target = path.Base(targetRelpath)
 		editor.target = strings.TrimSuffix(targetRelpath, target)
+	}
+	// libsvn_client/status.c: the report anchor itself may be gone at HEAD.
+	kind, err := options.Session.CheckPath(ctx, "", svn.InvalidRevnum)
+	if err != nil {
+		return err
+	}
+	if kind == svn.NodeNone {
+		for _, status := range statuses {
+			if status.Revision.IsValid() && status.NodeStatus != StatusAdded {
+				status.RepositoryStatus = StatusDeleted
+			}
+		}
+		return nil
 	}
 	reporter, err := options.Session.DoStatus(ctx, target, revision, options.Depth, editor)
 	if err != nil {
@@ -491,7 +516,7 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 
 func (database *Database) filesystemStatus(ctx context.Context, info *Info) (StatusKind, error) {
 	stat, err := os.Lstat(info.Path)
-	if os.IsNotExist(err) {
+	if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
 		return StatusMissing, nil
 	}
 	if err != nil {
@@ -603,7 +628,10 @@ func (database *Database) addUnversioned(ctx context.Context, target string, opt
 			}
 			return nil
 		}
-		if _, ok := statuses[relpath]; ok {
+		if s := statuses[relpath]; s != nil {
+			if entry.IsDir() && s.Kind != svn.NodeDir {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if entry.IsDir() && relpath != target {

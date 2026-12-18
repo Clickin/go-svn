@@ -416,6 +416,134 @@ func TestCommitNotifications(t *testing.T) {
 	}
 }
 
+func TestMovedFileReplaced(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), "repo", repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", repo.URL(), "wc")
+	for _, file := range []string{"a", "b"} {
+		if err := os.WriteFile("wc/"+file, []byte(file), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCLI(t, "add", "wc/a", "wc/b")
+	runCLI(t, "ci", "wc", "-mseed")
+	runCLI(t, "mv", "wc/a", "wc/moved")
+	runCLI(t, "rm", repo.URL()+"/a", "-mdelete")
+	runCLI(t, "cp", repo.URL()+"/b", repo.URL()+"/a", "-mreplace")
+	got := runCLI(t, "up", "wc")
+	if !strings.Contains(got, "   A "+filepath.Join("wc", "a")) {
+		t.Fatal(got)
+	}
+	if _, err := os.Stat("wc/a"); !os.IsNotExist(err) {
+		t.Fatal("reinstalled a moved-away file")
+	}
+}
+
+func TestParityEdges(t *testing.T) {
+	t.Chdir(t.TempDir())
+	name := filepath.Join(t.TempDir(), "repo")
+	repo, err := repos.Create(t.Context(), name, repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", repo.URL(), "wc")
+	runCLI(t, "co", repo.URL(), "other")
+	for _, root := range []string{"wc", "other"} {
+		if err := os.Mkdir(filepath.Join(root, "dir"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "dir", "file"), []byte(root+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", filepath.Join(root, "dir"))
+	}
+	runCLI(t, "ci", "wc", "-mseed")
+	t.Run("adds", func(t *testing.T) {
+		marker := "other/dir/file.mine"
+		if err := os.WriteFile(marker, []byte("original"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		got := runCLI(t, "up", "--adds-as-modification", "other")
+		if data, err := os.ReadFile(marker); err != nil || string(data) != "original" {
+			t.Fatalf("marker collision: %q %v", data, err)
+		}
+		if !strings.Contains(got, "E    ") || !strings.Contains(got, "C    ") {
+			t.Fatal(got)
+		}
+	})
+	t.Run("offline", func(t *testing.T) {
+		if err := os.Rename(name, name+".offline"); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Rename(name+".offline", name)
+		if got := runCLI(t, "cat", "wc/dir/file@BASE"); got != "wc\n" {
+			t.Fatal(got)
+		}
+	})
+	t.Run("sizes", func(t *testing.T) {
+		if got := runCLI(t, "info", "--show-item=repos-size", "-H", repo.URL()+"/dir/file"); got != "3 B\n" {
+			t.Fatal(got)
+		}
+	})
+	t.Run("ignore", func(t *testing.T) {
+		if err := os.WriteFile("wc/file.foo", nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if got := runCLI(t, "st", "--config-option", "config:miscellany:global-ignores=*.foo", "wc"); got != "" {
+			t.Fatal(got)
+		}
+	})
+	t.Run("obstruct", func(t *testing.T) {
+		if err := os.Rename("wc/dir", "saved"); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Rename("saved", "wc/dir")
+		if err := os.WriteFile("wc/dir", nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove("wc/dir")
+		if got := runCLI(t, "st", "wc"); !strings.Contains(got, "~") {
+			t.Fatal(got)
+		}
+	})
+	t.Run("switch-add", func(t *testing.T) {
+		if err := os.WriteFile("wc/stub", nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", "wc/stub")
+		var out bytes.Buffer
+		if run(t.Context(), []string{"switch", "--ignore-ancestry", repo.URL() + "/dir/file", "wc/stub"}, strings.NewReader(""), &out, &out) != 1 || !strings.Contains(out.String(), "E200007") {
+			t.Fatal(out.String())
+		}
+	})
+	t.Run("deleted-props", func(t *testing.T) {
+		runCLI(t, "rm", "wc/dir/file")
+		var out bytes.Buffer
+		if run(t.Context(), []string{"pl", "wc/dir/file"}, strings.NewReader(""), &out, &out) != 1 || !strings.Contains(out.String(), "E200009") {
+			t.Fatal(out.String())
+		}
+		runCLI(t, "revert", "wc/dir/file")
+	})
+	t.Run("vacuum", func(t *testing.T) {
+		if err := os.Remove("wc/.svn/tmp"); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "cleanup", "--vacuum-pristines", "wc")
+		if _, err := os.Stat("wc/.svn/tmp"); err != nil {
+			t.Fatal(err)
+		}
+	})
+	runCLI(t, "rm", repo.URL()+"/dir", "-mdelete")
+	t.Run("deleted", func(t *testing.T) {
+		if got := runCLI(t, "st", "-u", "wc/dir"); !strings.Contains(got, "*") {
+			t.Fatal(got)
+		}
+	})
+}
+
 func TestRemoteStatus(t *testing.T) {
 	t.Chdir(t.TempDir())
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})

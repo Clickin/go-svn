@@ -213,7 +213,8 @@ func (cmd *command) commandHelp(name string) error {
 		"status": true, "switch": true, "unlock": true, "update": true, "upgrade": true,
 	}
 	if !known[name] {
-		return fmt.Errorf("unknown subcommand %q", name)
+		fmt.Fprintf(cmd.stderr, "%q: unknown command.\n\n", name)
+		return nil
 	}
 	fmt.Fprintf(cmd.stdout, "usage: gosvn %s [options] [args]\n", name)
 	return nil
@@ -221,6 +222,8 @@ func (cmd *command) commandHelp(name string) error {
 
 func (cmd *command) info(ctx context.Context, args []string) error {
 	flags := newFlagSet("info", cmd.stderr)
+	human := flags.Bool("human-readable", false, "show human-readable sizes")
+	incremental := flags.Bool("incremental", false, "omit XML wrapper")
 	depth := depthFlag(flags, svn.DepthEmpty)
 	includeExternals := flags.Bool("include-externals", false, "visit external working copies")
 	var changelists stringListFlag
@@ -237,9 +240,18 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 	if len(targets) == 0 {
 		targets = []string{"."}
 	}
+	if err := cmd.client.ResolveRelativeTargets(ctx, targets); err != nil {
+		return err
+	}
 	multiple := len(targets) > 1 || *depth > svn.DepthEmpty
-	if *raw && (*item == "" || multiple) || *xmlOutput && *item != "" {
-		return svn.ErrCLArgParsingError
+	if *xmlOutput && *item != "" {
+		return svn.NewError(svn.ErrCLArgParsingError, "--show-item is not valid in --xml mode")
+	}
+	if *incremental && !*xmlOutput {
+		return svn.NewError(svn.ErrCLArgParsingError, "--incremental is only valid in --xml mode")
+	}
+	if *raw && (*item == "" || multiple) {
+		return svn.NewError(svn.ErrCLArgParsingError, "--no-newline is only available for single-target, non-recursive info operations")
 	}
 	missing := false
 	entries := make([]infoXMLEntry, 0, len(targets))
@@ -256,7 +268,7 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 				if *item == "repos-size" && (info.Kind != svn.NodeFile || info.Size < 0 && multiple) {
 					return nil
 				}
-				v, err := infoItem(ctx, info, *item)
+				v, err := infoItem(ctx, info, *item, *human)
 				if err != nil {
 					return err
 				}
@@ -271,7 +283,7 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 			} else if *xmlOutput {
 				entries = append(entries, makeInfoXMLEntry(info))
 			} else {
-				printInfo(cmd.stdout, info)
+				printInfo(cmd.stdout, info, *human)
 			}
 			return nil
 		})
@@ -280,7 +292,12 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), abs)
+			fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n\n", diagnosticName(), abs)
+			missing = true
+			continue
+		}
+		if errors.Is(err, svn.ErrFSNotFound) && isURL(target) {
+			fmt.Fprintf(cmd.stderr, "%s: warning: W170000: %v\n\n", diagnosticName(), err)
 			missing = true
 			continue
 		}
@@ -288,7 +305,14 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	if *xmlOutput {
+	if *incremental {
+		enc := xml.NewEncoder(cmd.stdout)
+		for _, entry := range entries {
+			if err := enc.EncodeElement(entry, xml.StartElement{Name: xml.Name{Local: "entry"}}); err != nil {
+				return err
+			}
+		}
+	} else if *xmlOutput {
 		if err := writeXML(cmd.stdout, infoXML{Entries: entries}); err != nil {
 			return err
 		}
@@ -299,7 +323,23 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 	return nil
 }
 
-func infoItem(ctx context.Context, i *client.Info, item string) (string, error) {
+func infoSize(size int64, human bool) string {
+	if !human {
+		return fmt.Sprint(size)
+	}
+	value := float64(size)
+	units := []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}
+	for value >= 1000 && len(units) > 1 {
+		value /= 1024
+		units = units[1:]
+	}
+	if units[0] != "B" && value < 9.95 {
+		return fmt.Sprintf("%.1f %s", value, units[0])
+	}
+	return fmt.Sprintf("%.0f %s", value, units[0])
+}
+
+func infoItem(ctx context.Context, i *client.Info, item string, human bool) (string, error) {
 	switch item {
 	case "kind":
 		return i.Kind.String(), nil
@@ -316,7 +356,7 @@ func infoItem(ctx context.Context, i *client.Info, item string) (string, error) 
 			return "", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("can't show in-repository size of working copy file '%s'", displayPath(i.Path)))
 		}
 		if i.Kind == svn.NodeFile {
-			return fmt.Sprint(i.Size), nil
+			return infoSize(i.Size, human), nil
 		}
 	case "revision":
 		if !i.Revision.IsValid() {
@@ -355,13 +395,21 @@ func infoItem(ctx context.Context, i *client.Info, item string) (string, error) 
 		}
 		return fmt.Sprint(i.WorkingCopyFormat), nil
 	default:
-		return "", fmt.Errorf("invalid --show-item value %q", item)
+		message := fmt.Sprintf("'%s' is not a valid value for --show-item", item)
+		for _, candidate := range []string{"wc-root", "wc-format", "repos-size", "repos-uuid", "repos-root-url", "last-changed-author", "last-changed-date", "last-changed-revision"} {
+			if strings.HasSuffix(candidate, "-"+item) {
+				message += fmt.Sprintf("; did you mean '%s'?", candidate)
+				break
+			}
+		}
+		return "", svn.NewError(svn.ErrCLArgParsingError, message)
 	}
 	return "", nil
 }
 
 func (cmd *command) cat(ctx context.Context, args []string) error {
 	flags := newFlagSet("cat", cmd.stderr)
+	ignoreKeywords := flags.Bool("ignore-keywords", false, "do not expand keywords")
 	revision := flags.String("revision", "", "operative revision")
 	flags.StringVar(revision, "r", "", "operative revision")
 	if err := flags.Parse(args); err != nil {
@@ -374,12 +422,28 @@ func (cmd *command) cat(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	var failure error
 	for _, target := range flags.Args() {
-		if err := cmd.client.Cat(ctx, target, cmd.stdout, client.CatOptions{InfoOptions: client.InfoOptions{Revision: parsedRevision}}); err != nil {
+		err := cmd.client.Cat(ctx, target, cmd.stdout, client.CatOptions{InfoOptions: client.InfoOptions{Revision: parsedRevision}, IgnoreKeywords: *ignoreKeywords})
+		var reason string
+		switch {
+		case err == nil:
+			continue
+		case errors.Is(err, svn.ErrClientIsDirectory):
+			reason = "are directories"
+		case errors.Is(err, svn.ErrUnversionedResource):
+			reason = "are not versioned"
+		case errors.Is(err, svn.ErrFSNotFound), errors.Is(err, svn.ErrEntryNotFound):
+			reason = "don't exist"
+		default:
 			return err
 		}
+		if !cmd.global.quiet {
+			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(err), err)
+		}
+		failure = svn.NewError(svn.ErrIllegalTarget, "Could not cat all targets because some targets "+reason)
 	}
-	return nil
+	return failure
 }
 
 func (cmd *command) list(ctx context.Context, args []string) error {
@@ -508,7 +572,7 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 			entries []*wc.Status
 		}
 		var externals []externalStatus
-		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{ExternalStatus: func(p string, r svn.Revnum) {
+		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{Config: cmd.client.Callbacks.Config, ExternalStatus: func(p string, r svn.Revnum) {
 			if *xmlOutput {
 				return
 			}
@@ -835,7 +899,7 @@ func treeDescription(c *wc.Conflict, kind svn.NodeKind) string {
 	return fmt.Sprintf("local %s, incoming %s upon %s", local, incoming, c.Operation)
 }
 
-func printInfo(output io.Writer, info *client.Info) {
+func printInfo(output io.Writer, info *client.Info, human bool) {
 	e := makeInfoXMLEntry(info)
 	field := func(label, value string) {
 		if value != "" {
@@ -868,7 +932,7 @@ func printInfo(output io.Writer, info *client.Info) {
 	}
 	field("Node Kind", e.Kind)
 	if e.Size != nil {
-		field("Size in Repository", fmt.Sprint(*e.Size))
+		field("Size in Repository", infoSize(*e.Size, human))
 	}
 	if w := e.WC; w != nil {
 		field("Schedule", string(w.Schedule))

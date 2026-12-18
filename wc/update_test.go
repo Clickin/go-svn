@@ -255,6 +255,9 @@ func TestUpdateEditorRejectsPathTraversal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := root.AddDirectory(ctx, ".svn", nil); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+		t.Errorf("admin directory: %v", err)
+	}
 	outside := filepath.Join(filepath.Dir(working), "outside")
 	for _, name := range []string{"../outside", "dir/../../outside", "/absolute", `dir\outside`} {
 		if _, err := root.AddFile(ctx, name, nil); err == nil {
@@ -1170,6 +1173,9 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 	}
 	defer database.Close()
 	target := filepath.Join(working, "file")
+	if err := os.WriteFile(target+".prej", []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	if err := database.SetProperty(context.Background(), target, "custom", []byte("mine"), false); err != nil {
 		t.Fatal(err)
 	}
@@ -1205,7 +1211,10 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 	if string(info.BaseProperties["custom"]) != "theirs" || string(info.WorkingProperties["custom"]) != "mine" || info.Conflict == nil || !info.Conflict.Property {
 		t.Fatalf("property conflict info = %#v", info)
 	}
-	if b, err := os.ReadFile(filepath.Join(working, "file.prej")); err != nil || !strings.Contains(string(b), "mine|||||||") || !strings.HasPrefix(string(b), "Trying to add new property 'custom'") {
+	if b, err := os.ReadFile(target + ".prej"); err != nil || string(b) != "keep" {
+		t.Fatal("overwrote unrelated marker")
+	}
+	if b, err := os.ReadFile(filepath.Join(working, "file.2.prej")); err != nil || !strings.Contains(string(b), "mine|||||||") || !strings.HasPrefix(string(b), "Trying to add new property 'custom'") {
 		t.Fatalf("property reject: %q %v", b, err)
 	}
 	if err := database.Resolve(context.Background(), target); err != nil {

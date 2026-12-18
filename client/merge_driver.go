@@ -30,7 +30,7 @@ type mergeDriver struct {
 	root, source                  string
 	start, end, gapEnd            svn.Revnum
 	driveStart, driveEnd          svn.Revnum
-	pendingDeletes                []notify.Notify
+	pendingDeletes, resolved      []notify.Notify
 	newMergeinfo                  []string
 	addedHistory                  map[string]mergeinfo.Rangelist
 	paths                         map[string]*mergePath
@@ -71,8 +71,16 @@ func (m *mergeDriver) header(action notify.Action, local string) {
 }
 
 func (m *mergeDriver) notify(n notify.Notify) {
-	if n.Action == notify.ActionTreeConflict || n.Action == notify.ActionUpdateUpdate && (n.ContentState == 'C' || n.PropertyState == 'C') {
+	if n.Action == notify.ActionTreeConflict {
 		m.conflicted = true
+	} else if n.Action == notify.ActionUpdateUpdate && (n.ContentState == 'C' || n.PropertyState == 'C') {
+		if m.options.Accept == wc.ConflictPostpone {
+			m.conflicted = true
+		} else if !m.options.DryRun {
+			nResolved := n
+			nResolved.Action = notify.ActionResolved
+			m.resolved = append(m.resolved, nResolved)
+		}
 	}
 	if len(m.paths) > 1 || m.touched != nil {
 		if rel, err := filepath.Rel(m.root, n.Path); err == nil {
@@ -525,6 +533,9 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 			continue
 		}
 		attempted = true
+		if !sourceStart.IsValid() {
+			sourceStart = m.start
+		}
 		if !rangeStart.IsValid() {
 			rangeStart = m.start
 			m.began = false
@@ -553,19 +564,33 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 		if !ends[m.end] {
 			continue
 		}
-		if m.conflicted && (m.moreRanges || i+1 < len(bounds)) {
+		if (m.conflicted || len(m.resolved) > 0) && (m.moreRanges || i+1 < len(bounds)) {
 			if err := m.recordRange(ctx, c, names, sourceStart); err != nil {
 				return err
+			}
+			if !m.conflicted {
+				for _, n := range m.resolved {
+					m.options.Notify(n)
+				}
+				m.resolved = nil
+				sourceStart, rangeStart = svn.InvalidRevnum, svn.InvalidRevnum
+				continue
 			}
 			return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("One or more conflicts were produced while merging r%d:%d into\n'%s' --\nresolve all conflicts and rerun the merge to apply the remaining\nunmerged revisions", rangeStart, m.end, m.root))
 		}
 		rangeStart = svn.InvalidRevnum
 	}
-	if !attempted && sourceStart > m.end {
+	if !sourceStart.IsValid() || !attempted && sourceStart > m.end {
 		return nil
 	}
 	m.end = bounds[len(bounds)-1]
-	return m.recordRange(ctx, c, names, sourceStart)
+	if err := m.recordRange(ctx, c, names, sourceStart); err != nil {
+		return err
+	}
+	for _, n := range m.resolved {
+		m.options.Notify(n)
+	}
+	return nil
 }
 
 func (m *mergeDriver) trackMergeinfo(name string, before, after svn.Props, state byte) {

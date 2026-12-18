@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/props"
@@ -1138,6 +1139,12 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 		parent, prefix := filepath.Dir(info.Path), info.Path+"."
 		if info.Kind == svn.NodeDir && (info.Path == database.wcRoot || filepath.Dir(info.Conflict.PropertyPath) == info.Path) {
 			parent, prefix = info.Path, filepath.Join(info.Path, "dir_conflicts.prej")
+			base := filepath.Base(info.Conflict.PropertyPath)
+			if number, ok := strings.CutPrefix(base, "dir_conflicts."); ok && strings.HasSuffix(number, ".prej") {
+				if _, err := strconv.ParseUint(strings.TrimSuffix(number, ".prej"), 10, 64); err == nil {
+					prefix = info.Conflict.PropertyPath
+				}
+			}
 		}
 		for _, marker := range markers {
 			if marker != "" && (filepath.Dir(marker) != parent || !strings.HasPrefix(marker, prefix)) {
@@ -1173,6 +1180,13 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 			case ConflictTheirs:
 				selected = info.Conflict.NewPath
 			case ConflictMineConflict, ConflictTheirsConflict:
+				st, err := os.Lstat(targetPath)
+				if err != nil {
+					return err
+				}
+				if !st.Mode().IsRegular() || props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+					return svn.ErrClientConflictOptionNotApplicable
+				}
 				contents, err := os.ReadFile(targetPath)
 				if err != nil {
 					return err

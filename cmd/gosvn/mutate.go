@@ -84,10 +84,17 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 }
 
 func (cmd *command) conflictSummary() (notify.Func, func()) {
-	var texts, properties, trees, skipped int
+	var texts, properties, trees, skipped, acceptedTexts, acceptedProps int
 	var resolved, resolvedTrees []string
 	count := func(n notify.Notify) {
 		switch n.Action {
+		case notify.ActionResolved:
+			if n.ContentState == 'C' {
+				acceptedTexts++
+			}
+			if n.PropertyState == 'C' {
+				acceptedProps++
+			}
 		case notify.ActionResolvedTree:
 			resolvedTrees = append(resolvedTrees, displayPath(n.Path))
 		case notify.ActionResolvedText:
@@ -116,12 +123,14 @@ func (cmd *command) conflictSummary() (notify.Func, func()) {
 			fmt.Fprintf(cmd.stdout, "Tree conflict at '%s' marked as resolved.\n", p)
 		}
 		fmt.Fprintln(cmd.stdout, "Summary of conflicts:")
-		if len(resolved) > 0 {
-			fmt.Fprintf(cmd.stdout, "  Text conflicts: %d remaining (and %d already resolved)\n", texts-len(resolved), len(resolved))
+		if count := len(resolved) + acceptedTexts; count > 0 {
+			fmt.Fprintf(cmd.stdout, "  Text conflicts: %d remaining (and %d already resolved)\n", texts-count, count)
 		} else if texts != 0 {
 			fmt.Fprintf(cmd.stdout, "  Text conflicts: %d\n", texts)
 		}
-		if properties != 0 {
+		if acceptedProps > 0 {
+			fmt.Fprintf(cmd.stdout, "  Property conflicts: %d remaining (and %d already resolved)\n", properties-acceptedProps, acceptedProps)
+		} else if properties != 0 {
 			fmt.Fprintf(cmd.stdout, "  Property conflicts: %d\n", properties)
 		}
 		if len(resolvedTrees) > 0 {
@@ -146,6 +155,7 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 	ignoreExternals := flags.Bool("ignore-externals", false, "ignore externals")
 	force := flags.Bool("force", false, "force obstructions")
 	parents := flags.Bool("parents", false, "create parents")
+	adopt := flags.Bool("adds-as-modification", false, "merge plain local additions with incoming additions")
 	acceptValue := flags.String("accept", "postpone", "conflict choice")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -160,6 +170,7 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 		return err
 	}
 	options.IgnoreExternals, options.Force, options.Parents = *ignoreExternals, *force, *parents
+	options.AddsAsModification = *adopt
 	if len(changelists) > 0 {
 		var selected []string
 		for _, target := range targets {
@@ -594,6 +605,7 @@ func (cmd *command) resolve(ctx context.Context, args []string) error {
 
 func (cmd *command) cleanup(ctx context.Context, args []string) error {
 	flags := newFlagSet("cleanup", cmd.stderr)
+	vacuum := flags.Bool("vacuum-pristines", false, "remove unused pristines")
 	removeUnversioned := flags.Bool("remove-unversioned", false, "remove unversioned paths")
 	removeIgnored := flags.Bool("remove-ignored", false, "remove ignored paths")
 	includeExternals := flags.Bool("include-externals", false, "include externals")
@@ -601,7 +613,20 @@ func (cmd *command) cleanup(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, target := range defaultTargets(flags.Args()) {
-		if err := cmd.client.CleanupWithOptions(ctx, target, wc.CleanupOptions{RemoveUnversioned: *removeUnversioned, RemoveIgnored: *removeIgnored, VacuumPristines: true, IncludeExternals: *includeExternals}); err != nil {
+		opts := wc.CleanupOptions{RemoveUnversioned: *removeUnversioned, RemoveIgnored: *removeIgnored, VacuumPristines: *vacuum || !*removeUnversioned && !*removeIgnored, IncludeExternals: *includeExternals}
+		if !cmd.global.quiet {
+			opts.Notify = func(name string, external bool) {
+				if external {
+					fmt.Fprintf(cmd.stdout, "Performing cleanup on external item at '%s'.\n", displayPath(name))
+				} else {
+					fmt.Fprintf(cmd.stdout, "D         %s\n", displayPath(name))
+				}
+			}
+		}
+		if err := cmd.client.CleanupWithOptions(ctx, target, opts); err != nil {
+			if errors.Is(err, svn.ErrWCLocked) {
+				return svn.NewError(svn.ErrWCLocked, "Working copy locked; run 'svn cleanup' without removal options first")
+			}
 			return err
 		}
 	}

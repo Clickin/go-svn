@@ -220,6 +220,11 @@ func (db *Database) AddMergeCopy(ctx context.Context, destination string, source
 	if err != nil {
 		return err
 	}
+	if source.Kind == svn.NodeFile && (len(properties[props.Keywords]) != 0 || len(properties[props.Special]) != 0 || len(properties[props.EOLStyle]) != 0) {
+		if err = db.installFile(ctx, local, "", false, true); err != nil {
+			return err
+		}
+	}
 	_, err = db.sql.ExecContext(ctx, "RELEASE merge_copy")
 	return err
 }

@@ -38,6 +38,19 @@ func Merge(base, mine, theirs []byte, oldLabel, newLabel string) Result {
 }
 
 func MergeWithOptions(base, mine, theirs []byte, mineLabel, oldLabel, newLabel string, options diff.Options) Result {
+	return MergeWithFavor(base, mine, theirs, mineLabel, oldLabel, newLabel, options, Markers)
+}
+
+type Favor int
+
+const (
+	Markers Favor = iota
+	Mine
+	Theirs
+)
+
+// Select conflicting hunks before rendering markers: a side may lack a final newline.
+func MergeWithFavor(base, mine, theirs []byte, mineLabel, oldLabel, newLabel string, options diff.Options, favor Favor) Result {
 	baseLines := diff.Lines(base)
 	var local []string
 	if options.IgnoreSpaceChange || options.IgnoreAllSpace || options.IgnoreEOL {
@@ -88,6 +101,12 @@ func MergeWithOptions(base, mine, theirs []byte, mineLabel, oldLabel, newLabel s
 			writeLines(&output, theirResult)
 		case !theirsChanged || slices.Equal(mineResult, theirResult):
 			writeLines(&output, mineResult)
+		case favor == Mine:
+			conflicted = true
+			writeLines(&output, mineResult)
+		case favor == Theirs:
+			conflicted = true
+			writeLines(&output, theirResult)
 		default:
 			conflicted = true
 			output.WriteString("<<<<<<< " + mineLabel + "\n")

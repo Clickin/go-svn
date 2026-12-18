@@ -37,7 +37,10 @@ func TestReadReports(t *testing.T) {
 			assertReportPath(t, request, "/repo/!svn/rvr/7")
 			_, _ = io.WriteString(writer, `<S:get-locations-report xmlns:S="svn:"><S:location rev="7" path="/trunk/file"/><S:location rev="3" path="/old/file"/></S:get-locations-report>`)
 		case strings.Contains(string(body), "<S:get-location-segments"):
-			assertReportPath(t, request, "/repo/!svn/rvr/7")
+			if request.URL.Path != "/repo/!svn/rvr/7/trunk/file" || !strings.Contains(string(body), "<S:path></S:path>") {
+				http.Error(writer, "no root access", http.StatusForbidden)
+				return
+			}
 			_, _ = io.WriteString(writer, `<S:get-location-segments-report xmlns:S="svn:"><S:location-segment path="trunk/file" range-start="5" range-end="7"/><S:location-segment range-start="4" range-end="4"/></S:get-location-segments-report>`)
 		case strings.Contains(string(body), "<S:get-deleted-rev-report"):
 			_, _ = io.WriteString(writer, `<S:get-deleted-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:version-name>6</D:version-name></S:get-deleted-rev-report>`)

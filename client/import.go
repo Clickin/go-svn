@@ -147,8 +147,12 @@ func (client *Client) Import(ctx context.Context, source, repositoryURL, destina
 	if err != nil {
 		return nil, err
 	}
-	if !stat.IsDir() && (options.NoIgnore || !importIgnored(filepath.Base(source), options.GlobalIgnores) && !importIgnored(filepath.Base(source), localIgnores)) {
-		fileActions, err := importFileActions(source, destination, filepath.Base(source), options, sources)
+	if !stat.IsDir() {
+		name := filepath.Base(source)
+		if !options.NoIgnore && (importIgnored(name, options.GlobalIgnores) || importIgnored(name, localIgnores)) {
+			return &ra.CommitInfo{Revision: svn.InvalidRevnum}, nil
+		}
+		fileActions, err := importFileActions(source, destination, name, options, sources)
 		if err != nil {
 			return nil, err
 		}

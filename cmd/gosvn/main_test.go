@@ -46,7 +46,7 @@ func TestCommandHelp(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	if code := run(context.Background(), []string{"help", "unknown"}, strings.NewReader(""), &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "unknown subcommand") {
+	if code := run(context.Background(), []string{"help", "unknown"}, strings.NewReader(""), &stdout, &stderr); code != 0 || stderr.String() != "\"unknown\": unknown command.\n\n" {
 		t.Fatalf("code=%d stderr=%q", code, stderr.String())
 	}
 }
@@ -165,6 +165,10 @@ func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	var catOut, catErr bytes.Buffer
+	if code := run(ctx, []string{"cat", rootURL + "/trunk", rootURL + "/trunk/readme.txt", rootURL + "/missing"}, strings.NewReader(""), &catOut, &catErr); code != 1 || catOut.String() != "hello\n" || !strings.Contains(catErr.String(), "W195007") || !strings.Contains(catErr.String(), "W160013") || !strings.Contains(catErr.String(), "E200009") {
+		t.Fatalf("cat: %d %q %q", code, catOut.String(), catErr.String())
+	}
 	infoOutput := runCLI(t, "info", "--xml", rootURL+"/trunk/readme.txt")
 	var info infoXML
 	if err := xml.Unmarshal([]byte(infoOutput), &info); err != nil || len(info.Entries) != 1 || info.Entries[0].Kind != "file" {

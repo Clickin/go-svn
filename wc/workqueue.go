@@ -3,6 +3,7 @@ package wc
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -379,20 +380,22 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 	if err != nil {
 		return err
 	}
-	_ = os.Remove(info.Path)
 	if special {
 		data, err := os.ReadFile(temporaryName)
 		if err != nil {
 			return err
 		}
-		target, err := props.DecodeSpecial(data)
-		if err != nil {
-			return err
+		// subst.c: unknown special types retain their repository bytes.
+		if target, err := props.DecodeSpecial(data); err == nil {
+			if err := os.Remove(temporaryName); err != nil {
+				return err
+			}
+			if err := os.Symlink(target, temporaryName); err != nil {
+				return err
+			}
 		}
-		if err := os.Symlink(target, info.Path); err != nil {
-			return err
-		}
-	} else if err := os.Rename(temporaryName, info.Path); err != nil {
+	}
+	if err := os.Rename(temporaryName, info.Path); err != nil {
 		return err
 	}
 	if useCommitTimes && !info.ChangedDate.IsZero() && !special {
@@ -458,26 +461,54 @@ type CleanupOptions struct {
 	RemoveIgnored     bool
 	VacuumPristines   bool
 	IncludeExternals  bool
+	Target            string
+	Notify            func(path string, external bool)
 }
 
 func (database *Database) Cleanup(ctx context.Context) error {
 	return database.CleanupWithOptions(ctx, CleanupOptions{VacuumPristines: true})
 }
 
-func (database *Database) CleanupWithOptions(ctx context.Context, options CleanupOptions) error {
+func (database *Database) CleanupWithOptions(ctx context.Context, options CleanupOptions) (result error) {
 	if !database.writable {
 		return fmt.Errorf("%w: database is read-only", svn.ErrWCNotLocked)
 	}
-	if err := database.RunWorkQueue(ctx); err != nil {
-		return err
+	target := options.Target
+	if target == "" {
+		target = database.wcRoot
 	}
-	if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); err != nil {
-		return err
+	if options.RemoveUnversioned || options.RemoveIgnored {
+		if _, err := database.Info(ctx, target); err != nil {
+			return err
+		}
+		lock, err := database.AcquireLock(ctx, target, -1)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := lock.Release(context.WithoutCancel(ctx)); err != nil {
+				result = errors.Join(result, err)
+			}
+		}()
+	} else {
+		if err := os.MkdirAll(filepath.Join(database.wcRoot, ".svn", "tmp"), 0755); err != nil {
+			return err
+		}
+		if err := database.RunWorkQueue(ctx); err != nil {
+			return err
+		}
+		if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); err != nil {
+			return err
+		}
 	}
 	if options.RemoveUnversioned || options.RemoveIgnored || options.IncludeExternals {
 		var removals []string
 		var externals []string
-		err := database.Status(ctx, database.wcRoot, StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}, func(status *Status) error {
+		statusOptions := StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}
+		if database.callbacks != nil {
+			statusOptions.Config = database.callbacks.Config
+		}
+		err := database.Status(ctx, target, statusOptions, func(status *Status) error {
 			switch status.NodeStatus {
 			case StatusUnversioned:
 				if options.RemoveUnversioned {
@@ -502,12 +533,19 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 			if err := os.RemoveAll(name); err != nil {
 				return err
 			}
+			if options.Notify != nil {
+				options.Notify(name, false)
+			}
 		}
 		for _, name := range externals {
-			external, err := Open(ctx, name, Options{Writable: true})
+			external, err := Open(ctx, name, Options{Writable: true, Callbacks: database.callbacks})
 			if err != nil {
 				return err
 			}
+			if options.Notify != nil {
+				options.Notify(name, true)
+			}
+			options.Target = name
 			err = external.CleanupWithOptions(ctx, options)
 			external.Close()
 			if err != nil {

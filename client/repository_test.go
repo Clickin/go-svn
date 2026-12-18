@@ -525,6 +525,12 @@ func TestImportMergesDirectoriesWithoutOverwritingFiles(t *testing.T) {
 	if err := os.WriteFile(single, []byte("echo single\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	ignored, err := instance.Import(ctx, single, rootURL, "existing/script.sh", client.ImportOptions{
+		RevisionProperties: revprops("ignored"), Parents: true, GlobalIgnores: []string{"*.sh"},
+	})
+	if err != nil || ignored.Revision != svn.InvalidRevnum {
+		t.Fatalf("ignored import info=%#v error=%v", ignored, err)
+	}
 	info, err := instance.Import(ctx, single, rootURL, "nested/script.sh", client.ImportOptions{
 		RevisionProperties: revprops("single"), Parents: true,
 		AutoProps: map[string]svn.Props{"*.sh": {"custom:script": []byte("yes"), "svn:mime-type": []byte("text/plain")}},

@@ -66,10 +66,13 @@ func FindRoot(ctx context.Context, targetPath string) (string, error) {
 		if info, err := os.Stat(filepath.Join(current, ".svn", "wc.db")); err == nil && !info.IsDir() {
 			return current, nil
 		}
-		if _, err := os.Stat(filepath.Join(current, ".svn", "entries")); err == nil {
+		if entries, err := os.Stat(filepath.Join(current, ".svn", "entries")); err == nil {
 			format, err := entriesFormat(current)
 			if err != nil {
 				return "", err
+			}
+			if format == 12 && entries.Size() == 3 {
+				return "", svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The working copy database at '%s' is missing", current))
 			}
 			return "", formatError(current, format)
 		}

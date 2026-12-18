@@ -5,6 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+
+	"github.com/otuschhoff/go-svn/props"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
@@ -55,6 +58,10 @@ func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, en
 		names[0] = "dir_conflicts.prej"
 	}
 	for i, name := range names {
+		if name == "" {
+			markers.Children = append(markers.Children, skel.NewList())
+			continue
+		}
 		candidate := filepath.Join(dir, name)
 		f, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 		for n := 1; os.IsExist(err); n++ {
@@ -120,14 +127,32 @@ func (database *Database) RecordTreeConflict(ctx context.Context, targetPath str
 	return database.recordTreeConflict(ctx, editor, relpath, kind, reason, action)
 }
 
+// ConflictExtension returns the configured extension to repeat after a marker label.
+func (database *Database) ConflictExtension(name string) string {
+	if database.callbacks == nil || database.callbacks.Config == nil {
+		return ""
+	}
+	ext := filepath.Ext(name)
+	for _, pattern := range database.callbacks.Config.GetList("miscellany", "preserved-conflict-file-exts", nil) {
+		if match, _ := filepath.Match(pattern, strings.TrimPrefix(ext, ".")); match {
+			return ext
+		}
+	}
+	return ""
+}
+
 func (database *Database) RecordTextConflict(ctx context.Context, targetPath string, base, mine, theirs []byte, start, end svn.Revnum) error {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
 	}
 	baseName := filepath.Base(targetPath)
-	oldMarker := baseName + ".merge-left.r" + strconv.FormatInt(int64(start), 10)
-	mineMarker := baseName + ".working"
-	newMarker := baseName + ".merge-right.r" + strconv.FormatInt(int64(end), 10)
+	ext := database.ConflictExtension(baseName)
+	oldMarker := baseName + ".merge-left.r" + strconv.FormatInt(int64(start), 10) + ext
+	mineMarker := baseName + ".working" + ext
+	if props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+		mineMarker = ""
+	}
+	newMarker := baseName + ".merge-right.r" + strconv.FormatInt(int64(end), 10) + ext
 	return database.recordMergeMarkers(ctx, info, end, "text", []string{oldMarker, mineMarker, newMarker}, [][]byte{base, mine, theirs})
 }

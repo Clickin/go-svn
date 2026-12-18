@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -78,26 +76,14 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 		return err
 	}
 	*state = 'C'
-	prejName := relpath + ".prej"
+	baseName := relpath
 	if kind == svn.NodeDir {
-		prejName = path.Join(relpath, "dir_conflicts.prej")
+		baseName = path.Join(relpath, "dir_conflicts")
 	}
 	reject := propertyRejectContents(conflicted, original, mineConflict, theirsConflict)
-	root, err := os.OpenRoot(database.wcRoot)
+	prejName, err := editor.writeMarker(baseName, ".prej", reject)
 	if err != nil {
 		return err
-	}
-	defer root.Close()
-	marker, err := root.OpenFile(filepath.FromSlash(prejName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
-	if err != nil {
-		return err
-	}
-	_, writeErr := marker.Write(reject)
-	if err := marker.Close(); err != nil {
-		return err
-	}
-	if writeErr != nil {
-		return writeErr
 	}
 	conflictNames := skel.NewList()
 	for _, name := range propertyNames(conflicted) {

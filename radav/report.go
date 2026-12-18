@@ -116,16 +116,14 @@ func (session *Session) GetLocations(ctx context.Context, name string, peg svn.R
 }
 
 func (session *Session) GetLocationSegments(ctx context.Context, name string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
-	if err := validateRelpath(name); err != nil {
-		return err
-	}
-	rawURL, err := session.reportURL(ctx, peg)
+	// The path may be readable even when the session root is not.
+	rawURL, _, err := session.revisionURL(ctx, peg, name)
 	if err != nil {
 		return err
 	}
 	var body strings.Builder
 	body.WriteString(`<S:get-location-segments xmlns:S="svn:">`)
-	xmlText(&body, "S:path", name)
+	xmlText(&body, "S:path", "")
 	xmlText(&body, "S:peg-revision", strconv.FormatInt(int64(peg), 10))
 	xmlText(&body, "S:start-revision", strconv.FormatInt(int64(start), 10))
 	xmlText(&body, "S:end-revision", strconv.FormatInt(int64(end), 10))

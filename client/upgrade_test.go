@@ -75,6 +75,9 @@ func TestUpgradeEntries(t *testing.T) {
 			if err := c.Upgrade(ctx, root); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := os.Stat(filepath.Join(admin, "legacy")); !os.IsNotExist(err) {
+				t.Fatalf("obsolete admin backup: %v", err)
+			}
 			if data, _ := os.ReadFile(filepath.Join(root, "f")); string(data) != "edited" {
 				t.Fatal("local edit lost")
 			}

@@ -56,6 +56,55 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 	}
 }
 
+func TestDamagedDatabase(t *testing.T) {
+	for name, code := range map[string]svn.Code{"missing": svn.ErrWCCorrupt, "corrupt": svn.ErrWCCorrupt, "empty": svn.ErrSQLiteError} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			db, err := Create(t.Context(), root, CreateOptions{RepositoryRoot: "file:///repo", RepositoryUUID: "uuid"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			db.Close()
+			switch name {
+			case "missing":
+				err = os.Remove(db.path)
+			case "empty":
+				err = os.Truncate(db.path, 0)
+			default:
+				err = os.WriteFile(db.path, []byte("not a database file"), 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Open(t.Context(), root, Options{}); !errors.Is(err, code) {
+				t.Fatalf("open: %v", err)
+			}
+		})
+	}
+}
+
+func TestCleanupLocked(t *testing.T) {
+	ctx, root := t.Context(), t.TempDir()
+	db, err := Create(ctx, root, CreateOptions{RepositoryRoot: "file:///repo", RepositoryUUID: "uuid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.AcquireLock(ctx, root, -1); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "unversioned")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CleanupWithOptions(ctx, CleanupOptions{RemoveUnversioned: true}); !errors.Is(err, svn.ErrWCLocked) {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSQLiteDSNForWindowsDrive(t *testing.T) {
 	got := sqliteDSNForOS(`C:\Users\runner\working\.svn\wc.db`, "rwc", "windows")
 	if got != "file:///C:/Users/runner/working/.svn/wc.db?mode=rwc" {

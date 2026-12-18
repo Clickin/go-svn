@@ -2,7 +2,9 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/ra"
@@ -108,10 +110,21 @@ func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, 
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
+	target, err := database.Info(ctx, targetPath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		name, _ := filepath.Abs(targetPath)
+		return svn.InvalidRevnum, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", name))
+	}
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	if target.Schedule == wc.ScheduleAdd && !target.Copied {
+		return svn.InvalidRevnum, svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot switch '%s' because it is not in the repository yet", target.Path))
+	}
 	if strings.HasPrefix(switchURL, "^/") {
 		switchURL = database.RepositoryRoot() + switchURL[1:]
 	}
-	if !options.IgnoreAncestry || strings.Contains(switchURL, "@") {
+	if !options.IgnoreAncestry || strings.Contains(switchURL, "@") || !strings.HasPrefix(switchURL, database.RepositoryRoot()+"/") {
 
 		from, err := client.resolveTarget(ctx, targetPath, InfoOptions{})
 		if err != nil {
@@ -128,7 +141,14 @@ func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, 
 		}
 		defer to.close()
 		if from.repositoryRoot != to.repositoryRoot {
-			return svn.InvalidRevnum, svn.ErrRAReposRootURLMismatch
+			uuid, err := to.session.UUID(ctx)
+			if err != nil {
+				return svn.InvalidRevnum, err
+			}
+			if uuid == database.RepositoryUUID() {
+				return svn.InvalidRevnum, svn.ErrRAReposRootURLMismatch
+			}
+			return svn.InvalidRevnum, svn.NewError(svn.ErrRAUUIDMismatch, fmt.Sprintf("'svn switch' does not support switching a working copy to a different repository: Repository UUID '%s' doesn't match expected UUID '%s'", uuid, database.RepositoryUUID()))
 		}
 		if !options.IgnoreAncestry {
 			common, err := youngestCommonLocation(ctx, from, to)

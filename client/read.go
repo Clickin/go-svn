@@ -149,6 +149,38 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 	return against, nil
 }
 
+func (client *Client) catBase(ctx context.Context, name string, destination io.Writer, options CatOptions) error {
+	db, err := wc.Open(ctx, name, wc.Options{Callbacks: client.Callbacks})
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	info, err := db.Info(ctx, name)
+	if err != nil {
+		return err
+	}
+	if info.Presence == wc.PresenceNotPresent {
+		return svn.ErrWCPathNotFound
+	}
+	if info.Kind == svn.NodeDir {
+		return svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("'%s' refers to a directory", info.Path))
+	}
+	base, err := db.OpenTextBase(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer base.Close()
+	eol := options.EOL
+	if eol == "" {
+		eol = string(info.BaseProperties[props.EOLStyle])
+	}
+	var keywords props.KeywordValues
+	if !options.IgnoreKeywords {
+		keywords = props.ParseKeywords(string(info.BaseProperties[props.Keywords]), props.KeywordContext{Author: info.ChangedAuthor, Basename: filepath.Base(name), Date: info.ChangedDate, Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL})
+	}
+	return props.Translate(base, destination, eol, keywords, true, true)
+}
+
 type CatOptions struct {
 	InfoOptions
 	IgnoreKeywords bool
@@ -159,12 +191,39 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 	if destination == nil {
 		return fmt.Errorf("%w: nil cat destination", svn.ErrIncorrectParams)
 	}
+	name, peg, err := splitPegTarget(targetValue)
+	if err != nil {
+		return err
+	}
+	rev := options.Revision.Kind
+	if rev == svn.RevisionUnspecified {
+		rev = peg.Kind
+	}
+	if !svnpath.IsURL(name) && (peg.Kind == svn.RevisionUnspecified || peg.Kind == svn.RevisionBase || peg.Kind == svn.RevisionWorking) && (rev == svn.RevisionUnspecified || rev == svn.RevisionBase) {
+		err := client.catBase(ctx, name, destination, options)
+		if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrWCNotWorkingCopy) {
+			abs, _ := filepath.Abs(name)
+			return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", abs))
+		}
+		return err
+	}
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
 		return err
 	}
 	defer target.close()
-	if target.workingInfo != nil && options.Revision.Kind == svn.RevisionWorking {
+	if target.workingInfo != nil && target.workingInfo.Kind == svn.NodeDir {
+		return svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("'%s' refers to a directory", target.workingInfo.Path))
+	}
+	if target.workingInfo != nil && rev == svn.RevisionWorking {
+		if len(target.workingInfo.WorkingProperties[props.Special]) != 0 {
+			link, err := os.Readlink(target.workingInfo.Path)
+			if err != nil {
+				return err
+			}
+			_, err = destination.Write(props.EncodeSpecial(link))
+			return err
+		}
 		input, err := os.Open(target.workingInfo.Path)
 		if err != nil {
 			return err
@@ -175,6 +234,9 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 	}
 	var contents bytes.Buffer
 	_, properties, err := target.session.GetFile(ctx, target.path, target.revision, &contents, true)
+	if errors.Is(err, svn.ErrFSNotFile) {
+		return svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("URL '%s' refers to a directory", svnpath.URICanonicalize(target.url)))
+	}
 	if err != nil {
 		return err
 	}
@@ -561,7 +623,11 @@ func (client *Client) WalkTargets(ctx context.Context, value string, revision sv
 		if _, err = db.Info(ctx, value); err != nil {
 			return err
 		}
-		return db.WalkProperties(ctx, value, depth, wc.PropertiesWorking, func(name string, _ svn.Props) error {
+		layer := wc.PropertiesWorking
+		if revision.Kind == svn.RevisionBase {
+			layer = wc.PropertiesBase
+		}
+		return db.WalkProperties(ctx, value, depth, layer, func(name string, _ svn.Props) error {
 			return visit(filepath.Join(db.RootPath(), filepath.FromSlash(name)))
 		})
 	}
@@ -639,6 +705,9 @@ func (client *Client) PropList(ctx context.Context, targetValue string, options 
 			layer = wc.PropertiesBase
 		}
 		return db.PropList(ctx, targetValue, layer)
+	}
+	if svnpath.IsURL(targetValue) && options.Revision.Kind == svn.RevisionPrevious {
+		return nil, svn.ErrClientVersionedPathRequired
 	}
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
