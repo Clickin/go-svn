@@ -249,8 +249,15 @@ func (d *diffDir) OpenFile(_ context.Context, name string, _ svn.Revnum) (delta.
 func (d *diffDir) AddFile(_ context.Context, name string, c *delta.CopySource) (delta.FileEditor, error) {
 	return &diffFile{diffItem: diffItem{e: d.e, name: name, added: true, copyFrom: c}}, nil
 }
-func (d *diffDir) AbsentFile(context.Context, string) error      { return nil }
-func (d *diffDir) AbsentDirectory(context.Context, string) error { return nil }
+func (d *diffDir) AbsentFile(ctx context.Context, name string) error {
+	return d.AbsentDirectory(ctx, name)
+}
+func (d *diffDir) AbsentDirectory(ctx context.Context, name string) error {
+	if m := d.e.merge; m != nil && d.e.directory {
+		return m.node(ctx, name, diffNode{}, diffNode{})
+	}
+	return nil
+}
 func (n *diffItem) ChangeProp(_ context.Context, key string, v []byte) error {
 	if svn.IsRegularProp(key) {
 		if n.changes == nil {

@@ -206,6 +206,51 @@ func TestClientParity(t *testing.T) {
 	})
 }
 
+func TestExternalCommands(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := repo.URL()
+	runCLI(t, "co", url, "wc")
+	t.Run("parents", func(t *testing.T) {
+		if out := runCLI(t, "mkdir", "--parents", "wc/lib/sub"); !strings.Contains(out, "wc/lib\n") {
+			t.Error(out)
+		}
+	})
+	runCLI(t, "mkdir", "wc/project")
+	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "ps", "svn:externals", "^/lib@1 vendor", "wc/project")
+	runCLI(t, "ci", "-mext", "wc")
+	runCLI(t, "up", "wc")
+	t.Run("ls", func(t *testing.T) {
+		if out := runCLI(t, "ls", "--include-externals", url+"/project"); !strings.Contains(out, "Listing external 'vendor'") || !strings.Contains(out, "sub/") {
+			t.Error(out)
+		}
+	})
+	t.Run("status", func(t *testing.T) {
+		if out := runCLI(t, "st", "-u", "wc"); !strings.Contains(out, "Performing status on external item") || !strings.Contains(out, "Status against revision:      1") {
+			t.Error(out)
+		}
+	})
+	t.Run("exclude", func(t *testing.T) {
+		out := runCLI(t, "up", "--set-depth=exclude", "wc/project")
+		if !strings.Contains(out, "Removed external") {
+			t.Error(out)
+		}
+	})
+	t.Run("unversioned", func(t *testing.T) {
+		if err := os.WriteFile("wc/private", nil, 0644); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "rm", "--force", "wc/private")
+		if _, err := os.Stat("wc/private"); !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestUpdateMoveAndConflicts(t *testing.T) {
 	t.Chdir(t.TempDir())
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})

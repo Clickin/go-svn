@@ -40,11 +40,13 @@ const (
 )
 
 type StatusOptions struct {
-	IncludeHiddenDeletes bool // Include the old tree below a replacement file for diff.
+	Excluded             func(path string) // Report sparse or server-excluded nodes without probing disk.
+	IncludeHiddenDeletes bool              // Include the old tree below a replacement file for diff.
 	Depth                svn.Depth
 	Verbose              bool
 	NoIgnore             bool
 	IncludeExternals     bool
+	ExternalStatus       func(path string, against svn.Revnum) // Finished a nested directory external.
 	GlobalIgnores        []string
 	Config               *config.Config
 	ShowUpdates          bool
@@ -116,6 +118,9 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 			return err
 		}
 		if info.Presence == PresenceExcluded || info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.OperationDepth == 0 {
+			if options.Excluded != nil && info.Presence != PresenceNotPresent {
+				options.Excluded(info.Path)
+			}
 			continue
 		}
 		status, err := database.statusForInfo(ctx, info)

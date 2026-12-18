@@ -342,22 +342,83 @@ func (database *Database) ExternalPath(local string) (string, error) {
 	return name, nil
 }
 
+// RemoveDirectoryExternal detaches a clean nested WC, leaving unversioned
+// files and independently registered child externals in place.
+func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
+	for _, dir := range []string{targetPath, filepath.Join(targetPath, ".svn")} {
+		st, err := os.Lstat(dir)
+		if os.IsNotExist(err) || err == nil && !st.IsDir() {
+			return svn.ErrWCObstructedUpdate
+		}
+		if err != nil {
+			return err
+		}
+	}
+	nested, err := Open(ctx, targetPath, Options{})
+	if err != nil {
+		return err
+	}
+	if nested.RootPath() != targetPath {
+		nested.Close()
+		return svn.ErrWCObstructedUpdate
+	}
+	var paths []*Status
+	err = nested.Status(ctx, targetPath, StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *Status) error {
+		switch s.NodeStatus {
+		case StatusUnversioned, StatusIgnored, StatusExternal:
+			return nil
+		case StatusNormal, StatusMissing:
+			if !s.Conflicted && !s.Switched && s.TextStatus != StatusModified && s.PropertyStatus != StatusModified {
+				paths = append(paths, s)
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: %s has local modifications", svn.ErrClientModified, s.Path)
+	})
+	closeErr := nested.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	for i := len(paths) - 1; i >= 0; i-- {
+		s := paths[i]
+		if s.Kind == svn.NodeDir {
+			if s.Path != targetPath {
+				_ = removeDirectory(s.Path, false)
+			}
+		} else if err := removeFile(s.Path); err != nil {
+			return err
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(targetPath, ".svn")); err != nil {
+		return err
+	}
+	return removeDirectory(targetPath, false)
+}
+
 func (database *Database) RemoveExternal(ctx context.Context, external External, force bool) error {
 	targetPath, err := database.ExternalPath(external.LocalPath)
 	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(targetPath); os.IsNotExist(err) {
-		return nil
-	} else if err != nil {
-		return err
+	_, statErr := os.Lstat(targetPath)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return statErr
 	}
 	if external.Kind == svn.NodeFile {
 		info, err := database.Info(ctx, targetPath)
+		if errors.Is(err, svn.ErrWCPathNotFound) && os.IsNotExist(statErr) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
 		if !info.FileExternal {
+			if info.Presence == PresenceNotPresent {
+				return nil
+			}
 			return svn.ErrWCObstructedUpdate
 		}
 		if !force {
@@ -372,27 +433,13 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1`, database.wcID, external.LocalPath); err != nil {
 			return err
 		}
-	} else {
-		// A recorded definition need not have been successfully installed.
-		nested, err := Open(ctx, targetPath, Options{})
-		if err != nil {
+		if err := removeFile(targetPath); err != nil {
 			return err
 		}
-		if nested.RootPath() != targetPath {
-			nested.Close()
-			return svn.ErrWCObstructedUpdate
-		}
-		err = nested.checkDeleteSafe(ctx, targetPath)
-		closeErr := nested.Close()
-		if err != nil {
+	} else if statErr == nil {
+		if err := RemoveDirectoryExternal(ctx, targetPath); err != nil {
 			return err
 		}
-		if closeErr != nil {
-			return closeErr
-		}
-	}
-	if err := os.RemoveAll(targetPath); err != nil {
-		return err
 	}
 	_, err = database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)
 	return err

@@ -424,6 +424,7 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
 	messageFile := flags.String("file", "", "log message file")
+	ignore := flags.Bool("ignore-externals", false, "skip external checkouts")
 	pin := flags.Bool("pin-externals", false, "pin externals")
 	parents := flags.Bool("parents", false, "create parents")
 	if move {
@@ -450,7 +451,7 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move URL '%s' into itself", dst))
 	}
 	if !isURL(dst) {
-		return cmd.client.CopyToWCWithOptions(ctx, sources, dst, rev, *parents, move, client.CopyURLOptions{PinExternals: *pin})
+		return cmd.client.CopyToWCWithOptions(ctx, sources, dst, rev, *parents, move, client.CopyURLOptions{PinExternals: *pin, IgnoreExternals: *ignore})
 	}
 	msg, err := cmd.logMessage(*message, *messageFile)
 	if err != nil {
@@ -559,7 +560,16 @@ func (cmd *command) resolve(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, target := range flags.Args() {
-		if err := cmd.client.ResolveConflicts(ctx, target, depth, func(context.Context, client.ConflictDescription) (wc.ConflictChoice, error) { return choice, nil }); err != nil {
+		var victim string
+		err := cmd.client.ResolveConflicts(ctx, target, depth, func(_ context.Context, d client.ConflictDescription) (wc.ConflictChoice, error) {
+			victim = d.Path
+			return choice, nil
+		})
+		if errors.Is(err, svn.ErrClientConflictOptionNotApplicable) {
+			fmt.Fprintf(cmd.stderr, "%s: warning: W195024: Inapplicable conflict resolution option given for conflicted path '%s'\n", diagnosticName(), victim)
+			return svn.NewError(svn.ErrWCConflictResolverFailure, "Failure occurred resolving one or more conflicts")
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -708,7 +718,7 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	revprops := commitProperties(flags)
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
-	parents := flags.Bool("parents", false, "create parents")
+	parents := flags.Bool("parents", true, "create parents")
 	noIgnore := flags.Bool("no-ignore", false, "disregard ignores")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -815,6 +825,9 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 			}
 		}
 		if !two || flags.NArg() == 3 {
+			if flags.Arg(flags.NArg()-1) == "" {
+				flags.Args()[flags.NArg()-1] = "."
+			}
 			p := flags.Arg(flags.NArg() - 1)
 			if _, err := os.Lstat(p); os.IsNotExist(err) {
 				return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", p))

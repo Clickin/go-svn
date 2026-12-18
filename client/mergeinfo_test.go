@@ -22,7 +22,7 @@ func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
 	rootURL := repository.URL()
 	instance := client.New(nil)
 	_, err = instance.Mucc(ctx, rootURL, []client.Action{
-		{Kind: client.ActionMkdir, Path: "trunk"}, {Kind: client.ActionMkdir, Path: "trunk/child"},
+		{Kind: client.ActionMkdir, Path: "other"}, {Kind: client.ActionMkdir, Path: "trunk"}, {Kind: client.ActionMkdir, Path: "trunk/child"},
 		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: props.Mergeinfo, PropertyValue: []byte("/source:1-3,5*")},
 	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("seed")}})
 	if err != nil {
@@ -61,5 +61,19 @@ func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
 	}
 	if len(info.WorkingProperties[props.Mergeinfo]) != 0 {
 		t.Fatalf("redundant explicit mergeinfo was not elided: %q", info.WorkingProperties[props.Mergeinfo])
+	}
+	if _, err := instance.Switch(ctx, child, rootURL+"/other", 1, wc.UpdateOptions{Depth: svn.DepthInfinity, IgnoreAncestry: true}); err != nil {
+		t.Fatal(err)
+	}
+	switched, err := instance.WorkingCopyMergeinfo(ctx, child, mergeinfo.InheritanceInherited)
+	if err != nil || switched.Inherited {
+		t.Fatalf("switched inheritance = %+v, %v", switched, err)
+	}
+	if err := instance.SetWorkingCopyMergeinfo(ctx, child, inherited.Mergeinfo, true); err != nil {
+		t.Fatal(err)
+	}
+	explicit, err := instance.WorkingCopyMergeinfo(ctx, child, mergeinfo.InheritanceExplicit)
+	if err != nil || mergeinfo.String(explicit.Mergeinfo) != "/source/child:1-3" {
+		t.Fatalf("incorrect switched elision %+v %v", explicit, err)
 	}
 }

@@ -111,9 +111,16 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 }
 
 // Include locally set and just-committed definitions even on an empty edit.
-func (editor *updateEditor) collectExternals(ctx context.Context) error {
-	db := editor.database
-	target := editor.relpath(editor.repositoryTarget)
+// RefreshExternals registers definitions inherited by a repository copy.
+func (db *Database) RefreshExternals(ctx context.Context, targetPath string) error {
+	target, err := db.localRelpath(targetPath)
+	if err != nil {
+		return err
+	}
+	return db.collectExternals(ctx, target, "", "")
+}
+
+func (db *Database) collectExternals(ctx context.Context, target, base, anchor string) error {
 	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
  FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
  WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal'
@@ -140,7 +147,7 @@ func (editor *updateEditor) collectExternals(ctx context.Context) error {
 			return err
 		}
 		if d.repos == "" && d.local != "" {
-			d.repos = path.Join(editor.repositoryBase, strings.TrimPrefix(d.local, editor.anchor))
+			d.repos = path.Join(base, strings.TrimPrefix(d.local, anchor))
 		}
 		d.value = properties[props.Externals]
 		dirs = append(dirs, d)

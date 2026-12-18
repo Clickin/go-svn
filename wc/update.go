@@ -132,6 +132,23 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 			}
 			return svn.InvalidRevnum, svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot exclude '%s': it is a %s", info.Path, reason))
 		}
+		if !options.IgnoreExternals {
+			externals, err := database.Externals(ctx)
+			if err != nil {
+				return svn.InvalidRevnum, err
+			}
+			for _, ext := range externals {
+				if !svnpath.RelpathIsAncestor(target, ext.DefinitionPath) || !svnpath.RelpathIsAncestor(ext.DefinitionPath, ext.LocalPath) {
+					continue
+				}
+				if err := database.RemoveExternal(ctx, ext, false); err != nil {
+					return svn.InvalidRevnum, err
+				}
+				if options.Notify != nil {
+					options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.wcRoot, filepath.FromSlash(ext.LocalPath))})
+				}
+			}
+		}
 		if err := database.checkDepthPrune(ctx, target, svn.DepthExclude); err != nil {
 			return svn.InvalidRevnum, err
 		}

@@ -23,11 +23,9 @@ func (client *Client) Add(ctx context.Context, targetPath string, options wc.Add
 }
 
 func (client *Client) Mkdir(ctx context.Context, targetPath string, parents bool) error {
-	err := withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Mkdir(ctx, targetPath, parents) })
-	if err == nil {
-		client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: targetPath, Kind: svn.NodeDir})
-	}
-	return err
+	return withDatabase(ctx, targetPath, func(database *wc.Database) error {
+		return database.MkdirWithNotify(ctx, targetPath, parents, client.notify)
+	})
 }
 
 func (client *Client) Delete(ctx context.Context, targetPath string, options wc.DeleteOptions) error {
@@ -80,7 +78,7 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 			if move {
 				return svn.ErrUnsupportedFeature
 			}
-			if err := client.copyURLToWC(ctx, source, destination, revision, parents, opts.PinExternals); err != nil {
+			if err := client.copyURLToWC(ctx, source, destination, revision, parents, opts); err != nil {
 				return err
 			}
 			continue
@@ -110,7 +108,10 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 			if err := db.CopyWithParents(ctx, raw, dst, parents, client.notify); err != nil {
 				return err
 			}
-			return applyPins(ctx, db, dst, pins)
+			if len(pins) == 0 {
+				return nil
+			}
+			return withDatabase(ctx, dst, func(dest *wc.Database) error { return applyPins(ctx, dest, dst, pins) })
 		})
 		if err != nil {
 			return err
@@ -137,9 +138,9 @@ func applyPins(ctx context.Context, db *wc.Database, dst string, pins []Action) 
 
 // CopyURLToWC schedules a repository snapshot for addition, defaulting to the source peg.
 func (client *Client) CopyURLToWC(ctx context.Context, source, destination string, revision svn.Revision, parents bool) error {
-	return client.copyURLToWC(ctx, source, destination, revision, parents, false)
+	return client.copyURLToWC(ctx, source, destination, revision, parents, CopyURLOptions{})
 }
-func (client *Client) copyURLToWC(ctx context.Context, source, destination string, revision svn.Revision, parents, pin bool) error {
+func (client *Client) copyURLToWC(ctx context.Context, source, destination string, revision svn.Revision, parents bool, opts CopyURLOptions) error {
 	raw, peg, err := splitPegTarget(source)
 	if err != nil {
 		return err
@@ -161,7 +162,7 @@ func (client *Client) copyURLToWC(ctx context.Context, source, destination strin
 	}
 	return withDatabase(ctx, filepath.Dir(destination), func(db *wc.Database) error {
 		var pins []Action
-		if pin {
+		if opts.PinExternals {
 			pins, err = client.pinnedExternalActions(ctx, target.url, ".", target.revision)
 			if err != nil {
 				return err
@@ -170,7 +171,18 @@ func (client *Client) copyURLToWC(ctx context.Context, source, destination strin
 		if err := db.CopyFromRepository(ctx, target.session, destination, target.revision, parents, client.notify); err != nil {
 			return err
 		}
-		return applyPins(ctx, db, destination, pins)
+		if err := applyPins(ctx, db, destination, pins); err != nil || opts.IgnoreExternals {
+			return err
+		}
+		if err := db.RefreshExternals(ctx, destination); err != nil {
+			return err
+		}
+		return client.processExternals(ctx, db, destination, wc.UpdateOptions{Depth: svn.DepthInfinity, Notify: func(n notify.Notify) {
+			if n.Action == notify.ActionExternalEnd {
+				n.Copied = true
+			}
+			client.notify(n)
+		}}, make(map[string]bool))
 	})
 }
 

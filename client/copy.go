@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/mergeinfo"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -138,6 +140,19 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 			actions = append(actions, Action{Kind: ActionDelete, Path: source, Revision: head})
 		}
 		actions = append(actions, Action{Kind: ActionCopy, Path: dst, Source: target.url, Revision: target.revision, NodeKind: kind})
+		// libsvn_client/copy.c:1501. A repository copy preserves source
+		// inheritance even when its new parent has different mergeinfo.
+		srcPath, err := repositoryActionPath(root, target.url)
+		if err != nil {
+			return nil, err
+		}
+		catalog, err := session.GetMergeinfo(ctx, []string{srcPath}, target.revision, mergeinfo.InheritanceInherited, false)
+		if err != nil {
+			return nil, err
+		}
+		for _, info := range catalog {
+			actions = append(actions, Action{Kind: ActionSetProperty, Path: dst, PropertyName: props.Mergeinfo, PropertyValue: []byte(mergeinfo.String(info)), NodeKind: kind})
+		}
 		if opts.PinExternals && kind == svn.NodeDir {
 			pinned, err := client.pinnedExternalActions(ctx, target.url, dst, target.revision)
 			if err != nil {

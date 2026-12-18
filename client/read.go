@@ -132,8 +132,18 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 		} else if err != nil {
 			return against, err
 		}
-		if _, err := client.Status(ctx, p, revision, child, receive); err != nil {
+		externalRev := revision
+		if ext.Operative.Kind != svn.RevisionUnspecified {
+			externalRev = ext.Operative
+		} else if ext.Peg.Kind != svn.RevisionUnspecified {
+			externalRev = ext.Peg
+		}
+		rev, err := client.Status(ctx, p, externalRev, child, receive)
+		if err != nil {
 			return against, err
+		}
+		if options.ExternalStatus != nil {
+			options.ExternalStatus(p, rev)
 		}
 	}
 	return against, nil
@@ -196,22 +206,35 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 
 type ListOptions struct {
 	InfoOptions
-	Depth      svn.Depth
-	Patterns   []string
-	Fields     svn.DirentFields
-	FetchLocks bool
+	Depth            svn.Depth
+	Patterns         []string
+	Fields           svn.DirentFields
+	FetchLocks       bool
+	IncludeExternals bool
 }
 
 type ListEntry struct {
-	Path  string
-	URL   string
-	Entry svn.Dirent
-	Lock  *svn.Lock
+	Path                              string
+	URL                               string
+	Entry                             svn.Dirent
+	Lock                              *svn.Lock
+	ExternalParentURL, ExternalTarget string
 }
 
 func (client *Client) List(ctx context.Context, targetValue string, options ListOptions, callback func(ListEntry) error) error {
+	return client.list(ctx, targetValue, options, callback, make(map[string]bool))
+}
+
+func (client *Client) list(ctx context.Context, targetValue string, options ListOptions, callback func(ListEntry) error, visiting map[string]bool) error {
 	if callback == nil {
 		return fmt.Errorf("%w: nil list callback", svn.ErrIncorrectParams)
+	}
+	if options.Revision.Kind == svn.RevisionUnspecified {
+		_, peg, err := splitPegTarget(targetValue)
+		if err != nil {
+			return err
+		}
+		options.Revision = peg
 	}
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
@@ -249,7 +272,7 @@ func (client *Client) List(ctx context.Context, targetValue string, options List
 				locks[strings.TrimPrefix(lock.Path, "/")] = lock
 			}
 		}
-		if len(patterns) == 0 {
+		if svnutf.Matches(patterns, svnpath.URIBasename(target.url)) {
 			item, err := target.session.Stat(ctx, target.path, target.revision)
 			if err != nil {
 				return err
@@ -261,18 +284,84 @@ func (client *Client) List(ctx context.Context, targetValue string, options List
 			}
 		}
 	}
-	return target.listChildren(ctx, patterns, depth, fields, func(name string, entry *svn.Dirent) error {
+	var dirs []string
+	filter := patterns
+	if options.IncludeExternals {
+		if visiting[target.url] {
+			return svn.ErrClientCycleDetected
+		}
+		visiting[target.url] = true
+		defer delete(visiting, target.url)
+		kind, err := target.session.CheckPath(ctx, target.path, target.revision)
+		if err != nil {
+			return err
+		}
+		if kind == svn.NodeDir {
+			dirs = append(dirs, "")
+		}
+		if depth == svn.DepthInfinity {
+			// A non-matching directory may still define matching externals.
+			filter = nil
+		}
+	}
+	err = target.listChildren(ctx, filter, depth, fields, func(name string, entry *svn.Dirent) error {
 		url := target.url
 		if name == "" {
 			name = svnpath.URIBasename(target.url)
 		} else {
 			url = joinRepositoryURL(target.url, name)
 		}
+		if options.IncludeExternals && depth == svn.DepthInfinity && entry.Kind == svn.NodeDir {
+			dirs = append(dirs, name)
+		}
+		if !svnutf.Matches(patterns, name) {
+			return nil
+		}
 		copy := *entry
 		copy.Path = name
 		rel, _ := svnpath.URISkipAncestor(target.repositoryRoot, url)
 		return callback(ListEntry{Path: name, URL: url, Entry: copy, Lock: locks[rel]})
 	})
+	if err != nil {
+		return err
+	}
+	for _, dir := range dirs {
+		parent := target.url
+		p := target.path
+		if dir != "" {
+			parent = joinRepositoryURL(parent, dir)
+			p = path.Join(p, dir)
+		}
+		_, _, properties, err := target.session.GetDir(ctx, p, target.revision, 0)
+		if err != nil {
+			return err
+		}
+		defs, err := wc.ParseExternals(string(properties[props.Externals]))
+		if err != nil {
+			return err
+		}
+		for _, def := range defs {
+			url, err := resolveExportExternalURL(target.repositoryRoot, parent, def.URL)
+			if err != nil {
+				return err
+			}
+			child := options
+			child.InfoOptions = InfoOptions{Revision: def.OperativeRevision, PegRevision: def.PegRevision}
+			if child.Revision.Kind == svn.RevisionUnspecified {
+				child.Revision = def.PegRevision
+			}
+			err = client.list(ctx, url+"@", child, func(entry ListEntry) error {
+				if entry.ExternalTarget == "" {
+					entry.ExternalParentURL, entry.ExternalTarget = parent, def.LocalPath
+				}
+				return callback(entry)
+			}, visiting)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Ported from subversion/libsvn_client/list.c (1.15.0): list_receiver.

@@ -647,6 +647,9 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 			if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
 				return err
 			}
+			if _, err := transaction.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+				return err
+			}
 			// The parent still describes its old revision. Report the missing child on update.
 			if !deletedAncestor(nodes, relpath) {
 				if _, err := transaction.ExecContext(ctx, `INSERT INTO NODES

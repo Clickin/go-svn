@@ -30,7 +30,7 @@ type automaticMerge struct {
 	sourceHistory, targetHistory mergeinfo.Mergeinfo
 	sourceURL, targetURL         string
 	targetBase                   svn.Revnum
-	targetGap                    bool
+	targetGap, localAdd          bool
 }
 
 func (client *Client) findAutomaticMerge(ctx context.Context, source, target string) (automaticMerge, error) {
@@ -52,6 +52,10 @@ func (client *Client) findAutomaticMerge(ctx context.Context, source, target str
 		return s, err
 	}
 	defer b.close()
+	if b.workingInfo != nil && b.workingInfo.Schedule == wc.ScheduleAdd && !b.workingInfo.Copied {
+		s.localAdd = true
+		return s, svn.ErrClientUnrelatedResources
+	}
 	if a.repositoryRoot != b.repositoryRoot {
 		return s, svn.ErrClientUnrelatedResources
 	}
@@ -90,12 +94,15 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 	if source.revision <= yca {
 		return yca, false, nil
 	}
-	catalog, err := target.session.GetMergeinfo(ctx, []string{target.path}, target.revision, mergeinfo.InheritanceInherited, false)
+	catalog, err := target.session.GetMergeinfo(ctx, []string{target.path}, target.revision, mergeinfo.InheritanceInherited, true)
 	if err != nil {
 		return 0, false, err
 	}
 	var merged mergeinfo.Rangelist
-	for _, info := range catalog {
+	for name, info := range catalog {
+		if strings.Trim(name, "/") != "" {
+			continue
+		}
 		for key, ranges := range history {
 			merged = append(merged, mergeinfo.IntersectRangelists(mergeinfo.Inheritable(info[key]), ranges, false)...)
 		}
@@ -108,13 +115,18 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 		return 0, false, svn.ErrRAIllegalURL
 	}
 	youngest, oldest, unsynced := yca, svn.InvalidRevnum, svn.InvalidRevnum
-	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: yca + 1}, func(entry *svn.LogEntry) error {
+	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: yca + 1, DiscoverChangedPaths: len(catalog) > 1}, func(entry *svn.LogEntry) error {
 		rev := entry.Revision
 		for _, span := range merged {
 			if span.Start < rev && rev <= span.End {
 				youngest = max(youngest, rev)
 				return nil
 			}
+		}
+		// A gap at the root may have been synchronized by subtree merges.
+		if len(catalog) > 1 && subtreeRevisionMerged(catalog, "/"+current, entry) {
+			youngest = max(youngest, rev)
+			return nil
 		}
 		// The readiness check concerns missing changes on the current target path.
 		for _, span := range history["/"+current] {
@@ -144,6 +156,35 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 	return youngest, false, nil
 }
 
+func subtreeRevisionMerged(catalog mergeinfo.Catalog, source string, entry *svn.LogEntry) bool {
+	found := false
+	for _, change := range entry.ChangedPaths {
+		rel, ok := svnpath.FspathSkipAncestor(source, change.Path)
+		if !ok {
+			continue
+		}
+		covered := false
+		for p := path.Clean(rel); p != "."; p = path.Dir(p) {
+			info, ok := catalog[p]
+			if !ok {
+				continue
+			}
+			for _, r := range info[path.Join(source, p)] {
+				if (r.Inheritable || p == rel) && r.Start < entry.Revision && entry.Revision <= r.End {
+					covered = true
+					break
+				}
+			}
+			break
+		}
+		if !covered {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 type WCMergeinfo struct {
 	Mergeinfo mergeinfo.Mergeinfo
 	Path      string
@@ -162,6 +203,7 @@ func (client *Client) WorkingCopyMergeinfo(ctx context.Context, targetPath strin
 		return nil, err
 	}
 	base := svn.InvalidRevnum
+	var child *wc.Info
 	for current := target; ; current = filepath.Dir(current) {
 		info, infoErr := database.Info(ctx, current)
 		if infoErr == nil {
@@ -173,7 +215,11 @@ func (client *Client) WorkingCopyMergeinfo(ctx context.Context, targetPath strin
 			} else if base.IsValid() && (base < info.ChangedRevision || base > info.Revision) {
 				break
 			}
-			if value, ok := info.WorkingProperties[props.Mergeinfo]; ok {
+			if child != nil && child.OperationDepth == 0 && child.RepositoryPath != path.Join(info.RepositoryPath, filepath.Base(child.Path)) {
+				break // A switched subtree has a different repository parent.
+			}
+			child = info
+			if value, ok := info.WorkingProperties[props.Mergeinfo]; ok && (current != target || inheritance != mergeinfo.InheritanceNearestAncestor) {
 				parsed, err := mergeinfo.Parse(string(value))
 				if err != nil {
 					return nil, err
@@ -216,15 +262,12 @@ func (client *Client) SetWorkingCopyMergeinfo(ctx context.Context, targetPath st
 	}
 	defer database.Close()
 	if elide {
-		parent := filepath.Dir(targetPath)
-		if parent != targetPath && strings.HasPrefix(parent, database.RootPath()) {
-			inherited, err := client.WorkingCopyMergeinfo(ctx, parent, mergeinfo.InheritanceInherited)
-			if err == nil {
-				adjusted := adjustInheritedMergeinfo(inherited.Mergeinfo, filepath.ToSlash(filepath.Base(targetPath)), true)
-				if mergeinfo.String(adjusted) == mergeinfo.String(value) {
-					return database.SetProperty(ctx, targetPath, props.Mergeinfo, nil, false)
-				}
-			}
+		ancestor, err := client.WorkingCopyMergeinfo(ctx, targetPath, mergeinfo.InheritanceNearestAncestor)
+		if err != nil {
+			return err
+		}
+		if ancestor.Inherited && mergeinfo.String(mergeinfo.InheritableMergeinfo(ancestor.Mergeinfo)) == mergeinfo.String(value) {
+			return database.SetProperty(ctx, targetPath, props.Mergeinfo, nil, false)
 		}
 	}
 	text := mergeinfo.String(value)

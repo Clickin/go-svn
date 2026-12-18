@@ -138,9 +138,13 @@ func resolveWCRevision(ctx context.Context, session ra.Session, info *wc.Info, r
 	switch revision.Kind {
 	case svn.RevisionUnspecified, svn.RevisionWorking, svn.RevisionBase:
 		return info.Revision, nil
-	case svn.RevisionCommitted:
-		return info.ChangedRevision, nil
-	case svn.RevisionPrevious:
+	case svn.RevisionCommitted, svn.RevisionPrevious:
+		if !info.ChangedRevision.IsValid() {
+			return svn.InvalidRevnum, svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("'%s' has no committed revision", info.Path))
+		}
+		if revision.Kind == svn.RevisionCommitted {
+			return info.ChangedRevision, nil
+		}
 		if info.ChangedRevision <= 0 {
 			return svn.InvalidRevnum, fmt.Errorf("%w: no previous revision for %s", svn.ErrClientBadRevision, info.Path)
 		}
@@ -386,7 +390,7 @@ func (client *Client) Info(ctx context.Context, targetValue string, options Info
 		return nil, err
 	}
 	if entry == nil {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, targetValue)
+		return nil, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("URL '%s' non-existent in revision %d", target.url, target.revision))
 	}
 	uuid, err := target.session.UUID(ctx)
 	if err != nil {

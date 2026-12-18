@@ -51,6 +51,7 @@ const (
 	ActionForeignCopyBegin
 	ActionResolvedText
 	ActionResolvedTree
+	ActionMoveBroken
 )
 
 type Notify struct {

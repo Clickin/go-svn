@@ -53,20 +53,21 @@ const (
 )
 
 type updateEditor struct {
-	database         *Database
-	anchor           string
-	repositoryBase   string
-	repositoryTarget string
-	links            map[string]string
-	options          UpdateOptions
-	target           svn.Revnum
-	aborted          bool
-	deleted          map[string]bool
-	copySources      map[string]nodeRow
-	original         map[string]nodeRow
-	transactionOpen  bool
-	shadowChanges    []notify.Notify
-	skipped          []string
+	database             *Database
+	anchor               string
+	repositoryBase       string
+	repositoryTarget     string
+	links                map[string]string
+	options              UpdateOptions
+	target               svn.Revnum
+	aborted              bool
+	deleted              map[string]bool
+	copySources          map[string]nodeRow
+	original             map[string]nodeRow
+	transactionOpen      bool
+	shadowChanges        []notify.Notify
+	skipped              []string
+	externalObstructions []string
 }
 
 type entryMetadata struct {
@@ -163,6 +164,33 @@ func (editor *updateEditor) OpenRoot(ctx context.Context, _ svn.Revnum) (delta.D
 	return &updateDirectory{editor: editor, path: "", props: info.BaseProperties.Clone(), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), depth: depth}, nil
 }
 
+// A skipped incoming file must be reported missing on the next update
+// if this edit also removed the obstructing external's definition.
+func (editor *updateEditor) retireFileExternal(ctx context.Context, name string) error {
+	db := editor.database
+	rel := editor.relpath(name)
+	var active bool
+	if err := db.sql.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=? AND local_relpath=?)", db.wcID, rel).Scan(&active); err != nil || active {
+		return err
+	}
+	info, err := db.Info(ctx, editor.localPath(name))
+	if err != nil {
+		return err
+	}
+	s, err := db.statusForInfo(ctx, info)
+	if err != nil {
+		return err
+	}
+	if s.NodeStatus != StatusNormal || s.PropertyStatus == StatusModified || s.Conflicted {
+		return svn.ErrWCLeftLocalMod
+	}
+	if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET presence='not-present',file_external=NULL,checksum=NULL,properties=NULL,repos_path=?,revision=? WHERE wc_id=? AND local_relpath=? AND op_depth=0 AND file_external=1`, editor.repositoryPath(name), editor.target, db.wcID, rel); err != nil {
+		return err
+	}
+	_, err = db.Enqueue(ctx, FileRemoveWork(rel))
+	return err
+}
+
 func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 	if editor.aborted {
 		return fmt.Errorf("%w: update was aborted", svn.ErrCancelled)
@@ -172,9 +200,15 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 		return err
 	}
 	if !editor.options.IgnoreExternals && editor.options.Depth == svn.DepthInfinity {
-		if err := editor.collectExternals(ctx); err != nil {
+		if err := editor.database.collectExternals(ctx, editor.relpath(editor.repositoryTarget), editor.repositoryBase, editor.anchor); err != nil {
 			editor.rollback()
 			return err
+		}
+		for _, name := range editor.externalObstructions {
+			if err := editor.retireFileExternal(ctx, name); err != nil {
+				editor.rollback()
+				return err
+			}
 		}
 	}
 	if err := editor.database.RunWorkQueue(ctx); err != nil {
@@ -788,6 +822,13 @@ func (directory *updateDirectory) AddFile(ctx context.Context, name string, sour
 		return &updateFile{editor: directory.editor, path: name, added: true, props: make(svn.Props), localModified: true, obstructed: true, shadowed: true}, nil
 	}
 	if info, err := directory.editor.database.Info(ctx, directory.editor.localPath(name)); err == nil {
+		if info.FileExternal {
+			directory.editor.externalObstructions = append(directory.editor.externalObstructions, name)
+			if fn := directory.editor.options.Notify; fn != nil {
+				fn(notify.Notify{Action: notify.ActionSkip, Path: info.Path})
+			}
+			return noopUpdateFile(ctx)
+		}
 		switch info.Schedule {
 		case ScheduleDelete:
 			return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), baseChecksum: info.Checksum, baseRevision: info.Revision, localDeleted: true}, nil

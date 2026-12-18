@@ -381,6 +381,7 @@ func (cmd *command) cat(ctx context.Context, args []string) error {
 
 func (cmd *command) list(ctx context.Context, args []string) error {
 	flags := newFlagSet("list", cmd.stderr)
+	include := flags.Bool("include-externals", false, "list externals")
 	var patterns []string
 	flags.Func("search", "match entry names against a glob", func(pattern string) error {
 		// svn/list-cmd.c:452-457 uses substring matching on Windows.
@@ -411,10 +412,23 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 		return err
 	}
 	result := listXML{}
+	missing := false
 	for _, target := range targets {
 		list := listXMLList{Path: target}
-		err := cmd.client.List(ctx, target, client.ListOptions{FetchLocks: *verbose, Patterns: patterns, InfoOptions: client.InfoOptions{Revision: parsedRevision}, Depth: *depth}, func(entry client.ListEntry) error {
-			if *xmlOutput {
+		var parent, external string
+		err := cmd.client.List(ctx, target, client.ListOptions{IncludeExternals: *include, FetchLocks: *verbose, Patterns: patterns, InfoOptions: client.InfoOptions{Revision: parsedRevision}, Depth: *depth}, func(entry client.ListEntry) error {
+			if entry.ExternalTarget != "" && (parent != entry.ExternalParentURL || external != entry.ExternalTarget) {
+				parent, external = entry.ExternalParentURL, entry.ExternalTarget
+				if *xmlOutput {
+					list.Externals = append(list.Externals, listXMLExternal{Parent: parent, Target: external})
+				} else {
+					fmt.Fprintf(cmd.stdout, "Listing external '%s' defined on '%s':\n", external, parent)
+				}
+			}
+			if *xmlOutput && entry.ExternalTarget != "" {
+				group := &list.Externals[len(list.Externals)-1]
+				group.Entries = append(group.Entries, makeListXMLEntry(entry))
+			} else if *xmlOutput {
 				list.Entries = append(list.Entries, makeListXMLEntry(entry))
 			} else if *verbose {
 				lock, size := " ", ""
@@ -430,13 +444,23 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 			}
 			return nil
 		})
+		if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrFSNotFound) {
+			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(err), err)
+			missing = true
+			continue
+		}
 		if err != nil {
 			return err
 		}
 		result.Lists = append(result.Lists, list)
 	}
 	if *xmlOutput {
-		return writeXML(cmd.stdout, result)
+		if err := writeXML(cmd.stdout, result); err != nil {
+			return err
+		}
+	}
+	if missing {
+		return svn.NewError(svn.ErrIllegalTarget, "Could not list all targets because some targets don't exist")
 	}
 	return nil
 }
@@ -475,7 +499,27 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 			return err
 		}
 		var statuses []*wc.Status
-		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{Depth: *depth, Verbose: *verbose, ShowUpdates: *updates, NoIgnore: *noIgnore, IncludeExternals: !*ignoreExternals}, func(status *wc.Status) error {
+		type externalStatus struct {
+			path    string
+			against svn.Revnum
+			entries []*wc.Status
+		}
+		var externals []externalStatus
+		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{ExternalStatus: func(p string, r svn.Revnum) {
+			if *xmlOutput {
+				return
+			}
+			group := externalStatus{path: displayPath(p), against: r}
+			for len(statuses) > 0 {
+				s := statuses[len(statuses)-1]
+				if s.NodeStatus == wc.StatusExternal || s.Path != group.path && !strings.HasPrefix(s.Path, group.path+string(filepath.Separator)) {
+					break
+				}
+				group.entries = append(group.entries, s)
+				statuses = statuses[:len(statuses)-1]
+			}
+			externals = append(externals, group)
+		}, Depth: *depth, Verbose: *verbose, ShowUpdates: *updates, NoIgnore: *noIgnore, IncludeExternals: !*ignoreExternals}, func(status *wc.Status) error {
 			copy := *status
 			rel, err := filepath.Rel(targetAbs, status.Path)
 			if err != nil {
@@ -515,9 +559,9 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 			return statuses[i].Path < statuses[j].Path
 		})
 		targetXML := statusXMLTarget{Path: target}
-		for _, status := range statuses {
+		printEntry := func(status *wc.Status) {
 			if *quiet && !status.Conflicted && (status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusNone || status.NodeStatus == wc.StatusExternal && !*verbose && status.RepositoryStatus == wc.StatusNone) {
-				continue
+				return
 			}
 			if *xmlOutput {
 				targetXML.Entries = append(targetXML.Entries, makeStatusXMLEntry(status))
@@ -538,10 +582,22 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 				}
 			}
 		}
+		for _, status := range statuses {
+			printEntry(status)
+		}
 		if *updates {
 			targetXML.Against = &commitXML{Revision: against}
 			if !*xmlOutput {
 				fmt.Fprintf(cmd.stdout, "Status against revision: %6d\n", against)
+			}
+		}
+		for _, ext := range externals {
+			fmt.Fprintf(cmd.stdout, "\nPerforming status on external item at '%s':\n", ext.path)
+			for i := len(ext.entries) - 1; i >= 0; i-- {
+				printEntry(ext.entries[i])
+			}
+			if *updates {
+				fmt.Fprintf(cmd.stdout, "Status against revision: %6d\n", ext.against)
 			}
 		}
 		result.Targets = append(result.Targets, targetXML)
@@ -871,9 +927,16 @@ type listXML struct {
 	Lists   []listXMLList `xml:"list"`
 }
 
-type listXMLList struct {
-	Path    string         `xml:"path,attr"`
+type listXMLExternal struct {
+	Parent  string         `xml:"parent_url,attr"`
+	Target  string         `xml:"target,attr"`
 	Entries []listXMLEntry `xml:"entry"`
+}
+
+type listXMLList struct {
+	Path      string            `xml:"path,attr"`
+	Entries   []listXMLEntry    `xml:"entry"`
+	Externals []listXMLExternal `xml:"external"`
 }
 
 type listXMLEntry struct {

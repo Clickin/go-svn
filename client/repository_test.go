@@ -19,6 +19,44 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+func TestCrossWorkingCopy(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	if _, err := c.Mucc(ctx, repo.URL(), []client.Action{{Kind: client.ActionMkdir, Path: "d"}, {Kind: client.ActionPut, Path: "d/f", Content: []byte("base")}}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("seed")}}); err != nil {
+		t.Fatal(err)
+	}
+	src, dst := filepath.Join(t.TempDir(), "src"), filepath.Join(t.TempDir(), "dst")
+	if _, err := c.Checkout(ctx, repo.URL()+"/d", src, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Checkout(ctx, repo.URL(), dst, 1, wc.UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(src, "f")
+	if err := os.WriteFile(file, []byte("local"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Copy(ctx, src, filepath.Join(dst, "copy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Move(ctx, file, filepath.Join(dst, "moved"), false); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"copy/f", "moved"} {
+		info, err := c.WorkingInfo(ctx, filepath.Join(dst, p))
+		if err != nil || !info.WorkingCopy.Copied || info.WorkingCopy.MovedFrom != "" {
+			t.Fatalf("copy: %+v %v", info, err)
+		}
+	}
+	if _, err := c.Commit(ctx, dst, wc.CommitOptions{Depth: svn.DepthInfinity, RevisionProperties: svn.Props{"svn:log": []byte("copies")}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCommitRepositoryRoot(t *testing.T) {
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})

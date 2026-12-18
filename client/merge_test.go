@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -277,6 +278,32 @@ func TestMergeTwoSources(t *testing.T) {
 	}
 }
 
+func TestCopyInheritedMergeinfo(t *testing.T) {
+	ctx := t.Context()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	url := repo.URL()
+	log := svn.Props{"svn:log": []byte("test")}
+	_, err = c.Mucc(ctx, url, []client.Action{
+		{Kind: client.ActionMkdir, Path: "dir"},
+		{Kind: client.ActionMkdir, Path: "dir/child"},
+		{Kind: client.ActionSetProperty, Path: "dir", PropertyName: props.Mergeinfo, PropertyValue: []byte("/source:1,2*")},
+	}, client.MuccOptions{RevisionProperties: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CopyToURL(ctx, url, []string{url + "/dir/child"}, "copy", svn.Revision{}, false, true, client.CopyURLOptions{RevisionProperties: log}); err != nil {
+		t.Fatal(err)
+	}
+	value, _, err := c.PropGet(ctx, url+"/copy", props.Mergeinfo, client.PropertyOptions{})
+	if err != nil || string(value) != "/source/child:1" {
+		t.Fatalf("inherited mergeinfo %q: %v", value, err)
+	}
+}
+
 func TestUpdateConflictReplay(t *testing.T) {
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
@@ -510,6 +537,20 @@ func TestMergeEditor(t *testing.T) {
 			}
 		})
 	}
+	t.Run("sparse", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "wc")
+		if _, err := c.Checkout(ctx, url+"/src", root, 3, wc.UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
+			t.Fatal(err)
+		}
+		opts := client.MergeOptions{Depth: svn.DepthInfinity, Ranges: []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 3}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 4}}}}
+		if err := c.Merge(ctx, url+"/src", root, opts); err != nil {
+			t.Fatal(err)
+		}
+		got, err := c.WorkingCopyMergeinfo(ctx, root, 0)
+		if err != nil || mergeinfo.String(got.Mergeinfo) != "/src:4*" {
+			t.Fatalf("sparse merge: %+v %v", got, err)
+		}
+	})
 	t.Run("shadowed", func(t *testing.T) {
 		w := filepath.Join(t.TempDir(), "wc")
 		if _, err := c.Checkout(ctx, url+"/src", w, 3, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
@@ -653,7 +694,7 @@ func TestMergeEditor(t *testing.T) {
 		if err := os.WriteFile(existing, []byte("unversioned"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if err := c.Merge(ctx, url+"/src", root, opts); !errors.Is(err, svn.ErrWCFoundConflict) {
+		if err := c.Merge(ctx, url+"/src", root, opts); !errors.Is(err, svn.ErrWCFoundConflict) || !strings.Contains(err.Error(), "r3:4 into\n") {
 			t.Fatalf("expected stop after first range, got %v", err)
 		}
 		mi, err := c.WorkingCopyMergeinfo(ctx, root, 0)

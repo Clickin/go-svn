@@ -53,7 +53,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 		}
 		visited[key] = true
 		if err := client.updateExternal(ctx, database, external, repositoryURL, destination, options, visited); err != nil {
-			if !errors.Is(err, svn.ErrRAIllegalURL) && !errors.Is(err, svn.ErrWCBadPath) && !errors.Is(err, svn.ErrWCPathFound) {
+			if !errors.Is(err, svn.ErrRAIllegalURL) && !errors.Is(err, svn.ErrWCBadPath) && !errors.Is(err, svn.ErrWCPathFound) && !errors.Is(err, svn.ErrWCPathUnexpectedStatus) && !errors.Is(err, svn.ErrWCNotWorkingCopy) {
 				return err
 			}
 			if options.Notify != nil {
@@ -95,7 +95,7 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 	for _, external := range previous {
 		if !present[external.LocalPath] {
 			err := database.RemoveExternal(ctx, external, options.Force)
-			if err != nil && !errors.Is(err, svn.ErrClientModified) {
+			if err != nil && !errors.Is(err, svn.ErrClientModified) && !errors.Is(err, svn.ErrWCObstructedUpdate) {
 				return err
 			}
 			if options.Notify != nil {
@@ -191,6 +191,13 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 	if kind != svn.NodeDir {
 		return fmt.Errorf("%w: %s", svn.ErrFSNotFound, repositoryURL)
 	}
+	if info, err := parent.Info(ctx, destination); err == nil {
+		if info.Presence == wc.PresenceNormal && info.Schedule != wc.ScheduleDelete {
+			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("The external '%s' is already a versioned path", destination))
+		}
+	} else if !errors.Is(err, svn.ErrWCPathNotFound) {
+		return err
+	}
 	err = client.updateDirectoryExternal(ctx, target.url, destination, revision, options, visited)
 	if err == nil && options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionExternalEnd, Path: destination, Revision: revision})
@@ -242,15 +249,18 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 			if err != nil {
 				return err
 			}
-			if uuid != info.RepositoryUUID {
-				return svn.ErrRAUUIDMismatch
-			}
 			root, err := session.RepositoryRoot(ctx)
 			if err != nil {
 				return err
 			}
-			if root != info.RepositoryRoot {
-				return svn.ErrRAReposRootURLMismatch
+			if uuid != info.RepositoryUUID || root != info.RepositoryRoot {
+				if err := database.Close(); err != nil {
+					return err
+				}
+				if err := wc.RemoveDirectoryExternal(ctx, destination); err != nil {
+					return err
+				}
+				return client.updateDirectoryExternal(ctx, repositoryURL, destination, revision, options, visited)
 			}
 			if err := session.Reparent(ctx, info.URL); err != nil {
 				return err
@@ -262,6 +272,11 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 			return err
 		}
 		return client.processExternals(ctx, database, destination, externalOptions, visited)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := os.Lstat(destination); err == nil {
+		return svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy", destination))
 	} else if !os.IsNotExist(err) {
 		return err
 	}

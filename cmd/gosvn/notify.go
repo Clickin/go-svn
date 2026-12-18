@@ -51,6 +51,10 @@ func (cmd *command) notify(event notify.Notify) {
 	switch event.Action {
 	case notify.ActionUpdateShadowed:
 		fmt.Fprintf(cmd.stdout, "   %c %s\n", event.ContentState, event.Path)
+	case notify.ActionMoveBroken:
+		fmt.Fprintf(cmd.stdout, "Breaking move with source path '%s'\n", event.Path)
+	case notify.ActionResolvedTree:
+		fmt.Fprintf(cmd.stdout, "Tree conflict at '%s' marked as resolved.\n", event.Path)
 	case notify.ActionResolved:
 		fmt.Fprintf(cmd.stdout, "Resolved conflicted state of '%s'\n", event.Path)
 	case notify.ActionForeignCopyBegin:
@@ -67,13 +71,16 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionExternalBegin:
 		fmt.Fprintf(cmd.stdout, "\nFetching external item into '%s':\n", event.Path)
 	case notify.ActionExternalEnd:
-		if cmd.updateChanged {
+		if event.Copied {
+			fmt.Fprintf(cmd.stdout, "Checked out external at revision %d.\n\n", event.Revision)
+		} else if cmd.updateChanged {
 			fmt.Fprintf(cmd.stdout, "Updated external to revision %d.\n\n", event.Revision)
 		} else {
 			fmt.Fprintf(cmd.stdout, "External at revision %d.\n\n", event.Revision)
 		}
 		cmd.updateChanged = false
 	case notify.ActionExternalRemoved:
+		cmd.updateChanged = true
 		fmt.Fprintf(cmd.stdout, "Removed external '%s'\n", event.Path)
 		if event.Error != nil {
 			fmt.Fprintf(cmd.stdout, "Left local modifications as '%s'\n", event.Path)

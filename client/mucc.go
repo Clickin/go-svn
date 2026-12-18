@@ -153,7 +153,11 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 	if committed == nil {
 		return nil, fmt.Errorf("commit completed without revision information")
 	}
-	for _, action := range actions {
+	for i, action := range actions {
+		// A copied node's inherited mergeinfo is part of the add.
+		if i > 0 && action.Kind == ActionSetProperty && action.PropertyName == props.Mergeinfo && actions[i-1].Kind == ActionCopy && actions[i-1].Path == action.Path {
+			continue
+		}
 		notifyAction := notify.ActionCommitModified
 		switch action.Kind {
 		case ActionMkdir, ActionCopy:
@@ -355,6 +359,7 @@ func (client *Client) CopyURL(ctx context.Context, repositoryURL, source, destin
 type CopyURLOptions struct {
 	RevisionProperties svn.Props
 	PinExternals       bool
+	IgnoreExternals    bool
 }
 
 func (client *Client) CopyURLWithOptions(ctx context.Context, repositoryURL, source, destination string, revision svn.Revnum, kind svn.NodeKind, options CopyURLOptions) (*ra.CommitInfo, error) {
