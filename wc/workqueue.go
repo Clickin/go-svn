@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
@@ -290,8 +291,7 @@ func movePath(source, destination string) error {
 	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
 		return err
 	}
-	_ = os.RemoveAll(destination)
-	return os.Rename(source, destination)
+	return svnio.Rename(source, destination)
 }
 
 // Like libsvn_wc/workqueue.c, don't overwrite or cache edits made during commit.
@@ -349,12 +349,13 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 	if err != nil {
 		return err
 	}
-	defer source.Close()
 	if err := os.MkdirAll(filepath.Dir(info.Path), 0o755); err != nil {
+		source.Close()
 		return err
 	}
 	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "install-")
 	if err != nil {
+		source.Close()
 		return err
 	}
 	temporaryName := temporary.Name()
@@ -373,13 +374,16 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 		})
 		err = props.Translate(source, temporary, string(info.WorkingProperties[props.EOLStyle]), keywords, true, true)
 	}
+	// EOL retranslation reads the working file we are about to replace.
+	if closeErr := source.Close(); err == nil {
+		err = closeErr
+	}
 	if closeErr := temporary.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
 		return err
 	}
-	_ = os.Remove(info.Path)
 	if special {
 		data, err := os.ReadFile(temporaryName)
 		if err != nil {
@@ -389,10 +393,13 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 		if err != nil {
 			return err
 		}
+		if err := removeFile(info.Path); err != nil {
+			return err
+		}
 		if err := os.Symlink(target, info.Path); err != nil {
 			return err
 		}
-	} else if err := os.Rename(temporaryName, info.Path); err != nil {
+	} else if err := svnio.Rename(temporaryName, info.Path); err != nil {
 		return err
 	}
 	if useCommitTimes && !info.ChangedDate.IsZero() && !special {

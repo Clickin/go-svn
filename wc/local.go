@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -1193,7 +1194,7 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 			if !marker.Mode().IsRegular() {
 				return svn.ErrWCCorrupt
 			}
-			if err := os.Rename(selected, info.Path); err != nil {
+			if err := svnio.Rename(selected, info.Path); err != nil {
 				return err
 			}
 		}

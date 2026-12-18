@@ -16,6 +16,7 @@ import (
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -239,7 +240,7 @@ func (t *Transaction) finalize(dest string, suffix []byte, previous svn.Revnum) 
 		err = closeErr
 	}
 	if err == nil {
-		err = renameFile(name, dest)
+		err = svnio.Rename(name, dest)
 	}
 	if err != nil {
 		_ = os.Chmod(name, info.Mode().Perm())
