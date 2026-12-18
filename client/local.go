@@ -12,11 +12,12 @@ import (
 )
 
 func (client *Client) Add(ctx context.Context, targetPath string, options wc.AddOptions) error {
-	err := withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.Add(ctx, targetPath, options) })
-	if err == nil {
-		client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: targetPath})
+	options.Notify = client.combineNotify(options.Notify)
+	anchor := targetPath
+	if stat, err := os.Lstat(targetPath); err == nil && stat.Mode()&os.ModeSymlink != 0 {
+		anchor = filepath.Dir(targetPath)
 	}
-	return err
+	return withDatabase(ctx, anchor, func(database *wc.Database) error { return database.Add(ctx, targetPath, options) })
 }
 
 func (client *Client) Mkdir(ctx context.Context, targetPath string, parents bool) error {
@@ -36,14 +37,65 @@ func (client *Client) Delete(ctx context.Context, targetPath string, options wc.
 }
 
 func (client *Client) Copy(ctx context.Context, sourcePath, destinationPath string) error {
-	if svnpath.IsURL(sourcePath) && !svnpath.IsURL(destinationPath) {
-		return client.CopyURLToWC(ctx, sourcePath, destinationPath, svn.Revision{}, false)
+	return client.CopyToWC(ctx, []string{sourcePath}, destinationPath, svn.Revision{}, false, false)
+}
+
+// CopyToWC schedules copies (or local moves) into a single working destination.
+func (client *Client) CopyToWC(ctx context.Context, sources []string, destination string, revision svn.Revision, parents, move bool) error {
+	stat, err := os.Lstat(destination)
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	err := withDatabase(ctx, sourcePath, func(database *wc.Database) error { return database.Copy(ctx, sourcePath, destinationPath) })
-	if err == nil {
-		client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: destinationPath})
+	dir := stat != nil && stat.IsDir()
+	if len(sources) == 0 {
+		return svn.ErrIllegalTarget
 	}
-	return err
+	if len(sources) > 1 && !dir {
+		if !parents || stat != nil {
+			return svn.ErrWCNotDirectory
+		}
+		if err := client.Mkdir(ctx, destination, true); err != nil {
+			return err
+		}
+		dir = true
+	}
+	for _, source := range sources {
+		raw, peg, err := splitPegTarget(source)
+		if err != nil {
+			return err
+		}
+		if svnpath.IsURL(raw) || revision.Kind != svn.RevisionUnspecified || peg.Kind != svn.RevisionUnspecified {
+			if move {
+				return svn.ErrUnsupportedFeature
+			}
+			if err := client.CopyURLToWC(ctx, source, destination, revision, parents); err != nil {
+				return err
+			}
+			continue
+		}
+		dst := destination
+		if dir {
+			abs, err := filepath.Abs(raw)
+			if err != nil {
+				return err
+			}
+			dst = filepath.Join(destination, filepath.Base(abs))
+		}
+		err = withDatabase(ctx, raw, func(db *wc.Database) error {
+			if move {
+				return db.MoveWithParents(ctx, raw, dst, parents, client.notify)
+			}
+			return db.CopyWithParents(ctx, raw, dst, parents, client.notify)
+		})
+		if err != nil {
+			return err
+		}
+		client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: dst})
+		if move {
+			client.notify(notify.Notify{Action: notify.ActionCommitDeleted, Path: raw})
+		}
+	}
+	return nil
 }
 
 // CopyURLToWC schedules a repository snapshot for addition, defaulting to the source peg.
@@ -73,12 +125,7 @@ func (client *Client) CopyURLToWC(ctx context.Context, source, destination strin
 }
 
 func (client *Client) Move(ctx context.Context, sourcePath, destinationPath string, force bool) error {
-	err := withDatabase(ctx, sourcePath, func(database *wc.Database) error { return database.Move(ctx, sourcePath, destinationPath, force) })
-	if err == nil {
-		client.notify(notify.Notify{Action: notify.ActionCommitDeleted, Path: sourcePath})
-		client.notify(notify.Notify{Action: notify.ActionCommitAdded, Path: destinationPath})
-	}
-	return err
+	return client.CopyToWC(ctx, []string{sourcePath}, destinationPath, svn.Revision{}, false, true)
 }
 
 func (client *Client) SetProperty(ctx context.Context, targetPath, name string, value []byte, force bool) error {

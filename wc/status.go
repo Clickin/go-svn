@@ -377,6 +377,11 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 		status.NodeStatus, status.TextStatus = StatusDeleted, StatusDeleted
 	case ScheduleReplace:
 		status.NodeStatus, status.TextStatus = StatusReplaced, StatusReplaced
+		base, err := database.readNode(ctx, "NODES_BASE", info.RelativePath)
+		if err != nil {
+			return nil, err
+		}
+		status.Revision = base.revision
 	}
 	if info.Presence == PresenceIncomplete {
 		status.NodeStatus = StatusIncomplete
@@ -606,7 +611,7 @@ func propertyIgnorePatterns(value []byte) []string {
 }
 
 func (database *Database) isSwitched(ctx context.Context, info *Info) bool {
-	if info.RelativePath == "" || info.Copied || info.Schedule == ScheduleAdd {
+	if info.RelativePath == "" || info.FileExternal || info.Schedule != ScheduleNormal {
 		return false
 	}
 	parent := path.Dir(info.RelativePath)

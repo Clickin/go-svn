@@ -39,6 +39,12 @@ const (
 	ActionMergeRecordBegin
 	ActionMergeElide
 	ActionTreeConflict
+	ActionExternalBegin
+	ActionExternalEnd
+	ActionExternalRemoved
+	ActionRestore
+	ActionCommitCopied
+	ActionUpdateShadowed
 )
 
 type Notify struct {

@@ -98,9 +98,10 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 		if err != nil {
 			return nil, err
 		}
-		if node.kind == svn.NodeNone {
+		// A child of a copied directory may exist only in the editor's transaction.
+		if node.kind == svn.NodeNone && node.actions[0].Kind != ActionMkdir && !node.actions[0].RequireNew {
 			for _, action := range node.actions {
-				if action.Kind == ActionSetProperty && action.NodeKind != svn.NodeNone {
+				if (action.Kind == ActionSetProperty || action.Kind == ActionPut) && action.NodeKind != svn.NodeNone {
 					node.kind = action.NodeKind
 					break
 				}
@@ -363,7 +364,7 @@ func (client *Client) CopyURLWithOptions(ctx context.Context, repositoryURL, sou
 		}
 		actions = append(actions, pinned...)
 	}
-	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: options.RevisionProperties, BaseRevision: revision})
+	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: options.RevisionProperties, BaseRevision: svn.InvalidRevnum})
 }
 
 func (client *Client) pinnedExternalActions(ctx context.Context, source, destination string, revision svn.Revnum) ([]Action, error) {

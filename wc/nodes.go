@@ -191,6 +191,18 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		info.CopyFromPath, info.CopyFromRevision = metadata.reposPath, metadata.revision
 	}
 	info.Schedule = scheduleFor(current, base)
+	if info.Schedule == ScheduleReplace && !copied {
+		// A deletion below a replaced directory belongs to the old tree.
+		var hidden int
+		err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth<? AND presence='base-deleted')`, database.wcID, current.relpath, current.opDepth).Scan(&hidden)
+		if err != nil {
+			return nil, err
+		}
+		if hidden != 0 {
+			info.Schedule = ScheduleAdd
+		}
+		info.BaseProperties = make(svn.Props)
+	}
 	if metadata.changedDate != 0 {
 		info.ChangedDate = time.UnixMicro(metadata.changedDate).UTC()
 	}

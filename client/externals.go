@@ -12,24 +12,40 @@ import (
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
-func (client *Client) processExternals(ctx context.Context, database *wc.Database, options wc.UpdateOptions, visited map[string]bool) error {
+func (client *Client) processExternals(ctx context.Context, database *wc.Database, targetPath string, options wc.UpdateOptions, visited map[string]bool) error {
+	if options.Depth != svn.DepthInfinity && options.Depth != svn.DepthUnknown {
+		return nil
+	}
+	target, err := filepath.Abs(targetPath)
+	if err != nil {
+		return err
+	}
 	externals, err := database.Externals(ctx)
 	if err != nil {
 		return err
 	}
 	for _, external := range externals {
-		if external.DefinitionReposPath == "" {
+		definition := filepath.Join(database.RootPath(), filepath.FromSlash(external.DefinitionPath))
+		rel, err := filepath.Rel(target, definition)
+		if err != nil {
+			return err
+		}
+		if !filepath.IsLocal(rel) || external.DefinitionReposPath == "" {
 			continue
 		}
-		destination := filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath))
+		destination, err := database.ExternalPath(external.LocalPath)
+		if err != nil {
+			return err
+		}
 		repositoryURL, err := resolveExternalURL(database.RepositoryRoot(), external.DefinitionReposPath)
 		if err != nil {
 			return err
 		}
-		key := repositoryURL + "\x00" + destination
+		key := repositoryURL
 		if visited[key] {
 			return fmt.Errorf("%w: recursive external %s", svn.ErrClientCycleDetected, destination)
 		}
@@ -42,7 +58,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 	return nil
 }
 
-func (client *Client) reconcileExternals(ctx context.Context, database *wc.Database, previous []wc.External, options wc.UpdateOptions) error {
+func (client *Client) reconcileExternals(ctx context.Context, database *wc.Database, targetPath string, previous []wc.External, options wc.UpdateOptions) error {
 	current, err := database.Externals(ctx)
 	if err != nil {
 		return err
@@ -56,9 +72,12 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 			if err := database.RemoveExternal(ctx, external, options.Force); err != nil {
 				return err
 			}
+			if options.Notify != nil {
+				options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath))})
+			}
 		}
 	}
-	return client.processExternals(ctx, database, options, make(map[string]bool))
+	return client.processExternals(ctx, database, targetPath, options, make(map[string]bool))
 }
 
 func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, external wc.External, repositoryURL, destination string, options wc.UpdateOptions, visited map[string]bool) error {
@@ -75,6 +94,9 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 	kind, err := target.session.CheckPath(ctx, target.path, revision)
 	if err != nil {
 		return err
+	}
+	if options.Notify != nil {
+		options.Notify(notify.Notify{Action: notify.ActionExternalBegin, Path: destination})
 	}
 	if kind == svn.NodeFile {
 		var contents bytes.Buffer
@@ -94,12 +116,28 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 			return err
 		}
 		repositoryPath := strings.TrimPrefix(strings.TrimSuffix(target.url, "/"), strings.TrimSuffix(target.repositoryRoot, "/"))
-		return parent.InstallFileExternal(ctx, destination, target.repositoryRoot, uuid, repositoryPath, revision, properties, contents.Bytes(), entry.CreatedRev, entry.Time, entry.LastAuthor, options.Force)
+		old, _ := parent.Info(ctx, destination)
+		if err := parent.InstallFileExternal(ctx, destination, target.repositoryRoot, uuid, repositoryPath, revision, regularProps(properties), contents.Bytes(), entry.CreatedRev, entry.Time, entry.LastAuthor, options.Force); err != nil {
+			return err
+		}
+		if options.Notify != nil {
+			if old == nil {
+				options.Notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: destination, Kind: kind})
+			} else if old.ChangedRevision != entry.CreatedRev {
+				options.Notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: destination, Kind: kind, ContentState: 'U'})
+			}
+			options.Notify(notify.Notify{Action: notify.ActionExternalEnd, Path: destination, Revision: revision})
+		}
+		return nil
 	}
 	if kind != svn.NodeDir {
 		return fmt.Errorf("%w: %s", svn.ErrFSNotFound, repositoryURL)
 	}
-	return client.updateDirectoryExternal(ctx, target.url, destination, revision, options, visited)
+	err = client.updateDirectoryExternal(ctx, target.url, destination, revision, options, visited)
+	if err == nil && options.Notify != nil {
+		options.Notify(notify.Notify{Action: notify.ActionExternalEnd, Path: destination, Revision: revision})
+	}
+	return err
 }
 
 func resolveExternalURL(repositoryRoot, location string) (string, error) {
@@ -128,7 +166,7 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 	externalOptions := options
 	externalOptions.SetDepth = nil
 	externalOptions.Depth = svn.DepthInfinity
-	externalOptions.Notify = client.combineNotify(options.Notify)
+
 	databasePath := filepath.Join(destination, ".svn", "wc.db")
 	if _, err := os.Stat(databasePath); err == nil {
 		database, err := wc.Open(ctx, destination, wc.Options{Writable: true})
@@ -147,7 +185,7 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 		} else if _, err := database.Update(ctx, session, destination, revision, externalOptions); err != nil {
 			return err
 		}
-		return client.processExternals(ctx, database, externalOptions, visited)
+		return client.processExternals(ctx, database, destination, externalOptions, visited)
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -156,5 +194,5 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 		return err
 	}
 	defer database.Close()
-	return client.processExternals(ctx, database, externalOptions, visited)
+	return client.processExternals(ctx, database, destination, externalOptions, visited)
 }

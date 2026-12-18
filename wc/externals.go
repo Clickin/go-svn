@@ -2,6 +2,7 @@ package wc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -25,10 +26,21 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	if err != nil {
 		return err
 	}
-	if _, err := database.Info(ctx, targetPath); err != nil {
-		if _, statErr := os.Lstat(targetPath); statErr == nil && !force {
-			return fmt.Errorf("%w: %s", svn.ErrWCObstructedUpdate, targetPath)
+	if info, err := database.Info(ctx, targetPath); err == nil {
+		if !info.FileExternal {
+			return fmt.Errorf("%w: The file external '%s' cannot overwrite a versioned node", svn.ErrWCObstructedUpdate, targetPath)
 		}
+		st, err := database.statusForInfo(ctx, info)
+		if err != nil {
+			return err
+		}
+		if st.TextStatus == StatusModified || st.PropertyStatus == StatusModified || st.Conflicted {
+			return svn.ErrWCLeftLocalMod
+		}
+	} else if !errors.Is(err, svn.ErrWCPathNotFound) {
+		return err
+	} else if _, err := os.Lstat(targetPath); !os.IsNotExist(err) {
+		return fmt.Errorf("%w: %s", svn.ErrWCObstructedUpdate, targetPath)
 	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return err
@@ -140,6 +152,11 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 		local, remote = remote, local
 	}
 	local = path.Clean(local)
+	for _, part := range strings.Split(local, "/") {
+		if !validCopyName(part) {
+			return ExternalDefinition{}, fmt.Errorf("invalid local path %q", local)
+		}
+	}
 	if local == "." || path.IsAbs(local) || local == ".." || strings.HasPrefix(local, "../") {
 		return ExternalDefinition{}, fmt.Errorf("invalid local path %q", local)
 	}
@@ -281,25 +298,77 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 	return result, rows.Err()
 }
 
+// ExternalPath rejects paths through symlinks and working copy metadata.
+func (database *Database) ExternalPath(local string) (string, error) {
+	name := database.wcRoot
+	for _, part := range strings.Split(local, "/") {
+		if !validCopyName(part) {
+			return "", svn.ErrBadFilename
+		}
+		name = filepath.Join(name, part)
+		stat, err := os.Lstat(name)
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		if err == nil && stat.Mode()&os.ModeSymlink != 0 {
+			return "", svn.ErrWCObstructedUpdate
+		}
+	}
+	return name, nil
+}
+
 func (database *Database) RemoveExternal(ctx context.Context, external External, force bool) error {
-	targetPath := filepath.Join(database.wcRoot, filepath.FromSlash(external.LocalPath))
+	targetPath, err := database.ExternalPath(external.LocalPath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(targetPath); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
 	if external.Kind == svn.NodeFile {
-		if info, err := database.Info(ctx, targetPath); err == nil {
+		info, err := database.Info(ctx, targetPath)
+		if err != nil {
+			return err
+		}
+		if !info.FileExternal {
+			return svn.ErrWCObstructedUpdate
+		}
+		if !force {
 			status, statusErr := database.statusForInfo(ctx, info)
 			if statusErr != nil {
 				return statusErr
 			}
-			if !force && (status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted) {
+			if status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted {
 				return fmt.Errorf("%w: modified file external %s", svn.ErrWCLeftLocalMod, targetPath)
 			}
 		}
 		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1`, database.wcID, external.LocalPath); err != nil {
 			return err
 		}
+	} else {
+		// A recorded definition need not have been successfully installed.
+		nested, err := Open(ctx, targetPath, Options{})
+		if err != nil {
+			return err
+		}
+		if nested.RootPath() != targetPath {
+			nested.Close()
+			return svn.ErrWCObstructedUpdate
+		}
+		err = nested.checkDeleteSafe(ctx, targetPath)
+		closeErr := nested.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
 	}
 	if err := os.RemoveAll(targetPath); err != nil {
 		return err
 	}
-	_, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)
+	_, err = database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND local_relpath=?`, database.wcID, external.LocalPath)
 	return err
 }

@@ -154,6 +154,15 @@ func (config *Config) GetFile(file, section, option, fallback string) string {
 	return document.Get(section, option, fallback)
 }
 
+// Section returns a snapshot of the expanded option values.
+func (document *Document) Section(section string) map[string]string {
+	values := make(map[string]string)
+	for key := range document.values[normalize(section)] {
+		values[key] = document.Get(section, key, "")
+	}
+	return values
+}
+
 func (document *Document) Get(section, option, fallback string) string {
 	value, ok := document.Lookup(section, option)
 	if !ok {

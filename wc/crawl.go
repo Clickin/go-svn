@@ -3,7 +3,10 @@ package wc
 import (
 	"context"
 	"database/sql"
+	"github.com/otuschhoff/go-svn/svn/notify"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/ra"
@@ -15,7 +18,11 @@ type reportNode struct {
 	lock string
 }
 
-func (database *Database) Crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter) (resultErr error) {
+func (database *Database) Crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter) error {
+	return database.crawl(ctx, targetPath, depth, reporter, nil)
+}
+
+func (database *Database) crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter, update *UpdateOptions) (resultErr error) {
 	target, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
@@ -35,6 +42,9 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 		if err := rows.Scan(&row.relpath, &row.opDepth, &row.reposID, &row.reposPath, &row.revision, &row.presence, &row.movedHere, &row.movedTo, &row.kind, &row.properties, &row.depth, &row.checksum, &row.symlinkTarget, &row.changedRevision, &row.changedDate, &row.changedAuthor, &row.translatedSize, &row.lastModified, &row.fileExternal); err != nil {
 			return err
 		}
+		if row.fileExternal && row.relpath != target {
+			continue
+		}
 		if !withinDepth(target, row.relpath, depth, row.kind != svn.NodeDir.String()) {
 			continue
 		}
@@ -48,6 +58,11 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 		return err
 	}
 	for index := range nodes {
+		if update != nil {
+			if err := database.restoreMissing(ctx, nodes[index].row, update); err != nil {
+				return err
+			}
+		}
 		err := database.sql.QueryRowContext(ctx, `SELECT lock_token FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`, nodes[index].row.reposID, nodes[index].row.reposPath).Scan(&nodes[index].lock)
 		if err != nil && err != sql.ErrNoRows {
 			return err
@@ -129,6 +144,41 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 		revisions[row.relpath] = row.revision
 	}
 	return reporter.FinishReport(ctx)
+}
+
+// libsvn_wc/adm_crawler.c: restore missing BASE nodes before reporting them.
+func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *UpdateOptions) error {
+	if row.presence != string(PresenceNormal) || row.relpath == "" {
+		return nil
+	}
+	name := filepath.Join(db.wcRoot, filepath.FromSlash(row.relpath))
+	if _, err := os.Lstat(name); !os.IsNotExist(err) {
+		return nil
+	}
+	info, err := db.Info(ctx, name)
+	if err != nil {
+		return err
+	}
+	if info.OperationDepth != 0 || info.Conflict != nil {
+		return nil
+	}
+	for p := filepath.Dir(name); p != db.wcRoot; p = filepath.Dir(p) {
+		stat, err := os.Lstat(p)
+		if err != nil || !stat.IsDir() {
+			return nil
+		}
+	}
+	if info.Kind == svn.NodeDir {
+		err = os.Mkdir(name, 0755)
+	} else if info.Checksum != nil {
+		err = db.installFile(ctx, row.relpath, "", opts.UseCommitTimes, true)
+	} else {
+		return nil
+	}
+	if err == nil && opts.Notify != nil {
+		opts.Notify(notify.Notify{Action: notify.ActionRestore, Path: name, Kind: info.Kind})
+	}
+	return err
 }
 
 func parentRepositoryPath(nodes []reportNode, relpath string) string {

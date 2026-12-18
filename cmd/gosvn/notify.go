@@ -35,6 +35,18 @@ func displayPath(path string) string {
 func (cmd *command) notify(event notify.Notify) {
 	event.Path = displayPath(event.Path)
 	switch event.Action {
+	case notify.ActionUpdateShadowed:
+		fmt.Fprintf(cmd.stdout, "   %c %s\n", event.ContentState, event.Path)
+	case notify.ActionRestore:
+		fmt.Fprintf(cmd.stdout, "Restored '%s'\n", event.Path)
+	case notify.ActionCommitCopied:
+		fmt.Fprintf(cmd.stdout, "Adding copy of        %s\n", event.Path)
+	case notify.ActionExternalBegin:
+		fmt.Fprintf(cmd.stdout, "\nFetching external item into '%s':\n", event.Path)
+	case notify.ActionExternalEnd:
+		fmt.Fprintf(cmd.stdout, "Updated external to revision %d.\n\n", event.Revision)
+	case notify.ActionExternalRemoved:
+		fmt.Fprintf(cmd.stdout, "Removed external '%s'\n", event.Path)
 	case notify.ActionUpdateAdd:
 		fmt.Fprintf(cmd.stdout, "A    %s\n", event.Path)
 	case notify.ActionUpdateDelete:
@@ -55,7 +67,11 @@ func (cmd *command) notify(event notify.Notify) {
 		fmt.Fprintf(cmd.stdout, "R    %s\n", event.Path)
 	case notify.ActionCommitAdded:
 		if event.Revision == 0 {
-			fmt.Fprintf(cmd.stdout, "A         %s\n", event.Path)
+			if props.IsBinaryMIMEType(event.MimeType) {
+				fmt.Fprintf(cmd.stdout, "A  (bin)  %s\n", event.Path)
+			} else {
+				fmt.Fprintf(cmd.stdout, "A         %s\n", event.Path)
+			}
 		} else if !event.Revision.IsValid() {
 			if props.IsBinaryMIMEType(event.MimeType) {
 				fmt.Fprintf(cmd.stdout, "Adding  (bin)  %s\n", event.Path)

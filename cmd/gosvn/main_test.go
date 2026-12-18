@@ -248,6 +248,191 @@ func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
 	}
 }
 
+func TestCLIUpdateAddCopy(t *testing.T) {
+	ctx := context.Background()
+	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := repo.URL()
+	_, err = client.New(nil).Mucc(ctx, url, []client.Action{
+		{Kind: client.ActionMkdir, Path: "src"}, {Kind: client.ActionMkdir, Path: "dst"},
+		{Kind: client.ActionPut, Path: "gone", Content: []byte("old\n")},
+		{Kind: client.ActionPut, Path: "src/a", Content: []byte("a\n")},
+		{Kind: client.ActionPut, Path: "src/b", Content: []byte("b\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{props.Log: []byte("seed")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.New(nil).Mucc(ctx, url, []client.Action{
+		{Kind: client.ActionDelete, Path: "gone", Revision: 1},
+		{Kind: client.ActionPut, Path: "src/new", Content: []byte("new\n")},
+		{Kind: client.ActionPut, Path: "src/a", Content: []byte("other\n")}, {Kind: client.ActionSetProperty, Path: "src", PropertyName: "p", PropertyValue: []byte("v")}}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{props.Log: []byte("edit")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, test := range []string{"noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete"} {
+		t.Run(test, func(t *testing.T) {
+			w := filepath.Join(t.TempDir(), "wc")
+			runCLI(t, "co", "-r1", url, w)
+			src := filepath.Join(w, "src")
+			a, b := filepath.Join(src, "a"), filepath.Join(src, "b")
+			switch test {
+			case "shadow":
+				runCLI(t, "mv", src, filepath.Join(w, "moved"))
+				got := runCLI(t, "up", "-r2", w)
+				if !strings.Contains(got, "   A "+filepath.Join(src, "new")) || !strings.Contains(got, "   U "+a) || !strings.Contains(got, "Tree conflicts: 1") {
+					t.Fatal(got)
+				}
+				if _, err := os.Lstat(src); !os.IsNotExist(err) {
+					t.Fatalf("recreated moved path %v", err)
+				}
+			case "bothDelete":
+				gone := filepath.Join(w, "gone")
+				runCLI(t, "rm", gone)
+				got := runCLI(t, "up", "-r2", w)
+				if !strings.Contains(got, "   C "+gone) {
+					t.Fatal(got)
+				}
+			case "replaceTree":
+				runCLI(t, "up", "-r2", w)
+				runCLI(t, "rm", src)
+				if err := os.Mkdir(src, 0755); err != nil {
+					t.Fatal(err)
+				}
+				write(a, "replacement\n")
+				runCLI(t, "add", src)
+				got := runCLI(t, "st", src)
+				if !strings.Contains(got, "A       "+a) || !strings.Contains(got, "D       "+b) {
+					t.Fatal(got)
+				}
+				runCLI(t, "ci", "-m", "replace tree", src)
+				if got := runCLI(t, "cat", url+"/src/a"); got != "replacement\n" {
+					t.Fatal(got)
+				}
+			case "external":
+				runCLI(t, "ps", "svn:externals", "^/src/b ext", src)
+				if got := runCLI(t, "up", "-r1", w); strings.Count(got, "A    "+filepath.Join(src, "ext")) != 1 {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "up", "-r1", filepath.Join(w, "dst")); strings.Contains(got, "Fetching external") {
+					t.Fatal(got)
+				}
+				runCLI(t, "ps", "svn:externals", "^/src/b a", src)
+				var stdout, stderr bytes.Buffer
+				if run(ctx, []string{"--non-interactive", "up", "-r1", w}, strings.NewReader(""), &stdout, &stderr) == 0 {
+					t.Fatal("external overwrote a versioned file")
+				}
+				if data, err := os.ReadFile(a); err != nil || string(data) != "a\n" {
+					t.Fatalf("%q %v", data, err)
+				}
+			case "restore":
+				if err := os.Remove(a); err != nil {
+					t.Fatal(err)
+				}
+				if got := runCLI(t, "up", "-r1", a); !strings.Contains(got, "Restored '"+a+"'") {
+					t.Fatal(got)
+				}
+				if data, err := os.ReadFile(a); err != nil || string(data) != "a\n" {
+					t.Fatalf("restored %q %v", data, err)
+				}
+			case "ignore":
+				dir := filepath.Join(w, "new")
+				if err := os.Mkdir(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(dir, "a.o"), "object")
+				write(filepath.Join(dir, "a.c"), "source")
+				runCLI(t, "ps", "svn:auto-props", "*.c = custom:lang=C", w)
+				if got := runCLI(t, "add", dir); strings.Contains(got, "a.o") {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "pg", "custom:lang", filepath.Join(dir, "a.c")); strings.TrimSpace(got) != "C" {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "add", "--force", "--no-ignore", dir); !strings.Contains(got, "a.o") {
+					t.Fatal(got)
+				}
+			case "move":
+				runCLI(t, "mv", a, b, filepath.Join(w, "dst"))
+				got := runCLI(t, "st", w)
+				if !strings.Contains(got, "moved from "+a) || !strings.Contains(got, "moved to "+filepath.Join(w, "dst", "b")) {
+					t.Fatal(got)
+				}
+			case "mixed":
+				runCLI(t, "up", "-r2", a)
+				runCLI(t, "cp", "-m", "mixed", src, url+"/mixed")
+				if got := runCLI(t, "cat", url+"/mixed/a"); got != "other\n" {
+					t.Fatal(got)
+				}
+			case "noop":
+				if got := runCLI(t, "up", "-r1", w); got != "Updating '"+w+"':\nAt revision 1.\n" {
+					t.Fatal(got)
+				}
+			case "columns":
+				write(a, "local\n")
+				got := runCLI(t, "up", w)
+				for _, s := range []string{"C    " + a, " U   " + src, "Text conflicts: 1"} {
+					if !strings.Contains(got, s) {
+						t.Fatal(got)
+					}
+				}
+			case "replace":
+				runCLI(t, "rm", a)
+				write(a, "replacement")
+				runCLI(t, "add", a)
+				if got := runCLI(t, "st", "-v", w); !strings.Contains(got, "R                1") {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "st", w); !strings.Contains(got, "R       "+a) {
+					t.Fatal(got)
+				}
+			case "force":
+				write(a+"2", "new")
+				if got := runCLI(t, "add", "--force", w); got != "A         "+a+"2\n" {
+					t.Fatal(got)
+				}
+			case "peg":
+				write(a+"@", "new")
+				runCLI(t, "add", a+"@@")
+			case "multi":
+				runCLI(t, "cp", a, b, filepath.Join(w, "dst"))
+				for _, p := range []string{"a", "b"} {
+					if _, err := os.Stat(filepath.Join(w, "dst", p)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "snapshot":
+				write(a, "local")
+				runCLI(t, "rm", b)
+				write(b+"2", "added")
+				runCLI(t, "add", b+"2")
+				runCLI(t, "cp", "--parents", "-m", "snapshot", src, url+"/tags/t")
+				if got := runCLI(t, "cat", url+"/tags/t/a"); got != "local" {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "ls", url+"/tags/t"); got != "a\nb2\n" {
+					t.Fatal(got)
+				}
+			case "history":
+				runCLI(t, "cp", "-m", "historical", url+"/src/a@1", url+"/gone@1", url+"/dst")
+				if got := runCLI(t, "cat", url+"/dst/gone"); got != "old\n" {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "cat", url+"/dst/a"); got != "a\n" {
+					t.Fatal(got)
+				}
+			}
+		})
+	}
+}
+
 func TestCLIURLMutationMatrix(t *testing.T) {
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})

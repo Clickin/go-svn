@@ -28,7 +28,7 @@ func (client *Client) Checkout(ctx context.Context, repositoryURL, destination s
 		return svn.InvalidRevnum, err
 	}
 	if !options.IgnoreExternals {
-		if err := client.processExternals(ctx, database, options, make(map[string]bool)); err != nil {
+		if err := client.processExternals(ctx, database, destination, options, make(map[string]bool)); err != nil {
 			return svn.InvalidRevnum, err
 		}
 	}
@@ -47,9 +47,16 @@ func (client *Client) Update(ctx context.Context, targetPath string, revision sv
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
+	uuid, err := session.UUID(ctx)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	if uuid != database.RepositoryUUID() {
+		return svn.InvalidRevnum, svn.ErrRAUUIDMismatch
+	}
 	updated, err := database.Update(ctx, session, targetPath, revision, options)
 	if err == nil && !options.IgnoreExternals {
-		err = client.reconcileExternals(ctx, database, previous, options)
+		err = client.reconcileExternals(ctx, database, targetPath, previous, options)
 	}
 	return updated, err
 }
@@ -101,7 +108,7 @@ func (client *Client) Switch(ctx context.Context, targetPath, switchURL string, 
 	}
 	updated, err := database.Switch(ctx, session, targetPath, switchURL, revision, options)
 	if err == nil && !options.IgnoreExternals {
-		err = client.reconcileExternals(ctx, database, previous, options)
+		err = client.reconcileExternals(ctx, database, targetPath, previous, options)
 	}
 	return updated, err
 }

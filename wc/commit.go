@@ -181,7 +181,7 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 	}
 	added := node.status.NodeStatus == StatusAdded || node.status.NodeStatus == StatusReplaced
 	if node.status.NodeStatus == StatusReplaced {
-		if err := parent.DeleteEntry(ctx, relpath, node.info.Revision); err != nil {
+		if err := parent.DeleteEntry(ctx, relpath, node.status.Revision); err != nil {
 			return nil, err
 		}
 	}
@@ -284,7 +284,8 @@ func commitPaths(nodes map[string]*commitNode) []string {
 
 func deletedAncestor(nodes map[string]*commitNode, relpath string) bool {
 	for parent := path.Dir(relpath); parent != "."; parent = path.Dir(parent) {
-		if node := nodes[parent]; node != nil && node.status.NodeStatus == StatusDeleted {
+		if node := nodes[parent]; node != nil && (node.status.NodeStatus == StatusDeleted ||
+			node.status.NodeStatus == StatusReplaced && nodes[relpath].status.NodeStatus == StatusDeleted) {
 			return true
 		}
 	}

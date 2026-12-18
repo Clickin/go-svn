@@ -34,6 +34,13 @@ type command struct {
 	commitDeltas int
 }
 
+func diagnosticName() string {
+	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "svn" {
+		return "svn"
+	}
+	return "gosvn"
+}
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -47,12 +54,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 1
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "gosvn: E%06d: %v\n", errorCode(err), err)
+		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
 		return 1
 	}
 	callbacks, err := makeCallbacks(options, stdin, stdout, stderr)
 	if err != nil {
-		fmt.Fprintf(stderr, "gosvn: E%06d: %v\n", errorCode(err), err)
+		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
 		return 1
 	}
 	cmd := &command{stdin: stdin, stdout: stdout, stderr: stderr, global: options}
@@ -63,7 +70,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	cmd.client = client.New(callbacks)
 	if err := cmd.execute(ctx, remaining); err != nil {
-		fmt.Fprintf(stderr, "gosvn: E%06d: %v\n", errorCode(err), err)
+		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
 		return 1
 	}
 	return 0
@@ -447,6 +454,14 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 				return err
 			}
 			copy.Path = filepath.Join(target, rel)
+			if !filepath.IsAbs(target) {
+				if copy.MovedFrom != "" {
+					copy.MovedFrom = displayPath(copy.MovedFrom)
+				}
+				if copy.MovedTo != "" {
+					copy.MovedTo = displayPath(copy.MovedTo)
+				}
+			}
 			statuses = append(statuses, &copy)
 			return nil
 		})
@@ -679,6 +694,8 @@ func statusLock(lock *svn.Lock) *statusLockXML {
 }
 
 type wcStatusXML struct {
+	MovedFrom  string         `xml:"moved-from,attr,omitempty"`
+	MovedTo    string         `xml:"moved-to,attr,omitempty"`
 	Item       string         `xml:"item,attr"`
 	Props      string         `xml:"props,attr"`
 	Revision   *svn.Revnum    `xml:"revision,attr,omitempty"`
@@ -692,6 +709,7 @@ type wcStatusXML struct {
 
 func makeStatusXMLEntry(status *wc.Status) statusXMLEntry {
 	entry := statusXMLEntry{Path: status.Path, WCStatus: wcStatusXML{Item: string(status.NodeStatus), Props: string(status.PropertyStatus), Copied: status.Copied, Switched: status.Switched, Tree: status.TreeConflicted, Changelist: status.Changelist}}
+	entry.WCStatus.MovedFrom, entry.WCStatus.MovedTo = status.MovedFrom, status.MovedTo
 	entry.WCStatus.Lock = statusLock(status.Lock)
 	if status.NodeStatus == wc.StatusDeleted || status.PropertyStatus == wc.StatusNormal && !status.HasProperties {
 		entry.WCStatus.Props = "none"
@@ -744,7 +762,9 @@ func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 	if status.Copied {
 		line[3] = '+'
 	}
-	if status.Switched {
+	if status.FileExternal {
+		line[4] = 'X'
+	} else if status.Switched {
 		line[4] = 'S'
 	}
 	if status.TreeConflicted {
@@ -752,6 +772,12 @@ func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 		if status.Conflict != nil {
 			defer fmt.Fprintf(output, "      >   %s\n", treeDescription(status.Conflict, status.Kind))
 		}
+	}
+	if status.MovedTo != "" {
+		defer fmt.Fprintf(output, "        > moved to %s\n", status.MovedTo)
+	}
+	if status.MovedFrom != "" {
+		defer fmt.Fprintf(output, "        > moved from %s\n", status.MovedFrom)
 	}
 	if !verbose && !updates {
 		fmt.Fprintf(output, "%s %s\n", line, status.Path)

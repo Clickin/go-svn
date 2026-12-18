@@ -17,7 +17,7 @@ import (
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
-func (database *Database) reconcileUpdateProperties(ctx context.Context, editor *updateEditor, editorPath string, kind svn.NodeKind, base, mine, theirs svn.Props) error {
+func (database *Database) reconcileUpdateProperties(ctx context.Context, editor *updateEditor, editorPath string, kind svn.NodeKind, base, mine, theirs svn.Props, state *byte) error {
 	merged := theirs.Clone()
 	conflicted := make(svn.Props)
 	original := make(svn.Props)
@@ -28,6 +28,13 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 		baseValue, baseOK := base[name]
 		mineValue, mineOK := mine[name]
 		theirsValue, theirsOK := theirs[name]
+		if !propertyEqual(theirsValue, theirsOK, baseValue, baseOK) {
+			if !propertyEqual(mineValue, mineOK, baseValue, baseOK) {
+				*state = 'G'
+			} else if *state == 0 {
+				*state = 'U'
+			}
+		}
 		switch {
 		case propertyEqual(mineValue, mineOK, baseValue, baseOK):
 		case propertyEqual(theirsValue, theirsOK, baseValue, baseOK), propertyEqual(mineValue, mineOK, theirsValue, theirsOK):
@@ -61,20 +68,15 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 	}
 	if propsEqual(merged, theirs) && len(conflicted) == 0 {
 		_, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath)
-		if err == nil && kind == svn.NodeDir {
-			err = database.recordUpdateExternals(ctx, editor, editorPath, theirs[props.Externals])
-		}
 		return err
 	}
 	_, err := database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id, local_relpath, parent_relpath, properties)
 		VALUES (?, ?, ?, ?) ON CONFLICT(wc_id, local_relpath) DO UPDATE SET properties=excluded.properties`,
 		database.wcID, relpath, nullableParent(relpath, parent), propertyBytes(merged))
 	if err != nil || len(conflicted) == 0 {
-		if err == nil && kind == svn.NodeDir {
-			err = database.recordUpdateExternals(ctx, editor, editorPath, theirs[props.Externals])
-		}
 		return err
 	}
+	*state = 'C'
 	prejName := filepath.Base(editor.localPath(editorPath)) + ".prej"
 	reject := propertyRejectContents(conflicted, original, mineConflict, theirsConflict)
 	if err := os.WriteFile(filepath.Join(filepath.Dir(editor.localPath(editorPath)), prejName), reject, 0o644); err != nil {
@@ -87,15 +89,53 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 	return database.appendConflictRecord(ctx, editor, editorPath, kind, record)
 }
 
-func (database *Database) recordUpdateExternals(ctx context.Context, editor *updateEditor, editorPath string, value []byte) error {
-	definitionPath := editor.relpath(editorPath)
+// Include locally set and just-committed definitions even on an empty edit.
+func (editor *updateEditor) collectExternals(ctx context.Context) error {
+	db := editor.database
+	target := editor.relpath(editor.repositoryTarget)
+	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath,n.repos_path,COALESCE(a.properties,n.properties)
+ FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
+ WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal' AND n.op_depth=0
+ AND (n.local_relpath=? OR n.local_relpath LIKE ? ESCAPE '#')
+ AND (instr(COALESCE(a.properties,n.properties),'svn:externals')>0 OR n.local_relpath IN
+ (SELECT def_local_relpath FROM EXTERNALS WHERE wc_id=?))`, db.wcID, target, descendantPattern(target), db.wcID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type definition struct {
+		local, repos string
+		value        []byte
+	}
+	var dirs []definition
+	for rows.Next() {
+		var d definition
+		var data []byte
+		if err := rows.Scan(&d.local, &d.repos, &data); err != nil {
+			return err
+		}
+		properties, err := parseProperties(data)
+		if err != nil {
+			return err
+		}
+		d.value = properties[props.Externals]
+		dirs = append(dirs, d)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		if err := db.recordUpdateExternals(ctx, d.local, d.repos, d.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (database *Database) recordUpdateExternals(ctx context.Context, definitionPath, definitionReposPath string, value []byte) error {
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND def_local_relpath=?`, database.wcID, definitionPath); err != nil {
 		return err
 	}
-	if editor.options.IgnoreExternals || len(value) == 0 {
-		return nil
-	}
-	definitionReposPath := editor.repositoryPath(editorPath)
 	definitions, err := ParseExternals(string(value))
 	if err != nil {
 		return nil

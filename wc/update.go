@@ -10,6 +10,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
@@ -114,13 +115,13 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 		_ = editor.AbortEdit(ctx)
 		return svn.InvalidRevnum, err
 	}
-	if err := database.Crawl(ctx, targetPath, options.Depth, reporter); err != nil {
+	if err := database.crawl(ctx, targetPath, options.Depth, reporter, &options); err != nil {
 		_ = reporter.AbortReport(ctx)
 		_ = editor.AbortEdit(ctx)
 		return svn.InvalidRevnum, err
 	}
 	if options.SetDepth != nil {
-		if err := database.pruneDepth(ctx, target, options.Depth); err != nil {
+		if err := database.pruneDepth(ctx, target, options.Depth, options.Notify); err != nil {
 			return svn.InvalidRevnum, err
 		}
 	}
@@ -169,7 +170,7 @@ func (database *Database) checkDepthPrune(ctx context.Context, target string, de
 	})
 }
 
-func (database *Database) pruneDepth(ctx context.Context, target string, depth svn.Depth) error {
+func (database *Database) pruneDepth(ctx context.Context, target string, depth svn.Depth, fn notify.Func) error {
 	candidates, err := database.depthPruneCandidates(ctx, target, depth)
 	if err != nil || len(candidates) == 0 {
 		return err
@@ -210,8 +211,12 @@ func (database *Database) pruneDepth(ctx context.Context, target string, depth s
 		}
 	}
 	for _, relpath := range removed {
-		if err := os.RemoveAll(filepath.Join(database.wcRoot, filepath.FromSlash(relpath))); err != nil {
+		name := filepath.Join(database.wcRoot, filepath.FromSlash(relpath))
+		if err := os.RemoveAll(name); err != nil {
 			return err
+		}
+		if fn != nil {
+			fn(notify.Notify{Action: notify.ActionUpdateDelete, Path: name})
 		}
 	}
 	return nil
