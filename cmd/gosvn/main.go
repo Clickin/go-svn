@@ -157,6 +157,8 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 		return cmd.relocate(ctx, args[1:])
 	case "propedit", "pedit", "pe":
 		return cmd.propedit(ctx, args[1:])
+	case "patch":
+		return cmd.patch(ctx, args[1:])
 	case "merge":
 		return cmd.merge(ctx, args[1:])
 	case "changelist", "cl":
@@ -195,7 +197,7 @@ func (cmd *command) commandHelp(name string) error {
 		"add": true, "blame": true, "cat": true, "changelist": true, "checkout": true,
 		"cleanup": true, "commit": true, "copy": true, "delete": true, "diff": true,
 		"export": true, "import": true, "info": true, "list": true, "lock": true,
-		"log": true, "mergeinfo": true, "relocate": true, "propedit": true, "merge": true, "mkdir": true, "move": true, "propdel": true,
+		"log": true, "mergeinfo": true, "relocate": true, "propedit": true, "merge": true, "patch": true, "mkdir": true, "move": true, "propdel": true,
 		"propget": true, "proplist": true, "propset": true, "resolve": true, "revert": true,
 		"status": true, "switch": true, "unlock": true, "update": true, "upgrade": true,
 	}

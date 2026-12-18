@@ -358,6 +358,11 @@ func (database *Database) MoveWithParents(ctx context.Context, sourcePath, desti
 		if err != nil {
 			return err
 		}
+		if sourceRelpath == destinationRelpath && sourceInfo.Kind == svn.NodeFile {
+			// Moving a file back cancels the move, retaining the working text and properties.
+			_, err = database.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=?", database.wcID, destinationRelpath, relpathDepth(destinationRelpath))
+			return err
+		}
 	} else if !sourceInfo.Revision.IsValid() || sourceInfo.Schedule == ScheduleAdd {
 		return nil
 	}
@@ -398,6 +403,11 @@ func (database *Database) Delete(ctx context.Context, targetPath string, options
 	}
 	if err != nil {
 		return err
+	}
+	if info.Kind == svn.NodeFile {
+		if _, err = database.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND local_relpath=?", database.wcID, relpath); err != nil {
+			return err
+		}
 	}
 	if !options.KeepLocal {
 		return os.RemoveAll(targetPath)
@@ -507,18 +517,18 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	}
 	var addedPaths []string
 	for _, current := range paths {
-		if options.RemoveAdded {
-			var added bool
-			err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(
-				SELECT 1 FROM NODES n WHERE n.wc_id=? AND n.local_relpath=? AND n.op_depth>0
-				AND NOT EXISTS (SELECT 1 FROM NODES b WHERE b.wc_id=n.wc_id AND b.local_relpath=n.local_relpath AND b.op_depth=0))`,
-				database.wcID, current).Scan(&added)
-			if err != nil {
-				return err
-			}
-			if added {
-				addedPaths = append(addedPaths, current)
-			}
+		// libsvn_wc/revert.c: added_keep_local does not preserve copied files.
+		var remove bool
+		err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=? AND n.local_relpath=? AND n.op_depth>0
+ AND (? OR (n.kind='file' AND n.repos_id IS NOT NULL))
+ AND NOT EXISTS (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=n.wc_id AND b.local_relpath=n.local_relpath))`,
+			database.wcID, current, options.RemoveAdded).Scan(&remove)
+		if err != nil {
+			return err
+		}
+		if remove {
+			addedPaths = append(addedPaths, current)
 		}
 		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0`, database.wcID, current); err != nil {
 			return err
@@ -534,7 +544,17 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	}
 	for index := len(addedPaths) - 1; index >= 0; index-- {
 		added := addedPaths[index]
-		if err := os.RemoveAll(filepath.Join(database.wcRoot, filepath.FromSlash(added))); err != nil {
+		if !options.RemoveAdded {
+			root, err := os.OpenRoot(database.wcRoot)
+			if err != nil {
+				return err
+			}
+			err = root.Remove(filepath.FromSlash(added))
+			root.Close()
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		} else if err := os.RemoveAll(filepath.Join(database.wcRoot, filepath.FromSlash(added))); err != nil {
 			return err
 		}
 	}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/diff3"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -1060,7 +1061,15 @@ func (file *updateFile) mergeLocalChanges(ctx context.Context, incomingName stri
 	if err != nil {
 		return "", err
 	}
-	mine, err := os.ReadFile(file.editor.localPath(file.path))
+	var mine []byte
+	local := file.editor.localPath(file.path)
+	if len(file.workingProps[props.Special]) != 0 {
+		var target string
+		target, err = os.Readlink(local)
+		mine = props.EncodeSpecial(target)
+	} else {
+		mine, err = os.ReadFile(local)
+	}
 	if err != nil {
 		return "", err
 	}

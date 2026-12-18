@@ -163,6 +163,9 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			}
 			return printProps(displayPath(path), p)
 		})
+		if !get && multi && errors.Is(err, svn.ErrWCPathNotFound) {
+			continue
+		}
 		if err != nil {
 			return err
 		}

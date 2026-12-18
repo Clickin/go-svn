@@ -45,6 +45,7 @@ const (
 	ActionRestore
 	ActionCommitCopied
 	ActionUpdateShadowed
+	ActionPatchHunk
 )
 
 type Notify struct {
@@ -56,6 +57,9 @@ type Notify struct {
 	Revision                    svn.Revnum
 	Error                       error
 	PropertyName                string
+	HunkHeader                  string
+	HunkOffset, HunkFuzz        int
+	SkipReason                  string
 	MimeType                    string
 	Lock                        *svn.Lock
 }

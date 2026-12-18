@@ -28,6 +28,7 @@ var acceptedOptions = map[string]string{
 	"list":       "revision verbose recursive human-readable depth incremental xml include-externals search",
 	"lock":       "targets message file force-log encoding force quiet",
 	"log":        "revision change quiet verbose use-merge-history targets stop-on-copy incremental xml limit with-all-revprops with-no-revprops with-revprop depth diff diff-cmd internal-diff extensions search search-and",
+	"patch":      "quiet dry-run strip reverse-diff ignore-whitespace",
 	"merge":      "revision change non-recursive depth quiet force dry-run diff3-cmd record-only extensions ignore-ancestry accept reintegrate allow-mixed-revisions verbose",
 	"mkdir":      "quiet parents message file force-log editor-cmd encoding with-revprop",
 	"move":       "quiet force parents allow-mixed-revisions message file force-log editor-cmd encoding with-revprop revision",

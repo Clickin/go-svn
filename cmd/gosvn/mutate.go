@@ -429,8 +429,21 @@ func (cmd *command) revert(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, target := range flags.Args() {
+		var changed []string
+		_, err := cmd.client.Status(ctx, target, svn.Revision{}, wc.StatusOptions{Depth: depth}, func(s *wc.Status) error {
+			if s.NodeStatus != wc.StatusUnversioned && s.NodeStatus != wc.StatusIgnored && s.NodeStatus != wc.StatusExternal && s.NodeStatus != wc.StatusNormal {
+				changed = append(changed, s.Path)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
 		if err := cmd.client.Revert(ctx, target, wc.RevertOptions{Depth: depth, RemoveAdded: *removeAdded}); err != nil {
 			return err
+		}
+		for _, p := range changed {
+			fmt.Fprintf(cmd.stdout, "Reverted '%s'\n", displayPath(p))
 		}
 	}
 	return nil
