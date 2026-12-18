@@ -15,6 +15,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type AddOptions struct {
@@ -180,6 +181,9 @@ func (database *Database) scheduleAdd(ctx context.Context, relpath string, stat 
 		VALUES (?, ?, ?, ?, 'normal', ?, ?, NULLIF(?, ''))
 		ON CONFLICT(wc_id, local_relpath, op_depth) DO UPDATE SET presence='normal', kind=excluded.kind, properties=excluded.properties`,
 		database.wcID, relpath, relpathDepth(relpath), parent, kind, propertyBytes(properties), nodeDepth)
+	if err == nil && stat.IsDir() {
+		err = database.SetChangelist(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), "")
+	}
 	if err == nil && options.Notify != nil {
 		k := svn.NodeFile
 		if stat.IsDir() {
@@ -280,30 +284,35 @@ func (database *Database) CopyWithParents(ctx context.Context, sourcePath, desti
 		return err
 	}
 	rows.Close()
-	opDepth := relpathDepth(destinationRelpath)
 	transaction, err := database.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer transaction.Rollback()
-	if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND op_depth=? AND presence='base-deleted' AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, database.wcID, opDepth, destinationRelpath, descendantPattern(destinationRelpath)); err != nil {
-		return err
-	}
+	// Mixed revisions and switches start their own copy operations.
+	origins := make(map[string]nodeRow, len(nodes))
 	for _, node := range nodes {
 		suffix := strings.TrimPrefix(node.relpath, sourceRelpath)
 		relpath := destinationRelpath + suffix
-		parent := path.Dir(relpath)
-		if parent == "." {
-			parent = ""
+		parent := svnpath.RelpathDirname(relpath)
+		depth := relpathDepth(relpath)
+		if p, ok := origins[parent]; ok && node.revision.IsValid() && node.revision == p.revision && node.reposPath == svnpath.RelpathJoin(p.reposPath, path.Base(relpath)) && node.opDepth < relpathDepth(node.relpath) {
+			depth = p.opDepth
+		}
+		node.opDepth = depth
+		origins[relpath] = node
+		// Keep delete markers for children present only in the old tree.
+		if _, err := transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted'`, database.wcID, relpath, depth); err != nil {
+			return err
 		}
 		_, err = transaction.ExecContext(ctx, `INSERT INTO NODES
 			(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, moved_here,
-			kind, properties, depth, checksum, symlink_target, changed_revision, changed_date, changed_author, file_external)
-			VALUES (?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, ''), NULLIF(?, -1), 'normal', 0, ?, ?, NULLIF(?, ''),
-			NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, -1), NULLIF(?, 0), NULLIF(?, ''), ?)`,
-			database.wcID, relpath, max(opDepth, opDepth+node.opDepth-relpathDepth(sourceRelpath)), parent, node.reposID, node.reposPath, node.revision, node.kind,
+			kind, properties, depth, checksum, symlink_target, changed_revision, changed_date, changed_author, file_external, translated_size,last_mod_time)
+			VALUES (?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, ''), NULLIF(?, -1), ?, 0, ?, ?, NULLIF(?, ''),
+			NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, -1), NULLIF(?, 0), NULLIF(?, ''), ?,NULLIF(?,-1),NULLIF(?,0))`,
+			database.wcID, relpath, depth, parent, node.reposID, node.reposPath, node.revision, node.presence, node.kind,
 			[]byte(node.properties), node.depth, node.checksum, node.symlinkTarget, node.changedRevision, node.changedDate,
-			node.changedAuthor, node.fileExternal)
+			node.changedAuthor, node.fileExternal, node.translatedSize, node.lastModified)
 		if err != nil {
 			return err
 		}
@@ -353,14 +362,25 @@ func (database *Database) MoveWithParents(ctx context.Context, sourcePath, desti
 	if err := database.Delete(ctx, sourcePath, DeleteOptions{Force: true}); err != nil {
 		return err
 	}
+	if sourceInfo.Changelist != "" {
+		if err := database.SetChangelist(ctx, destinationPath, sourceInfo.Changelist); err != nil {
+			return err
+		}
+		if sourceInfo.Schedule == ScheduleAdd {
+			if err := database.SetChangelist(ctx, sourcePath, ""); err != nil {
+				return err
+			}
+		}
+	}
 	if sourceInfo.MovedFrom != "" {
 		sourceRelpath, err = database.localRelpath(sourceInfo.MovedFrom)
 		if err != nil {
 			return err
 		}
-		if sourceRelpath == destinationRelpath && sourceInfo.Kind == svn.NodeFile {
-			// Moving a file back cancels the move, retaining the working text and properties.
-			_, err = database.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=?", database.wcID, destinationRelpath, relpathDepth(destinationRelpath))
+		if sourceRelpath == destinationRelpath {
+			// Cancel only matching move layers; leave nested changes intact.
+			_, err = database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth=? AND EXISTS
+ (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=NODES.wc_id AND b.local_relpath=NODES.local_relpath AND b.repos_path=NODES.repos_path AND b.revision=NODES.revision)`, database.wcID, destinationRelpath, descendantPattern(destinationRelpath), relpathDepth(destinationRelpath))
 			return err
 		}
 	} else if !sourceInfo.Revision.IsValid() || sourceInfo.Schedule == ScheduleAdd {
@@ -529,6 +549,9 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 		}
 		if remove {
 			addedPaths = append(addedPaths, current)
+		}
+		if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND moved_to=?`, database.wcID, current); err != nil {
+			return err
 		}
 		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0`, database.wcID, current); err != nil {
 			return err

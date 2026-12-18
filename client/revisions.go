@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"path"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -22,19 +24,22 @@ type InfoOptions struct {
 }
 
 type Info struct {
-	Path            string
-	URL             string
-	RepositoryRoot  string
-	RepositoryUUID  string
-	Kind            svn.NodeKind
-	Revision        svn.Revnum
-	Size            int64
-	HasProperties   bool
-	ChangedRevision svn.Revnum
-	ChangedDate     time.Time
-	ChangedAuthor   string
-	Lock            *svn.Lock
-	WorkingCopy     *wc.Info
+	Path              string
+	URL               string
+	RepositoryRoot    string
+	RepositoryUUID    string
+	Kind              svn.NodeKind
+	Revision          svn.Revnum
+	Size              int64
+	HasProperties     bool
+	ChangedRevision   svn.Revnum
+	ChangedDate       time.Time
+	ChangedAuthor     string
+	Lock              *svn.Lock
+	WorkingCopy       *wc.Info
+	WorkingCopyRoot   string
+	WorkingCopyFormat int
+	CopyFromURL       string
 }
 
 type resolvedTarget struct {
@@ -218,7 +223,107 @@ func (client *Client) WorkingInfo(ctx context.Context, target string) (*Info, er
 	if err != nil {
 		return nil, err
 	}
-	return &Info{Path: w.Path, URL: w.URL, RepositoryRoot: w.RepositoryRoot, RepositoryUUID: w.RepositoryUUID, Kind: w.Kind, Revision: w.Revision, Size: -1, ChangedRevision: w.ChangedRevision, ChangedDate: w.ChangedDate, ChangedAuthor: w.ChangedAuthor, Lock: w.Lock, WorkingCopy: w}, nil
+	return workingInfo(ctx, db, w)
+}
+
+// WalkInfo uses WC metadata unless a peg or operative revision requests the repository.
+func (client *Client) WalkInfo(ctx context.Context, target string, revision svn.Revision, depth svn.Depth, includeExternals bool, visit func(*Info) error) error {
+	base, peg, err := splitPegTarget(target)
+	if err != nil {
+		return err
+	}
+	if revision.Kind == svn.RevisionUnspecified {
+		revision = peg
+	}
+	if !targetIsURL(base, runtime.GOOS) && revision.Kind == svn.RevisionUnspecified {
+		db, err := wc.Open(ctx, base, wc.Options{})
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		err = db.WalkInfo(ctx, base, depth, func(w *wc.Info) error {
+			info, err := workingInfo(ctx, db, w)
+			if err != nil {
+				return err
+			}
+			return visit(info)
+		})
+		if err != nil || !includeExternals || depth != svn.DepthInfinity {
+			return err
+		}
+		absolute, err := filepath.Abs(base)
+		if err != nil {
+			return err
+		}
+		externals, err := db.Externals(ctx)
+		if err != nil {
+			return err
+		}
+		for _, ext := range externals {
+			if ext.Kind != svn.NodeDir {
+				continue
+			}
+			local, err := db.ExternalPath(ext.LocalPath)
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(absolute, local)
+			if err != nil || !filepath.IsLocal(rel) || rel == "." {
+				continue
+			}
+			root, err := wc.FindRoot(ctx, local)
+			if err != nil {
+				return err
+			}
+			if root == local {
+				if err := client.WalkInfo(ctx, local+"@", revision, depth, true, visit); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return client.WalkTargets(ctx, target, revision, depth, func(name string) error {
+		info, err := client.Info(ctx, name, InfoOptions{Revision: revision})
+		if err != nil {
+			return err
+		}
+		info.WorkingCopy = nil
+		return visit(info)
+	})
+}
+
+func workingInfo(ctx context.Context, db *wc.Database, w *wc.Info) (*Info, error) {
+	if w.Presence == wc.PresenceServerExcluded || w.Presence == wc.PresenceNotPresent && w.Conflict == nil {
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", w.Path))
+	}
+	if w.Presence == wc.PresenceExcluded {
+		w.Depth = svn.DepthExclude
+	}
+	var copyURL string
+	if w.Schedule == wc.ScheduleAdd || w.Schedule == wc.ScheduleReplace {
+		// The working URL follows the destination; NODES records the copy source.
+		parent := w
+		var err error
+		for parent.OperationDepth > 0 {
+			parent, err = db.Info(ctx, filepath.Dir(parent.Path))
+			if err != nil {
+				return nil, err
+			}
+		}
+		suffix := strings.TrimPrefix(strings.TrimPrefix(w.RelativePath, parent.RelativePath), "/")
+		w.URL = strings.TrimSuffix(parent.URL, "/") + "/" + svnpath.URIEncode(suffix)
+		w.RepositoryPath = svnpath.RelpathJoin(parent.RepositoryPath, suffix)
+		w.Lock = nil
+		if w.Copied {
+			if w.OperationDepth == strings.Count(w.RelativePath, "/")+1 {
+				copyURL = joinRepositoryURL(w.RepositoryRoot, svnpath.URIEncode(w.CopyFromPath))
+			} else {
+				w.Schedule = wc.ScheduleNormal
+			}
+		}
+	}
+	return &Info{WorkingCopyRoot: db.RootPath(), WorkingCopyFormat: db.Format(), CopyFromURL: copyURL, Path: w.Path, URL: w.URL, RepositoryRoot: w.RepositoryRoot, RepositoryUUID: w.RepositoryUUID, Kind: w.Kind, Revision: w.Revision, Size: -1, ChangedRevision: w.ChangedRevision, ChangedDate: w.ChangedDate, ChangedAuthor: w.ChangedAuthor, Lock: w.Lock, WorkingCopy: w}, nil
 }
 
 func (client *Client) Info(ctx context.Context, targetValue string, options InfoOptions) (*Info, error) {
@@ -241,6 +346,22 @@ func (client *Client) Info(ctx context.Context, targetValue string, options Info
 	lock, err := target.session.GetLock(ctx, target.path)
 	if err != nil {
 		return nil, err
+	}
+	// Locks belong to HEAD; a historical URL can have been reused.
+	if lock != nil {
+		head, err := target.session.LatestRevision(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if head != target.revision {
+			locations, err := target.session.GetLocations(ctx, target.path, head, []svn.Revnum{target.revision})
+			if err != nil && !errors.Is(err, svn.ErrFSNotFound) && !errors.Is(err, svn.ErrFSNotDirectory) {
+				return nil, err
+			}
+			if loc, ok := locations[target.revision]; !ok || joinRepositoryURL(target.repositoryRoot, svnpath.URIEncode(loc)) != target.url {
+				lock = nil
+			}
+		}
 	}
 	result := &Info{
 		Path: targetValue, URL: target.url, RepositoryRoot: target.repositoryRoot, RepositoryUUID: uuid,

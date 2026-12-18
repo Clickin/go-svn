@@ -1193,6 +1193,14 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := database.Status(t.Context(), target, StatusOptions{Verbose: true}, func(s *Status) error {
+		if s.PropertyStatus != StatusConflicted || s.TextStatus != StatusNormal {
+			t.Errorf("conflict columns: %s %s", s.TextStatus, s.PropertyStatus)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if string(info.BaseProperties["custom"]) != "theirs" || string(info.WorkingProperties["custom"]) != "mine" || info.Conflict == nil || !info.Conflict.Property {
 		t.Fatalf("property conflict info = %#v", info)
 	}

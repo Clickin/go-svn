@@ -94,14 +94,14 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 				return err
 			}
 		}
-		if row.presence == string(PresenceNotPresent) {
+		if row.presence == string(PresenceNotPresent) || row.presence == string(PresenceServerExcluded) || row.presence == string(PresenceExcluded) && update != nil && update.SetDepth != nil {
 			if err := reporter.DeletePath(ctx, reportPath); err != nil {
 				return err
 			}
 			continue
 		}
-		if row.presence == string(PresenceExcluded) || row.presence == string(PresenceServerExcluded) {
-			if err := reporter.SetPath(ctx, reportPath, svn.InvalidRevnum, svn.DepthExclude, false, ""); err != nil {
+		if row.presence == string(PresenceExcluded) {
+			if err := reporter.SetPath(ctx, reportPath, nodes[0].row.revision, svn.DepthExclude, false, ""); err != nil {
 				return err
 			}
 			continue

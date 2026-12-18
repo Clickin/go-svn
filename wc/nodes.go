@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -101,6 +102,48 @@ func (database *Database) InfoIncludingConflicts(ctx context.Context, targetPath
 	}
 	return &Info{Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel, Presence: PresenceNotPresent,
 		Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum, Kind: svn.NodeNone, Conflict: row.conflict}, nil
+}
+
+// WalkInfo includes excluded nodes and tree-conflict victims without a NODES row.
+func (database *Database) WalkInfo(ctx context.Context, target string, depth svn.Depth, visit func(*Info) error) error {
+	root, err := database.InfoIncludingConflicts(ctx, target)
+	if err != nil {
+		return err
+	}
+	if err := visit(root); err != nil {
+		return err
+	}
+	if root.Kind != svn.NodeDir || depth == svn.DepthEmpty {
+		return nil
+	}
+	paths, err := database.versionedPaths(ctx, root.RelativePath, depth)
+	if err != nil {
+		return err
+	}
+	victims := map[string]*Status{}
+	if err := database.addConflictVictims(ctx, root.RelativePath, depth, victims); err != nil {
+		return err
+	}
+	for path := range victims {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for i, path := range paths {
+		if path == root.RelativePath || i > 0 && paths[i-1] == path {
+			continue
+		}
+		info, err := database.InfoIncludingConflicts(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(path)))
+		if err != nil {
+			return err
+		}
+		if info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.Conflict == nil {
+			continue
+		}
+		if err := visit(info); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (database *Database) Info(ctx context.Context, targetPath string) (*Info, error) {

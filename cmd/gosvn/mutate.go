@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"net/url"
@@ -118,7 +119,9 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 	var summary strings.Builder
 	for _, target := range targets {
 		target = strings.TrimSuffix(target, "@")
-		fmt.Fprintf(cmd.stdout, "Updating '%s':\n", displayPath(target))
+		if options.SetDepth == nil || *options.SetDepth != svn.DepthExclude {
+			fmt.Fprintf(cmd.stdout, "Updating '%s':\n", displayPath(target))
+		}
 		changed := false
 		options.Notify = func(n notify.Notify) {
 			count(n)
@@ -130,6 +133,9 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 		updated, err := cmd.client.Update(ctx, target, rev, options)
 		if err != nil {
 			return err
+		}
+		if !updated.IsValid() {
+			continue
 		}
 		if changed {
 			fmt.Fprintf(cmd.stdout, "Updated to revision %d.\n", updated)
@@ -198,6 +204,7 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	flags.StringVar(messageFile, "F", "", "read log message from file")
 	depthValue := flags.String("depth", "infinity", "commit depth")
 	keepLocks := flags.Bool("no-unlock", false, "keep locks")
+	keepChangelists := flags.Bool("keep-changelists", false, "retain changelists")
 	includeExternals := flags.Bool("include-externals", false, "include externals")
 	changelists := stringListFlag{}
 	flags.Var(&changelists, "changelist", "operate only on changelist")
@@ -216,7 +223,10 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	for i := range targets {
 		targets[i] = strings.TrimSuffix(targets[i], "@")
 	}
-	_, err = cmd.client.CommitTargets(ctx, targets, wc.CommitOptions{RevisionProperties: revprops(logMessage), Depth: depth, KeepLocks: *keepLocks, IncludeExternals: *includeExternals, Changelists: changelists})
+	_, err = cmd.client.CommitTargets(ctx, targets, wc.CommitOptions{RevisionProperties: revprops(logMessage), Depth: depth, KeepLocks: *keepLocks, KeepChangelists: *keepChangelists, IncludeExternals: *includeExternals, Changelists: changelists})
+	if errors.Is(err, svn.ErrClientNoVersionedParent) {
+		return nil
+	}
 	return err
 }
 
@@ -515,12 +525,13 @@ func (cmd *command) lock(ctx context.Context, args []string) error {
 	if flags.NArg() == 0 {
 		return fmt.Errorf("lock requires a target")
 	}
+	var failed error
 	for _, target := range flags.Args() {
 		if _, err := cmd.client.Lock(ctx, target, client.LockOptions{Comment: *message, Force: *force}); err != nil {
-			return err
+			failed = errors.Join(failed, err)
 		}
 	}
-	return nil
+	return failed
 }
 
 func (cmd *command) unlock(ctx context.Context, args []string) error {

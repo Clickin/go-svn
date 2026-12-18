@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -71,6 +72,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	cmd.client = client.New(callbacks)
 	if err := cmd.execute(ctx, remaining); err != nil {
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
+		if e, ok := err.(*svn.Error); ok && e.Code == svn.ErrWCNotUpToDate && e.Child != nil {
+			fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
+		}
 		return 1
 	}
 	return 0
@@ -211,6 +215,9 @@ func (cmd *command) commandHelp(name string) error {
 func (cmd *command) info(ctx context.Context, args []string) error {
 	flags := newFlagSet("info", cmd.stderr)
 	depth := depthFlag(flags, svn.DepthEmpty)
+	includeExternals := flags.Bool("include-externals", false, "visit external working copies")
+	var changelists stringListFlag
+	flags.Var(&changelists, "changelist", "restrict to changelist")
 	item := flags.String("show-item", "", "information field")
 	raw := flags.Bool("no-newline", false, "omit newline")
 	xmlOutput := flags.Bool("xml", false, "output in XML")
@@ -227,25 +234,16 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 	if *raw && (*item == "" || multiple) || *xmlOutput && *item != "" {
 		return svn.ErrCLArgParsingError
 	}
+	missing := false
 	entries := make([]infoXMLEntry, 0, len(targets))
 	for _, target := range targets {
 		parsedRevision, err := parseRevision(*revision)
 		if err != nil {
 			return err
 		}
-		err = cmd.client.WalkTargets(ctx, target, parsedRevision, *depth, func(target string) error {
-			var info *client.Info
-			var err error
-			if *item != "" && !isURL(target) && *revision == "" {
-				info, err = cmd.client.WorkingInfo(ctx, target)
-			} else {
-				info, err = cmd.client.Info(ctx, target, client.InfoOptions{Revision: parsedRevision})
-				if errors.Is(err, svn.ErrWCPathNotFound) && *revision == "" && !isURL(target) {
-					info, err = cmd.client.WorkingInfo(ctx, target)
-				}
-			}
-			if err != nil {
-				return err
+		err = cmd.client.WalkInfo(ctx, target, parsedRevision, *depth, *includeExternals, func(info *client.Info) error {
+			if len(changelists) != 0 && (info.WorkingCopy == nil || !slices.Contains(changelists, info.WorkingCopy.Changelist)) {
+				return nil
 			}
 			if *item != "" {
 				if *item == "repos-size" && (info.Kind != svn.NodeFile || info.Size < 0 && multiple) {
@@ -256,7 +254,7 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 					return err
 				}
 				if multiple {
-					fmt.Fprintf(cmd.stdout, "%-10s %s\n", v, displayPath(target))
+					fmt.Fprintf(cmd.stdout, "%-10s %s\n", v, displayPath(info.Path))
 				} else {
 					fmt.Fprint(cmd.stdout, v)
 					if !*raw {
@@ -270,12 +268,26 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 			}
 			return nil
 		})
+		if errors.Is(err, svn.ErrWCPathNotFound) {
+			abs, err := filepath.Abs(target)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), abs)
+			missing = true
+			continue
+		}
 		if err != nil {
 			return err
 		}
 	}
 	if *xmlOutput {
-		return writeXML(cmd.stdout, infoXML{Entries: entries})
+		if err := writeXML(cmd.stdout, infoXML{Entries: entries}); err != nil {
+			return err
+		}
+	}
+	if missing {
+		return svn.NewError(svn.ErrIllegalTarget, "Could not display info for all targets because some targets don't exist")
 	}
 	return nil
 }
@@ -310,7 +322,7 @@ func infoItem(ctx context.Context, i *client.Info, item string) (string, error) 
 		}
 		return fmt.Sprint(i.ChangedRevision), nil
 	case "last-changed-date":
-		return svn.FormatDate(i.ChangedDate), nil
+		return formatXMLTime(i.ChangedDate), nil
 	case "last-changed-author":
 		return i.ChangedAuthor, nil
 	case "schedule", "depth", "changelist", "wc-root", "wc-format", "wc-compatible-version":
@@ -326,18 +338,13 @@ func infoItem(ctx context.Context, i *client.Info, item string) (string, error) 
 		case "changelist":
 			return w.Changelist, nil
 		}
-		db, err := wc.Open(ctx, w.Path, wc.Options{})
-		if err != nil {
-			return "", err
-		}
-		defer db.Close()
 		if item == "wc-root" {
-			return db.RootPath(), nil
+			return i.WorkingCopyRoot, nil
 		}
-		if item == "wc-compatible-version" && db.Format() == 31 {
+		if item == "wc-compatible-version" {
 			return "1.8", nil
 		}
-		return fmt.Sprint(db.Format()), nil
+		return fmt.Sprint(i.WorkingCopyFormat), nil
 	default:
 		return "", fmt.Errorf("invalid --show-item value %q", item)
 	}
@@ -426,6 +433,8 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	flags.BoolVar(verbose, "v", false, "show revision information")
 	updates := flags.Bool("show-updates", false, "contact the repository for updates")
 	revision := flags.String("revision", "", "revision to compare against")
+	ignoreExternals := flags.Bool("ignore-externals", false, "skip external working copies")
+	noIgnore := flags.Bool("no-ignore", false, "include ignored items")
 	quiet := flags.Bool("quiet", false, "show only locally modified items")
 	flags.BoolVar(quiet, "q", false, "show only locally modified items")
 	if err := flags.Parse(args); err != nil {
@@ -449,7 +458,7 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 			return err
 		}
 		var statuses []*wc.Status
-		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{Depth: *depth, Verbose: *verbose, ShowUpdates: *updates}, func(status *wc.Status) error {
+		against, err := cmd.client.Status(ctx, target, rev, wc.StatusOptions{Depth: *depth, Verbose: *verbose, ShowUpdates: *updates, NoIgnore: *noIgnore, IncludeExternals: !*ignoreExternals}, func(status *wc.Status) error {
 			copy := *status
 			rel, err := filepath.Rel(targetAbs, status.Path)
 			if err != nil {
@@ -470,7 +479,7 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		sort.Slice(statuses, func(i, j int) bool { return statuses[i].Path < statuses[j].Path })
+		sort.SliceStable(statuses, func(i, j int) bool { return statuses[i].Path < statuses[j].Path })
 		targetXML := statusXMLTarget{Path: target}
 		for _, status := range statuses {
 			if *quiet && !status.Conflicted && (status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusNone || status.NodeStatus == wc.StatusExternal && !*verbose && status.RepositoryStatus == wc.StatusNone) {
@@ -549,14 +558,55 @@ type infoXML struct {
 }
 
 type infoXMLEntry struct {
-	Kind       string        `xml:"kind,attr"`
-	Path       string        `xml:"path,attr"`
-	Revision   svn.Revnum    `xml:"revision,attr"`
-	Size       *int64        `xml:"size,attr,omitempty"`
-	URL        string        `xml:"url"`
-	Relative   string        `xml:"relative-url"`
-	Repository repositoryXML `xml:"repository"`
-	Commit     commitXML     `xml:"commit"`
+	Path       string            `xml:"path,attr"`
+	Kind       string            `xml:"kind,attr"`
+	Revision   string            `xml:"revision,attr"`
+	Size       *int64            `xml:"size,attr,omitempty"`
+	URL        string            `xml:"url,omitempty"`
+	Relative   string            `xml:"relative-url,omitempty"`
+	Repository repositoryXML     `xml:"repository"`
+	WC         *infoWCXML        `xml:"wc-info,omitempty"`
+	Commit     *commitXML        `xml:"commit,omitempty"`
+	Lock       *statusLockXML    `xml:"lock,omitempty"`
+	Tree       *infoConflictXML  `xml:"tree-conflict,omitempty"`
+	Conflicts  []infoConflictXML `xml:"conflict,omitempty"`
+}
+
+type infoConflictXML struct {
+	Type      string           `xml:"type,attr,omitempty"`
+	Victim    string           `xml:"victim,attr,omitempty"`
+	Kind      string           `xml:"kind,attr,omitempty"`
+	Operation string           `xml:"operation,attr"`
+	Action    string           `xml:"action,attr,omitempty"`
+	Reason    string           `xml:"reason,attr,omitempty"`
+	Versions  []infoVersionXML `xml:"version"`
+	Old       string           `xml:"prev-base-file,omitempty"`
+	Working   string           `xml:"prev-wc-file,omitempty"`
+	New       string           `xml:"cur-base-file,omitempty"`
+	Prop      string           `xml:"prop-file,omitempty"`
+}
+type infoVersionXML struct {
+	Side     string     `xml:"side,attr"`
+	Kind     string     `xml:"kind,attr"`
+	Revision svn.Revnum `xml:"revision,attr"`
+	Path     string     `xml:"path-in-repos,attr"`
+	URL      string     `xml:"repos-url,attr"`
+}
+
+type infoWCXML struct {
+	Root       string      `xml:"wcroot-abspath"`
+	Compatible string      `xml:"wc-compatible-version"`
+	Format     int         `xml:"wc-format"`
+	Store      string      `xml:"store-pristine"`
+	Schedule   wc.Schedule `xml:"schedule"`
+	Depth      string      `xml:"depth"`
+	CopyURL    string      `xml:"copy-from-url,omitempty"`
+	CopyRev    string      `xml:"copy-from-rev,omitempty"`
+	Updated    string      `xml:"text-updated,omitempty"`
+	Checksum   string      `xml:"checksum,omitempty"`
+	Changelist string      `xml:"changelist,omitempty"`
+	MovedFrom  string      `xml:"moved-from,omitempty"`
+	MovedTo    string      `xml:"moved-to,omitempty"`
 }
 
 type repositoryXML struct {
@@ -571,25 +621,87 @@ type commitXML struct {
 }
 
 func makeInfoXMLEntry(info *client.Info) infoXMLEntry {
-	entryPath := info.Path
-	if parsed, err := url.Parse(info.Path); err == nil && parsed.Scheme != "" {
-		entryPath = path.Base(parsed.Path)
+	entryPath := displayPath(info.Path)
+	if isURL(info.Path) {
+		if u, err := url.Parse(info.URL); err == nil {
+			entryPath = path.Base(path.Clean(u.Path))
+		}
 	}
-	entry := infoXMLEntry{Kind: info.Kind.String(), Path: entryPath, Revision: info.Revision, URL: info.URL,
-		Relative:   "^/" + strings.TrimPrefix(info.URL, strings.TrimSuffix(info.RepositoryRoot, "/")+"/"),
-		Repository: repositoryXML{Root: info.RepositoryRoot, UUID: info.RepositoryUUID},
-		Commit:     commitXML{Revision: info.ChangedRevision, Author: info.ChangedAuthor, Date: formatXMLTime(info.ChangedDate)}}
+	entry := infoXMLEntry{Path: entryPath, Kind: info.Kind.String(), Revision: fmt.Sprint(info.Revision), URL: info.URL, Repository: repositoryXML{Root: info.RepositoryRoot, UUID: info.RepositoryUUID}, Lock: statusLock(info.Lock)}
+	if info.URL != "" {
+		entry.Relative = "^/" + strings.TrimPrefix(strings.TrimPrefix(info.URL, info.RepositoryRoot), "/")
+	}
+	if !info.Revision.IsValid() {
+		entry.Revision = "Resource is not under version control."
+	}
+	if info.ChangedRevision.IsValid() {
+		entry.Commit = &commitXML{Revision: info.ChangedRevision, Author: info.ChangedAuthor, Date: formatXMLTime(info.ChangedDate)}
+	}
+	if w := info.WorkingCopy; w != nil {
+		x := &infoWCXML{Root: info.WorkingCopyRoot, Compatible: "1.8", Format: info.WorkingCopyFormat, Store: "yes", Schedule: w.Schedule, Depth: w.Depth.String(), CopyURL: info.CopyFromURL, Updated: formatXMLTime(w.LastModified), Changelist: w.Changelist}
+		if x.CopyURL != "" {
+			x.CopyRev = fmt.Sprint(w.CopyFromRevision)
+		}
+		if w.Checksum != nil {
+			x.Checksum = w.Checksum.Hex()
+		}
+		if w.MovedFrom != "" {
+			x.MovedFrom = displayPath(w.MovedFrom)
+		}
+		if w.MovedTo != "" {
+			x.MovedTo = displayPath(w.MovedTo)
+		}
+		entry.WC = x
+		if c := w.Conflict; c != nil {
+			var versions []infoVersionXML
+			for i, v := range []wc.ConflictVersion{c.Left, c.Right} {
+				if v.Root != "" {
+					versions = append(versions, infoVersionXML{Side: []string{"source-left", "source-right"}[i], Kind: v.Kind.String(), Revision: v.Revision, Path: v.Path, URL: v.Root})
+				}
+			}
+			if c.Tree {
+				kind := info.Kind
+				if kind == svn.NodeNone {
+					kind = c.Left.Kind
+				}
+				entry.Tree = &infoConflictXML{Victim: filepath.Base(info.Path), Kind: kind.String(), Operation: c.Operation, Action: conflictWord(c.TreeAction), Reason: conflictWord(c.TreeReason), Versions: versions}
+			} else {
+				if c.Text {
+					entry.Conflicts = append(entry.Conflicts, infoConflictXML{Type: "text", Operation: c.Operation, Versions: versions, Old: c.OldPath, Working: c.WorkingPath, New: c.NewPath})
+				}
+				if c.Property {
+					entry.Conflicts = append(entry.Conflicts, infoConflictXML{Type: "property", Operation: c.Operation, Versions: versions, Prop: c.PropertyPath})
+				}
+			}
+		}
+	}
 	if info.Kind == svn.NodeFile && info.Size >= 0 {
 		entry.Size = &info.Size
 	}
 	return entry
 }
 
+func conflictWord(s string) string {
+	switch s {
+	case "edited":
+		return "edit"
+	case "deleted":
+		return "delete"
+	case "added":
+		return "add"
+	case "replaced":
+		return "replace"
+	case "obstructed":
+		return "obstruction"
+	}
+	return s
+}
+
 func treeDescription(c *wc.Conflict, kind svn.NodeKind) string {
 	if kind == svn.NodeNone {
 		kind = c.Left.Kind
 	}
-	local := kind.String() + " " + map[string]string{"added": "add", "deleted": "delete", "edited": "edit", "obstructed": "obstruction", "replaced": "replace", "moved-away": "moved away", "moved-here": "moved here"}[c.TreeReason]
+	local := kind.String() + " " + strings.ReplaceAll(conflictWord(c.TreeReason), "-", " ")
 	switch c.TreeReason {
 	case "missing":
 		local = "missing or deleted or moved away"
@@ -609,27 +721,97 @@ func treeDescription(c *wc.Conflict, kind svn.NodeKind) string {
 }
 
 func printInfo(output io.Writer, info *client.Info) {
-	fmt.Fprintf(output, "Path: %s\n", info.Path)
-	fmt.Fprintf(output, "Name: %s\n", filepath.Base(info.Path))
-	fmt.Fprintf(output, "URL: %s\n", info.URL)
-	fmt.Fprintf(output, "Relative URL: ^/%s\n", strings.TrimPrefix(info.URL, strings.TrimSuffix(info.RepositoryRoot, "/")+"/"))
-	fmt.Fprintf(output, "Repository Root: %s\n", info.RepositoryRoot)
-	fmt.Fprintf(output, "Repository UUID: %s\n", info.RepositoryUUID)
-	fmt.Fprintf(output, "Revision: %d\n", info.Revision)
-	fmt.Fprintf(output, "Node Kind: %s\n", info.Kind)
-	fmt.Fprintf(output, "Last Changed Author: %s\n", info.ChangedAuthor)
-	fmt.Fprintf(output, "Last Changed Rev: %d\n", info.ChangedRevision)
-	if !info.ChangedDate.IsZero() {
-		fmt.Fprintf(output, "Last Changed Date: %s\n", info.ChangedDate.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"))
+	e := makeInfoXMLEntry(info)
+	field := func(label, value string) {
+		if value != "" {
+			fmt.Fprintf(output, "%s: %s\n", label, value)
+		}
 	}
-	if w := info.WorkingCopy; w != nil && w.Conflict != nil && w.Conflict.Tree {
-		c := w.Conflict
-		fmt.Fprintf(output, "Tree conflict: %s\n", treeDescription(c, info.Kind))
-		fmt.Fprintf(output, "  Source  left: (%s) ^/%s@%d\n", c.Left.Kind, c.Left.Path, c.Left.Revision)
-		fmt.Fprintf(output, "  Source right: (%s) ^/%s@%d\n", c.Right.Kind, c.Right.Path, c.Right.Revision)
+	date := func(label string, t time.Time) {
+		if !t.IsZero() {
+			field(label, t.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"))
+		}
 	}
-	if info.Size >= 0 && info.Kind == svn.NodeFile {
-		fmt.Fprintf(output, "Size in Repository: %d\n", info.Size)
+	field("Path", e.Path)
+	if info.Kind != svn.NodeDir {
+		field("Name", filepath.Base(e.Path))
+	} else {
+		e.Kind = "directory"
+	}
+	if w := e.WC; w != nil {
+		field("Working Copy Root Path", w.Root)
+		field("Working Copy Compatible With Version", w.Compatible)
+		field("Working Copy Format", fmt.Sprint(w.Format))
+		field("Working Copy Store Pristine", w.Store)
+	}
+	field("URL", e.URL)
+	field("Relative URL", e.Relative)
+	field("Repository Root", info.RepositoryRoot)
+	field("Repository UUID", info.RepositoryUUID)
+	if info.Revision.IsValid() {
+		field("Revision", e.Revision)
+	}
+	field("Node Kind", e.Kind)
+	if e.Size != nil {
+		field("Size in Repository", fmt.Sprint(*e.Size))
+	}
+	if w := e.WC; w != nil {
+		field("Schedule", string(w.Schedule))
+		if w.Depth != "infinity" && w.Depth != "unknown" {
+			field("Depth", w.Depth)
+		}
+		field("Copied From URL", w.CopyURL)
+		field("Copied From Rev", w.CopyRev)
+		field("Moved From", w.MovedFrom)
+		field("Moved To", w.MovedTo)
+	}
+	field("Last Changed Author", info.ChangedAuthor)
+	if info.ChangedRevision.IsValid() {
+		field("Last Changed Rev", fmt.Sprint(info.ChangedRevision))
+	}
+	date("Last Changed Date", info.ChangedDate)
+	if w := info.WorkingCopy; w != nil {
+		date("Text Last Updated", w.LastModified)
+		field("Checksum", e.WC.Checksum)
+		if c := w.Conflict; c != nil {
+			if c.Text {
+				if c.OldPath != "" {
+					field("Conflict Previous Base File", displayPath(c.OldPath))
+				}
+				if c.WorkingPath != "" {
+					field("Conflict Previous Working File", displayPath(c.WorkingPath))
+				}
+				if c.NewPath != "" {
+					field("Conflict Current Base File", displayPath(c.NewPath))
+				}
+			}
+			if c.Tree {
+				field("Tree conflict", treeDescription(c, info.Kind))
+			}
+			field("Conflicted Properties", strings.Join(c.PropertyNames, ", "))
+			if !c.Tree {
+				field("Conflict Details", fmt.Sprintf("incoming %s edit upon %s", info.Kind, c.Operation))
+			}
+			fmt.Fprintf(output, "  Source  left: (%s) ^/%s@%d\n", c.Left.Kind, c.Left.Path, c.Left.Revision)
+			fmt.Fprintf(output, "  Source right: (%s) ^/%s@%d\n", c.Right.Kind, c.Right.Path, c.Right.Revision)
+		}
+	}
+	if l := info.Lock; l != nil {
+		field("Lock Token", l.Token)
+		field("Lock Owner", l.Owner)
+		date("Lock Created", l.CreationDate)
+		date("Lock Expires", l.ExpirationDate)
+		if l.Comment != "" {
+			lines := 1 + strings.Count(l.Comment, "\n")
+			unit := "line"
+			if lines > 1 {
+				unit += "s"
+			}
+			fmt.Fprintf(output, "Lock Comment (%d %s):\n%s\n", lines, unit, l.Comment)
+		}
+	}
+	if e.WC != nil {
+		field("Changelist", e.WC.Changelist)
 	}
 	fmt.Fprintln(output)
 }
@@ -710,7 +892,7 @@ type wcStatusXML struct {
 }
 
 func makeStatusXMLEntry(status *wc.Status) statusXMLEntry {
-	entry := statusXMLEntry{Path: status.Path, WCStatus: wcStatusXML{Item: string(status.NodeStatus), Props: string(status.PropertyStatus), Copied: status.Copied, Switched: status.Switched, Tree: status.TreeConflicted, Changelist: status.Changelist}}
+	entry := statusXMLEntry{Path: status.Path, WCStatus: wcStatusXML{Item: string(statusItem(status)), Props: string(status.PropertyStatus), Copied: status.Copied, Switched: status.Switched, Tree: status.TreeConflicted, Changelist: status.Changelist}}
 	entry.WCStatus.MovedFrom, entry.WCStatus.MovedTo = status.MovedFrom, status.MovedTo
 	entry.WCStatus.Lock = statusLock(status.Lock)
 	if status.NodeStatus == wc.StatusDeleted || status.PropertyStatus == wc.StatusNormal && !status.HasProperties {
@@ -738,9 +920,15 @@ func makeStatusXMLEntry(status *wc.Status) statusXMLEntry {
 	return entry
 }
 
+func statusItem(s *wc.Status) wc.StatusKind {
+	if s.NodeStatus == wc.StatusConflicted && s.Kind != svn.NodeNone {
+		return s.TextStatus
+	}
+	return s.NodeStatus
+}
 func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 	line := []byte("       ")
-	line[0] = statusCode(status.NodeStatus)
+	line[0] = statusCode(statusItem(status))
 	if status.NodeStatus != wc.StatusAdded {
 		line[1] = statusCode(status.PropertyStatus)
 	}
@@ -824,7 +1012,7 @@ func statusCode(status wc.StatusKind) byte {
 		return 'D'
 	case wc.StatusReplaced:
 		return 'R'
-	case wc.StatusMissing:
+	case wc.StatusMissing, wc.StatusIncomplete:
 		return '!'
 	case wc.StatusObstructed:
 		return '~'

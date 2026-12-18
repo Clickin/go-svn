@@ -70,7 +70,33 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 			options.Revision = &against
 		}
 	}
-	return against, db.Status(ctx, target, options, receive)
+	if !options.IncludeExternals || options.Depth != svn.DepthInfinity && options.Depth != svn.DepthUnknown {
+		return against, db.Status(ctx, target, options, receive)
+	}
+	// Only follow registered directory externals, not arbitrary nested WCs.
+	externals, err := db.Externals(ctx)
+	if err != nil {
+		return against, err
+	}
+	dirs := map[string]bool{}
+	for _, ext := range externals {
+		if ext.Kind == svn.NodeDir {
+			dirs[ext.LocalPath] = true
+		}
+	}
+	return against, db.Status(ctx, target, options, func(s *wc.Status) error {
+		if err := receive(s); err != nil {
+			return err
+		}
+		if s.NodeStatus != wc.StatusExternal || !dirs[s.RelativePath] {
+			return nil
+		}
+		child := options
+		child.Session = nil
+		child.Revision = nil
+		_, err := client.Status(ctx, s.Path, revision, child, receive)
+		return err
+	})
 }
 
 type CatOptions struct {

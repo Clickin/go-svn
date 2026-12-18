@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -16,6 +17,20 @@ import (
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestCommitErrorChain(t *testing.T) {
+	item := &Info{Path: "f", Kind: svn.NodeFile}
+	for _, code := range []svn.Code{svn.ErrFSConflict, svn.ErrRAOutOfDate, svn.ErrFSTxnOutOfDate} {
+		err := commitError(item, svn.NewError(code, "server error"))
+		if !errors.Is(err, svn.ErrWCNotUpToDate) || !errors.Is(err, code) {
+			t.Fatal(err)
+		}
+	}
+	lock := svn.NewError(svn.ErrFSBadLockToken, "Cannot verify lock")
+	if err := commitError(item, fmt.Errorf("write svndiff window: %w", lock)); err.Error() != lock.Error() || !errors.Is(err, lock) {
+		t.Fatal(err)
+	}
+}
 
 func TestCommitCopySourceURL(t *testing.T) {
 	db := &Database{repository: Repository{Root: "svn://h/r"}}

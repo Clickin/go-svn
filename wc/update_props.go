@@ -77,13 +77,33 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 		return err
 	}
 	*state = 'C'
-	prejName := filepath.Base(editor.localPath(editorPath)) + ".prej"
+	prejName := relpath + ".prej"
+	if relpath == "" {
+		prejName = "dir_conflicts.prej"
+	}
 	reject := propertyRejectContents(conflicted, original, mineConflict, theirsConflict)
-	if err := os.WriteFile(filepath.Join(filepath.Dir(editor.localPath(editorPath)), prejName), reject, 0o644); err != nil {
+	root, err := os.OpenRoot(database.wcRoot)
+	if err != nil {
 		return err
 	}
+	defer root.Close()
+	marker, err := root.OpenFile(filepath.FromSlash(prejName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	_, writeErr := marker.Write(reject)
+	if err := marker.Close(); err != nil {
+		return err
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	conflictNames := skel.NewList()
+	for _, name := range propertyNames(conflicted) {
+		conflictNames.Children = append(conflictNames.Children, skel.NewString(name))
+	}
 	record := skel.NewList(
-		skel.NewString("prop"), skel.NewList(skel.NewString(prejName)), skel.PropsToProplist(conflicted),
+		skel.NewString("prop"), skel.NewList(skel.NewString(prejName)), conflictNames,
 		skel.PropsToProplist(original), skel.PropsToProplist(mineConflict), skel.PropsToProplist(theirsConflict),
 	)
 	return database.appendConflictRecord(ctx, editor, editorPath, kind, record)
@@ -194,17 +214,31 @@ func (database *Database) appendConflictRecord(ctx context.Context, editor *upda
 		}
 		conflict = parsed
 	} else {
-		version := func(revision svn.Revnum) *skel.Node {
-			return skel.NewList(skel.NewString("subversion"), skel.NewString(database.repository.Root), skel.NewString(database.repository.UUID),
-				skel.NewString(editor.repositoryPath(editorPath)), skel.NewString(strconv.FormatInt(int64(revision), 10)),
-				skel.NewString(strconv.FormatInt(int64(revision), 10)), skel.NewString(kind.String()))
+		leftKind, rightKind := kind, kind
+		if len(record.Children) >= 4 && string(record.Children[0].Atom) == "tree" {
+			switch string(record.Children[3].Atom) {
+			case "deleted":
+				rightKind = svn.NodeNone
+			case "added":
+				leftKind = svn.NodeNone
+			}
 		}
-		conflict = skel.NewList(
-			skel.NewList(skel.NewString("update"), skel.NewList(version(editor.target-1), version(editor.target))),
-			skel.NewList(),
-		)
+		conflict = skel.NewList(editor.conflictHeader(editorPath, editor.target-1, leftKind, rightKind), skel.NewList())
 	}
 	return database.storeConflict(ctx, relpath, conflict, record)
+}
+
+// libsvn_wc/conflicts.c: each location has one revision followed by its kind.
+func (editor *updateEditor) conflictHeader(name string, base svn.Revnum, left, right svn.NodeKind) *skel.Node {
+	operation := "update"
+	if editor.options.SwitchURL != "" {
+		operation = "switch"
+	}
+	version := func(revision svn.Revnum, kind svn.NodeKind) *skel.Node {
+		repo := editor.database.repository
+		return skel.NewList(skel.NewString("subversion"), skel.NewString(repo.Root), skel.NewString(repo.UUID), skel.NewString(editor.repositoryPath(name)), skel.NewString(strconv.FormatInt(int64(revision), 10)), skel.NewString(kind.String()))
+	}
+	return skel.NewList(skel.NewString(operation), skel.NewList(version(base, left), version(editor.target, right)))
 }
 
 func (database *Database) storeConflict(ctx context.Context, relpath string, conflict, record *skel.Node) error {
@@ -227,6 +261,15 @@ func (database *Database) storeConflict(ctx context.Context, relpath string, con
 }
 
 func (database *Database) recordTreeConflict(ctx context.Context, editor *updateEditor, editorPath string, kind svn.NodeKind, reason, action string) error {
+	if reason == "deleted" && action == "edited" {
+		info, err := database.Info(ctx, editor.localPath(editorPath))
+		if err != nil {
+			return err
+		}
+		if info.MovedTo != "" {
+			reason = "moved-away"
+		}
+	}
 	record := skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(reason), skel.NewString(action))
 	return database.appendConflictRecord(ctx, editor, editorPath, kind, record)
 }

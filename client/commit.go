@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 
 	"github.com/otuschhoff/go-svn/ra"
@@ -26,19 +27,55 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 	defer database.Close()
 	defer session.Close()
 	var externalCommit *ra.CommitInfo
-	if options.IncludeExternals {
+	if options.IncludeExternals && options.Depth != svn.DepthEmpty && options.Depth != svn.DepthFiles {
 		externals, err := database.Externals(ctx)
 		if err != nil {
 			return nil, err
 		}
 		externalOptions := options
 		externalOptions.IncludeExternals = false
+		if options.Depth == svn.DepthImmediates {
+			externalOptions.Depth = svn.DepthEmpty
+		}
 		for _, external := range externals {
-			if external.Kind != svn.NodeDir {
+			if external.Kind != svn.NodeDir || external.Peg.Kind != svn.RevisionUnspecified || external.Operative.Kind != svn.RevisionUnspecified {
 				continue
 			}
-			externalPath := filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath))
+			externalPath, err := database.ExternalPath(external.LocalPath)
+			if err != nil {
+				return nil, err
+			}
+			selected := false
+			for _, target := range targets {
+				absolute, err := filepath.Abs(target)
+				if err != nil {
+					return nil, err
+				}
+				rel, err := filepath.Rel(absolute, externalPath)
+				if err == nil && filepath.IsLocal(rel) && rel != "." && (options.Depth != svn.DepthImmediates || filepath.Dir(rel) == ".") {
+					selected = true
+					break
+				}
+			}
+			if !selected {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(externalPath, ".svn", "wc.db")); os.IsNotExist(err) {
+				continue
+			} else if err != nil {
+				return nil, err
+			}
+			info, err := client.WorkingInfo(ctx, externalPath)
+			if err != nil {
+				return nil, err
+			}
+			if info.RepositoryUUID != database.RepositoryUUID() || info.WorkingCopyRoot != externalPath {
+				continue
+			}
 			committed, err := client.Commit(ctx, externalPath, externalOptions)
+			if errors.Is(err, svn.ErrClientNoVersionedParent) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}

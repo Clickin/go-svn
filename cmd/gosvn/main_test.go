@@ -15,6 +15,7 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/wc"
 )
 
 func TestHelpAndVersion(t *testing.T) {
@@ -277,18 +278,125 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, test := range []string{"noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete"} {
+	for _, test := range []string{"subdir", "sticky", "staleLock", "partial", "mixedCopy", "infoWC", "exclude", "nestedAdd", "obstruct", "missing", "noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete", "switchCommit"} {
 		t.Run(test, func(t *testing.T) {
 			w := filepath.Join(t.TempDir(), "wc")
 			runCLI(t, "co", "-r1", url, w)
 			src := filepath.Join(w, "src")
 			a, b := filepath.Join(src, "a"), filepath.Join(src, "b")
 			switch test {
+			case "subdir":
+				t.Chdir(src)
+				runCLI(t, "up", "-r2")
+				if got := runCLI(t, "info", "--show-item", "revision", "a"); got != "2\n" {
+					t.Fatal(got)
+				}
+			case "sticky":
+				runCLI(t, "up", "-r1", "--set-depth", "immediates", src)
+				if got := runCLI(t, "info", "--show-item", "depth", src); got != "immediates\n" {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "info", "--show-item", "depth", w); got != "infinity\n" {
+					t.Fatal(got)
+				}
+			case "staleLock":
+				runCLI(t, "lock", b)
+				runCLI(t, "unlock", "--force", url+"/src/b")
+				runCLI(t, "up", w)
+				if got := runCLI(t, "info", b); strings.Contains(got, "Lock Token:") {
+					t.Fatal(got)
+				}
+			case "switchCommit":
+				dst := filepath.Join(w, "dst")
+				runCLI(t, "switch", "--ignore-ancestry", url+"/src", dst)
+				write(filepath.Join(dst, "a"), "switched")
+				runCLI(t, "ci", "-m", "switched", dst)
+				if got := runCLI(t, "cat", url+"/src/a"); got != "switched" {
+					t.Fatal(got)
+				}
+			case "partial":
+				dst := filepath.Join(w, "partial")
+				runCLI(t, "cp", src, dst)
+				runCLI(t, "ps", "x", "change", filepath.Join(dst, "a"))
+				if _, err := client.New(nil).Commit(ctx, filepath.Join(dst, "a"), wc.CommitOptions{Depth: svn.DepthInfinity}); err == nil || !strings.Contains(err.Error(), "not part of the commit") {
+					t.Fatal(err)
+				}
+			case "mixedCopy":
+				runCLI(t, "up", "-r2", a)
+				dst := filepath.Join(w, "mixedCopy")
+				runCLI(t, "cp", src, dst)
+				if got := runCLI(t, "status", filepath.Join(dst, "a")); !strings.HasPrefix(got, "A  +") {
+					t.Fatal(got)
+				}
+				runCLI(t, "ci", "-m", "mixed copy", dst)
+				if got := runCLI(t, "cat", url+"/mixedCopy/a"); got != "other\n" {
+					t.Fatal(got)
+				}
+			case "infoWC":
+				runCLI(t, "cp", a, filepath.Join(w, "copy"))
+				got := runCLI(t, "info", filepath.Join(w, "copy"))
+				for _, s := range []string{"Working Copy Root Path: " + w, "Relative URL: ^/copy", "Copied From URL: " + url + "/src/a", "Checksum: "} {
+					if !strings.Contains(got, s) {
+						t.Fatal(got)
+					}
+				}
+				if got := runCLI(t, "info", "--xml", a); !strings.Contains(got, "<schedule>normal</schedule>") {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "info", "--show-item", "revision", a+"@1"); got != "1\n" {
+					t.Fatal(got)
+				}
+			case "exclude":
+				runCLI(t, "up", "--set-depth", "exclude", src)
+				if _, err := os.Stat(a); !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				if got := runCLI(t, "info", src); !strings.Contains(got, "Depth: exclude") {
+					t.Fatal(got)
+				}
+				runCLI(t, "up", "-r1", w)
+				if _, err := os.Stat(a); !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+				runCLI(t, "up", "--set-depth", "infinity", "-r1", src)
+				if _, err := os.Stat(a); err != nil {
+					t.Fatal(err)
+				}
+			case "nestedAdd":
+				dst := filepath.Join(w, "nested")
+				runCLI(t, "cp", src, dst)
+				runCLI(t, "cp", a, filepath.Join(dst, "third"))
+				runCLI(t, "ci", "-m", "nested", w)
+				if got := runCLI(t, "cat", url+"/nested/third"); got != "a\n" {
+					t.Fatal(got)
+				}
+			case "obstruct", "missing":
+				if test == "missing" {
+					a = filepath.Join(w, "added")
+					write(a, "new")
+					runCLI(t, "add", a)
+				}
+				if err := os.Remove(a); err != nil {
+					t.Fatal(err)
+				}
+				want := "scheduled for addition, but is missing"
+				if test == "obstruct" {
+					if err := os.Mkdir(a, 0755); err != nil {
+						t.Fatal(err)
+					}
+					want = "unexpectedly changed kind"
+				}
+				if _, err := client.New(nil).Commit(ctx, w, wc.CommitOptions{Depth: svn.DepthInfinity}); err == nil || !strings.Contains(err.Error(), want) {
+					t.Fatal(err)
+				}
 			case "shadow":
 				runCLI(t, "mv", src, filepath.Join(w, "moved"))
 				got := runCLI(t, "up", "-r2", w)
 				if !strings.Contains(got, "   A "+filepath.Join(src, "new")) || !strings.Contains(got, "   U "+a) || !strings.Contains(got, "Tree conflicts: 1") {
 					t.Fatal(got)
+				}
+				if xml := runCLI(t, "info", "--xml", src); !strings.Contains(xml, "<tree-conflict") || !strings.Contains(xml, `side="source-left"`) {
+					t.Fatal(xml)
 				}
 				if _, err := os.Lstat(src); !os.IsNotExist(err) {
 					t.Fatalf("recreated moved path %v", err)
@@ -298,6 +406,9 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				runCLI(t, "rm", gone)
 				got := runCLI(t, "up", "-r2", w)
 				if !strings.Contains(got, "   C "+gone) {
+					t.Fatal(got)
+				}
+				if got := runCLI(t, "info", "-R", w); !strings.Contains(got, "Path: "+gone+"\n") {
 					t.Fatal(got)
 				}
 			case "replaceTree":
@@ -360,10 +471,18 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 					t.Fatal(got)
 				}
 			case "move":
+				runCLI(t, "changelist", "work", a)
 				runCLI(t, "mv", a, b, filepath.Join(w, "dst"))
+				moved := filepath.Join(w, "dst", "a")
+				if got := runCLI(t, "info", "--show-item", "changelist", moved); got != "work\n" {
+					t.Fatal(got)
+				}
 				got := runCLI(t, "st", w)
 				if !strings.Contains(got, "moved from "+a) || !strings.Contains(got, "moved to "+filepath.Join(w, "dst", "b")) {
 					t.Fatal(got)
+				}
+				if _, err := client.New(nil).Commit(ctx, moved, wc.CommitOptions{Depth: svn.DepthInfinity}); err == nil || !strings.Contains(err.Error(), "both sides") {
+					t.Fatal(err)
 				}
 			case "mixed":
 				runCLI(t, "up", "-r2", a)

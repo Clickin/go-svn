@@ -11,18 +11,19 @@ import (
 )
 
 type Conflict struct {
-	Data         *skel.Node
-	OldPath      string
-	NewPath      string
-	WorkingPath  string
-	PropertyPath string
-	Text         bool
-	Property     bool
-	Tree         bool
-	Operation    string
-	Left, Right  ConflictVersion
-	TreeReason   string
-	TreeAction   string
+	Data          *skel.Node
+	OldPath       string
+	NewPath       string
+	WorkingPath   string
+	PropertyPath  string
+	PropertyNames []string
+	Text          bool
+	Property      bool
+	Tree          bool
+	Operation     string
+	Left, Right   ConflictVersion
+	TreeReason    string
+	TreeAction    string
 }
 
 type actualRow struct {
@@ -97,6 +98,11 @@ func decodeConflictRecords(node *skel.Node, conflict *Conflict) {
 			}
 		case "prop":
 			conflict.Property = true
+			if len(node.Children) > 2 {
+				for _, name := range node.Children[2].Children {
+					conflict.PropertyNames = append(conflict.PropertyNames, string(name.Atom))
+				}
+			}
 			if len(node.Children) > 1 && node.Children[1].IsList() && len(node.Children[1].Children) > 0 {
 				conflict.PropertyPath = string(node.Children[1].Children[0].Atom)
 			}

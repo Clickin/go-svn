@@ -39,14 +39,15 @@ const (
 )
 
 type StatusOptions struct {
-	Depth         svn.Depth
-	Verbose       bool
-	NoIgnore      bool
-	GlobalIgnores []string
-	Config        *config.Config
-	ShowUpdates   bool
-	Revision      *svn.Revnum
-	Session       ra.Session
+	Depth            svn.Depth
+	Verbose          bool
+	NoIgnore         bool
+	IncludeExternals bool
+	GlobalIgnores    []string
+	Config           *config.Config
+	ShowUpdates      bool
+	Revision         *svn.Revnum
+	Session          ra.Session
 }
 
 type Status struct {
@@ -359,9 +360,13 @@ func (database *Database) addConflictVictims(ctx context.Context, target string,
 		if !withinDepth(target, rel, depth, c.Left.Kind != svn.NodeDir && c.Right.Kind != svn.NodeDir) {
 			continue
 		}
+		item := StatusMissing
+		if statuses[rel] != nil {
+			item = StatusUnversioned
+		}
 		statuses[rel] = &Status{Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel,
 			Kind: svn.NodeNone, Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum,
-			NodeStatus: StatusMissing, TextStatus: StatusNone, PropertyStatus: StatusNone, RepositoryStatus: StatusNone,
+			NodeStatus: item, TextStatus: StatusNone, PropertyStatus: StatusNone, RepositoryStatus: StatusNone,
 			Conflict: c, TreeConflicted: true, Conflicted: true}
 	}
 	return nil
@@ -419,8 +424,18 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 			}
 		}
 	}
+	if info.Conflict != nil {
+		if info.Conflict.Property {
+			status.PropertyStatus = StatusConflicted
+		}
+		if info.Conflict.Text {
+			status.TextStatus = StatusConflicted
+		}
+	}
 	status.Switched = database.isSwitched(ctx, info)
-	status.WCInfoLocked, _ = database.isWCLocked(ctx, info.RelativePath)
+	if info.Kind == svn.NodeDir {
+		status.WCInfoLocked, _ = database.isWCLocked(ctx, info.RelativePath)
+	}
 	return status, nil
 }
 
