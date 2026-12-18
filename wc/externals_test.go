@@ -49,7 +49,7 @@ func mustRevision(t *testing.T, value string) svn.Revision {
 }
 
 func TestParseExternalsRejectsInvalidDefinitions(t *testing.T) {
-	for _, value := range []string{"^/remote", "^/remote ../escape", `^/remote "unterminated`, "-r nope ^/remote local", "http://example.com/ http://example.com/", "http://example.com/ -r1 foo", "-r1 foo http://example.com/"} {
+	for _, value := range []string{"^/remote", "^/remote ../escape", "^/remote a/../b", `^/remote "unterminated`, "-r nope ^/remote local", "http://example.com/ http://example.com/", "http://example.com/ -r1 foo", "-r1 foo http://example.com/"} {
 		if _, err := ParseExternals(value); err == nil {
 			t.Errorf("ParseExternals(%q) succeeded", value)
 		}

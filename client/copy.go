@@ -94,9 +94,6 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 			rev = peg
 		}
 		if !remote && (rev.Kind == svn.RevisionUnspecified || rev.Kind == svn.RevisionWorking) {
-			if opts.PinExternals {
-				return nil, svn.ErrUnsupportedFeature
-			}
 			changes, err := workingCopyActions(ctx, session, root, raw, dst)
 			if err != nil {
 				return nil, err
@@ -105,6 +102,13 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 				client.notify(notify.Notify{Action: notify.ActionCommitCopied, Path: raw})
 			}
 			actions = append(actions, changes...)
+			if opts.PinExternals {
+				pins, err := client.workingPins(ctx, raw, dst)
+				if err != nil {
+					return nil, err
+				}
+				actions = append(actions, pins...)
+			}
 			continue
 		}
 		// A historical source can be absent at HEAD; don't query today's lock.

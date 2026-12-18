@@ -42,6 +42,10 @@ func (client *Client) Copy(ctx context.Context, sourcePath, destinationPath stri
 
 // CopyToWC schedules copies (or local moves) into a single working destination.
 func (client *Client) CopyToWC(ctx context.Context, sources []string, destination string, revision svn.Revision, parents, move bool) error {
+	return client.CopyToWCWithOptions(ctx, sources, destination, revision, parents, move, CopyURLOptions{})
+}
+
+func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string, destination string, revision svn.Revision, parents, move bool, opts CopyURLOptions) error {
 	stat, err := os.Lstat(destination)
 	if err != nil && !os.IsNotExist(err) {
 		return err
@@ -76,7 +80,7 @@ func (client *Client) CopyToWC(ctx context.Context, sources []string, destinatio
 			if move {
 				return svn.ErrUnsupportedFeature
 			}
-			if err := client.CopyURLToWC(ctx, source, destination, revision, parents); err != nil {
+			if err := client.copyURLToWC(ctx, source, destination, revision, parents, opts.PinExternals); err != nil {
 				return err
 			}
 			continue
@@ -92,11 +96,21 @@ func (client *Client) CopyToWC(ctx context.Context, sources []string, destinatio
 			}
 			dst = filepath.Join(destination, filepath.Base(abs))
 		}
+		var pins []Action
+		if opts.PinExternals {
+			pins, err = client.workingPins(ctx, raw, "")
+			if err != nil {
+				return err
+			}
+		}
 		err = withDatabase(ctx, raw, func(db *wc.Database) error {
 			if move {
 				return db.MoveWithParents(ctx, raw, dst, parents, client.notify)
 			}
-			return db.CopyWithParents(ctx, raw, dst, parents, client.notify)
+			if err := db.CopyWithParents(ctx, raw, dst, parents, client.notify); err != nil {
+				return err
+			}
+			return applyPins(ctx, db, dst, pins)
 		})
 		if err != nil {
 			return err
@@ -109,8 +123,23 @@ func (client *Client) CopyToWC(ctx context.Context, sources []string, destinatio
 	return nil
 }
 
+func applyPins(ctx context.Context, db *wc.Database, dst string, pins []Action) error {
+	for _, pin := range pins {
+		if !filepath.IsLocal(filepath.FromSlash(pin.Path)) {
+			return svn.ErrBadFilename
+		}
+		if err := db.SetProperty(ctx, filepath.Join(dst, filepath.FromSlash(pin.Path)), pin.PropertyName, pin.PropertyValue, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CopyURLToWC schedules a repository snapshot for addition, defaulting to the source peg.
 func (client *Client) CopyURLToWC(ctx context.Context, source, destination string, revision svn.Revision, parents bool) error {
+	return client.copyURLToWC(ctx, source, destination, revision, parents, false)
+}
+func (client *Client) copyURLToWC(ctx context.Context, source, destination string, revision svn.Revision, parents, pin bool) error {
 	raw, peg, err := splitPegTarget(source)
 	if err != nil {
 		return err
@@ -131,7 +160,17 @@ func (client *Client) CopyURLToWC(ctx context.Context, source, destination strin
 		destination = filepath.Join(destination, name)
 	}
 	return withDatabase(ctx, filepath.Dir(destination), func(db *wc.Database) error {
-		return db.CopyFromRepository(ctx, target.session, destination, target.revision, parents, client.notify)
+		var pins []Action
+		if pin {
+			pins, err = client.pinnedExternalActions(ctx, target.url, ".", target.revision)
+			if err != nil {
+				return err
+			}
+		}
+		if err := db.CopyFromRepository(ctx, target.session, destination, target.revision, parents, client.notify); err != nil {
+			return err
+		}
+		return applyPins(ctx, db, destination, pins)
 	})
 }
 
@@ -162,15 +201,29 @@ func (client *Client) SetProperty(ctx context.Context, targetPath, name string, 
 }
 
 func (client *Client) SetChangelist(ctx context.Context, targetPath, changelist string) error {
-	err := withDatabase(ctx, targetPath, func(database *wc.Database) error { return database.SetChangelist(ctx, targetPath, changelist) })
-	if err == nil {
-		action := notify.ActionChangelistSet
-		if changelist == "" {
-			action = notify.ActionChangelistClear
+	return withDatabase(ctx, targetPath, func(db *wc.Database) error {
+		info, err := db.Info(ctx, targetPath)
+		if err != nil {
+			return err
 		}
-		client.notify(notify.Notify{Action: action, Path: targetPath})
-	}
-	return err
+		if info.Kind == svn.NodeDir {
+			client.notify(notify.Notify{Action: notify.ActionSkip, Path: targetPath})
+			return nil
+		}
+		if info.Changelist == changelist {
+			return nil
+		}
+		if err := db.SetChangelist(ctx, targetPath, changelist); err != nil {
+			return err
+		}
+		if info.Changelist != "" {
+			client.notify(notify.Notify{Action: notify.ActionChangelistClear, Path: targetPath, Changelist: info.Changelist})
+		}
+		if changelist != "" {
+			client.notify(notify.Notify{Action: notify.ActionChangelistSet, Path: targetPath, Changelist: changelist})
+		}
+		return nil
+	})
 }
 
 func (client *Client) Revert(ctx context.Context, targetPath string, options wc.RevertOptions) error {

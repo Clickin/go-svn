@@ -40,15 +40,16 @@ const (
 )
 
 type StatusOptions struct {
-	Depth            svn.Depth
-	Verbose          bool
-	NoIgnore         bool
-	IncludeExternals bool
-	GlobalIgnores    []string
-	Config           *config.Config
-	ShowUpdates      bool
-	Revision         *svn.Revnum
-	Session          ra.Session
+	IncludeHiddenDeletes bool // Include the old tree below a replacement file for diff.
+	Depth                svn.Depth
+	Verbose              bool
+	NoIgnore             bool
+	IncludeExternals     bool
+	GlobalIgnores        []string
+	Config               *config.Config
+	ShowUpdates          bool
+	Revision             *svn.Revnum
+	Session              ra.Session
 }
 
 type Status struct {
@@ -101,7 +102,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 			return err
 		}
 	}
-	versioned, err := database.versionedPaths(ctx, targetRelpath, options.Depth)
+	versioned, err := database.statusPaths(ctx, targetRelpath, options.Depth, options.IncludeHiddenDeletes)
 	if err != nil {
 		return err
 	}
@@ -310,6 +311,10 @@ func (editor *statusEditor) mark(name string, kind svn.NodeKind, item StatusKind
 }
 
 func (database *Database) versionedPaths(ctx context.Context, target string, depth svn.Depth) ([]string, error) {
+	return database.statusPaths(ctx, target, depth, false)
+}
+
+func (database *Database) statusPaths(ctx context.Context, target string, depth svn.Depth, hidden bool) ([]string, error) {
 	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath, kind FROM NODES_CURRENT WHERE wc_id = ? ORDER BY local_relpath`, database.wcID)
 	if err != nil {
 		return nil, err
@@ -327,7 +332,7 @@ func (database *Database) versionedPaths(ctx context.Context, target string, dep
 			files[candidate] = true
 			continue
 		}
-		if kind == svn.NodeFile.String() {
+		if !hidden && kind == svn.NodeFile.String() {
 			files[candidate] = true
 		}
 		if withinDepth(target, candidate, depth, kind != svn.NodeDir.String()) {
@@ -415,6 +420,25 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 	}
 	if info.Presence == PresenceIncomplete {
 		status.NodeStatus = StatusIncomplete
+	}
+	// Removing all marker files is also a manual resolution.
+	if c := info.Conflict; c != nil {
+		gone := func(p string) bool {
+			if p == "" {
+				return true
+			}
+			_, err := os.Lstat(p)
+			return os.IsNotExist(err)
+		}
+		if c.Text && (c.OldPath != "" || c.NewPath != "" || c.WorkingPath != "") && gone(c.OldPath) && gone(c.NewPath) && gone(c.WorkingPath) {
+			c.Text = false
+		}
+		if c.Property && c.PropertyPath != "" && gone(c.PropertyPath) {
+			c.Property = false
+		}
+		if !c.Text && !c.Property && !c.Tree {
+			info.Conflict = nil
+		}
 	}
 	if info.Conflict != nil {
 		status.Conflicted = true

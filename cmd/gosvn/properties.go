@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -51,12 +53,25 @@ func xmlProperty(key string, value []byte) propertyXML {
 	return item
 }
 
+func (cmd *command) matchesChangelist(ctx context.Context, p string, filters []string) (bool, error) {
+	if len(filters) == 0 {
+		return true, nil
+	}
+	info, err := cmd.client.WorkingInfo(ctx, p)
+	if err != nil {
+		return false, err
+	}
+	return info.WorkingCopy != nil && slices.Contains(filters, info.WorkingCopy.Changelist), nil
+}
+
 func (cmd *command) readProps(ctx context.Context, args []string, get bool) error {
 	command := "proplist"
 	if get {
 		command = "propget"
 	}
 	f := newFlagSet(command, cmd.stderr)
+	var filters stringListFlag
+	f.Var(&filters, "changelist", "restrict to changelist")
 	revprop := f.Bool("revprop", false, "revision property")
 	r := f.String("revision", "", "revision")
 	depth := depthFlag(f, svn.DepthEmpty)
@@ -197,6 +212,9 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 			target = plain
 		}
 		err = cmd.client.WalkTargets(ctx, target, operative, *depth, func(path string) error {
+			if match, err := cmd.matchesChangelist(ctx, path, filters); !match {
+				return err
+			}
 			label := path
 			if path == target {
 				label = plain
@@ -233,6 +251,8 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 
 func (cmd *command) propset(ctx context.Context, args []string, remove bool) error {
 	f := newFlagSet("propset", cmd.stderr)
+	var filters stringListFlag
+	f.Var(&filters, "changelist", "restrict to changelist")
 	force := f.Bool("force", false, "force")
 	file := f.String("file", "", "property value file")
 	revprop := f.Bool("revprop", false, "revision property")
@@ -276,6 +296,12 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 		}
 		return cmd.client.ChangeRevisionProperty(ctx, targets[0], rev, name, value, nil, *force)
 	}
+	if !remove && (name == props.NeedsLock || name == props.Executable || name == props.Special) {
+		switch strings.ToLower(strings.TrimSpace(string(value))) {
+		case "", "no", "off", "false", "0":
+			fmt.Fprintf(cmd.stderr, "%s: warning: W125005: To turn off the %s property, use 'svn propdel';\nsetting the property to '%s' will not turn it off.\n", diagnosticName(), name, value)
+		}
+	}
 	// svn/props.c: a near-miss prefix only matters for a known suffix.
 	if !remove && !*force && len(name) > 4 && name[3] == ':' && !svn.IsSVNProp(name) {
 		suggestion := "svn:" + name[4:]
@@ -296,7 +322,21 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 			return svn.ErrCLArgParsingError
 		}
 		err := cmd.client.WalkTargets(ctx, target, svn.Revision{}, *depth, func(p string) error {
+			if match, err := cmd.matchesChangelist(ctx, p, filters); !match {
+				return err
+			}
 			err := cmd.client.SetProperty(ctx, p, name, value, *force)
+			if err == nil && name == props.MIMEType && props.IsBinaryMIMEType(string(value)) {
+				if stat, err := os.Lstat(p); err == nil && stat.Mode().IsRegular() {
+					if file, err := os.Open(p); err == nil {
+						sample, err := io.ReadAll(io.LimitReader(file, 1024))
+						file.Close()
+						if err == nil && len(sample) > 0 && !props.IsBinaryMIMEType(props.DetectMIMEType("", sample)) {
+							fmt.Fprintf(cmd.stderr, "%s: warning: '%s' is a binary mime-type but file '%s' looks like text; diff, merge, blame, and other operations will stop working on this file\n", diagnosticName(), value, p)
+						}
+					}
+				}
+			}
 			if *depth > svn.DepthEmpty && errors.Is(err, svn.ErrBadPropKind) {
 				return nil
 			}

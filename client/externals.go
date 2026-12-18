@@ -53,7 +53,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 		}
 		visited[key] = true
 		if err := client.updateExternal(ctx, database, external, repositoryURL, destination, options, visited); err != nil {
-			if !errors.Is(err, svn.ErrRAIllegalURL) && !errors.Is(err, svn.ErrWCBadPath) {
+			if !errors.Is(err, svn.ErrRAIllegalURL) && !errors.Is(err, svn.ErrWCBadPath) && !errors.Is(err, svn.ErrWCPathFound) {
 				return err
 			}
 			if options.Notify != nil {
@@ -94,11 +94,12 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 	}
 	for _, external := range previous {
 		if !present[external.LocalPath] {
-			if err := database.RemoveExternal(ctx, external, options.Force); err != nil {
+			err := database.RemoveExternal(ctx, external, options.Force)
+			if err != nil && !errors.Is(err, svn.ErrClientModified) {
 				return err
 			}
 			if options.Notify != nil {
-				options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath))})
+				options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
 			}
 		}
 	}
@@ -111,6 +112,9 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 		operative = external.Peg
 	}
 	// ParseExternals already split the peg. Legacy DIR URL treats @ literally.
+	if _, err := url.Parse(repositoryURL); err != nil {
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", repositoryURL))
+	}
 	target, err := client.resolveTarget(ctx, repositoryURL+"@", InfoOptions{PegRevision: external.Peg, Revision: operative})
 	if err != nil {
 		return err

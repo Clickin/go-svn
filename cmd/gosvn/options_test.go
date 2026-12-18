@@ -74,6 +74,127 @@ func TestDisplayWCPaths(t *testing.T) {
 	}
 }
 
+func TestClientParity(t *testing.T) {
+	t.Chdir(t.TempDir())
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := repo.URL()
+	runCLI(t, "co", url, "wc")
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("wc/a", "one\n")
+	write("wc/b", "two\n")
+	runCLI(t, "add", "wc/a", "wc/b")
+	runCLI(t, "mkdir", "wc/dir")
+	runCLI(t, "ci", "-mseed", "wc")
+	write("wc/a", "one\nnext\n")
+	runCLI(t, "ci", "-medit", "wc/a")
+	runCLI(t, "up", "wc")
+	t.Run("urls", func(t *testing.T) {
+		if got := runCLI(t, "diff", url+"/a", url+"/b"); !strings.Contains(got, "+two") {
+			t.Fatal(got)
+		}
+	})
+	t.Run("blame", func(t *testing.T) {
+		if got := runCLI(t, "blame", "-r2:2", "wc/a"); !strings.HasPrefix(got, "     -          - one\n     2 ") {
+			t.Fatal(got)
+		}
+		if got := runCLI(t, "blame", "wc/a@1"); strings.Contains(got, "next") {
+			t.Fatal(got)
+		}
+	})
+	t.Run("extensions", func(t *testing.T) {
+		write("wc/a", "o ne\nnext\n")
+		defer write("wc/a", "one\nnext\n")
+		if got := runCLI(t, "diff", "-x", "-w", "wc/a"); got != "" {
+			t.Fatal(got)
+		}
+	})
+	t.Run("property", func(t *testing.T) {
+		runCLI(t, "ps", "p", "x", "wc/a")
+		if got := runCLI(t, "revert", "wc/a"); got != "Reverted '"+filepath.Join("wc", "a")+"'\n" {
+			t.Fatal(got)
+		}
+	})
+	t.Run("changelist", func(t *testing.T) {
+		runCLI(t, "cl", "review", "wc/a")
+		write("wc/a", "modified\n")
+		write("wc/b", "other\n")
+		defer runCLI(t, "revert", "-R", "wc")
+		if got := runCLI(t, "revert", "-R", "--changelist", "review", "wc"); !strings.Contains(got, "a'") || strings.Contains(got, "b'") {
+			t.Fatal(got)
+		}
+		if got, err := os.ReadFile("wc/b"); err != nil || string(got) != "other\n" {
+			t.Fatalf("%s %v", got, err)
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		if got := runCLI(t, "revert", "wc/missing"); !strings.HasPrefix(got, "Skipped ") {
+			t.Fatal(got)
+		}
+	})
+	t.Run("pin", func(t *testing.T) {
+		runCLI(t, "ps", "svn:externals", "^/a ext", "wc/dir")
+		runCLI(t, "up", "wc")
+		runCLI(t, "cp", "--pin-externals", "wc/dir", "wc/copy")
+		if _, err := os.Lstat("wc/copy/ext"); !os.IsNotExist(err) {
+			t.Fatalf("file external copied: %v", err)
+		}
+		if got := runCLI(t, "pg", "svn:externals", "wc/copy"); strings.TrimSpace(got) != "^/a@2 ext" {
+			t.Fatal(got)
+		}
+	})
+	t.Run("needsLock", func(t *testing.T) {
+		write("wc/new", "text\n")
+		runCLI(t, "add", "wc/new")
+		runCLI(t, "ps", "svn:needs-lock", "*", "wc/new")
+		st, err := os.Stat("wc/new")
+		if err != nil || st.Mode()&0200 == 0 {
+			t.Fatalf("mode %v %v", st, err)
+		}
+	})
+	t.Run("shallowDelete", func(t *testing.T) {
+		runCLI(t, "co", url, "other")
+		runCLI(t, "mkdir", "other/tree", "other/tree/sub")
+		runCLI(t, "ci", "-mtree", "other")
+		runCLI(t, "up", "other")
+		runCLI(t, "rm", "other/tree")
+		runCLI(t, "revert", "other/tree")
+		runCLI(t, "mkdir", "other/tree/sub")
+		if got := runCLI(t, "st", "other/tree/sub"); !strings.HasPrefix(got, "R") {
+			t.Fatal(got)
+		}
+	})
+	t.Run("removeAdded", func(t *testing.T) {
+		runCLI(t, "mkdir", "wc/tmp")
+		write("wc/tmp/private", "keep")
+		runCLI(t, "revert", "-R", "--remove-added", "wc/tmp")
+		if data, err := os.ReadFile("wc/tmp/private"); err != nil || string(data) != "keep" {
+			t.Fatalf("unversioned file: %q %v", data, err)
+		}
+	})
+	t.Run("lockToken", func(t *testing.T) {
+		runCLI(t, "co", url, "second")
+		runCLI(t, "lock", "wc/a", "--username", "owner")
+		defer runCLI(t, "unlock", "wc/a", "--username", "owner")
+		var stderr bytes.Buffer
+		if code := run(t.Context(), []string{"unlock", "second/a", "--username", "owner", "--non-interactive"}, strings.NewReader(""), &bytes.Buffer{}, &stderr); code == 0 || !strings.Contains(stderr.String(), "not locked in this working copy") {
+			t.Error(stderr.String())
+		}
+	})
+	t.Run("choice", func(t *testing.T) {
+		if _, err := parseAccept("tf"); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestUpdateMoveAndConflicts(t *testing.T) {
 	t.Chdir(t.TempDir())
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})

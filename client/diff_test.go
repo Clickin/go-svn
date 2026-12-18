@@ -132,6 +132,19 @@ func TestEmitDiffLabelsAbsentSidesAsNonexistent(t *testing.T) {
 	}
 }
 
+func TestGitLinkIndex(t *testing.T) {
+	link := func(name string) diffNode {
+		return diffNode{kind: svn.NodeFile, content: []byte("link " + name), properties: svn.Props{"svn:special": []byte("*")}}
+	}
+	var buf bytes.Buffer
+	if err := emitDiffNode(t.Context(), &buf, "link", link("iota"), link("A/mu"), 1, 2, DiffOptions{Git: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "index 3ef26e44..33e5b38c 120644\n") || !strings.Contains(buf.String(), "-iota\n") {
+		t.Fatal(buf.String())
+	}
+}
+
 func TestEmitGitDiffAndPatchCompatible(t *testing.T) {
 	right := diffNode{kind: svn.NodeFile, content: []byte("echo ok\n"), repositoryPath: "trunk/script", properties: svn.Props{"svn:executable": []byte("*")}}
 	var output bytes.Buffer

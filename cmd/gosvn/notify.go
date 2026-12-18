@@ -60,7 +60,7 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionCommitCopied:
 		fmt.Fprintf(cmd.stdout, "Adding copy of        %s\n", event.Path)
 	case notify.ActionFailedExternal:
-		if errorCode(event.Error) != int(svn.ErrWCBadPath) {
+		if errorCode(event.Error) != int(svn.ErrWCBadPath) && errorCode(event.Error) != int(svn.ErrWCPathFound) {
 			fmt.Fprintf(cmd.stderr, "%s: warning: W205011: Error handling externals definition for '%s':\n", diagnosticName(), event.Path)
 		}
 		fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(event.Error), event.Error)
@@ -75,6 +75,9 @@ func (cmd *command) notify(event notify.Notify) {
 		cmd.updateChanged = false
 	case notify.ActionExternalRemoved:
 		fmt.Fprintf(cmd.stdout, "Removed external '%s'\n", event.Path)
+		if event.Error != nil {
+			fmt.Fprintf(cmd.stdout, "Left local modifications as '%s'\n", event.Path)
+		}
 	case notify.ActionUpdateAdd:
 		fmt.Fprintf(cmd.stdout, "A    %s\n", event.Path)
 	case notify.ActionUpdateDelete:
@@ -150,9 +153,9 @@ func (cmd *command) notify(event notify.Notify) {
 	case notify.ActionUnlocked:
 		fmt.Fprintf(cmd.stdout, "'%s' unlocked.\n", event.Path)
 	case notify.ActionChangelistSet:
-		fmt.Fprintf(cmd.stdout, "A [%s]\n", event.Path)
+		fmt.Fprintf(cmd.stdout, "A [%s] %s\n", event.Changelist, event.Path)
 	case notify.ActionChangelistClear:
-		fmt.Fprintf(cmd.stdout, "D [%s]\n", event.Path)
+		fmt.Fprintf(cmd.stdout, "D [%s] %s\n", event.Changelist, event.Path)
 	case notify.ActionTreeConflict:
 		fmt.Fprintf(cmd.stdout, "   C %s\n", event.Path)
 	case notify.ActionSkip:

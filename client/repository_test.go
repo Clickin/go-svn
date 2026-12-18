@@ -201,14 +201,14 @@ func TestCopyURLPinsExternals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := string(properties[props.Externals]), "-r2 ^/trunk/external@2 ext\n"; got != want {
+	if got, want := string(properties[props.Externals]), "^/trunk/external@2 ext\n"; got != want {
 		t.Fatalf("pinned externals = %q, want %q", got, want)
 	}
 	properties, err = instance.PropList(ctx, rootURL+"/trunk/copied/nested", client.PropertyOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := string(properties[props.Externals]), "-r2 ../../external@2 nested-ext\n"; got != want {
+	if got, want := string(properties[props.Externals]), "../../external@2 nested-ext\n"; got != want {
 		t.Fatalf("nested pinned externals = %q, want %q", got, want)
 	}
 }

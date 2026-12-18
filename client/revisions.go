@@ -215,6 +215,10 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 	info, err := database.Info(ctx, targetValue)
 	if err != nil {
 		_ = database.Close()
+		if errors.Is(err, svn.ErrWCPathNotFound) {
+			p, _ := filepath.Abs(targetValue)
+			return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", p))
+		}
 		return nil, err
 	}
 	infoURL := info.URL

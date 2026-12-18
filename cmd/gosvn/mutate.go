@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -120,6 +121,8 @@ func (cmd *command) conflictSummary() (notify.Func, func()) {
 
 func (cmd *command) update(ctx context.Context, args []string) error {
 	flags := newFlagSet("update", cmd.stderr)
+	var changelists stringListFlag
+	flags.Var(&changelists, "changelist", "restrict to changelist")
 	revision := flags.String("revision", "", "revision")
 	flags.StringVar(revision, "r", "", "revision")
 	depthValue := flags.String("depth", "unknown", "update depth")
@@ -141,6 +144,21 @@ func (cmd *command) update(ctx context.Context, args []string) error {
 		return err
 	}
 	options.IgnoreExternals, options.Force, options.Parents = *ignoreExternals, *force, *parents
+	if len(changelists) > 0 {
+		var selected []string
+		for _, target := range targets {
+			_, err := cmd.client.Status(ctx, target, svn.Revision{}, wc.StatusOptions{Verbose: true, Depth: options.Depth}, func(s *wc.Status) error {
+				if slices.Contains(changelists, s.Changelist) {
+					selected = append(selected, s.Path)
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+		targets = selected
+	}
 	count, summarize := cmd.conflictSummary()
 	defer summarize()
 	var summary strings.Builder
@@ -405,6 +423,7 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 	revprops := commitProperties(flags)
 	message := flags.String("message", "", "log message")
 	flags.StringVar(message, "m", "", "log message")
+	messageFile := flags.String("file", "", "log message file")
 	pin := flags.Bool("pin-externals", false, "pin externals")
 	parents := flags.Bool("parents", false, "create parents")
 	if move {
@@ -431,9 +450,9 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move URL '%s' into itself", dst))
 	}
 	if !isURL(dst) {
-		return cmd.client.CopyToWC(ctx, sources, dst, rev, *parents, move)
+		return cmd.client.CopyToWCWithOptions(ctx, sources, dst, rev, *parents, move, client.CopyURLOptions{PinExternals: *pin})
 	}
-	msg, err := cmd.logMessage(*message, "")
+	msg, err := cmd.logMessage(*message, *messageFile)
 	if err != nil {
 		return err
 	}
@@ -492,6 +511,8 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 func (cmd *command) revert(ctx context.Context, args []string) error {
 	flags := newFlagSet("revert", cmd.stderr)
 	depthValue := flags.String("depth", "empty", "operation depth")
+	var changelists stringListFlag
+	flags.Var(&changelists, "changelist", "restrict to changelist")
 	removeAdded := flags.Bool("remove-added", false, "remove added paths")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -504,21 +525,13 @@ func (cmd *command) revert(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, target := range flags.Args() {
-		var changed []string
-		_, err := cmd.client.Status(ctx, target, svn.Revision{}, wc.StatusOptions{Depth: depth}, func(s *wc.Status) error {
-			if s.NodeStatus != wc.StatusUnversioned && s.NodeStatus != wc.StatusIgnored && s.NodeStatus != wc.StatusExternal && s.NodeStatus != wc.StatusNormal {
-				changed = append(changed, s.Path)
-			}
-			return nil
-		})
+		err := cmd.client.Revert(ctx, target, wc.RevertOptions{Depth: depth, RemoveAdded: *removeAdded, Changelists: changelists, Skip: func(p string) { cmd.notify(notify.Notify{Action: notify.ActionSkip, Path: p, ContentState: 'W'}) }, Notify: func(p string) { fmt.Fprintf(cmd.stdout, "Reverted '%s'\n", displayPath(p)) }})
+		if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrWCNotWorkingCopy) {
+			fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", displayPath(target))
+			continue
+		}
 		if err != nil {
 			return err
-		}
-		if err := cmd.client.Revert(ctx, target, wc.RevertOptions{Depth: depth, RemoveAdded: *removeAdded}); err != nil {
-			return err
-		}
-		for _, p := range changed {
-			fmt.Fprintf(cmd.stdout, "Reverted '%s'\n", displayPath(p))
 		}
 	}
 	return nil
@@ -593,13 +606,52 @@ func (cmd *command) lock(ctx context.Context, args []string) error {
 	if flags.NArg() == 0 {
 		return fmt.Errorf("lock requires a target")
 	}
-	var failed error
-	for _, target := range flags.Args() {
-		if _, err := cmd.client.Lock(ctx, target, client.LockOptions{Comment: *message, Force: *force}); err != nil {
-			failed = errors.Join(failed, err)
+	return cmd.lockTargets(ctx, flags.Args(), "obtained", func(target string) error {
+		_, err := cmd.client.Lock(ctx, target, client.LockOptions{Comment: *message, Force: *force})
+		return err
+	})
+}
+
+func (cmd *command) lockTargets(ctx context.Context, targets []string, verb string, operation func(string) error) error {
+	if len(targets) == 0 {
+		return svn.ErrCLArgParsingError
+	}
+	if !isURL(targets[0]) {
+		abs := make([]string, len(targets))
+		for i, p := range targets {
+			a, err := filepath.Abs(p)
+			if err != nil {
+				return err
+			}
+			abs[i] = a
+		}
+		base, _, err := svnpath.DirentCondense(abs, false)
+		if err != nil {
+			return err
+		}
+		if base == abs[0] {
+			base = filepath.Dir(base)
+		}
+		if _, err := wc.FindRoot(ctx, base); err == nil {
+			cmd.commitBase = base
+		}
+		targets = abs
+	}
+	failed := false
+	for _, target := range targets {
+		if err := operation(target); err != nil {
+			code := errorCode(err)
+			if code < 160000 || code >= 170000 || code == int(svn.ErrReposPostLockHookFailed) || code == int(svn.ErrReposPostUnlockHookFailed) {
+				return err
+			}
+			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), code, err)
+			failed = true
 		}
 	}
-	return failed
+	if failed {
+		return svn.NewError(svn.ErrIllegalTarget, "One or more locks could not be "+verb)
+	}
+	return nil
 }
 
 func (cmd *command) unlock(ctx context.Context, args []string) error {
@@ -611,12 +663,7 @@ func (cmd *command) unlock(ctx context.Context, args []string) error {
 	if flags.NArg() == 0 {
 		return fmt.Errorf("unlock requires a target")
 	}
-	for _, target := range flags.Args() {
-		if err := cmd.client.Unlock(ctx, target, *force); err != nil {
-			return err
-		}
-	}
-	return nil
+	return cmd.lockTargets(ctx, flags.Args(), "released", func(target string) error { return cmd.client.Unlock(ctx, target, *force) })
 }
 
 func (cmd *command) export(ctx context.Context, args []string) error {
@@ -816,6 +863,8 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 func (cmd *command) changelist(ctx context.Context, args []string) error {
 	flags := newFlagSet("changelist", cmd.stderr)
 	depth := depthFlag(flags, svn.DepthEmpty)
+	var filters stringListFlag
+	flags.Var(&filters, "changelist", "restrict to changelist")
 	remove := flags.Bool("remove", false, "remove changelist")
 	if err := flags.Parse(args); err != nil {
 		return err
@@ -833,10 +882,26 @@ func (cmd *command) changelist(ctx context.Context, args []string) error {
 		name = flags.Arg(0)
 		targets = flags.Args()[1:]
 	}
+	missing := false
 	for _, target := range targets {
-		if err := cmd.client.WalkTargets(ctx, target, svn.Revision{}, *depth, func(p string) error { return cmd.client.SetChangelist(ctx, p, name) }); err != nil {
+		err := cmd.client.WalkTargets(ctx, target, svn.Revision{}, *depth, func(p string) error {
+			if match, err := cmd.matchesChangelist(ctx, p, filters); !match {
+				return err
+			}
+			return cmd.client.SetChangelist(ctx, p, name)
+		})
+		if errors.Is(err, svn.ErrWCPathNotFound) {
+			p, _ := filepath.Abs(target)
+			fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), p)
+			missing = true
+			continue
+		}
+		if err != nil {
 			return err
 		}
+	}
+	if missing {
+		return svn.NewError(svn.ErrIllegalTarget, "Could not set changelists on all targets because some targets don't exist")
 	}
 	return nil
 }
@@ -902,13 +967,13 @@ func parseAccept(value string) (wc.ConflictChoice, error) {
 		return wc.ConflictWorking, nil
 	case "base":
 		return wc.ConflictBase, nil
-	case "mine-full", "mine":
+	case "mine-full", "mine", "mf":
 		return wc.ConflictMine, nil
-	case "theirs-full", "theirs":
+	case "theirs-full", "theirs", "tf":
 		return wc.ConflictTheirs, nil
-	case "mine-conflict":
+	case "mine-conflict", "mc":
 		return wc.ConflictMineConflict, nil
-	case "theirs-conflict":
+	case "theirs-conflict", "tc":
 		return wc.ConflictTheirsConflict, nil
 	default:
 		return wc.ConflictPostpone, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --accept value", value))

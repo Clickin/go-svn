@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/url"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -380,37 +381,141 @@ func (client *Client) pinnedExternalActions(ctx context.Context, source, destina
 		if node.kind != svn.NodeDir || len(value) == 0 {
 			return nil
 		}
-		definitions, err := wc.ParseExternals(string(value))
-		if err != nil {
-			return err
-		}
 		definingURL := target.url
 		if name != "." {
 			definingURL = joinRepositoryURL(definingURL, name)
 		}
-		lines := make([]string, 0, len(definitions))
-		for _, definition := range definitions {
-			externalURL, err := resolveExportExternalURL(target.repositoryRoot, definingURL, definition.URL)
-			if err != nil {
-				return err
-			}
-			operative := definition.OperativeRevision
-			if operative.Kind == svn.RevisionUnspecified {
-				operative = svn.Revision{Kind: svn.RevisionHead}
-			}
-			resolved, err := client.resolveTarget(ctx, externalURL, InfoOptions{Revision: operative, PegRevision: definition.PegRevision})
-			if err != nil {
-				return err
-			}
-			pinnedRevision := resolved.revision
-			resolved.close()
-			lines = append(lines, fmt.Sprintf("-r%d %s@%d %s", pinnedRevision, quoteExternalField(definition.URL), pinnedRevision, quoteExternalField(definition.LocalPath)))
+		pinned, err := client.pinDefinitions(ctx, value, target.repositoryRoot, definingURL)
+		if err != nil || pinned == nil {
+			return err
 		}
 		propertyPath := destination
 		if name != "." {
 			propertyPath = path.Join(destination, name)
 		}
-		actions = append(actions, Action{Kind: ActionSetProperty, Path: propertyPath, PropertyName: props.Externals, PropertyValue: []byte(strings.Join(lines, "\n") + "\n"), NodeKind: svn.NodeDir})
+		actions = append(actions, Action{Kind: ActionSetProperty, Path: propertyPath, PropertyName: props.Externals, PropertyValue: pinned, NodeKind: svn.NodeDir})
+		return nil
+	})
+	return actions, err
+}
+
+// libsvn_client/copy.c:pin_externals_prop. A peg pins identity, not the operative revision.
+func (client *Client) pinDefinitions(ctx context.Context, value []byte, root, defining string) ([]byte, error) {
+	var out strings.Builder
+	changed := false
+	for _, line := range strings.Split(string(value), "\n") {
+		defs, err := wc.ParseExternals(line)
+		if err != nil {
+			return nil, err
+		}
+		if len(defs) == 0 {
+			continue
+		}
+		d := defs[0]
+		if d.PegRevision.Kind != svn.RevisionUnspecified && d.PegRevision.Kind != svn.RevisionHead {
+			if d.Legacy && d.OperativeRevision.Kind == svn.RevisionNumber {
+				fmt.Fprintf(&out, "%s -r%d %s\n", quoteExternalField(d.LocalPath), d.OperativeRevision.Number, quoteExternalField(d.URL))
+			} else {
+				out.WriteString(strings.TrimSpace(line) + "\n")
+			}
+			continue
+		}
+		var rev svn.Revnum
+		if root != "" {
+			u, err := resolveExportExternalURL(root, defining, d.URL)
+			if err != nil {
+				return nil, err
+			}
+			session, _, err := ra.Open(ctx, u, client.Callbacks)
+			if err != nil {
+				return nil, err
+			}
+			rev, err = session.LatestRevision(ctx)
+			session.Close()
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			rev, err = checkedOutExternal(ctx, filepath.Join(defining, filepath.FromSlash(d.LocalPath)))
+			if err != nil {
+				return nil, err
+			}
+		}
+		changed = true
+		if d.Legacy {
+			fmt.Fprintf(&out, "%s -r%d %s\n", quoteExternalField(d.LocalPath), rev, quoteExternalField(d.URL))
+			continue
+		}
+		if d.OperativeRevision.Kind != svn.RevisionUnspecified && d.OperativeRevision.Kind != svn.RevisionHead {
+			fmt.Fprintf(&out, "-r%s ", d.OperativeRevision.String())
+		}
+		fmt.Fprintf(&out, "%s %s\n", quoteExternalField(fmt.Sprintf("%s@%d", d.URL, rev)), quoteExternalField(d.LocalPath))
+	}
+	if !changed {
+		return nil, nil
+	}
+	return []byte(out.String()), nil
+}
+
+func checkedOutExternal(ctx context.Context, p string) (svn.Revnum, error) {
+	fail := func(reason string) error {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot pin external '%s': %s", p, reason))
+	}
+	db, err := wc.Open(ctx, p, wc.Options{})
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	info, err := db.Info(ctx, p)
+	if err != nil || !info.FileExternal && info.Path != db.RootPath() {
+		return 0, fail("not checked out")
+	}
+	if info.FileExternal {
+		return info.Revision, nil
+	}
+	err = db.Status(ctx, p, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *wc.Status) error {
+		if s.FileExternal || s.NodeStatus == wc.StatusExternal || s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored {
+			return nil
+		}
+		if s.Switched {
+			return fail("switched subtree")
+		}
+		if s.NodeStatus != wc.StatusNormal || s.PropertyStatus != wc.StatusNormal || s.Conflicted {
+			return fail("local modifications")
+		}
+		if s.Revision != info.Revision {
+			return fail("mixed-revision working copy")
+		}
+		return nil
+	})
+	return info.Revision, err
+}
+
+func (client *Client) workingPins(ctx context.Context, src, dst string) ([]Action, error) {
+	db, err := wc.Open(ctx, src, wc.Options{})
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	base, err := filepath.Abs(src)
+	if err != nil {
+		return nil, err
+	}
+	var actions []Action
+	err = db.WalkInfo(ctx, src, svn.DepthInfinity, func(info *wc.Info) error {
+		value := info.WorkingProperties[props.Externals]
+		if info.Kind != svn.NodeDir || info.Schedule == wc.ScheduleDelete || len(value) == 0 {
+			return nil
+		}
+		pinned, err := client.pinDefinitions(ctx, value, "", info.Path)
+		if err != nil || pinned == nil {
+			return err
+		}
+		rel, err := filepath.Rel(base, info.Path)
+		if err != nil {
+			return err
+		}
+		actions = append(actions, Action{Kind: ActionSetProperty, Path: path.Join(dst, filepath.ToSlash(rel)), PropertyName: props.Externals, PropertyValue: pinned, NodeKind: svn.NodeDir})
 		return nil
 	})
 	return actions, err

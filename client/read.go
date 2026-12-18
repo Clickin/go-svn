@@ -79,27 +79,64 @@ func (client *Client) Status(ctx context.Context, target string, revision svn.Re
 		return against, err
 	}
 	dirs := map[string]bool{}
+	parents := map[string]bool{}
 	for _, ext := range externals {
 		if ext.Kind == svn.NodeDir {
 			dirs[ext.LocalPath] = true
+			for p := path.Dir(ext.LocalPath); p != "." && p != "/" && p != ext.DefinitionPath; p = path.Dir(p) {
+				parents[p] = true
+			}
 		}
 	}
-	return against, db.Status(ctx, target, options, func(s *wc.Status) error {
-		if s.NodeStatus == wc.StatusExternal && !dirs[s.RelativePath] {
+	err = db.Status(ctx, target, options, func(s *wc.Status) error {
+		if s.Kind == svn.NodeDir && parents[s.RelativePath] && (s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored) {
+			s.NodeStatus, s.TextStatus = wc.StatusExternal, wc.StatusExternal
+		} else if s.NodeStatus == wc.StatusExternal && !dirs[s.RelativePath] {
 			s.NodeStatus, s.TextStatus = wc.StatusUnversioned, wc.StatusUnversioned
 		}
-		if err := receive(s); err != nil {
-			return err
-		}
-		if s.NodeStatus != wc.StatusExternal {
-			return nil
-		}
-		child := options
-		child.Session = nil
-		child.Revision = nil
-		_, err := client.Status(ctx, s.Path, revision, child, receive)
-		return err
+		return receive(s)
 	})
+	if err != nil {
+		return against, err
+	}
+	// Nested definitions can belong to an outer WC, not to the parent external.
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return against, err
+	}
+	child := options
+	child.Session = nil
+	child.Revision = nil
+	for _, ext := range externals {
+		if !dirs[ext.LocalPath] {
+			continue
+		}
+		rel, err := filepath.Rel(abs, filepath.Join(db.RootPath(), filepath.FromSlash(ext.LocalPath)))
+		if err != nil {
+			return against, err
+		}
+		if !filepath.IsLocal(rel) || rel == "." {
+			continue
+		}
+		p, err := db.ExternalPath(ext.LocalPath)
+		if err != nil {
+			return against, err
+		}
+		if stat, err := os.Lstat(p); os.IsNotExist(err) || err == nil && !stat.IsDir() {
+			continue
+		} else if err != nil {
+			return against, err
+		}
+		if _, err := os.Stat(filepath.Join(p, ".svn", "wc.db")); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return against, err
+		}
+		if _, err := client.Status(ctx, p, revision, child, receive); err != nil {
+			return against, err
+		}
+	}
+	return against, nil
 }
 
 type CatOptions struct {
@@ -159,15 +196,17 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 
 type ListOptions struct {
 	InfoOptions
-	Depth    svn.Depth
-	Patterns []string
-	Fields   svn.DirentFields
+	Depth      svn.Depth
+	Patterns   []string
+	Fields     svn.DirentFields
+	FetchLocks bool
 }
 
 type ListEntry struct {
 	Path  string
 	URL   string
 	Entry svn.Dirent
+	Lock  *svn.Lock
 }
 
 func (client *Client) List(ctx context.Context, targetValue string, options ListOptions, callback func(ListEntry) error) error {
@@ -199,6 +238,29 @@ func (client *Client) List(ctx context.Context, targetValue string, options List
 			patterns[i] = key
 		}
 	}
+	locks := map[string]*svn.Lock{}
+	if options.FetchLocks {
+		all, err := target.session.GetLocks(ctx, target.path, depth)
+		if err != nil {
+			return err
+		}
+		for _, lock := range all {
+			if lock != nil {
+				locks[strings.TrimPrefix(lock.Path, "/")] = lock
+			}
+		}
+		if len(patterns) == 0 {
+			item, err := target.session.Stat(ctx, target.path, target.revision)
+			if err != nil {
+				return err
+			}
+			if item != nil && item.Kind == svn.NodeDir {
+				if err := callback(ListEntry{Path: ".", URL: target.url, Entry: *item}); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	return target.listChildren(ctx, patterns, depth, fields, func(name string, entry *svn.Dirent) error {
 		url := target.url
 		if name == "" {
@@ -208,7 +270,8 @@ func (client *Client) List(ctx context.Context, targetValue string, options List
 		}
 		copy := *entry
 		copy.Path = name
-		return callback(ListEntry{Path: name, URL: url, Entry: copy})
+		rel, _ := svnpath.URISkipAncestor(target.repositoryRoot, url)
+		return callback(ListEntry{Path: name, URL: url, Entry: copy, Lock: locks[rel]})
 	})
 }
 
@@ -248,6 +311,16 @@ type LogOptions struct {
 func (client *Client) Log(ctx context.Context, targetValue string, options LogOptions, callback func(*svn.LogEntry) error) error {
 	if callback == nil {
 		return fmt.Errorf("%w: nil log callback", svn.ErrIncorrectParams)
+	}
+	if options.Revision.Kind == svn.RevisionUnspecified {
+		_, peg, err := splitPegTarget(targetValue)
+		if err != nil {
+			return err
+		}
+		if options.PegRevision.Kind != svn.RevisionUnspecified {
+			peg = options.PegRevision
+		}
+		options.Revision = peg
 	}
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
@@ -295,6 +368,27 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 		end, err := resolve(revisionRange.End)
 		if err != nil {
 			return err
+		}
+		// Log paths are interpreted at the younger endpoint of each range.
+		anchor := target.url
+		if younger := max(start, end); younger != target.revision && target.revision.IsValid() {
+			if err := target.session.Reparent(ctx, target.url); err != nil {
+				return err
+			}
+			locations, err := target.session.GetLocations(ctx, "", target.revision, []svn.Revnum{younger})
+			if err != nil {
+				return err
+			}
+			if loc, ok := locations[younger]; ok {
+				anchor = svnpath.URIJoin(target.repositoryRoot, strings.TrimPrefix(loc, "/"))
+			} else if younger > target.revision {
+				return svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("Unable to find repository location for '%s' in revision %d", target.url, younger))
+			}
+		}
+		if target.session.URL() != anchor {
+			if err := target.session.Reparent(ctx, anchor); err != nil {
+				return err
+			}
 		}
 		var parents []bool // Whether each open merge was delivered after search filtering.
 		err = target.session.Log(ctx, ra.LogOptions{

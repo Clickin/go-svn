@@ -76,7 +76,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	cmd.client = client.New(callbacks)
 	if err := cmd.execute(ctx, remaining); err != nil {
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
-		if e, ok := err.(*svn.Error); ok && (e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase) && e.Child != nil {
+		if e, ok := err.(*svn.Error); ok && (e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
 			fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
 		}
 		return 1
@@ -413,11 +413,18 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 	result := listXML{}
 	for _, target := range targets {
 		list := listXMLList{Path: target}
-		err := cmd.client.List(ctx, target, client.ListOptions{Patterns: patterns, InfoOptions: client.InfoOptions{Revision: parsedRevision}, Depth: *depth}, func(entry client.ListEntry) error {
+		err := cmd.client.List(ctx, target, client.ListOptions{FetchLocks: *verbose, Patterns: patterns, InfoOptions: client.InfoOptions{Revision: parsedRevision}, Depth: *depth}, func(entry client.ListEntry) error {
 			if *xmlOutput {
 				list.Entries = append(list.Entries, makeListXMLEntry(entry))
 			} else if *verbose {
-				fmt.Fprintf(cmd.stdout, "%7d %-8s %10d %s %s\n", entry.Entry.CreatedRev, entry.Entry.LastAuthor, entry.Entry.Size, formatHumanTime(entry.Entry.Time), displayListPath(entry))
+				lock, size := " ", ""
+				if entry.Lock != nil {
+					lock = "O"
+				}
+				if entry.Entry.Kind == svn.NodeFile {
+					size = fmt.Sprint(entry.Entry.Size)
+				}
+				fmt.Fprintf(cmd.stdout, "%7d %-8s %s %10s %s %s\n", entry.Entry.CreatedRev, entry.Entry.LastAuthor, lock, size, formatHumanTime(entry.Entry.Time), displayListPath(entry))
 			} else {
 				fmt.Fprintln(cmd.stdout, displayListPath(entry))
 			}

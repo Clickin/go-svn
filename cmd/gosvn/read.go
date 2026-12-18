@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -38,8 +39,9 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 	stopOnCopy := flags.Bool("stop-on-copy", false, "stop on copy")
 	limit := flags.Int("limit", 0, "maximum entries")
 	flags.IntVar(limit, "l", 0, "maximum entries")
-	revision := flags.String("revision", "", "revision range")
-	flags.StringVar(revision, "r", "", "revision range")
+	var revisions stringListFlag
+	flags.Var(&revisions, "revision", "revision ranges")
+	flags.Var(&revisions, "r", "revision ranges")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -47,12 +49,15 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 	if len(targets) == 0 {
 		targets = []string{"."}
 	}
-	ranges, err := parseRevisionRanges(*revision)
+	if *limit <= 0 && slices.ContainsFunc(args, func(arg string) bool { return strings.HasPrefix(arg, "--limit=") }) {
+		return svn.NewError(svn.ErrIncorrectParams, "Argument to --limit must be positive")
+	}
+	ranges, err := parseRevisionRanges(strings.Join(revisions, ","))
 	if err != nil {
 		return err
 	}
 	if len(changes) > 0 {
-		if *revision != "" {
+		if len(revisions) > 0 {
 			return svn.ErrCLArgParsingError
 		}
 		ranges, err = parseChangeRanges(changes)
@@ -188,7 +193,12 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 			}
 			return encoder.Flush()
 		}
-		return writeXML(cmd.stdout, result)
+		data, err := xml.MarshalIndent(result, "", "\t")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(cmd.stdout, xml.Header+strings.ReplaceAll(string(data), "\t", ""))
+		return err
 	}
 	if printed && !*incremental {
 		fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
@@ -198,6 +208,10 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 
 func (cmd *command) blame(ctx context.Context, args []string) error {
 	flags := newFlagSet("blame", cmd.stderr)
+	force := flags.Bool("force", false, "include binary files")
+	merged := flags.Bool("use-merge-history", false, "include merged changes")
+	incremental := flags.Bool("incremental", false, "omit XML wrapper")
+	extensions := flags.String("extensions", "", "diff options")
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	verbose := flags.Bool("verbose", false, "show dates")
 	flags.BoolVar(verbose, "v", false, "show dates")
@@ -216,28 +230,148 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 	if err := cmd.client.ResolveRelativeTargets(ctx, flags.Args()); err != nil {
 		return err
 	}
-	result := blameXML{}
-	for _, target := range flags.Args() {
-		targetResult := blameXMLTarget{Path: target}
-		err := cmd.client.Blame(ctx, target, client.BlameOptions{Start: start, End: end}, func(line client.BlameLine) error {
-			if *xmlOutput {
-				targetResult.Entries = append(targetResult.Entries, blameXMLEntry{LineNumber: line.LineNumber, Commit: commitXML{Revision: line.Revision, Author: line.Author, Date: formatXMLTime(line.Date)}})
-			} else if *verbose {
-				fmt.Fprintf(cmd.stdout, "%6d %-10s %s %s\n", line.Revision, line.Author, formatXMLTime(line.Date), line.Line)
-			} else {
-				fmt.Fprintf(cmd.stdout, "%6d %10s %s\n", line.Revision, line.Author, strings.TrimRight(line.Line, "\r\n"))
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		result.Targets = append(result.Targets, targetResult)
+	if *revision != "" && end.Kind == svn.RevisionUnspecified {
+		end, start = start, svn.Revision{}
 	}
-	if *xmlOutput {
-		return writeXML(cmd.stdout, result)
+	x, err := diffExtensions(*extensions)
+	if err != nil {
+		return err
+	}
+	opts := client.BlameOptions{Start: start, End: end, Force: *force, IncludeMerged: *merged}
+	opts.DiffOptions.IgnoreAllSpace, opts.DiffOptions.IgnoreEOL, opts.DiffOptions.IgnoreSpaceChange = x.IgnoreAllSpace, x.IgnoreEOL, x.IgnoreSpaceChange
+	if *xmlOutput && !*incremental {
+		fmt.Fprint(cmd.stdout, xml.Header, "<blame>\n")
+	}
+	var missing bool
+	for _, target := range flags.Args() {
+		var result strings.Builder
+		escape := func(s string) { _ = xml.EscapeText(&result, []byte(s)) }
+		if *xmlOutput {
+			raw, _, err := client.SplitPegTarget(target)
+			if err != nil {
+				return err
+			}
+			result.WriteString("<target\n   path=\"")
+			escape(raw)
+			result.WriteString("\">\n")
+		}
+		err := cmd.client.Blame(ctx, target, opts, func(line client.BlameLine) error {
+			if *xmlOutput {
+				fmt.Fprintf(&result, "<entry\n   line-number=\"%d\">\n", line.LineNumber)
+				commit := func(r svn.Revnum, author, date string) {
+					if !r.IsValid() {
+						return
+					}
+					fmt.Fprintf(&result, "<commit\n   revision=\"%d\">\n", r)
+					if author != "" {
+						result.WriteString("<author>")
+						escape(author)
+						result.WriteString("</author>\n")
+					}
+					if date != "" {
+						fmt.Fprintf(&result, "<date>%s</date>\n", date)
+					}
+					result.WriteString("</commit>\n")
+				}
+				commit(line.Revision, line.Author, formatXMLTime(line.Date))
+				if *merged && line.MergedRevision.IsValid() {
+					result.WriteString("<merged\n   path=\"")
+					escape(line.MergedPath)
+					result.WriteString("\">\n")
+					commit(line.MergedRevision, line.MergedAuthor, formatXMLTime(line.MergedDate))
+					result.WriteString("</merged>\n")
+				}
+				result.WriteString("</entry>\n")
+				return nil
+			}
+			if *merged {
+				if line.Merged {
+					fmt.Fprint(cmd.stdout, "G ")
+					line.Revision, line.Author, line.Date = line.MergedRevision, line.MergedAuthor, line.MergedDate
+				} else {
+					fmt.Fprint(cmd.stdout, "  ")
+				}
+			}
+			rev := "-"
+			if line.Revision.IsValid() {
+				rev = fmt.Sprint(line.Revision)
+			}
+			if line.Author == "" {
+				line.Author = "-"
+			}
+			fmt.Fprintf(cmd.stdout, "%6s %10.10s ", rev, line.Author)
+			if *verbose {
+				date := "-"
+				if !line.Date.IsZero() {
+					date = line.Date.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)")
+				}
+				fmt.Fprint(cmd.stdout, date, " ")
+				if *merged {
+					fmt.Fprintf(cmd.stdout, "%-14s ", line.MergedPath)
+				}
+			}
+			_, err := fmt.Fprintln(cmd.stdout, strings.TrimRight(line.Line, "\r\n"))
+			return err
+		})
+		switch {
+		case errors.Is(err, svn.ErrClientIsBinaryFile):
+			fmt.Fprintf(cmd.stderr, "Skipping binary file (use --force to treat as text): '%s'\n", target)
+		case errors.Is(err, svn.ErrWCPathNotFound), errors.Is(err, svn.ErrFSNotFile), errors.Is(err, svn.ErrFSNotFound):
+			missing = true
+			if errors.Is(err, svn.ErrWCPathNotFound) {
+				fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n", diagnosticName(), target)
+			} else {
+				fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(err), err)
+			}
+		case err != nil:
+			return err
+		case *xmlOutput:
+			if _, err := fmt.Fprint(cmd.stdout, result.String(), "</target>\n"); err != nil {
+				return err
+			}
+		}
+	}
+	if *xmlOutput && !*incremental {
+		fmt.Fprintln(cmd.stdout, "</blame>")
+	}
+	if missing {
+		return svn.NewError(svn.ErrIllegalTarget, "Could not perform blame on all targets because some targets don't exist")
 	}
 	return nil
+}
+
+func diffExtensions(value string) (client.DiffOptions, error) {
+	var o client.DiffOptions
+	args := strings.Fields(value)
+	for len(args) > 0 {
+		arg := args[0]
+		args = args[1:]
+		switch arg {
+		case "-w", "--ignore-all-space":
+			o.IgnoreAllSpace = true
+		case "-b", "--ignore-space-change":
+			o.IgnoreSpaceChange = true
+		case "--ignore-eol-style":
+			o.IgnoreEOL = true
+		case "-u":
+		default:
+			if !strings.HasPrefix(arg, "-U") {
+				return o, svn.ErrInvalidDiffOption
+			}
+			n := arg[2:]
+			if n == "" && len(args) > 0 {
+				n = args[0]
+				args = args[1:]
+			}
+			lines, err := strconv.ParseInt(n, 10, 32)
+			if err != nil || lines < 0 {
+				return o, svn.ErrInvalidDiffOption
+			}
+			o.ContextLines = int(lines)
+			o.ContextSet = true
+		}
+	}
+	return o, nil
 }
 
 func (cmd *command) diff(ctx context.Context, args []string) error {
@@ -253,7 +387,13 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 	revision := flags.String("revision", "", "revision range")
 	flags.StringVar(revision, "r", "", "revision range")
 	git := flags.Bool("git", false, "use git diff format")
+	extensions := flags.String("extensions", "", "diff options")
+	flags.Bool("internal-diff", false, "use built-in diff")
 	var opts client.DiffOptions
+	var changelists stringListFlag
+	flags.Var(&changelists, "changelist", "restrict to changelist")
+	flags.BoolVar(&opts.Force, "force", false, "compare binary files as text")
+	flags.BoolVar(&opts.NoticeAncestry, "notice-ancestry", false, "respect ancestry")
 	flags.BoolVar(&opts.IgnoreProperties, "ignore-properties", false, "skip property differences")
 	flags.BoolVar(&opts.PropertiesOnly, "properties-only", false, "only compare properties")
 	flags.BoolVar(&opts.NoDiffAdded, "no-diff-added", false, "omit added text")
@@ -267,6 +407,39 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 	if len(targets) == 0 {
 		targets = []string{"."}
 	}
+	if *xmlOutput && !*summarize {
+		return svn.NewError(svn.ErrCLArgParsingError, "'--xml' option only valid with '--summarize' option")
+	}
+	if *summarize {
+		for _, arg := range args {
+			switch arg {
+			case "--git", "--patch-compatible", "--show-copies-as-adds", "--internal-diff", "--no-diff-added", "--no-diff-deleted", "--force":
+				return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' not valid with '--summarize' option", arg))
+			}
+		}
+	}
+	x, err := diffExtensions(*extensions)
+	if err != nil {
+		return err
+	}
+	if !opts.Force {
+		opts.Force, err = cmd.client.Callbacks.Config.GetBool("miscellany", "diff-ignore-content-type", false)
+		if err != nil {
+			return err
+		}
+	}
+	opts.IgnoreEOL, opts.IgnoreSpaceChange, opts.IgnoreAllSpace = x.IgnoreEOL, x.IgnoreSpaceChange, x.IgnoreAllSpace
+	opts.ContextLines, opts.ContextSet = x.ContextLines, x.ContextSet
+	if err := cmd.client.ResolveRelativeTargets(ctx, targets); err != nil {
+		return err
+	}
+	if len(targets) == 2 && *old == "" && *newer == "" && *revision == "" && len(changes) == 0 && (isURL(targets[0]) || isURL(targets[1])) {
+		*old, *newer = targets[0], targets[1]
+		targets = []string{"."}
+	}
+	if len(targets) == 2 && isURL(targets[0]) != isURL(targets[1]) {
+		return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
+	}
 	leftRevision, rightRevision, err := parseDiffRevisions(*revision)
 	if *old != "" {
 		leftRevision, rightRevision, err = parseRevisionRange(*revision)
@@ -277,7 +450,7 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 	if len(changes) > 0 {
 		ranges, err := parseChangeRanges(changes)
 		if err != nil {
-			return err
+			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in change argument '%s'", changes[0]))
 		}
 		if *revision != "" || len(ranges) != 1 || *old != "" {
 			return svn.ErrCLArgParsingError
@@ -309,7 +482,7 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 			}
 		}
 		options := opts
-		options.Depth, options.Git = *depth, *git
+		options.Depth, options.Git, options.Changelists = *depth, *git, changelists
 		if *summarize || *xmlOutput {
 			err := cmd.client.DiffSummarize(ctx, left, right, options, func(summary client.DiffSummary) error {
 				name := summary.Path

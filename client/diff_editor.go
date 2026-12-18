@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -67,6 +68,13 @@ func driveRepositoryDiff(ctx context.Context, a, b *resolvedTarget, out io.Write
 	if merge != nil && kind != right {
 		return svn.ErrClientUnrelatedResources
 	}
+	if merge == nil && a.url != b.url && a.revision == b.revision && (kind == svn.NodeNone || right == svn.NodeNone) {
+		missing := a
+		if right == svn.NodeNone {
+			missing = b
+		}
+		return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("'%s' was not found in the repository at revision %d", missing.url, missing.revision))
+	}
 	if kind == svn.NodeNone && right == svn.NodeNone {
 		return svn.ErrFSNotFound
 	}
@@ -117,7 +125,7 @@ func driveRepositoryDiff(ctx context.Context, a, b *resolvedTarget, out io.Write
 		e.gitBase = e.anchor
 	}
 	e.labels(a.url, b.url)
-	ignore := !o.Git && !o.ShowCopiesAsAdds
+	ignore := !o.Git && !o.ShowCopiesAsAdds && !o.NoticeAncestry
 	if merge != nil {
 		ignore = merge.options.IgnoreAncestry
 	}

@@ -62,6 +62,7 @@ type Notify struct {
 	Revision                    svn.Revnum
 	Error                       error
 	PropertyName                string
+	Changelist                  string
 	HunkHeader                  string
 	HunkOffset, HunkFuzz        int
 	SkipReason                  string

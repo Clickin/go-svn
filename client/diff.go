@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
@@ -28,21 +29,24 @@ type DiffTarget struct {
 }
 
 type DiffOptions struct {
-	Depth             svn.Depth
-	IgnoreAllSpace    bool
-	IgnoreSpaceChange bool
-	IgnoreEOL         bool
-	ContextLines      int
-	ContextSet        bool
-	IgnoreProperties  bool
-	PropertiesOnly    bool
-	NoDiffAdded       bool
-	NoDiffDeleted     bool
-	Git               bool
-	PatchCompatible   bool
-	ShowCopiesAsAdds  bool
-	workingCopy       bool
-	display           string
+	Depth                 svn.Depth
+	IgnoreAllSpace        bool
+	IgnoreSpaceChange     bool
+	IgnoreEOL             bool
+	Force, NoticeAncestry bool
+	Changelists           []string
+	baseOnly              bool
+	ContextLines          int
+	ContextSet            bool
+	IgnoreProperties      bool
+	PropertiesOnly        bool
+	NoDiffAdded           bool
+	NoDiffDeleted         bool
+	Git                   bool
+	PatchCompatible       bool
+	ShowCopiesAsAdds      bool
+	workingCopy           bool
+	display               string
 }
 
 type DiffSummary struct {
@@ -83,6 +87,9 @@ func (client *Client) DiffSummarize(ctx context.Context, left, right DiffTarget,
 
 func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
 	a, err := client.resolveTarget(ctx, left.Target, InfoOptions{Revision: left.Revision})
+	if errors.Is(err, svn.ErrFSNotFound) && left.Target == right.Target {
+		a, err = client.resolveTarget(ctx, left.Target, InfoOptions{Revision: left.Revision, PegRevision: left.Revision})
+	}
 	if err != nil {
 		return err
 	}
@@ -98,6 +105,11 @@ func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out i
 	// svn/diff-cmd.c:219-222: patch-compatible implies copies as adds.
 	o.ShowCopiesAsAdds = o.ShowCopiesAsAdds || o.PatchCompatible
 	aw, bw := isWorkingDiff(a, left), isWorkingDiff(b, right)
+	if a.repositoryRoot == b.repositoryRoot && !aw && !bw && left.Revision.Kind != right.Revision.Kind {
+		aw = left.Revision.Kind == svn.RevisionBase && a.workingInfo != nil
+		bw = right.Revision.Kind == svn.RevisionBase && b.workingInfo != nil
+		o.baseOnly = aw || bw
+	}
 	if a.repositoryRoot == b.repositoryRoot {
 		switch {
 		case !aw && !bw:
@@ -116,7 +128,19 @@ func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out i
 	}
 	l, r := diffTree{a, aw}, diffTree{b, bw}
 	o.workingCopy = r.working
+	var labels diffEditor
+	if aw && bw {
+		labels.labels("file://"+filepath.ToSlash(a.workingInfo.Path), "file://"+filepath.ToSlash(b.workingInfo.Path))
+	}
 	return walkDiff(ctx, l, r, o.Depth, !o.PropertiesOnly || summary != nil, func(name string, old, next diffNode) error {
+		if aw && bw {
+			display := name
+			if a.workingInfo.Kind == svn.NodeFile {
+				display = filepath.Base(a.workingInfo.Path)
+			}
+			old.displayPath, next.displayPath = display, display
+			old.labelSuffix, next.labelSuffix = labels.leftSuffix, labels.rightSuffix
+		}
 		if next.copied && summary == nil && !o.ShowCopiesAsAdds && l.working && a.repositoryRoot == b.repositoryRoot {
 			rel, inside := svnpath.RelpathIsChild(a.workingInfo.RepositoryPath, next.copyFromPath)
 			if inside && filepath.IsLocal(filepath.FromSlash(rel)) {
@@ -186,7 +210,7 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 	propertiesChanged := !options.IgnoreProperties && !equalProps(oldNode.properties, newNode.properties)
 	textChanged := !bytes.Equal(oldNode.content, newNode.content) || oldExists != newExists || options.Git && (oldNode.incomingText || newNode.incomingText)
 	if !textChanged && !propertiesChanged && !(newNode.copied && (options.Git || options.NoDiffAdded)) {
-		if options.workingCopy && newNode.copied && !options.PropertiesOnly {
+		if options.workingCopy && newNode.kind == svn.NodeFile && newNode.copied && !options.PropertiesOnly && oldNode.labelSuffix == "" && newNode.labelSuffix == "" {
 			if _, err := fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName); err != nil {
 				return err
 			}
@@ -251,6 +275,17 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 			if _, err := fmt.Fprintf(output, "diff --git %s %s\n", oldPath, newPath); err != nil {
 				return err
 			}
+			if status == 'M' && !newNode.copied && len(oldNode.properties[props.Special]) != 0 && len(newNode.properties[props.Special]) != 0 && textChanged {
+				blob := func(data []byte) []byte {
+					h := sha1.New()
+					fmt.Fprintf(h, "blob %d\x00", len(data))
+					h.Write(data)
+					return h.Sum(nil)[:4]
+				}
+				if _, err := fmt.Fprintf(output, "index %x..%x %s\n", blob(oldNode.content), blob(newNode.content), gitFileMode(oldNode)); err != nil {
+					return err
+				}
+			}
 			if newNode.moved {
 				if _, err := fmt.Fprintf(output, "rename from %s\nrename to %s\n", oldPath[2:], propName); err != nil {
 					return err
@@ -275,7 +310,15 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 	if kind == svn.NodeFile && (textChanged || options.Git && newNode.copied) && !options.PropertiesOnly && !wroteHeader {
 		oldMIME, newMIME := string(oldNode.properties[props.MIMEType]), string(newNode.properties[props.MIMEType])
 		oldBinary, newBinary := props.IsBinaryMIMEType(oldMIME), props.IsBinaryMIMEType(newMIME)
-		binary := oldBinary || newBinary
+		binary := !options.Force && (oldBinary || newBinary)
+		if options.Git {
+			if len(oldNode.properties[props.Special]) != 0 {
+				oldNode.content = bytes.TrimPrefix(oldNode.content, []byte("link "))
+			}
+			if len(newNode.properties[props.Special]) != 0 {
+				newNode.content = bytes.TrimPrefix(newNode.content, []byte("link "))
+			}
+		}
 		if !binary {
 			if err := internaldiff.WriteUnified(ctx, output, oldNode.content, newNode.content, oldLabel, newLabel, diffOptions, start); err != nil {
 				return err
@@ -320,7 +363,7 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 
 func gitFileMode(node diffNode) string {
 	if len(node.properties[props.Special]) != 0 {
-		return "120000"
+		return "120644"
 	}
 	if _, ok := node.properties[props.Executable]; ok {
 		return "100755"

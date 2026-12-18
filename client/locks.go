@@ -24,6 +24,9 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 		return nil, err
 	}
 	defer target.close()
+	if target.workingInfo != nil && target.workingInfo.Kind != svn.NodeFile {
+		return nil, svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("The node '%s' is not a file", target.workingInfo.Path))
+	}
 	if target.workingCopy != nil {
 		_ = target.workingCopy.Close()
 		target.workingCopy, err = wc.Open(ctx, target.workingInfo.Path, wc.Options{Writable: true})
@@ -46,7 +49,9 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 		if err := target.workingCopy.RecordLock(ctx, target.workingInfo.RepositoryPath, result); err != nil {
 			return nil, err
 		}
-		_ = setNeedsLockWritable(target.workingInfo, true)
+		if err := setNeedsLockWritable(target.workingInfo, true); err != nil && !os.IsNotExist(err) {
+			return result, err
+		}
 	}
 	client.notify(notify.Notify{Action: notify.ActionLocked, Path: targetValue, Lock: result})
 	return result, nil
@@ -70,6 +75,9 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 		token = target.workingInfo.Lock.Token
 	}
 	if token == "" && !force {
+		if target.workingInfo != nil {
+			return svn.NewError(svn.ErrClientMissingLockToken, fmt.Sprintf("'%s' is not locked in this working copy", targetValue))
+		}
 		lock, err := target.session.GetLock(ctx, target.path)
 		if err != nil {
 			return err
@@ -87,7 +95,9 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 		if err := target.workingCopy.RemoveLock(ctx, target.workingInfo.RepositoryPath); err != nil {
 			return err
 		}
-		_ = setNeedsLockWritable(target.workingInfo, false)
+		if err := setNeedsLockWritable(target.workingInfo, false); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	client.notify(notify.Notify{Action: notify.ActionUnlocked, Path: targetValue})
 	return nil
@@ -97,9 +107,12 @@ func setNeedsLockWritable(info *wc.Info, writable bool) error {
 	if info == nil || info.Kind != svn.NodeFile || len(info.WorkingProperties["svn:needs-lock"]) == 0 {
 		return nil
 	}
-	stat, err := os.Stat(info.Path)
+	stat, err := os.Lstat(info.Path)
 	if err != nil {
 		return err
+	}
+	if !stat.Mode().IsRegular() {
+		return svn.ErrNodeUnexpectedKind
 	}
 	mode := stat.Mode()
 	if writable {

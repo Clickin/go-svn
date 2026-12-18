@@ -420,7 +420,7 @@ func (database *Database) syncFileFlags(ctx context.Context, relpath string) err
 	if _, ok := info.WorkingProperties[props.Executable]; ok {
 		mode = 0o755
 	}
-	if len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil {
+	if info.Schedule == ScheduleNormal && len(info.BaseProperties[props.NeedsLock]) != 0 && len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil {
 		mode &^= 0o222
 	}
 	return os.Chmod(info.Path, mode)

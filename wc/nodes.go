@@ -146,6 +146,19 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 	return nil
 }
 
+// BaseInfo reads the pristine node underneath local changes.
+func (database *Database) BaseInfo(ctx context.Context, targetPath string) (*Info, error) {
+	rel, err := database.localRelpath(targetPath)
+	if err != nil {
+		return nil, err
+	}
+	row, err := database.readNode(ctx, "NODES_BASE", rel)
+	if err != nil {
+		return nil, err
+	}
+	return database.infoFromRows(ctx, row, row, nil)
+}
+
 func (database *Database) Info(ctx context.Context, targetPath string) (*Info, error) {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {

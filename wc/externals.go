@@ -15,6 +15,7 @@ import (
 )
 
 type ExternalDefinition struct {
+	Legacy            bool
 	LocalPath         string
 	URL               string
 	OperativeRevision svn.Revision
@@ -40,7 +41,10 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	} else if !errors.Is(err, svn.ErrWCPathNotFound) {
 		return err
 	} else if _, err := os.Lstat(targetPath); !os.IsNotExist(err) {
-		return fmt.Errorf("%w: %s", svn.ErrWCObstructedUpdate, targetPath)
+		if err != nil {
+			return err
+		}
+		return svn.NewError(svn.ErrWCPathFound, fmt.Sprintf("The file external '%s' can not be created because the node exists.", targetPath))
 	}
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return err
@@ -104,6 +108,9 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 }
 
 func ParseExternals(value string) ([]ExternalDefinition, error) {
+	return parseExternals(value, "")
+}
+func parseExternals(value, defining string) ([]ExternalDefinition, error) {
 	var definitions []ExternalDefinition
 	for lineNumber, rawLine := range strings.Split(value, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -112,6 +119,12 @@ func ParseExternals(value string) ([]ExternalDefinition, error) {
 		}
 		definition, err := parseExternalLine(line)
 		if err != nil {
+			if defining != "" {
+				if errors.Is(err, svn.ErrClientInvalidExternalsDescription) {
+					return nil, svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("Invalid svn:externals property on '%s': %v", defining, err))
+				}
+				return nil, svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("Error parsing svn:externals property on '%s': '%s'", defining, line))
+			}
 			return nil, fmt.Errorf("invalid svn:externals line %d: %w", lineNumber+1, err)
 		}
 		definitions = append(definitions, definition)
@@ -152,14 +165,20 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 	remote, local := fields[0], fields[1]
 	// libsvn_wc/externals.c: -r position disambiguates legacy DIR URL.
 	if strings.Contains(remote, "://") && strings.Contains(local, "://") {
-		return ExternalDefinition{}, fmt.Errorf("cannot use two absolute URLs in an external")
+		return ExternalDefinition{}, svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("cannot use two absolute URLs ('%s' and '%s') in an external; one must be a path where an absolute or relative URL is checked out to", remote, local))
 	}
 	legacy := revIndex == 1 || revIndex < 0 && strings.Contains(local, "://")
 	if legacy {
 		local, remote = remote, local
 	}
 	if strings.Contains(local, "://") {
-		return ExternalDefinition{}, fmt.Errorf("cannot use a URL '%s' as the target directory for an external definition", local)
+		return ExternalDefinition{}, svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("cannot use a URL '%s' as the target directory for an external definition", local))
+	}
+	if path.Clean(local) == "." && !strings.Contains(local, "..") {
+		local = ""
+	}
+	if local == "" || path.IsAbs(local) || strings.Contains("/"+local+"/", "/../") {
+		return ExternalDefinition{}, svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("target '%s' is an absolute path or involves '..'", local))
 	}
 	local = path.Clean(local)
 	for _, part := range strings.Split(local, "/") {
@@ -167,11 +186,8 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 			return ExternalDefinition{}, fmt.Errorf("invalid local path %q", local)
 		}
 	}
-	if local == "." || path.IsAbs(local) || local == ".." || strings.HasPrefix(local, "../") {
-		return ExternalDefinition{}, fmt.Errorf("invalid local path %q", local)
-	}
 	if legacy && strings.Contains(remote, "://") {
-		return ExternalDefinition{LocalPath: local, URL: remote, OperativeRevision: operative, PegRevision: operative}, nil
+		return ExternalDefinition{Legacy: true, LocalPath: local, URL: remote, OperativeRevision: operative, PegRevision: operative}, nil
 	}
 	remote, peg, err := splitExternalPeg(remote)
 	if err != nil {
@@ -209,7 +225,7 @@ func splitExternalFields(line string) ([]string, error) {
 			}
 			continue
 		}
-		if character == '\'' || character == '"' {
+		if field.Len() == 0 && (character == '\'' || character == '"') {
 			quote = character
 			continue
 		}

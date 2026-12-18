@@ -126,7 +126,11 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 			return svn.InvalidRevnum, err
 		}
 		if target == "" || info.FileExternal || database.isSwitched(ctx, info) {
-			return svn.InvalidRevnum, svn.ErrUnsupportedFeature
+			reason := "switched path"
+			if target == "" {
+				reason = "working copy root"
+			}
+			return svn.InvalidRevnum, svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot exclude '%s': it is a %s", info.Path, reason))
 		}
 		if err := database.checkDepthPrune(ctx, target, svn.DepthExclude); err != nil {
 			return svn.InvalidRevnum, err
