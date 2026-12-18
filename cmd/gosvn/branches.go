@@ -99,7 +99,7 @@ func (cmd *command) mergeinfo(ctx context.Context, args []string) error {
 		start, end = end, start
 	}
 	var entries []*svn.LogEntry
-	err := cmd.client.MergeinfoLog(ctx, source, target, svn.Revision{}, *show == "merged", start, end, func(e *svn.LogEntry) error { entries = append(entries, e); return nil })
+	err := cmd.client.MergeinfoLogDepth(ctx, source, target, svn.Revision{}, *show == "merged", start, end, *depth, func(e *svn.LogEntry) error { entries = append(entries, e); return nil })
 	if err != nil {
 		return err
 	}

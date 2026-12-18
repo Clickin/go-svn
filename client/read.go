@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/internal/svnutf"
@@ -444,10 +445,10 @@ func (client *Client) Mergeinfo(ctx context.Context, targetValue string, revisio
 }
 
 func (client *Client) MergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum) ([]svn.Revnum, error) {
-	return client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, nil)
+	return client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, false, nil)
 }
 
-func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, partial map[svn.Revnum]bool) ([]svn.Revnum, error) {
+func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, recursive bool, partial map[svn.Revnum]bool) ([]svn.Revnum, error) {
 	source, err := client.resolveTarget(ctx, sourceValue, InfoOptions{Revision: revision})
 	if err != nil {
 		return nil, err
@@ -487,58 +488,130 @@ func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targe
 	if start > end {
 		return nil, nil
 	}
-	changed := make(map[svn.Revnum]bool)
-	if err := source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: end, End: start, StrictNodeHistory: true}, func(entry *svn.LogEntry) error {
-		changed[entry.Revision] = true
-		return nil
-	}); err != nil {
+	catalog, err := client.mergeinfoCatalog(ctx, target, recursive)
+	if err != nil {
 		return nil, err
 	}
-	var catalog map[string]mergeinfo.Mergeinfo
-	if target.workingInfo != nil {
-		working, err := client.WorkingCopyMergeinfo(ctx, target.workingInfo.Path, mergeinfo.InheritanceInherited)
-		if err != nil {
-			return nil, err
-		}
-		catalog = map[string]mergeinfo.Mergeinfo{target.path: working.Mergeinfo}
-	} else {
-		catalog, err = target.session.GetMergeinfo(ctx, []string{target.path}, target.revision, mergeinfo.InheritanceInherited, false)
-		if err != nil {
-			return nil, err
-		}
+	sourcePath, ok := svnpath.URISkipAncestor(source.repositoryRoot, source.url)
+	if !ok {
+		return nil, svn.ErrRAIllegalURL
 	}
-	sourcePath := "/" + strings.Trim(strings.TrimPrefix(source.url, source.repositoryRoot), "/")
-	merged := make(map[svn.Revnum]bool)
-	for _, info := range catalog {
-		for mergeSource, ranges := range info {
-			if "/"+strings.Trim(mergeSource, "/") != sourcePath {
-				continue
-			}
-			for _, span := range mergeinfo.Normalize(ranges) {
-				for rev := span.Start + 1; rev <= span.End; rev++ {
-					merged[rev] = true
-					if partial != nil && !span.Inheritable {
-						partial[rev] = true
+	sourcePath = "/" + sourcePath
+	result := make([]svn.Revnum, 0)
+	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: end, End: start, StrictNodeHistory: true, DiscoverChangedPaths: recursive}, func(entry *svn.LogEntry) error {
+		anyMerged, anyEligible := false, false
+		check := func(name string) {
+			for parent := name; ; parent = path.Dir(parent) {
+				info, exists := catalog[parent]
+				if exists || parent == "." {
+					for _, span := range info[path.Join(sourcePath, parent)] {
+						if span.Start < entry.Revision && entry.Revision <= span.End {
+							if span.Inheritable || name == parent {
+								anyMerged = true
+							}
+							if !span.Inheritable && (!recursive || name != parent) {
+								anyEligible = true
+							}
+							return
+						}
 					}
+					anyEligible = true
+					return
 				}
 			}
 		}
-	}
-	result := make([]svn.Revnum, 0)
-	for candidate := start; candidate <= end; candidate++ {
-		if changed[candidate] && merged[candidate] == showMerged {
-			result = append(result, candidate)
+		if recursive {
+			for _, change := range entry.ChangedPaths {
+				if rel, ok := svnpath.FspathSkipAncestor(sourcePath, change.Path); ok {
+					check(path.Clean(rel))
+				}
+			}
 		}
+		if !anyMerged && !anyEligible {
+			check(".")
+		}
+		if showMerged && anyMerged || !showMerged && anyEligible {
+			result = append(result, entry.Revision)
+			if partial != nil {
+				partial[entry.Revision] = anyMerged && anyEligible
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	slices.Sort(result)
 	return result, nil
 }
 
+// mergeinfo.c:1669. Catalog keys are relative to the merge target.
+func (client *Client) mergeinfoCatalog(ctx context.Context, target *resolvedTarget, recursive bool) (mergeinfo.Catalog, error) {
+	if target.workingInfo == nil {
+		entries, err := target.session.GetMergeinfo(ctx, []string{target.path}, target.revision, mergeinfo.InheritanceInherited, recursive)
+		if err != nil {
+			return nil, err
+		}
+		catalog := make(mergeinfo.Catalog)
+		for key, info := range entries {
+			catalog[path.Clean(strings.TrimPrefix(key, "/"))] = info
+		}
+		return catalog, nil
+	}
+	root := target.workingInfo.Path
+	working, err := client.WorkingCopyMergeinfo(ctx, root, mergeinfo.InheritanceInherited)
+	if err != nil {
+		return nil, err
+	}
+	catalog := mergeinfo.Catalog{".": working.Mergeinfo}
+	_, explicit := target.workingInfo.WorkingProperties[props.Mergeinfo]
+	if !explicit && !working.Inherited {
+		entries, err := target.session.GetMergeinfo(ctx, []string{target.path}, target.revision, mergeinfo.InheritanceNearestAncestor, false)
+		if err != nil {
+			return nil, err
+		}
+		for _, info := range entries {
+			catalog["."] = info
+		}
+	}
+	if !recursive {
+		return catalog, nil
+	}
+	err = target.workingCopy.Status(ctx, root, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *wc.Status) error {
+		if s.Path == root || !s.HasProperties || s.NodeStatus == wc.StatusDeleted {
+			return nil
+		}
+		info, err := target.workingCopy.Info(ctx, s.Path)
+		if err != nil {
+			return err
+		}
+		if raw, ok := info.WorkingProperties[props.Mergeinfo]; ok {
+			rel, err := filepath.Rel(root, s.Path)
+			if err != nil {
+				return err
+			}
+			catalog[filepath.ToSlash(rel)], err = mergeinfo.Parse(string(raw))
+			return err
+		}
+		return nil
+	})
+	return catalog, err
+}
+
 func (client *Client) MergeinfoLog(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, callback func(*svn.LogEntry) error) error {
+	return client.MergeinfoLogDepth(ctx, sourceValue, targetValue, revision, showMerged, start, end, svn.DepthEmpty, callback)
+}
+
+// MergeinfoLogDepth accounts for explicit subtrees at depth infinity.
+func (client *Client) MergeinfoLogDepth(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, depth svn.Depth, callback func(*svn.LogEntry) error) error {
+	if depth != svn.DepthEmpty && depth != svn.DepthInfinity && depth != svn.DepthUnknown {
+		return svn.ErrIncorrectParams
+	}
 	if callback == nil {
 		return fmt.Errorf("%w: nil mergeinfo log callback", svn.ErrIncorrectParams)
 	}
 	partial := make(map[svn.Revnum]bool)
-	revisions, err := client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, partial)
+	revisions, err := client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, depth == svn.DepthInfinity, partial)
 	if err != nil {
 		return err
 	}

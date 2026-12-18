@@ -81,6 +81,9 @@ func driveRepositoryDiff(ctx context.Context, a, b *resolvedTarget, out io.Write
 	defer e.cleanup()
 	e.merge = merge
 	if merge != nil {
+		if merge.options.RecordOnly {
+			e.text = false
+		}
 		rightRel, ok := svnpath.URISkipAncestor(root, b.url)
 		if !ok {
 			return svn.ErrRAIllegalURL

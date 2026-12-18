@@ -2,11 +2,11 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
@@ -18,6 +18,8 @@ import (
 )
 
 type mergeDriver struct {
+	conflicted, moreRanges        bool
+	cousin                        *automaticMerge
 	base                          ra.Session
 	left, right                   mergeSourceVersion
 	db                            *wc.Database
@@ -54,6 +56,9 @@ func (m *mergeDriver) header(action notify.Action, local string) {
 }
 
 func (m *mergeDriver) notify(n notify.Notify) {
+	if n.Action == notify.ActionTreeConflict || n.Action == notify.ActionUpdateUpdate && (n.ContentState == 'C' || n.PropertyState == 'C') {
+		m.conflicted = true
+	}
 	if !m.began {
 		m.header(notify.ActionMergeBegin, m.root)
 		m.began = true
@@ -62,6 +67,15 @@ func (m *mergeDriver) notify(n notify.Notify) {
 }
 
 func (m *mergeDriver) skip(name string, state byte) error {
+	for parent := path.Dir(name); ; parent = path.Dir(parent) {
+		if p := m.paths[parent]; p != nil {
+			p.inheritable = false
+			break
+		}
+		if parent == "." {
+			break
+		}
+	}
 	m.blocked[name] = true
 	m.notify(notify.Notify{Action: notify.ActionSkip, ContentState: state, Path: mergeLocalPath(m.root, name)})
 	return nil
@@ -95,23 +109,6 @@ func (m *mergeDriver) eligible(name string) bool {
 func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) ([]string, error) {
 	m.paths = make(map[string]*mergePath)
 	var names []string
-	var implicit mergeinfo.Rangelist
-	if m.single && m.start < m.end && target.Revision > m.start {
-		t, err := c.resolveTarget(ctx, m.root, InfoOptions{})
-		if err != nil {
-			return nil, err
-		}
-		defer t.close()
-		err = t.session.GetLocationSegments(ctx, "", t.revision, t.revision, m.start, func(s ra.LocationSegment) error {
-			if "/"+strings.TrimPrefix(s.Path, "/") == m.source {
-				implicit = append(implicit, mergeinfo.Range{Start: max(0, s.RangeStart-1), End: s.RangeEnd, Inheritable: true})
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
 	err := m.db.Status(ctx, m.root, wc.StatusOptions{Depth: m.options.Depth, Verbose: true}, func(s *wc.Status) error {
 		if s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored || s.NodeStatus == wc.StatusDeleted {
 			return nil
@@ -147,8 +144,17 @@ func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) (
 		p := &mergePath{current: wcInfo.Mergeinfo, inheritable: !limited, switched: s.Switched}
 		p.remaining = mergeinfo.Rangelist{{Start: min(m.start, m.end), End: max(m.start, m.end), Inheritable: true}}
 		if m.single && m.start < m.end {
-			if !s.Switched {
-				p.remaining = mergeinfo.RemoveRangelist(implicit, p.remaining, false)
+			if info.Revision > m.start && info.Schedule != wc.ScheduleAdd && !info.Copied {
+				t, err := c.resolveTarget(ctx, s.Path, InfoOptions{})
+				if err != nil {
+					return err
+				}
+				history, err := branchHistory(ctx, t, m.start)
+				t.close()
+				if err != nil {
+					return err
+				}
+				p.remaining = mergeinfo.RemoveRangelist(history[path.Join(m.source, name)], p.remaining, false)
 			}
 			// A shallow merge did not cover the descendants of a later full merge.
 			p.remaining = mergeinfo.RemoveRangelist(p.current[path.Join(m.source, name)], p.remaining, p.inheritable)
@@ -158,6 +164,51 @@ func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) (
 		return nil
 	})
 	return names, err
+}
+
+// merge.c:9192. Only inspect intervals that the root already covers.
+func (m *mergeDriver) removeNoopSubtreeRanges(ctx context.Context, source *resolvedTarget) error {
+	root := m.paths["."]
+	if root == nil || len(m.paths) < 2 || m.options.RecordOnly {
+		return nil
+	}
+	var gaps mergeinfo.Rangelist
+	for _, p := range m.paths {
+		gaps = mergeinfo.MergeRangelists(gaps, p.remaining)
+	}
+	gaps = mergeinfo.RemoveRangelist(root.remaining, gaps, false)
+	if len(gaps) == 0 {
+		return nil
+	}
+	var operative mergeinfo.Rangelist
+	err := source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: gaps[len(gaps)-1].End, End: gaps[0].Start + 1, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
+		for _, change := range entry.ChangedPaths {
+			rel, ok := svnpath.FspathIsChild(m.source, change.Path)
+			if !ok {
+				continue
+			}
+			for name := rel; name != "."; name = path.Dir(name) {
+				if p := m.paths[name]; p != nil {
+					for _, r := range p.remaining {
+						if r.Start < entry.Revision && entry.Revision <= r.End {
+							operative = append(operative, mergeinfo.Range{Start: entry.Revision - 1, End: entry.Revision, Inheritable: true})
+							return nil
+						}
+					}
+					break
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	noop := mergeinfo.RemoveRangelist(operative, gaps, false)
+	for _, p := range m.paths {
+		p.remaining = mergeinfo.RemoveRangelist(noop, p.remaining, false)
+	}
+	return nil
 }
 
 // Split the report only where a subtree's eligibility changes. Each delta
@@ -176,12 +227,13 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 		return svn.ErrClientNotReadyToMerge
 	}
 	m.sameRepository = target.RepositoryRoot == b.repositoryRoot
-	track := !m.options.IgnoreAncestry && m.sameRepository && m.start != m.end
+	track := !m.options.IgnoreAncestry && m.sameRepository && (m.start != m.end || m.cousin != nil)
 	var names []string
 	bounds := []svn.Revnum{m.start, m.end}
+	ends := map[svn.Revnum]bool{m.end: true}
 	if track {
 		younger := b
-		if m.start > m.end {
+		if m.cousin == nil && m.start > m.end {
 			younger = a
 		}
 		rel, ok := svnpath.URISkipAncestor(younger.repositoryRoot, younger.url)
@@ -194,9 +246,13 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 			return err
 		}
 		if single && m.start < m.end {
+			if err := m.removeNoopSubtreeRanges(ctx, b); err != nil {
+				return err
+			}
 			for _, p := range m.paths {
 				for _, r := range p.remaining {
 					bounds = append(bounds, r.Start, r.End)
+					ends[r.End] = true
 				}
 			}
 			slices.Sort(bounds)
@@ -205,13 +261,17 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 	}
 	m.added = map[string]bool{}
 	m.deleted = map[string]bool{}
+	rangeStart := svn.InvalidRevnum
 	for i := 1; i < len(bounds); i++ {
 		m.start, m.end = bounds[i-1], bounds[i]
 		m.began = false
 		if track && !slices.ContainsFunc(names, m.eligible) {
 			continue
 		}
-		if !m.options.RecordOnly {
+		if !rangeStart.IsValid() {
+			rangeStart = m.start
+		}
+		if !m.options.RecordOnly || track {
 			if len(bounds) > 2 {
 				if err := m.interval(ctx, c, b); err != nil {
 					return err
@@ -229,6 +289,14 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 				}
 			}
 		}
+		// merge.c:6006,9630. A subtree start splits our reports, not Apache's range.
+		if !ends[m.end] {
+			continue
+		}
+		if m.conflicted && (m.moreRanges || i+1 < len(bounds)) {
+			return fmt.Errorf("%w: One or more conflicts were produced while merging r%d:%d into '%s' -- resolve all conflicts and rerun the merge to apply the remaining unmerged revisions", svn.ErrWCFoundConflict, rangeStart, m.end, m.root)
+		}
+		rangeStart = svn.InvalidRevnum
 	}
 	return nil
 }
@@ -255,7 +323,11 @@ func (m *mergeDriver) record(ctx context.Context, c *Client, name string) error 
 	p := m.paths[name]
 	local := mergeLocalPath(m.root, name)
 	key := path.Join(m.source, name)
-	r := mergeinfo.Rangelist{{Start: min(m.start, m.end), End: max(m.start, m.end), Inheritable: p.inheritable}}
+	start := m.start
+	if m.cousin != nil {
+		start = m.cousin.Ancestor
+	}
+	r := mergeinfo.Rangelist{{Start: min(start, m.end), End: max(start, m.end), Inheritable: p.inheritable}}
 	info, err := m.db.Info(ctx, local)
 	if err != nil {
 		return err
@@ -267,7 +339,7 @@ func (m *mergeDriver) record(ctx context.Context, c *Client, name string) error 
 		}
 	}
 	old := mergeinfo.String(p.current)
-	if m.start < m.end {
+	if start < m.end {
 		p.current[key] = mergeinfo.MergeRangelists(p.current[key], r)
 	} else {
 		p.current[key] = mergeinfo.RemoveRangelist(r, p.current[key], false)

@@ -541,6 +541,17 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 				return fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
 			}
 		}
+		// Info has already resolved these paths. Never use a marker outside the victim's directory.
+		markers := []string{info.Conflict.OldPath, info.Conflict.NewPath, info.Conflict.WorkingPath, info.Conflict.PropertyPath}
+		parent, prefix := filepath.Dir(info.Path), info.Path+"."
+		if info.Path == database.wcRoot {
+			parent, prefix = info.Path, filepath.Join(info.Path, "dir_conflicts.prej")
+		}
+		for _, marker := range markers {
+			if marker != "" && (filepath.Dir(marker) != parent || !strings.HasPrefix(marker, prefix)) {
+				return svn.ErrWCCorrupt
+			}
+		}
 		selected := ""
 		if info.Conflict.Text {
 			switch choice {
@@ -565,14 +576,22 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 			}
 		}
 		if selected != "" {
-			source := filepath.Join(filepath.Dir(targetPath), filepath.FromSlash(selected))
-			if err := copyFile(source, targetPath); err != nil {
+			marker, err := os.Lstat(selected)
+			if err != nil {
+				return err
+			}
+			if !marker.Mode().IsRegular() {
+				return svn.ErrWCCorrupt
+			}
+			if err := os.Rename(selected, info.Path); err != nil {
 				return err
 			}
 		}
-		for _, marker := range []string{info.Conflict.OldPath, info.Conflict.NewPath, info.Conflict.WorkingPath, info.Conflict.PropertyPath} {
+		for _, marker := range markers {
 			if marker != "" {
-				_ = os.Remove(filepath.Join(filepath.Dir(targetPath), filepath.FromSlash(marker)))
+				if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+					return err
+				}
 			}
 		}
 	}

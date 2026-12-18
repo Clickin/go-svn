@@ -546,9 +546,16 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 		*depth = svn.DepthInfinity
 	}
 	options := client.MergeOptions{Ranges: ranges, Depth: *depth, AllowMixedRevisions: *mixed, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
-	var trees, skipped int
+	var texts, properties, trees, skipped int
 	options.Notify = func(n notify.Notify) {
 		switch n.Action {
+		case notify.ActionUpdateUpdate:
+			if n.ContentState == 'C' {
+				texts++
+			}
+			if n.PropertyState == 'C' {
+				properties++
+			}
 		case notify.ActionTreeConflict:
 			trees++
 		case notify.ActionSkip:
@@ -556,10 +563,16 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 		}
 	}
 	defer func() {
-		if trees+skipped == 0 {
+		if texts+properties+trees+skipped == 0 {
 			return
 		}
 		fmt.Fprintln(cmd.stdout, "Summary of conflicts:")
+		if texts != 0 {
+			fmt.Fprintf(cmd.stdout, "  Text conflicts: %d\n", texts)
+		}
+		if properties != 0 {
+			fmt.Fprintf(cmd.stdout, "  Property conflicts: %d\n", properties)
+		}
 		if trees != 0 {
 			fmt.Fprintf(cmd.stdout, "  Tree conflicts: %d\n", trees)
 		}

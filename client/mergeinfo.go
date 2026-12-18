@@ -8,7 +8,9 @@ import (
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -19,13 +21,33 @@ type MergeSummary struct {
 }
 
 func (client *Client) MergeSummary(ctx context.Context, source, target string) (MergeSummary, error) {
-	var s MergeSummary
-	a, err := client.resolveTarget(ctx, source, InfoOptions{})
+	plan, err := client.findAutomaticMerge(ctx, source, target)
+	return plan.MergeSummary, err
+}
+
+type automaticMerge struct {
+	MergeSummary
+	targetHistory        mergeinfo.Mergeinfo
+	sourceURL, targetURL string
+	targetBase           svn.Revnum
+	targetGap            bool
+}
+
+func (client *Client) findAutomaticMerge(ctx context.Context, source, target string) (automaticMerge, error) {
+	var s automaticMerge
+	resolve := func(value string) (*resolvedTarget, error) {
+		_, peg, err := splitPegTarget(value)
+		if err != nil {
+			return nil, err
+		}
+		return client.resolveTarget(ctx, value, InfoOptions{Revision: peg})
+	}
+	a, err := resolve(source)
 	if err != nil {
 		return s, err
 	}
 	defer a.close()
-	b, err := client.resolveTarget(ctx, target, InfoOptions{})
+	b, err := resolve(target)
 	if err != nil {
 		return s, err
 	}
@@ -33,31 +55,92 @@ func (client *Client) MergeSummary(ctx context.Context, source, target string) (
 	if a.repositoryRoot != b.repositoryRoot {
 		return s, svn.ErrClientUnrelatedResources
 	}
-	s.Ancestor, err = youngestCommonLocation(ctx, a, b)
+	sourceHistory, err := branchHistory(ctx, a, 0)
 	if err != nil {
 		return s, err
 	}
+	s.targetHistory, err = branchHistory(ctx, b, 0)
+	if err != nil {
+		return s, err
+	}
+	s.Ancestor = commonRevision(sourceHistory, s.targetHistory)
 	if !s.Ancestor.IsValid() {
 		return s, svn.ErrClientUnrelatedResources
 	}
-	s.SourcePath = strings.TrimPrefix(a.url, a.repositoryRoot+"/")
-	s.TargetPath = strings.TrimPrefix(b.url, b.repositoryRoot+"/")
+	s.sourceURL, s.targetURL = a.url, b.url
+	s.SourcePath, _ = svnpath.URISkipAncestor(a.repositoryRoot, a.url)
+	s.TargetPath, _ = svnpath.URISkipAncestor(b.repositoryRoot, b.url)
 	s.SourceRevision, s.TargetRevision = a.revision, b.revision
-	s.Base = s.Ancestor
-	for _, reverse := range []bool{false, true} {
-		if reverse {
-			source, target = target, source
-		}
-		merged, err := client.MergeinfoRevisions(ctx, source, target, svn.Revision{}, true, s.Ancestor+1, svn.InvalidRevnum)
-		if err != nil {
-			return s, err
-		}
-		if len(merged) > 0 && merged[len(merged)-1] > s.Base {
-			s.Base = merged[len(merged)-1]
-			s.Reintegrate = reverse
+	s.Base, _, err = lastMergedLocation(ctx, a, b, sourceHistory, s.Ancestor)
+	if err != nil {
+		return s, err
+	}
+	s.targetBase, s.targetGap, err = lastMergedLocation(ctx, b, a, s.targetHistory, s.Ancestor)
+	if s.targetBase > s.Base {
+		s.Base = s.targetBase
+		s.Reintegrate = true
+	}
+	return s, err
+}
+
+// merge.c:12414-12657. Only operative revisions count; a cherry-pick
+// beyond a hole cannot advance the base past that hole.
+func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, history mergeinfo.Mergeinfo, yca svn.Revnum) (svn.Revnum, bool, error) {
+	if source.revision <= yca {
+		return yca, false, nil
+	}
+	catalog, err := target.session.GetMergeinfo(ctx, []string{target.path}, target.revision, mergeinfo.InheritanceInherited, false)
+	if err != nil {
+		return 0, false, err
+	}
+	var merged mergeinfo.Rangelist
+	for _, info := range catalog {
+		for key, ranges := range history {
+			merged = append(merged, mergeinfo.IntersectRangelists(mergeinfo.Inheritable(info[key]), ranges, false)...)
 		}
 	}
-	return s, nil
+	if len(merged) == 0 {
+		return yca, false, nil
+	}
+	current, ok := svnpath.URISkipAncestor(source.repositoryRoot, source.url)
+	if !ok {
+		return 0, false, svn.ErrRAIllegalURL
+	}
+	youngest, oldest, unsynced := yca, svn.InvalidRevnum, svn.InvalidRevnum
+	err = source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: yca + 1}, func(entry *svn.LogEntry) error {
+		rev := entry.Revision
+		for _, span := range merged {
+			if span.Start < rev && rev <= span.End {
+				youngest = max(youngest, rev)
+				return nil
+			}
+		}
+		// The readiness check concerns missing changes on the current target path.
+		for _, span := range history["/"+current] {
+			if span.Start < rev && rev <= span.End && (!unsynced.IsValid() || unsynced > rev) {
+				unsynced = rev
+			}
+		}
+		if !oldest.IsValid() || oldest > rev {
+			oldest = rev
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	if oldest.IsValid() && oldest < youngest {
+		base := yca
+		for _, ranges := range history {
+			for _, span := range ranges {
+				if span.Start < oldest-1 {
+					base = max(base, min(oldest-1, span.End))
+				}
+			}
+		}
+		return base, unsynced.IsValid() && unsynced < youngest, nil
+	}
+	return youngest, false, nil
 }
 
 type WCMergeinfo struct {

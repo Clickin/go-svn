@@ -6,6 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
+
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	"os"
 	"path/filepath"
 	"sort"
@@ -356,6 +360,24 @@ func emitPropertyDiff(ctx context.Context, output io.Writer, name string, oldPro
 		}
 		if _, err := fmt.Fprintf(output, "%s: %s\n", action, propertyName); err != nil {
 			return err
+		}
+		if propertyName == props.Mergeinfo {
+			oldInfo, oldErr := mergeinfo.Parse(string(oldValue))
+			newInfo, newErr := mergeinfo.Parse(string(newValue))
+			if oldErr == nil && newErr == nil {
+				removed, added := mergeinfo.Diff(oldInfo, newInfo, true)
+				for _, change := range []struct {
+					label string
+					info  mergeinfo.Mergeinfo
+				}{{"Reverse-merged", removed}, {"Merged", added}} {
+					for _, key := range slices.Sorted(maps.Keys(change.info)) {
+						if _, err := fmt.Fprintf(output, "   %s %s:r%s\n", change.label, key, change.info[key]); err != nil {
+							return err
+						}
+					}
+				}
+				continue
+			}
 		}
 		if err := internaldiff.WriteProperty(ctx, output, oldValue, newValue); err != nil {
 			return err

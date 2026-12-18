@@ -231,19 +231,26 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		info.Changelist, info.Conflict = actual.changelist, actual.conflict
 		if info.Conflict != nil {
 			parent := filepath.Dir(info.Path)
-			info.Conflict.OldPath = conflictMarkerPath(parent, info.Conflict.OldPath)
-			info.Conflict.NewPath = conflictMarkerPath(parent, info.Conflict.NewPath)
-			info.Conflict.WorkingPath = conflictMarkerPath(parent, info.Conflict.WorkingPath)
-			info.Conflict.PropertyPath = conflictMarkerPath(parent, info.Conflict.PropertyPath)
+			if info.Path == database.wcRoot {
+				parent = info.Path
+			}
+			info.Conflict.OldPath = database.conflictMarkerPath(parent, info.Conflict.OldPath)
+			info.Conflict.NewPath = database.conflictMarkerPath(parent, info.Conflict.NewPath)
+			info.Conflict.WorkingPath = database.conflictMarkerPath(parent, info.Conflict.WorkingPath)
+			info.Conflict.PropertyPath = database.conflictMarkerPath(parent, info.Conflict.PropertyPath)
 		}
 	}
 	info.Lock, err = database.readLock(ctx, metadata.reposID, metadata.reposPath)
 	return info, err
 }
 
-func conflictMarkerPath(parent, marker string) string {
+func (database *Database) conflictMarkerPath(parent, marker string) string {
 	if marker == "" || filepath.IsAbs(marker) {
 		return marker
+	}
+	// Older Go WCs stored just a basename, native skels use WC-relative paths.
+	if strings.Contains(marker, "/") {
+		parent = database.wcRoot
 	}
 	return filepath.Join(parent, filepath.FromSlash(marker))
 }

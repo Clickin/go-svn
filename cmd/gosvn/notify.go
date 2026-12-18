@@ -139,6 +139,9 @@ func (cmd *command) notify(event notify.Notify) {
 		}
 		if event.Action == notify.ActionMergeRecordBegin {
 			verb = "Recording mergeinfo for " + record + " of"
+			if event.MergeRange == nil {
+				verb, span = "Recording mergeinfo for merge", "between repository URLs"
+			}
 		}
 		fmt.Fprintf(cmd.stdout, "--- %s %s into '%s':\n", verb, span, event.Path)
 	}
