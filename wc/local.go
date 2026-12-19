@@ -602,6 +602,11 @@ func (database *Database) Move(ctx context.Context, sourcePath, destinationPath 
 }
 
 func (database *Database) MoveWithParents(ctx context.Context, sourcePath, destinationPath string, parents bool, fn notify.Func) error {
+	return database.MoveWithRevisions(ctx, sourcePath, destinationPath, parents, true, fn)
+}
+
+// MoveWithRevisions rejects mixed subtrees unless copy-plus-delete is allowed.
+func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, destinationPath string, parents, allowMixed bool, fn notify.Func) error {
 	sourceRelpath, err := database.localRelpath(sourcePath)
 	if err != nil {
 		return err
@@ -637,7 +642,23 @@ func (database *Database) MoveWithParents(ctx context.Context, sourcePath, desti
 	if _, err := os.Lstat(sourcePath); err != nil {
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err))
 	}
+	recordMove := !crossWC
 	if sourceInfo.Kind == svn.NodeDir {
+		if recordMove && sourceInfo.Schedule == ScheduleNormal {
+			var lo, hi sql.NullInt64
+			err := database.sql.QueryRowContext(ctx, `SELECT min(revision),max(revision) FROM NODES_BASE
+WHERE wc_id=? AND (local_relpath=? OR (local_relpath>? || '/' AND local_relpath<? || '0'))
+AND presence IN ('normal','incomplete') AND file_external IS NULL`, database.wcID, sourceRelpath, sourceRelpath, sourceRelpath).Scan(&lo, &hi)
+			if err != nil {
+				return err
+			}
+			if lo.Int64 != hi.Int64 {
+				if !allowMixed {
+					return svn.NewError(svn.ErrWCMixedRevisions, fmt.Sprintf("Cannot move mixed-revision subtree '%s' [%d:%d]; try updating it first", sourceInfo.Path, lo.Int64, hi.Int64))
+				}
+				recordMove = false
+			}
+		}
 		// copyTree deliberately omits administrative data; never delete a nested WC.
 		if err := filepath.WalkDir(sourcePath, func(name string, entry os.DirEntry, err error) error {
 			if err != nil {
@@ -651,14 +672,13 @@ func (database *Database) MoveWithParents(ctx context.Context, sourcePath, desti
 			return err
 		}
 	}
-	if err := database.copyWithParents(ctx, sourcePath, destinationPath, parents, !crossWC, fn); err != nil {
+	if err := database.copyWithParents(ctx, sourcePath, destinationPath, parents, recordMove, fn); err != nil {
 		return err
 	}
 	if err := database.Delete(ctx, sourcePath, DeleteOptions{Force: true}); err != nil {
 		return err
 	}
-	// Move links cannot span wc.db files.
-	if crossWC {
+	if !recordMove {
 		return nil
 	}
 	if sourceInfo.Changelist != "" {

@@ -103,7 +103,7 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 		}
 		err = client.withDatabase(ctx, raw, func(db *wc.Database) error {
 			if move {
-				return db.MoveWithParents(ctx, raw, dst, parents, client.notify)
+				return db.MoveWithRevisions(ctx, raw, dst, parents, opts.AllowMixedRevisions, client.notify)
 			}
 			if err := db.CopyWithParents(ctx, raw, dst, parents, client.notify); err != nil {
 				return err

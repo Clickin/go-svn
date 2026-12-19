@@ -35,6 +35,11 @@ type globalOptions struct {
 	quiet            bool
 	verbose          bool
 	messageSet       bool
+	message          string
+	messageFile      string
+	encoding         string
+	forceLog         bool
+	passwordStdin    bool
 	configDir        string
 	configOptions    []string
 	username         string
@@ -48,6 +53,10 @@ type globalOptions struct {
 }
 
 func parseGlobalOptions(args []string) (globalOptions, []string, error) {
+	return parseOptions(args, os.Stdin)
+}
+
+func parseOptions(args []string, stdin io.Reader) (globalOptions, []string, error) {
 	var options globalOptions
 	var flags, operands []string
 	var terminated, versionRequested bool
@@ -112,6 +121,10 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 			options.configOptions = append(options.configOptions, value)
 		case "username":
 			options.username = value
+		case "password-from-stdin":
+			options.passwordStdin = true
+		case "trust-server-cert":
+			options.trustFailures = strings.TrimPrefix(options.trustFailures+",unknown-ca", ",")
 		case "password":
 			options.password = value
 			options.passwordSet = true
@@ -122,10 +135,7 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 		case "no-auth-cache":
 			options.noAuthCache = true
 		case "trust-server-cert-failures":
-			options.trustFailures = value
-		case "message":
-			options.messageSet = true
-			flags = append(flags, "--message="+value)
+			options.trustFailures = strings.TrimPrefix(options.trustFailures+","+value, ",")
 		case "help":
 			operands = append([]string{"help"}, operands...)
 		case "version":
@@ -153,7 +163,7 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 	if allowed, ok := acceptedOptions[command]; ok {
 		for _, flag := range flags {
 			name, _, _ := strings.Cut(flag[2:], "=")
-			if knownOption(name) && !containsOption(allowed, name) {
+			if knownOption(name) && !containsOption(allowed, name) && !(command == "import" && name == "parents") {
 				return options, nil, &optionError{command, name}
 			}
 		}
@@ -162,11 +172,29 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 		operands[0] = "help"
 		return options, operands, nil
 	}
+	if options.passwordStdin && (slices.Contains(flags, "--file=-") || slices.Contains(flags, "--targets=-")) {
+		return options, nil, svn.NewError(svn.ErrCLArgParsingError, "Cannot read both password and file or targets from stdin")
+	}
 	for _, f := range flags {
 		name, value, _ := strings.Cut(f, "=")
 		switch name {
+		case "--x-viewspec":
+			if value != "classic" && value != "svn11" {
+				return options, nil, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --x-viewspec value", value))
+			}
+		case "--editor-cmd":
+			options.editor = value
+		case "--encoding":
+			options.encoding = value
+		case "--force-log":
+			options.forceLog = true
+		case "--message":
+			options.messageSet = true
+			options.message = value
+		case "--file":
+			options.messageFile = value
 		case "--targets":
-			data, err := os.ReadFile(value)
+			data, err := readInput(stdin, value)
 			if err != nil {
 				return options, nil, err
 			}
@@ -191,6 +219,13 @@ func parseGlobalOptions(args []string) (globalOptions, []string, error) {
 	if err := validateTargets(command, operands[1:], flags); err != nil {
 		return options, nil, err
 	}
+	if options.messageSet && options.messageFile != "" {
+		return options, nil, svn.NewError(svn.ErrCLArgParsingError, "--message (-m) and --file (-F) are mutually exclusive")
+	}
+	flags = slices.DeleteFunc(flags, func(f string) bool {
+		name, _, _ := strings.Cut(f, "=")
+		return name == "--encoding" || name == "--editor-cmd" || name == "--force-log" || name == "--message" || name == "--file" && command != "propset"
+	})
 	depthSet := false
 	for i, f := range flags {
 		switch f {
@@ -337,6 +372,24 @@ func validateTargets(command string, targets, flags []string) error {
 }
 
 func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Writer) (*ra.Callbacks, error) {
+	if options.forceInteractive && options.nonInteractive {
+		return nil, svn.NewError(svn.ErrCLArgParsingError, "--non-interactive and --force-interactive are mutually exclusive")
+	}
+	input, _ := stdin.(*os.File)
+	interactive := !options.nonInteractive && (options.forceInteractive || input != nil && term.IsTerminal(int(input.Fd())))
+	if interactive && options.trustFailures != "" {
+		return nil, svn.NewError(svn.ErrCLArgParsingError, "--trust-server-cert-failures requires --non-interactive")
+	}
+	if options.passwordStdin {
+		if interactive {
+			return nil, svn.NewError(svn.ErrCLArgParsingError, "--password-from-stdin requires --non-interactive")
+		}
+		password, err := readLine(stdin)
+		if err != nil && err != io.EOF {
+			return nil, err
+		}
+		options.password, options.passwordSet = password, true
+	}
 	configuration, err := config.Load(options.configDir)
 	if err != nil {
 		return nil, err
@@ -358,8 +411,7 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 	if options.passwordSet || options.password != "" {
 		baton.DefaultPassword = &options.password
 	}
-	input, _ := stdin.(*os.File)
-	if !options.nonInteractive && (options.forceInteractive || input != nil && term.IsTerminal(int(input.Fd()))) {
+	if interactive {
 		if input == nil || !term.IsTerminal(int(input.Fd())) {
 			stdin = bufio.NewReader(stdin)
 		}

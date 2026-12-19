@@ -12,6 +12,30 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestMoveMixedRevisions(t *testing.T) {
+	db := createTestWorkingCopy(t)
+	defer db.Close()
+	src, dst := filepath.Join(db.RootPath(), "src"), filepath.Join(db.RootPath(), "dst")
+	if err := os.MkdirAll(filepath.Join(src, "child"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := db.sql.Exec(`INSERT INTO nodes(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,depth,properties)
+VALUES (?, 'src', 0, '', ?, 'trunk/src', 1, 'normal','dir','infinity',X'2829'),
+(?, 'src/child', 0, 'src', ?, 'trunk/src/child', 2, 'normal','dir','infinity',X'2829')`, db.wcID, db.repository.ID, db.wcID, db.repository.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MoveWithRevisions(t.Context(), src, dst, false, false, nil); !errors.Is(err, svn.ErrWCMixedRevisions) {
+		t.Fatal(err)
+	}
+	if err := db.MoveWithRevisions(t.Context(), src, dst, false, true, nil); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := db.Info(t.Context(), dst); err != nil || info.MovedFrom != "" || !info.Copied {
+		t.Fatal(info, err)
+	}
+}
+
 func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")

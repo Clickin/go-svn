@@ -60,11 +60,14 @@ const globalHelp = `Global options:
   --username ARG           : specify a username ARG
   --password ARG           : specify a password ARG (caution: on many operating
                              systems, other users will be able to see this)
+  --password-from-stdin    : read password from stdin
   --no-auth-cache          : do not cache authentication tokens
   --non-interactive        : do no interactive prompting (default is to prompt
                              only if standard input is a terminal device)
   --force-interactive      : do interactive prompting even if standard input
                              is not a terminal device
+  --trust-server-cert      : deprecated; same as
+                             --trust-server-cert-failures=unknown-ca
   --trust-server-cert-failures ARG : with --non-interactive, accept SSL server
                              certificates with failures; ARG is comma-separated
                              list of 'unknown-ca' (Unknown Authority),
@@ -110,11 +113,25 @@ usage: add PATH[@]...
   end of PATH to avoid interpreting the first @ as a peg revision indicator.`,
 
 	"auth": `auth: Manage cached authentication credentials.
-usage: svn auth [PATTERN ...]
+usage: 1. svn auth [PATTERN ...]
+       2. svn auth --remove PATTERN [PATTERN ...]
 
   With no arguments, list all cached authentication credentials.
-  If PATTERN is specified, only list credentials whose attributes contain
-  all specified patterns. Matching is case-sensitive.`,
+  Authentication credentials include usernames, passwords,
+  SSL certificates, and SSL client-certificate passphrases.
+  If PATTERN is specified, only list credentials with attributes matching one
+  or more patterns. With the --remove option, remove cached authentication
+  credentials matching one or more patterns.
+
+  If more than one pattern is specified credentials are considered only if they
+  match all specified patterns. Patterns are matched case-sensitively and may
+  contain glob wildcards:
+    ?      matches any single character
+    *      matches a sequence of arbitrary characters
+    [abc]  matches any of the characters listed inside the brackets
+  Note that wildcards will usually need to be quoted or escaped on the
+  command line because many command shells will interfere by trying to
+  expand them.`,
 
 	"blame": `blame (praise, annotate, ann): Show when each line of a file was last (or
 next) changed.
@@ -346,7 +363,10 @@ usage: info [TARGET[@REV]...]
   is HEAD for a URL or BASE for a WC path.
 
   With --show-item, print only the value of one item of information
-  about TARGET.`,
+  about TARGET.
+
+  EXPERIMENTAL:
+  With --x-viewspec, print the working copy layout.`,
 
 	"list": `list (ls): List directory entries in the repository.
 usage: list [TARGET[@REV]...]
@@ -863,6 +883,7 @@ usage: move SRC[@]... DST
   Furthermore, WC -> WC moves will refuse to move a mixed-revision subtree.
   To avoid unnecessary conflicts, it is recommended to run 'svn update'
   to update the subtree to a single revision before moving it.
+  The --allow-mixed-revisions option is provided for backward compatibility.
   If any SRC contains an @ character, an additional @ must be
   specified at the end of that SRC to avoid interpreting the
   first @ as a peg revision indicator. This does not apply to DST.`,
@@ -1378,6 +1399,18 @@ usage: upgrade [WCPATH[@]...]
 
 // A command-specific description overrides the default for that option.
 var optionHelp = map[string]string{
+	"auth remove":       `  --remove                 : remove matching authentication credentials`,
+	"show-passwords":    `  --show-passwords         : show cached passwords`,
+	"cleanup diff3-cmd": `  --diff3-cmd ARG          : deprecated and ignored`,
+	"encoding":          `  --encoding ARG           : treat value as being in charset encoding ARG`,
+	"lock file":         `  -F [--file] ARG          : read lock comment from file ARG`,
+	"lock force-log":    `  --force-log              : force validity of lock comment source`,
+	"list human-readable": `  -H [--human-readable]    : with --verbose, show file sizes with base-2
+                             unit suffixes (Byte, Kilobyte, Megabyte,
+                             Gigabyte, Terabyte and Petabyte), limiting
+                             the number of digits to three or less`,
+	"x-viewspec": `  --x-viewspec ARG         : print the working copy layout, formatted according
+                             to ARG: 'classic' or 'svn11'`,
 	"version quiet":   `  -q [--quiet]             : print just the version number`,
 	"version verbose": `  -v [--verbose]           : also show system information and dependency versions`,
 	"accept": `  --accept ARG             : specify automatic conflict resolution action

@@ -811,7 +811,7 @@ func TestUpdateExternalConflict(t *testing.T) {
 	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho edited >> \"\u0024{4:-\u00241}\"\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SVN_EDITOR", tool)
+	t.Setenv("SVN_EDITOR", "unused-editor")
 	t.Setenv("SVN_MERGE", tool)
 	runCLI(t, "co", r.URL(), "wc")
 	const f = "wc/p; i"
@@ -833,6 +833,14 @@ func TestUpdateExternalConflict(t *testing.T) {
 		if out := runCLI(t, "log", "--diff", "--diff-cmd", diff, "-r2", r.URL()); !strings.Contains(out, "external-result") {
 			t.Error(out)
 		}
+		runCLI(t, "co", "-r1", r.URL(), "merge")
+		write("merge/p; i", "local")
+		if got := runCLI(t, "merge", "-v", "--diff3-cmd", diff, "-c2", r.URL(), "merge"); !strings.HasPrefix(got, "--- Merging\n") {
+			t.Error(got)
+		}
+		if data, err := os.ReadFile("merge/p; i"); err != nil || string(data) != "external-result\n" {
+			t.Errorf("external merge: %q %v", data, err)
+		}
 		runCLI(t, "co", "-r1", r.URL(), "switch")
 		write("switch/p; i", "local")
 		runCLI(t, "sw", "--diff3-cmd", diff, r.URL(), "switch")
@@ -845,7 +853,7 @@ func TestUpdateExternalConflict(t *testing.T) {
 		p := mode + "/p; i"
 		write(p, "local")
 		var out, diag bytes.Buffer
-		if run(t.Context(), []string{"up", "--accept=" + mode, "--force-interactive", p}, nil, &out, &diag) != 0 {
+		if run(t.Context(), []string{"up", "--accept=" + mode, "--force-interactive", "--editor-cmd", tool, p}, nil, &out, &diag) != 0 {
 			t.Fatal(diag.String())
 		}
 		data, err := os.ReadFile(p)

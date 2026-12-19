@@ -136,6 +136,15 @@ type CacheEntry struct {
 // List includes platform keyring references without trying to decrypt them.
 func (d *DiskProvider) List(ctx context.Context) ([]CacheEntry, error) {
 	var result []CacheEntry
+	err := d.Walk(ctx, func(kind Kind, realm string, p svn.Props) error {
+		result = append(result, CacheEntry{Kind: kind, Realm: realm, Username: string(p["username"]), PasswordType: string(p["passtype"]), HasPassword: p["password"] != nil})
+		return nil
+	})
+	return result, err
+}
+
+// Walk visits validated disk records. Values may include plaintext secrets.
+func (d *DiskProvider) Walk(ctx context.Context, visit func(Kind, string, svn.Props) error) error {
 	for _, kind := range []Kind{Simple, Username, SSLServerTrust, SSLClientCert, SSLClientCertPassword} {
 		dir := filepath.Join(d.Directory, string(kind))
 		entries, err := os.ReadDir(dir)
@@ -143,11 +152,11 @@ func (d *DiskProvider) List(ctx context.Context) ([]CacheEntry, error) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
-				return nil, err
+				return err
 			}
 			if !entry.Type().IsRegular() || len(entry.Name()) != 32 {
 				continue
@@ -157,10 +166,12 @@ func (d *DiskProvider) List(ctx context.Context) ([]CacheEntry, error) {
 			if err != nil || realm == "" || CacheKey(realm) != entry.Name() {
 				continue
 			}
-			result = append(result, CacheEntry{Kind: kind, Realm: realm, Username: string(p["username"]), PasswordType: string(p["passtype"]), HasPassword: p["password"] != nil})
+			if err := visit(kind, realm, p); err != nil {
+				return err
+			}
 		}
 	}
-	return result, nil
+	return nil
 }
 
 func readAuthFile(path string) (svn.Props, error) {

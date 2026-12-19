@@ -175,6 +175,9 @@ func TestMergeRecordsAndResolvesTextConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	ranges := []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 1}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}}
+	if err := instance.Merge(ctx, rootURL+"/source", working, client.MergeOptions{Ranges: ranges, Depth: svn.DepthInfinity, ExternalDiff3: filepath.Join(t.TempDir(), "missing")}); !errors.Is(err, svn.ErrExternalProgram) {
+		t.Fatalf("external diff3: %v", err)
+	}
 	if err := instance.Merge(ctx, rootURL+"/source", working, client.MergeOptions{Ranges: ranges, Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}

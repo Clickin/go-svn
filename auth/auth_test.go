@@ -121,6 +121,35 @@ func TestDiskProviderRoundTrip(t *testing.T) {
 	}
 }
 
+func TestWalkCache(t *testing.T) {
+	provider := NewDiskProvider(t.TempDir())
+	if err := provider.Save(t.Context(), &Credentials{Kind: Simple, Realm: "one", Username: "alice", Password: "secret"}); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(provider.Directory, string(Simple), CacheKey("one"))
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(name), CacheKey("wrong")), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	err = provider.Walk(t.Context(), func(kind Kind, realm string, p svn.Props) error {
+		count++
+		if realm != "one" || string(p["password"]) != "secret" {
+			t.Error("incorrect cache record")
+		}
+		return provider.Clear(kind, realm)
+	})
+	if err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+	if entries, err := provider.List(t.Context()); err != nil || len(entries) != 0 {
+		t.Fatal(entries, err)
+	}
+}
+
 func TestDiskProviderReadsReferenceHashfile(t *testing.T) {
 	directory := t.TempDir()
 	realm := "reference realm"

@@ -28,6 +28,12 @@ func (cmd *command) help(targets []string) {
 		if options := acceptedOptions[command]; options != "" {
 			fmt.Fprintln(cmd.stdout, "\nValid options:")
 			for option := range strings.FieldsSeq(options) {
+				if option == "x-viewspec" {
+					if !cmd.global.verbose {
+						continue
+					}
+					fmt.Fprintln(cmd.stdout, "\nExperimental options:")
+				}
 				line := optionHelp[command+" "+option]
 				if line == "" {
 					line = optionHelp[option]

@@ -300,12 +300,6 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 func (cmd *command) commit(ctx context.Context, args []string) error {
 	flags := newFlagSet("commit", cmd.stderr)
 	revprops := commitProperties(flags)
-	message := flags.String("message", "", "log message")
-	flags.StringVar(message, "m", "", "log message")
-	messageFile := flags.String("file", "", "read log message from file")
-	flags.StringVar(messageFile, "F", "", "read log message from file")
-	flags.StringVar(&cmd.global.editor, "editor-cmd", "", "log message editor")
-	forceLog := flags.Bool("force-log", false, "allow a versioned log message file")
 	depthValue := flags.String("depth", "infinity", "commit depth")
 	keepLocks := flags.Bool("no-unlock", false, "keep locks")
 	keepChangelists := flags.Bool("keep-changelists", false, "retain changelists")
@@ -315,23 +309,16 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *messageFile != "" && !*forceLog {
-		if _, err := cmd.client.WorkingInfo(ctx, *messageFile); err == nil {
-			return svn.NewError(svn.ErrCLLogMessageIsVersionedFile, "Log message file is a versioned file; use '--force-log' to override")
-		} else if !errors.Is(err, svn.ErrWCPathNotFound) && !errors.Is(err, svn.ErrWCNotWorkingCopy) {
-			return err
-		}
-	}
 	var logMessage func() (string, error)
-	logValue := *message
-	if *messageFile != "" {
-		value, err := cmd.logMessage(*message, *messageFile)
+	var logValue string
+	if cmd.global.messageFile != "" || cmd.global.messageSet {
+		value, err := cmd.logMessage()
 		if err != nil {
 			return err
 		}
 		logValue = value
-	} else if !cmd.global.messageSet {
-		logMessage = func() (string, error) { return cmd.logMessage("", "") }
+	} else {
+		logMessage = cmd.logMessage
 	}
 	depth, err := svn.ParseDepth(*depthValue)
 	if err != nil {
@@ -431,8 +418,6 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 	force := flags.Bool("force", false, "force")
 	keepLocal := flags.Bool("keep-local", false, "keep local files")
 	revprops := commitProperties(flags)
-	message := flags.String("message", "", "log message")
-	flags.StringVar(message, "m", "", "log message")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -440,7 +425,7 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 		return fmt.Errorf("delete requires a target")
 	}
 	if allURLs(flags.Args()) {
-		logMessage, err := cmd.logMessage(*message, "")
+		logMessage, err := cmd.logMessage()
 		if err != nil {
 			return err
 		}
@@ -473,12 +458,10 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 	revisionValue := flags.String("revision", "", "copy revision")
 	flags.StringVar(revisionValue, "r", "", "copy revision")
 	revprops := commitProperties(flags)
-	message := flags.String("message", "", "log message")
-	flags.StringVar(message, "m", "", "log message")
-	messageFile := flags.String("file", "", "log message file")
 	ignore := flags.Bool("ignore-externals", false, "skip external checkouts")
 	pin := flags.Bool("pin-externals", false, "pin externals")
 	parents := flags.Bool("parents", false, "create parents")
+	mixed := flags.Bool("allow-mixed-revisions", false, "allow mixed revisions")
 	if move {
 		flags.Bool("force", false, "force")
 	}
@@ -508,9 +491,9 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move URL '%s' into itself", dst))
 	}
 	if !isURL(dst) {
-		return cmd.client.CopyToWCWithOptions(ctx, sources, dst, rev, *parents, move, client.CopyURLOptions{PinExternals: *pin, IgnoreExternals: *ignore})
+		return cmd.client.CopyToWCWithOptions(ctx, sources, dst, rev, *parents, move, client.CopyURLOptions{AllowMixedRevisions: *mixed, PinExternals: *pin, IgnoreExternals: *ignore})
 	}
-	msg, err := cmd.logMessage(*message, *messageFile)
+	msg, err := cmd.logMessage()
 	if err != nil {
 		return err
 	}
@@ -530,8 +513,6 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 	flags := newFlagSet("mkdir", cmd.stderr)
 	parents := flags.Bool("parents", false, "create parents")
 	revprops := commitProperties(flags)
-	message := flags.String("message", "", "log message")
-	flags.StringVar(message, "m", "", "log message")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -539,7 +520,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 		return fmt.Errorf("mkdir requires a target")
 	}
 	if allURLs(flags.Args()) {
-		logMessage, err := cmd.logMessage(*message, "")
+		logMessage, err := cmd.logMessage()
 		if err != nil {
 			return err
 		}
@@ -647,6 +628,7 @@ func (cmd *command) resolve(ctx context.Context, args []string) error {
 
 func (cmd *command) cleanup(ctx context.Context, args []string) error {
 	flags := newFlagSet("cleanup", cmd.stderr)
+	flags.String("diff3-cmd", "", "deprecated and ignored")
 	vacuum := flags.Bool("vacuum-pristines", false, "remove unused pristines")
 	removeUnversioned := flags.Bool("remove-unversioned", false, "remove unversioned paths")
 	removeIgnored := flags.Bool("remove-ignored", false, "remove ignored paths")
@@ -700,16 +682,18 @@ func (cmd *command) upgrade(ctx context.Context, args []string) error {
 func (cmd *command) lock(ctx context.Context, args []string) error {
 	flags := newFlagSet("lock", cmd.stderr)
 	force := flags.Bool("force", false, "steal lock")
-	message := flags.String("message", "", "lock comment")
-	flags.StringVar(message, "m", "", "lock comment")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() == 0 {
 		return fmt.Errorf("lock requires a target")
 	}
+	message, err := cmd.messageText("Lock comment")
+	if err != nil {
+		return err
+	}
 	return cmd.lockTargets(ctx, flags.Args(), "obtained", func(target string) error {
-		_, err := cmd.client.Lock(ctx, target, client.LockOptions{Comment: *message, Force: *force})
+		_, err := cmd.client.Lock(ctx, target, client.LockOptions{Comment: message, Force: *force})
 		return err
 	})
 }
@@ -820,8 +804,6 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	force := flags.Bool("force", false, "skip unsupported nodes")
 	depth := depthFlag(flags, svn.DepthInfinity)
 	revprops := commitProperties(flags)
-	message := flags.String("message", "", "log message")
-	flags.StringVar(message, "m", "", "log message")
 	parents := flags.Bool("parents", true, "create parents")
 	noIgnore := flags.Bool("no-ignore", false, "disregard ignores")
 	if err := flags.Parse(args); err != nil {
@@ -830,7 +812,7 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	if flags.NArg() != 2 {
 		return fmt.Errorf("import requires local source and repository URL")
 	}
-	logMessage, err := cmd.logMessage(*message, "")
+	logMessage, err := cmd.logMessage()
 	if err != nil {
 		return err
 	}
@@ -851,6 +833,8 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 
 func (cmd *command) merge(ctx context.Context, args []string) error {
 	flags := newFlagSet("merge", cmd.stderr)
+	verbose := flags.Bool("verbose", false, "show merge progress")
+	diff3 := flags.String("diff3-cmd", "", "external merge executable")
 	mixed := flags.Bool("allow-mixed-revisions", false, "allow mixed revisions")
 	reintegrate := flags.Bool("reintegrate", false, "reintegrate branch")
 	depth := depthFlag(flags, svn.DepthUnknown)
@@ -896,7 +880,7 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 	if *depth == svn.DepthUnknown {
 		*depth = svn.DepthInfinity
 	}
-	options := client.MergeOptions{IgnoreSpaceChange: x.IgnoreSpaceChange, IgnoreAllSpace: x.IgnoreAllSpace, IgnoreEOL: x.IgnoreEOL, Ranges: ranges, Depth: *depth, AllowMixedRevisions: *mixed, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
+	options := client.MergeOptions{ExternalDiff3: *diff3, IgnoreSpaceChange: x.IgnoreSpaceChange, IgnoreAllSpace: x.IgnoreAllSpace, IgnoreEOL: x.IgnoreEOL, Ranges: ranges, Depth: *depth, AllowMixedRevisions: *mixed, RecordOnly: *recordOnly, IgnoreAncestry: *ignoreAncestry, DryRun: *dryRun, Force: *force, Accept: accept}
 	var summarize func()
 	options.Notify, summarize = cmd.conflictSummary()
 	input, _ := cmd.stdin.(*os.File)
@@ -996,6 +980,9 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 		if stat, err := os.Stat(candidate); err == nil && stat.Mode().IsRegular() {
 			target = candidate
 		}
+	}
+	if *verbose && !*reintegrate {
+		fmt.Fprintln(cmd.stdout, "--- Merging")
 	}
 	if two {
 		return cmd.client.MergeTwoSources(ctx, client.DiffTarget{Target: flags.Arg(0)}, client.DiffTarget{Target: flags.Arg(1)}, target, options)
@@ -1241,34 +1228,31 @@ func commitProperties(flags *flag.FlagSet) func(string) svn.Props {
 	return func(log string) svn.Props { p[props.Log] = []byte(log); return p }
 }
 
-func (cmd *command) logMessage(value, filename string) (string, error) {
-	if cmd.global.messageSet && filename != "" {
-		return "", fmt.Errorf("--message and --file are mutually exclusive")
-	}
-	if filename != "" {
-		contents, err := os.ReadFile(filename)
+func (cmd *command) messageText(label string) (string, error) {
+	value := cmd.global.message
+	if cmd.global.messageFile != "" {
+		contents, err := readInput(cmd.stdin, cmd.global.messageFile)
 		if err != nil {
 			return "", err
 		}
 		value = string(contents)
-		if strings.IndexByte(value, 0) >= 0 {
-			return "", svn.NewError(svn.ErrCLBadLogMessage, "Log message contains a zero byte")
-		}
-		var normalized strings.Builder
-		if err := props.Translate(strings.NewReader(value), &normalized, "LF", nil, false, false); err != nil {
-			return "", svn.Wrap(svn.ErrIOInconsistentEol, "Error normalizing log message to internal format", err)
-		}
-		return normalized.String(), nil
 	}
-	if cmd.global.messageSet {
-		return value, nil
+	if strings.IndexByte(value, 0) >= 0 {
+		return "", svn.NewError(svn.ErrCLBadLogMessage, label+" contains a zero byte")
+	}
+	return cmd.normalizedText(value, strings.ToLower(label))
+}
+
+func (cmd *command) logMessage() (string, error) {
+	if cmd.global.messageSet || cmd.global.messageFile != "" {
+		return cmd.messageText("Log message")
 	}
 	input, _ := cmd.stdin.(*os.File)
 	if cmd.global.nonInteractive || !cmd.global.forceInteractive && (input == nil || !term.IsTerminal(int(input.Fd()))) {
 		return "", svn.NewError(svn.ErrCLInsufficientArgs, "Cannot invoke editor to get log message when non-interactive")
 	}
 	editor := firstNonempty(cmd.global.editor, os.Getenv("SVN_EDITOR"), os.Getenv("VISUAL"), os.Getenv("EDITOR"))
-	if editor == "" {
+	if strings.TrimSpace(editor) == "" {
 		return "", fmt.Errorf("no editor configured; use --message or --file")
 	}
 	temporary, err := os.CreateTemp("", "gosvn-commit-*.tmp")
@@ -1293,7 +1277,7 @@ func (cmd *command) logMessage(value, filename string) (string, error) {
 	if strings.TrimSpace(string(contents)) == "" {
 		return "", fmt.Errorf("empty log message")
 	}
-	return string(contents), nil
+	return cmd.normalizedText(string(contents), "log message")
 }
 
 func firstNonempty(values ...string) string {

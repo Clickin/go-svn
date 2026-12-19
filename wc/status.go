@@ -171,7 +171,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 		if status.NodeStatus == StatusIgnored && !options.NoIgnore && relpath != targetRelpath && status.RepositoryStatus == StatusNone {
 			continue
 		}
-		if !options.Verbose && !status.Conflicted && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal && !status.WCInfoLocked && !status.Switched && status.Lock == nil && status.RepositoryStatus == StatusNone && status.RepositoryLock == nil {
+		if !options.Verbose && status.Changelist == "" && !status.Conflicted && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal && !status.WCInfoLocked && !status.Switched && status.Lock == nil && status.RepositoryStatus == StatusNone && status.RepositoryLock == nil {
 			continue
 		}
 		if err := callback(status); err != nil {

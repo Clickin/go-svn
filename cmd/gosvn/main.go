@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/signal"
@@ -57,7 +58,7 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	options, remaining, err := parseGlobalOptions(args)
+	options, remaining, err := parseOptions(args, stdin)
 	if _, ok := err.(*optionError); ok {
 		fmt.Fprintln(stderr, err)
 		return 1
@@ -97,6 +98,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 }
 
 func (cmd *command) execute(ctx context.Context, args []string) error {
+	if canonicalCommand(args[0]) != "propset" && !cmd.global.forceLog {
+		if err := cmd.checkLogSource(ctx, args[0] == "lock"); err != nil {
+			return err
+		}
+	}
 	switch args[0] {
 	case "help":
 		cmd.help(args[1:])
@@ -196,6 +202,7 @@ func canonicalCommand(name string) string {
 
 func (cmd *command) info(ctx context.Context, args []string) error {
 	flags := newFlagSet("info", cmd.stderr)
+	viewspec := flags.String("x-viewspec", "", "working copy layout")
 	human := flags.Bool("human-readable", false, "show human-readable sizes")
 	incremental := flags.Bool("incremental", false, "omit XML wrapper")
 	depth := depthFlag(flags, svn.DepthEmpty)
@@ -216,6 +223,9 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 	}
 	if err := cmd.client.ResolveRelativeTargets(ctx, targets); err != nil {
 		return err
+	}
+	if *viewspec != "" {
+		return cmd.viewspec(ctx, targets, *viewspec)
 	}
 	multiple := len(targets) > 1 || *depth > svn.DepthEmpty
 	if *xmlOutput && *item != "" {
@@ -422,6 +432,8 @@ func (cmd *command) cat(ctx context.Context, args []string) error {
 
 func (cmd *command) list(ctx context.Context, args []string) error {
 	flags := newFlagSet("list", cmd.stderr)
+	human := flags.Bool("human-readable", false, "show human-readable sizes")
+	incremental := flags.Bool("incremental", false, "omit XML wrapper")
 	include := flags.Bool("include-externals", false, "list externals")
 	var patterns []string
 	flags.Func("search", "match entry names against a glob", func(pattern string) error {
@@ -452,6 +464,19 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 	if err := cmd.client.ResolveRelativeTargets(ctx, targets); err != nil {
 		return err
 	}
+	if *incremental && !*xmlOutput {
+		return svn.NewError(svn.ErrCLArgParsingError, "--incremental is only valid in --xml mode")
+	}
+	if *xmlOutput && *verbose {
+		return svn.NewError(svn.ErrCLArgParsingError, "--verbose is not valid in --xml mode")
+	}
+	if *xmlOutput && *human {
+		return svn.NewError(svn.ErrCLArgParsingError, "--human-readable is not valid in --xml mode")
+	}
+	authorWidth, maxAuthorWidth, sizeWidth := 8, 16, 10
+	if *human {
+		authorWidth, maxAuthorWidth, sizeWidth = 14, 22, 4
+	}
 	result := listXML{}
 	missing := false
 	for _, target := range targets {
@@ -477,9 +502,15 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 					lock = "O"
 				}
 				if entry.Entry.Kind == svn.NodeFile {
-					size = fmt.Sprint(entry.Entry.Size)
+					size = infoSize(entry.Entry.Size, *human)
+					if *human {
+						n, unit, _ := strings.Cut(size, " ")
+						size = n + unit[:1]
+					}
 				}
-				fmt.Fprintf(cmd.stdout, "%7d %-8s %s %10s %s %s\n", entry.Entry.CreatedRev, entry.Entry.LastAuthor, lock, size, formatHumanTime(entry.Entry.Time), displayListPath(entry))
+				author := firstNonempty(entry.Entry.LastAuthor, " ? ")
+				authorWidth = min(max(authorWidth, len(author)), maxAuthorWidth)
+				fmt.Fprintf(cmd.stdout, "%7d %-*.*s %s %*s %12s %s\n", entry.Entry.CreatedRev, authorWidth, authorWidth, author, lock, sizeWidth, size, formatHumanTime(entry.Entry.Time), displayListPath(entry))
 			} else {
 				fmt.Fprintln(cmd.stdout, displayListPath(entry))
 			}
@@ -496,7 +527,7 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 		result.Lists = append(result.Lists, list)
 	}
 	if *xmlOutput {
-		if err := writeXML(cmd.stdout, result); err != nil {
+		if err := writeListXML(cmd.stdout, result, *incremental); err != nil {
 			return err
 		}
 	}
@@ -508,6 +539,9 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 
 func (cmd *command) status(ctx context.Context, args []string) error {
 	flags := newFlagSet("status", cmd.stderr)
+	incremental := flags.Bool("incremental", false, "omit XML wrapper")
+	var filters stringListFlag
+	flags.Var(&filters, "changelist", "restrict to changelist")
 	depth := depthFlag(flags, svn.DepthUnknown)
 	xmlOutput := flags.Bool("xml", false, "output in XML")
 	verbose := flags.Bool("verbose", false, "show revision information")
@@ -532,6 +566,10 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	if !*updates && *revision != "" {
 		return errors.New("--revision (-r) option valid only with --show-updates (-u) option")
 	}
+	if *incremental && !*xmlOutput {
+		return svn.NewError(svn.ErrCLArgParsingError, "'incremental' option only valid in XML mode")
+	}
+	groups := map[string][]*wc.Status{}
 	result := statusXML{}
 	count, summarize := cmd.conflictSummary()
 	for _, target := range targets {
@@ -561,6 +599,9 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 			}
 			externals = append(externals, group)
 		}, Depth: *depth, Verbose: *verbose, ShowUpdates: *updates, NoIgnore: *noIgnore, IncludeExternals: !*ignoreExternals}, func(status *wc.Status) error {
+			if len(filters) > 0 && !slices.Contains(filters, status.Changelist) {
+				return nil
+			}
 			copy := *status
 			rel, err := filepath.Rel(targetAbs, status.Path)
 			if err != nil {
@@ -579,7 +620,11 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 					}
 				}
 			}
-			statuses = append(statuses, &copy)
+			if copy.Changelist != "" {
+				groups[copy.Changelist] = append(groups[copy.Changelist], &copy)
+			} else {
+				statuses = append(statuses, &copy)
+			}
 			return nil
 		})
 		if errors.Is(err, svn.ErrWCPathNotFound) {
@@ -643,6 +688,27 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 		}
 		result.Targets = append(result.Targets, targetXML)
 	}
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		group := statusXMLGroup{Name: name}
+		if !*xmlOutput {
+			fmt.Fprintf(cmd.stdout, "\n--- Changelist '%s':\n", name)
+		}
+		for _, status := range groups[name] {
+			if *xmlOutput {
+				group.Entries = append(group.Entries, makeStatusXMLEntry(status))
+			} else {
+				printStatus(cmd.stdout, status, *verbose, *updates)
+			}
+		}
+		result.Groups = append(result.Groups, group)
+	}
+	if *incremental {
+		encoder := xml.NewEncoder(cmd.stdout)
+		if err := encoder.Encode(result.Targets); err != nil {
+			return err
+		}
+		return encoder.Encode(result.Groups)
+	}
 	if *xmlOutput {
 		return writeXML(cmd.stdout, result)
 	}
@@ -689,17 +755,6 @@ func errorCode(err error) int {
 
 func writeXML(output io.Writer, value any) error {
 	if _, err := io.WriteString(output, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"); err != nil {
-		return err
-	}
-	// svn/list-cmd.c: list output puts each element and attribute on a line.
-	if _, ok := value.(listXML); ok {
-		data, err := xml.Marshal(value)
-		if err != nil {
-			return err
-		}
-		lines := strings.ReplaceAll(string(data), "><", ">\n<")
-		tags := strings.NewReplacer("<list path=", "<list\n   path=", "<entry kind=", "<entry\n   kind=", "<commit revision=", "<commit\n   revision=", "<external parent_url=", "<external\n   parent_url=", `" target="`, "\"\n   target=\"")
-		_, err = fmt.Fprintln(output, tags.Replace(lines))
 		return err
 	}
 	encoder := xml.NewEncoder(output)
@@ -995,6 +1050,23 @@ func printInfo(output io.Writer, info *client.Info, human bool) {
 	fmt.Fprintln(output)
 }
 
+func writeListXML(output io.Writer, result listXML, incremental bool) error {
+	var value any = result
+	if incremental {
+		value = result.Lists
+	} else if _, err := io.WriteString(output, xml.Header); err != nil {
+		return err
+	}
+	data, err := xml.Marshal(value)
+	if err != nil || len(data) == 0 {
+		return err
+	}
+	lines := strings.ReplaceAll(string(data), "><", ">\n<")
+	tags := strings.NewReplacer("<list path=", "<list\n   path=", "<entry kind=", "<entry\n   kind=", "<commit revision=", "<commit\n   revision=", "<external parent_url=", "<external\n   parent_url=", `" target="`, "\"\n   target=\"")
+	_, err = fmt.Fprintln(output, tags.Replace(lines))
+	return err
+}
+
 type listXML struct {
 	XMLName xml.Name      `xml:"lists"`
 	Lists   []listXMLList `xml:"list"`
@@ -1007,6 +1079,7 @@ type listXMLExternal struct {
 }
 
 type listXMLList struct {
+	XMLName   xml.Name          `xml:"list"`
 	Path      string            `xml:"path,attr"`
 	Entries   []listXMLEntry    `xml:"entry"`
 	Externals []listXMLExternal `xml:"external"`
@@ -1034,9 +1107,16 @@ func displayListPath(entry client.ListEntry) string {
 type statusXML struct {
 	XMLName xml.Name          `xml:"status"`
 	Targets []statusXMLTarget `xml:"target"`
+	Groups  []statusXMLGroup  `xml:"changelist"`
 }
 
+type statusXMLGroup struct {
+	XMLName xml.Name         `xml:"changelist"`
+	Name    string           `xml:"name,attr"`
+	Entries []statusXMLEntry `xml:"entry"`
+}
 type statusXMLTarget struct {
+	XMLName xml.Name         `xml:"target"`
 	Path    string           `xml:"path,attr"`
 	Entries []statusXMLEntry `xml:"entry"`
 	Against *commitXML       `xml:"against,omitempty"`
@@ -1064,21 +1144,20 @@ func statusLock(lock *svn.Lock) *statusLockXML {
 }
 
 type wcStatusXML struct {
-	MovedFrom  string         `xml:"moved-from,attr,omitempty"`
-	MovedTo    string         `xml:"moved-to,attr,omitempty"`
-	Item       string         `xml:"item,attr"`
-	Props      string         `xml:"props,attr"`
-	Revision   *svn.Revnum    `xml:"revision,attr,omitempty"`
-	Copied     bool           `xml:"copied,attr,omitempty"`
-	Switched   bool           `xml:"switched,attr,omitempty"`
-	Tree       bool           `xml:"tree-conflicted,attr,omitempty"`
-	Commit     *commitXML     `xml:"commit,omitempty"`
-	Lock       *statusLockXML `xml:"lock,omitempty"`
-	Changelist string         `xml:"changelist,omitempty"`
+	MovedFrom string         `xml:"moved-from,attr,omitempty"`
+	MovedTo   string         `xml:"moved-to,attr,omitempty"`
+	Item      string         `xml:"item,attr"`
+	Props     string         `xml:"props,attr"`
+	Revision  *svn.Revnum    `xml:"revision,attr,omitempty"`
+	Copied    bool           `xml:"copied,attr,omitempty"`
+	Switched  bool           `xml:"switched,attr,omitempty"`
+	Tree      bool           `xml:"tree-conflicted,attr,omitempty"`
+	Commit    *commitXML     `xml:"commit,omitempty"`
+	Lock      *statusLockXML `xml:"lock,omitempty"`
 }
 
 func makeStatusXMLEntry(status *wc.Status) statusXMLEntry {
-	entry := statusXMLEntry{Path: status.Path, WCStatus: wcStatusXML{Item: string(statusItem(status)), Props: string(status.PropertyStatus), Copied: status.Copied, Switched: status.Switched, Tree: status.TreeConflicted, Changelist: status.Changelist}}
+	entry := statusXMLEntry{Path: status.Path, WCStatus: wcStatusXML{Item: string(statusItem(status)), Props: string(status.PropertyStatus), Copied: status.Copied, Switched: status.Switched, Tree: status.TreeConflicted}}
 	entry.WCStatus.MovedFrom, entry.WCStatus.MovedTo = status.MovedFrom, status.MovedTo
 	entry.WCStatus.Lock = statusLock(status.Lock)
 	if status.NodeStatus == wc.StatusDeleted || status.PropertyStatus == wc.StatusNormal && !status.HasProperties {
@@ -1225,6 +1304,9 @@ func formatXMLTime(value time.Time) string {
 func formatHumanTime(value time.Time) string {
 	if value.IsZero() {
 		return "                   "
+	}
+	if time.Since(value).Abs() >= 365*12*time.Hour {
+		return value.Local().Format("Jan 02  2006")
 	}
 	return value.Local().Format("Jan 02 15:04")
 }

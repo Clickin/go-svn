@@ -34,7 +34,7 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"--help"}, "   blame (praise, annotate, ann)\n"},
 		{[]string{"help", "log", "sw"}, "options.)\n\nswitch (sw):"},
 		{[]string{"help", "-v", "ann"}, "Global options:\n  --username ARG"},
-		{[]string{"help", "auth"}, "usage: custom auth"},
+		{[]string{"help", "auth"}, "usage: 1. custom auth"},
 		{[]string{"help", "version"}, "usage: custom --version"},
 		{[]string{"--version"}, "custom, version 0.1.0 ("},
 		{[]string{"--version"}, "\n* ra_serf : "},
@@ -144,7 +144,7 @@ func TestWriteXMLEscapesValues(t *testing.T) {
 func TestListXMLLayout(t *testing.T) {
 	var out bytes.Buffer
 	list := listXMLList{Path: "a&b", Entries: []listXMLEntry{{Kind: "file", Name: "a><b"}}}
-	if err := writeXML(&out, listXML{Lists: []listXMLList{list}}); err != nil {
+	if err := writeListXML(&out, listXML{Lists: []listXMLList{list}}, false); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "<list\n   path=\"a&amp;b\">\n<entry\n   kind=\"file\">\n<name>a&gt;&lt;b</name>\n<commit\n") {
@@ -183,6 +183,21 @@ func TestAuthListing(t *testing.T) {
 	got := runCLI(t, "auth", "--config-dir", dir)
 	if !strings.Contains(got, "Username: alice") || !strings.Contains(got, "Password: [not shown]") || strings.Contains(got, "private") {
 		t.Fatal("bad auth listing")
+	}
+	if got := runCLI(t, "auth", "--config-dir", dir, "--show-passwords", "a[i-l]?ce", "r*m"); !strings.Contains(got, "Password: private") {
+		t.Error("missing password")
+	}
+	for _, pattern := range [][]string{nil, {"private"}, {"alice", "nomatch"}} {
+		var err bytes.Buffer
+		if run(t.Context(), append([]string{"auth", "--config-dir", dir, "--remove"}, pattern...), strings.NewReader(""), io.Discard, &err) == 0 {
+			t.Fatal("unsafe removal", pattern)
+		}
+	}
+	if got := runCLI(t, "auth", "--config-dir", dir, "--remove", "a?i*", "r[e]alm"); got != "Deleted 1 matching credential from '"+dir+"'\n" {
+		t.Error(got)
+	}
+	if got := runCLI(t, "auth", "--config-dir", dir); !strings.Contains(got, "is empty") {
+		t.Error(got)
 	}
 }
 

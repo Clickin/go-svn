@@ -32,11 +32,19 @@ gosvn log --xml https://svn.example.com/repos/project/trunk
 ```
 
 Run `gosvn help` or `gosvn help COMMAND` for the supported command surface.
+For log messages, lock comments and textual `svn:` properties, `--encoding`
+supports UTF-8, ASCII and ISO-8859-1 (Latin-1). Other encodings return an
+error. Custom properties retain their original bytes and reject `--encoding`.
+
 Authentication can come from `--username` and `--password`, the Subversion auth
-cache, or a terminal prompt. Use `--non-interactive` in automation and pass
+cache, or a terminal prompt. In automation, use `--non-interactive` with
+`--password-from-stdin` to read one line instead of exposing the password
+in the process list. Do not also read files or targets from stdin. Pass
 `--no-auth-cache` when credentials must not be persisted. Like Apache svn,
 this still reads existing credentials. `gosvn auth` lists cache entries
-without revealing passwords. The default `store-plaintext-passwords = ask`
+without revealing passwords unless `--show-passwords` is specified. Preview
+`gosvn auth PATTERN ...` before using `--remove` with the same patterns;
+removal deletes matching disk records. The default `store-plaintext-passwords = ask`
 does not store passwords non-interactively. Explicitly enabling plaintext
 storage writes unencrypted secrets; protect the config directory.
 

@@ -25,6 +25,7 @@ import (
 )
 
 type MergeOptions struct {
+	ExternalDiff3       string // Explicitly trusted executable, run without a shell.
 	Ranges              []svn.RevisionRange
 	Depth               svn.Depth
 	RecordOnly          bool
@@ -912,7 +913,17 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			case wc.ConflictTheirsConflict:
 				favor = internaldiff3.Theirs
 			}
-			merged = internaldiff3.MergeWithFavor(before.content, mine, after.content, ".working"+ext, ".merge-left.r"+revisionString(leftRevision)+ext, ".merge-right.r"+revisionString(rightRevision)+ext, diff.Options{IgnoreAllSpace: options.IgnoreAllSpace, IgnoreEOL: options.IgnoreEOL, IgnoreSpaceChange: options.IgnoreSpaceChange}, favor)
+			mineLabel, leftLabel, rightLabel := ".working"+ext, ".merge-left.r"+revisionString(leftRevision)+ext, ".merge-right.r"+revisionString(rightRevision)+ext
+			external := options.ExternalDiff3 != "" && !binary && !bytes.Equal(mine, before.content)
+			if external {
+				merged, err = internaldiff3.External(ctx, options.ExternalDiff3, mine, before.content, after.content, mineLabel, leftLabel, rightLabel)
+				if err != nil {
+					return err
+				}
+			}
+			if !external || merged.Conflicted && favor != internaldiff3.Markers {
+				merged = internaldiff3.MergeWithFavor(before.content, mine, after.content, mineLabel, leftLabel, rightLabel, diff.Options{IgnoreAllSpace: options.IgnoreAllSpace, IgnoreEOL: options.IgnoreEOL, IgnoreSpaceChange: options.IgnoreSpaceChange}, favor)
+			}
 		}
 		if merged.Conflicted {
 			if err := internaldiff3.TranslateEOL(eol, &merged.Contents); err != nil {

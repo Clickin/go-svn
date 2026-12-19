@@ -310,7 +310,7 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 	var value []byte
 	if !remove {
 		if *file != "" {
-			data, err := os.ReadFile(*file)
+			data, err := readInput(cmd.stdin, *file)
 			if err != nil {
 				return err
 			}
@@ -320,6 +320,16 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 				return svn.ErrCLArgParsingError
 			}
 			value, targets = []byte(targets[0]), targets[1:]
+		}
+		if err := cmd.checkPropertyEncoding(name); err != nil {
+			return err
+		}
+		if strings.HasPrefix(name, "svn:") {
+			text, err := cmd.normalizedText(string(value), "property value")
+			if err != nil {
+				return err
+			}
+			value = []byte(text)
 		}
 	}
 	if *revprop {
@@ -389,9 +399,6 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 
 func (cmd *command) propedit(ctx context.Context, args []string) error {
 	f := newFlagSet("propedit", cmd.stderr)
-	editor := f.String("editor-cmd", "", "editor")
-	message := f.String("message", "", "log message")
-	file := f.String("file", "", "log file")
 	revprops := commitProperties(f)
 	revprop := f.Bool("revprop", false, "revision property")
 	r := f.String("revision", "", "revision")
@@ -402,6 +409,9 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 	name := f.Arg(0)
 	if !props.ValidPropertyName(name) {
 		return invalidPropertyName(name)
+	}
+	if err := cmd.checkPropertyEncoding(name); err != nil {
+		return err
 	}
 	targets := defaultTargets(f.Args()[1:])
 	rev, err := parseRevision(*r)
@@ -442,7 +452,20 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 		if *revprop {
 			filename = fmt.Sprintf("svn-revprop-r%d.tmp", rev.Number)
 		}
-		value, err := cmd.editValue(ctx, *editor, filename, old)
+		input := old
+		if cmd.global.encoding != "" {
+			encoded, err := cmd.convertText(string(old), true)
+			if err != nil {
+				return err
+			}
+			input = []byte(encoded)
+		}
+		value, err := cmd.editValue(ctx, cmd.global.editor, filename, input)
+		if err == nil && strings.HasPrefix(name, "svn:") {
+			var text string
+			text, err = cmd.normalizedText(string(value), "property value")
+			value = []byte(text)
+		}
 		if err != nil {
 			return err
 		}
@@ -462,7 +485,7 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 					return err
 				}
 			}
-			log, err := cmd.logMessage(*message, *file)
+			log, err := cmd.logMessage()
 			if err != nil {
 				return err
 			}

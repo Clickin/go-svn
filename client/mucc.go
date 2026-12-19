@@ -457,9 +457,10 @@ func (client *Client) CopyURL(ctx context.Context, repositoryURL, source, destin
 }
 
 type CopyURLOptions struct {
-	RevisionProperties svn.Props
-	PinExternals       bool
-	IgnoreExternals    bool
+	AllowMixedRevisions bool // Local moves only; mixed trees become copy plus delete.
+	RevisionProperties  svn.Props
+	PinExternals        bool
+	IgnoreExternals     bool
 }
 
 func (client *Client) CopyURLWithOptions(ctx context.Context, repositoryURL, source, destination string, revision svn.Revnum, kind svn.NodeKind, options CopyURLOptions) (*ra.CommitInfo, error) {
