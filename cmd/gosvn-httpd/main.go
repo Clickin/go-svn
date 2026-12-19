@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/cacheflags"
 	"github.com/otuschhoff/go-svn/server/dav"
 	"github.com/otuschhoff/go-svn/server/userdb"
 )
@@ -28,7 +29,9 @@ func main() {
 	config := flag.String("locations", "", "JSON location and redirect configuration (see cmd/gosvn-httpd/README.md)")
 	var locations []string
 	flag.Func("location", "repeatable /mount=parent:DIR or /mount=repo:DIR", func(s string) error { locations = append(locations, s); return nil })
+	configureCaches := cacheflags.Register(flag.CommandLine)
 	flag.Parse()
+	configureCaches()
 	if *require && *file == "" {
 		log.Fatal("--require-user needs --password-file")
 	}

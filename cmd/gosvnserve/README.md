@@ -35,7 +35,10 @@ References below are to Apache Subversion 1.15.0 `subversion/svnserve/` unless n
 | `--handshake-timeout`, `--idle-timeout`, `--write-timeout` | Go durations (e.g. `30s`, `5m`), TCP only. Total time from greeting through initial authentication, time per subsequent read, and time per write respectively. All default to zero (disabled). |
 | `--max-auth-attempts` | Maximum mechanism selections per authentication exchange, including retries. Disconnect after the last failed attempt. Default zero (unlimited). |
 | `-T/--threads`, `--single-thread`, `--max-threads` | Goroutines by default; limit active clients to one or to the configured maximum (default 256, minimum 1). |
-| `--min-threads`, `-M/--memory-cache-size`, `--cache-txdeltas`, `--cache-fulltexts`, `--cache-revprops`, `--cache-nodeprops`, `--block-read`, `--client-speed` | Accepted and ignored. No APR worker pool, Apache FS cache or network tuning. Apache spells the thread options `--min-threads` and `--max-threads`. |
+| `-M`, `--memory-cache-size` | Shared FSFS read cache budget in MiB (default 16, including library and HTTP server). Zero selects small on-demand caches capped at 4 MiB. This is an estimated retained-data budget, not an RSS limit. |
+| `--cache-txdeltas`, `--cache-fulltexts`, `--cache-nodeprops` | yes/no, default yes. Cache small encoded svndiffs, verified file contents and parsed node properties respectively. |
+| `--cache-revprops`, `--block-read` | yes/no, default no. Reuse decoded revprop packs only for identical on-disk bytes; unpacked properties are read fresh. Read adjacent logical FSFS records in blocks (parse on demand). |
+| `--min-threads`, `--client-speed` | Accepted and ignored. No APR worker pool or network tuning. Apache spells the thread options `--min-threads` and `--max-threads`. |
 | `-q/--quiet`, `--version`, `-h/--help` | Quiet version/one-shot output, Go program version and usage. |
 | `--service` | Windows only. Run under the Service Control Manager (SCM), instead of any other mode. |
 

@@ -82,6 +82,77 @@ func BenchmarkCheckout(b *testing.B) {
 	}
 }
 
+func TestSharedReadCaches(t *testing.T) {
+	ctx := t.Context()
+	cfg := DefaultCacheConfig()
+	cfg.BlockRead = true
+	cfg.Size = 8
+	ConfigureCaches(cfg)
+	t.Cleanup(func() { ConfigureCaches(DefaultCacheConfig()) })
+	f := checkoutRepo(t, 1)
+	txn, err := f.BeginTxn(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.ChangeNodeProp(ctx, "/file0", "empty", []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.ChangeNodeProp(ctx, "/file0", "prop", []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := txn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	var first bytes.Buffer
+	for i := range 2 {
+		other, err := Open(ctx, f.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if other.readCaches != f.readCaches {
+			t.Fatal("per-open caches")
+		}
+		r, err := other.RevisionRoot(ctx, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := r.(*Root).NodeRevisionAt(ctx, "/file0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.Text.Length == 0 {
+			t.Fatal("cached node was modified")
+		}
+		n.Text.Length = 0
+		p, err := r.NodeProps(ctx, "/file0")
+		if err != nil || string(p["prop"]) != "value" || p["empty"] == nil {
+			t.Fatalf("props: %v %v", p, err)
+		}
+		p["prop"][0] = 'x'
+		var data bytes.Buffer
+		if err := r.FileContents(ctx, "/file0", &data); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = data
+		} else if !bytes.Equal(first.Bytes(), data.Bytes()) {
+			t.Fatal("fulltext changed")
+		}
+	}
+	if f.texts.used == 0 || f.nodes.used == 0 || f.props.used == 0 || f.blocks.used == 0 {
+		t.Fatal("expected cache fills")
+	}
+	c := f.readCaches
+	total := c.headers.budget + c.pages.budget + c.directories.budget + c.nodes.budget + c.props.budget + c.texts.budget + c.blocks.budget + c.deltas.budget + c.revprops.budget
+	if total != cfg.Size<<20 || c.revprops.budget != 0 {
+		t.Fatalf("budget: %d", total)
+	}
+}
+
 func TestCheckoutReusesIndex(t *testing.T) {
 	f := checkoutRepo(t, 48)
 	// This revision fits in one L2P page. Both header and decoded offsets

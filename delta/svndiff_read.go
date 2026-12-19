@@ -28,7 +28,7 @@ type Decoder struct {
 }
 
 func NewDecoder(input io.Reader) (*Decoder, error) {
-	reader := bufio.NewReader(input)
+	reader := bufio.NewReaderSize(input, 512)
 	header := make([]byte, 4)
 	if _, err := io.ReadFull(reader, header); err != nil {
 		return nil, fmt.Errorf("%w: %v", svn.ErrSvndiffInvalidHeader, err)
@@ -80,7 +80,7 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 	if err != nil {
 		return nil, err
 	}
-	operations, err := decodeInstructions(instructions, int(header[1]), int(header[2]), len(newData))
+	operations, err := decodeInstructions(instructions, len(newData))
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +112,7 @@ func readSection(reader io.Reader, encodedLength int, version byte, limit int) (
 	}
 	payload := encoded[position:]
 	if uint64(len(payload)) == originalLength {
-		return append([]byte(nil), payload...), nil
+		return payload, nil
 	}
 	if version == 2 {
 		decoded, err := lz4.DecodeBlock(payload, int(originalLength))
@@ -143,7 +143,7 @@ func readSection(reader io.Reader, encodedLength int, version byte, limit int) (
 	return decoded, nil
 }
 
-func decodeInstructions(data []byte, sourceLength, targetLength, newLength int) ([]Op, error) {
+func decodeInstructions(data []byte, newLength int) ([]Op, error) {
 	operations := make([]Op, 0)
 	position := 0
 	newPosition := 0
@@ -175,10 +175,6 @@ func decodeInstructions(data []byte, sourceLength, targetLength, newLength int) 
 			newPosition += int(length)
 		}
 		operations = append(operations, Op{Kind: kind, Offset: int(offset), Length: int(length)})
-	}
-	window := Window{SourceLength: sourceLength, TargetLength: targetLength, Ops: operations, NewData: make([]byte, newLength)}
-	if err := window.Validate(); err != nil {
-		return nil, err
 	}
 	if newPosition != newLength {
 		return nil, invalidOps("instructions consume %d new bytes, section contains %d", newPosition, newLength)

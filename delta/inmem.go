@@ -1,7 +1,6 @@
 package delta
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 
@@ -59,7 +58,7 @@ type treeDir struct{ node *TreeNode }
 type treeFile struct {
 	node   *TreeNode
 	source []byte
-	target bytes.Buffer
+	target []byte
 }
 type treeWindows struct {
 	file   *treeFile
@@ -163,7 +162,7 @@ func (file *treeFile) ApplyTextDelta(_ context.Context, base *svn.Checksum) (Win
 		}
 	}
 	file.source = append([]byte(nil), file.node.Content...)
-	file.target.Reset()
+	file.target = nil
 	return &treeWindows{file: file}, nil
 }
 
@@ -197,7 +196,11 @@ func (windows *treeWindows) Window(window *Window) error {
 	if err != nil {
 		return err
 	}
-	_, _ = windows.file.target.Write(contents)
+	if windows.file.target == nil {
+		windows.file.target = contents
+	} else {
+		windows.file.target = append(windows.file.target, contents...)
+	}
 	return nil
 }
 
@@ -206,7 +209,7 @@ func (windows *treeWindows) Close() error {
 		return fmt.Errorf("text delta is already closed")
 	}
 	windows.closed = true
-	windows.file.node.Content = append([]byte(nil), windows.file.target.Bytes()...)
+	windows.file.node.Content = windows.file.target
 	windows.file.node.ContentChecksum = svn.Sum(svn.ChecksumMD5, windows.file.node.Content)
 	return nil
 }

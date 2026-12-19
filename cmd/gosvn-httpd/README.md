@@ -1,5 +1,7 @@
 # gosvn-httpd locations
 
+All locations share the process-wide FSFS caches (16 MiB by default). Set [the same cache flags as gosvnserve](../gosvnserve/README.md) on the command line, not per location: `-M`/`--memory-cache-size`, `--cache-txdeltas`, `--cache-fulltexts`, `--cache-nodeprops`, `--cache-revprops`, `--block-read`.
+
 Use `--parent-path DIR --mount-path /svn` for a collection, or `--root-path DIR` for one repository. Repeated `--location /prefix=parent:DIR` or `--location /prefix=repo:DIR` mounts share the command-line authentication and authz settings.
 
 For independent policies, add `--locations FILE`. This JSON file can also be used without the other mounts. Example:

@@ -62,8 +62,50 @@ func (filesystem *FS) readRepresentation(representation *Representation) (repres
 	end := file.end
 	if file.index != nil {
 		end = file.index.footer.l2pOffset
+		// Keep small svndiffs encoded; each decoder owns its output windows.
+		cache := &filesystem.deltas
+		if n := representation.Length; cache.budget > 0 && n >= 0 && n <= 32<<10 && offset >= 0 && offset < end {
+			key := pageKey{file.index.generation, offset}
+			raw, hit := cache.get(key)
+			if !hit {
+				raw, err = file.readRange(offset, offset+min(end-offset, n+128))
+				if err != nil {
+					reader.Close()
+					return representationHeader{}, err
+				}
+			}
+			if h, ok := cachedDelta(raw, int(n)); ok {
+				reader.Close()
+				if !hit && file.blocks == nil {
+					cache.put(key, raw, 192+len(raw))
+				}
+				return h, nil
+			}
+		}
 	}
 	return headerAt(reader, offset, end, representation)
+}
+
+// Fall back to the streaming parser for unusual headers and diagnostics.
+func cachedDelta(raw []byte, n int) (representationHeader, bool) {
+	line, rest, ok := bytes.Cut(raw, []byte("\n"))
+	if !ok || len(rest) < n || !bytes.HasPrefix(rest[n:], []byte("ENDREP\n")) {
+		return representationHeader{}, false
+	}
+	h, err := parseRepresentationHeader(line)
+	if err != nil || h.plain {
+		return representationHeader{}, false
+	}
+	r := bytes.NewReader(rest[:n])
+	h.data = r
+	h.close = func() error { return nil }
+	h.finish = func() error {
+		if r.Len() != 0 {
+			return fmt.Errorf("%w: representation payload was not fully consumed", svn.ErrFSCorrupt)
+		}
+		return nil
+	}
+	return h, true
 }
 
 func headerAt(reader *os.File, offset, size int64, representation *Representation) (representationHeader, error) {

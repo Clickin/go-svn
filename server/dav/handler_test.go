@@ -83,6 +83,22 @@ func TestCacheControl(t *testing.T) {
 	}
 }
 
+func TestConcurrentCachedGET(t *testing.T) {
+	h := Handler{ParentPath: fixture(t)}
+	for range 8 {
+		t.Run("reader", func(t *testing.T) {
+			t.Parallel()
+			for range 4 {
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequest("GET", "/basic/trunk/README.txt?p=2", nil))
+				if w.Code != http.StatusOK || w.Body.String() != "go-svn fixture\n" {
+					t.Fatalf("GET: %d %q", w.Code, w.Body.String())
+				}
+			}
+		})
+	}
+}
+
 func TestGET(t *testing.T) {
 	h := Handler{ParentPath: fixture(t)}
 	for _, tc := range []struct {

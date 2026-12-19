@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/cacheflags"
 	"github.com/otuschhoff/go-svn/server/svnproto"
 )
 
@@ -103,7 +104,8 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 	f.IntVar(compression, "c", 5, "compression level (0-9)")
 	req := f.Uint64("max-request-size", 16, "request limit in MiB (0 disables)")
 	resp := f.Uint64("max-response-size", 0, "response limit in MiB (0 disables)")
-	for _, name := range []string{"M", "memory-cache-size", "cache-txdeltas", "cache-fulltexts", "cache-revprops", "cache-nodeprops", "client-speed", "block-read", "min-threads"} {
+	configureCaches := cacheflags.Register(f)
+	for _, name := range []string{"client-speed", "min-threads"} {
 		f.String(name, "", "accepted for compatibility; ignored")
 	}
 	const usage = "Type 'gosvnserve --help' for usage."
@@ -172,6 +174,7 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 	if s.HandshakeTimeout < 0 || s.IdleTimeout < 0 || s.WriteTimeout < 0 || s.MaxAuthAttempts < 0 {
 		return errors.New("timeouts and authentication attempt limit must not be negative")
 	}
+	configureCaches()
 	s.MaxConnections = max(1, s.MaxConnections)
 	if *single {
 		s.MaxConnections = 1

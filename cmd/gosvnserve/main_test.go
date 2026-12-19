@@ -52,7 +52,7 @@ func TestServiceOption(t *testing.T) {
 }
 
 func TestOptions(t *testing.T) {
-	for _, args := range [][]string{nil, {"-i", "-d"}, {"-i", "--tunnel-user", "alice"}, {"-t", "--tunnel-user="}, {"-i", "--config-file="}, {"-i", "--max-request-size", "-1"}, {"-i", "-T", "--single-thread"}} {
+	for _, args := range [][]string{nil, {"-i", "-d"}, {"-i", "--tunnel-user", "alice"}, {"-t", "--tunnel-user="}, {"-i", "--config-file="}, {"-i", "-M", "-1"}, {"-i", "--memory-cache-size", "bad"}, {"-i", "--max-request-size", "-1"}, {"-i", "-T", "--single-thread"}} {
 		if run(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard) == 0 {
 			t.Errorf("accepted %v", args)
 		}
@@ -76,7 +76,7 @@ func TestInetdReadOnly(t *testing.T) {
 	}
 	input := "( 2 ( edit-pipeline svndiff1 ) 12:svn://h/repo ) ( ANONYMOUS ( ) ) ( get-latest-rev ( ) ) ( commit ( 3:msg ) ) "
 	var out, stderr bytes.Buffer
-	if run(t.Context(), []string{"--inetd", "-r", root, "--config-file", cfg, "--log-file", log, "-R", "-c", "0"}, strings.NewReader(input), &out, &stderr) != 0 {
+	if run(t.Context(), []string{"--inetd", "-r", root, "--config-file", cfg, "--log-file", log, "-R", "-c", "0", "-M", "2", "--cache-txdeltas", "no", "--cache-fulltexts", "yes", "--cache-revprops", "on", "--cache-nodeprops", "off", "--block-read", "1"}, strings.NewReader(input), &out, &stderr) != 0 {
 		t.Fatal(stderr.String())
 	}
 	if strings.Contains(out.String(), "svndiff") || !strings.Contains(out.String(), "( success ( 0 ) ) ( failure ( ( 170001 ") {

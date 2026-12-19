@@ -14,6 +14,10 @@ import (
 )
 
 func TestExternalPack(t *testing.T) {
+	cfg := DefaultCacheConfig()
+	cfg.RevProps = true
+	ConfigureCaches(cfg)
+	t.Cleanup(func() { ConfigureCaches(DefaultCacheConfig()) })
 	if _, e := exec.LookPath("svnadmin"); e != nil {
 		t.Skip(e)
 	}
@@ -67,9 +71,22 @@ func TestExternalPack(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifest := filepath.Join(f.path, "db", "revprops", "0.pack", "manifest")
+	if _, err := f.RevisionProps(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	if f.revprops.used == 0 {
+		t.Fatal("packed revprops not cached")
+	}
 	// Apache 1.15 invalidates its local cache, not a revprop-generation file.
 	if out, err := exec.Command("svnadmin", "setrevprop", f.path, "-r2", "oracle", os.DevNull).CombinedOutput(); err != nil {
 		t.Fatalf("setrevprop: %v: %s", err, out)
+	}
+	props, err := f.RevisionProps(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := props["oracle"]; !ok {
+		t.Fatal("cached revprops hid external edit")
 	}
 	if _, err := os.Stat(filepath.Join(f.path, "db", "revprop-generation")); !os.IsNotExist(err) {
 		t.Fatalf("unexpected generation file: %v", err)

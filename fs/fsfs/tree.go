@@ -42,11 +42,21 @@ func (root *Root) NodeProps(ctx context.Context, nodePath string) (svn.Props, er
 	if node.Properties == nil {
 		return make(svn.Props), nil
 	}
+	cache := &root.filesystem.props
+	key := repKey{root.filesystem.cachePrefix, *node.Properties}
+	if p, ok := cache.get(key); ok {
+		return p.Clone(), nil
+	}
 	var data bytes.Buffer
 	if err := root.filesystem.writeRepresentation(ctx, node.Properties, &data); err != nil {
 		return nil, err
 	}
-	return hashfile.Read(&data)
+	cost := key.cost() + data.Len()
+	props, err := hashfile.Read(&data)
+	if cost += 96 * len(props); err == nil && cost <= cache.budget {
+		cache.put(key, props.Clone(), cost)
+	}
+	return props, err
 }
 
 func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirEntry, error) {
@@ -95,7 +105,37 @@ func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.W
 	if err != nil {
 		return err
 	}
-	return root.filesystem.writeRepresentation(ctx, rep, writer)
+	cache := &root.filesystem.texts
+	if rep == nil || rep.ExpandedSize <= 0 || rep.ExpandedSize > min(128<<10, int64(cache.budget)/8) {
+		return root.filesystem.writeRepresentation(ctx, rep, writer)
+	}
+	key := repKey{root.filesystem.cachePrefix, *rep}
+	if data, ok := cache.get(key); ok {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := bytes.NewReader(data).WriteTo(writer)
+		return err
+	}
+	data := make([]byte, rep.ExpandedSize)
+	dst := textBuffer(data)
+	if err := root.filesystem.writeRepresentation(ctx, rep, io.MultiWriter(writer, &dst)); err != nil {
+		return err
+	}
+	cache.put(key, data, key.cost()+len(data))
+	return nil
+}
+
+// Bound the extra copy even if a corrupt rep understates its expanded size.
+type textBuffer []byte
+
+func (b *textBuffer) Write(p []byte) (int, error) {
+	n := copy(*b, p)
+	*b = (*b)[n:]
+	if n < len(p) {
+		return n, svn.ErrFSCorrupt
+	}
+	return n, nil
 }
 
 func (root *Root) fileRep(ctx context.Context, nodePath string) (*Representation, error) {
@@ -589,11 +629,6 @@ func (root *Root) findNode(ctx context.Context, nodePath string) (NodeRevision, 
 	return node, true, nil
 }
 
-type dirKey struct {
-	revision svn.Revnum
-	item     int64
-}
-
 func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[string]directoryEntry, error) {
 	if node.Kind != svn.NodeDir {
 		return nil, fmt.Errorf("%w: node is not a directory", svn.ErrFSNotDirectory)
@@ -602,7 +637,7 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 		return nil, nil
 	}
 	// libsvn_fs_fs/cached_data.c:2829-2833: immutable directory representation.
-	key := dirKey{node.Text.Revision, node.Text.Item}
+	key := repKey{root.filesystem.cachePrefix, *node.Text}
 	cache := &root.filesystem.directories
 	if entries, ok := cache.get(key); ok {
 		return entries, nil
@@ -615,7 +650,7 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 	if err != nil {
 		return nil, err
 	}
-	cache.put(key, entries, 256+data.Len()+160*len(entries))
+	cache.put(key, entries, key.cost()+data.Len()+160*len(entries))
 	return entries, nil
 }
 
@@ -660,6 +695,13 @@ func (filesystem *FS) readNode(id ID) (NodeRevision, error) {
 	if offset < 0 || offset >= file.size {
 		return NodeRevision{}, fmt.Errorf("%w: invalid node-revision offset", svn.ErrFSCorrupt)
 	}
+	var key pageKey
+	if file.index != nil {
+		key = pageKey{file.index.generation, offset}
+		if node, ok := filesystem.nodes.get(key); ok && node.ID == id {
+			return cloneNode(node), nil
+		}
+	}
 	data, err := file.recordData(offset)
 	if err != nil {
 		return NodeRevision{}, err
@@ -671,7 +713,27 @@ func (filesystem *FS) readNode(id ID) (NodeRevision, error) {
 	if node.ID != id {
 		return NodeRevision{}, fmt.Errorf("%w: node-revision ID mismatch", svn.ErrFSCorrupt)
 	}
+	if file.index != nil {
+		filesystem.nodes.put(key, cloneNode(node), 640+len(data))
+	}
 	return node, nil
+}
+
+// NodeRevisionAt exposes mutable pointers; never lend the cached ones.
+func cloneNode(n NodeRevision) NodeRevision {
+	if n.Text != nil {
+		v := *n.Text
+		n.Text = &v
+	}
+	if n.Properties != nil {
+		v := *n.Properties
+		n.Properties = &v
+	}
+	if n.Predecessor != nil {
+		v := *n.Predecessor
+		n.Predecessor = &v
+	}
+	return n
 }
 
 func cleanPath(value string) (string, error) {
