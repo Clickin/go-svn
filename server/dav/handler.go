@@ -1,4 +1,4 @@
-// Package dav serves Subversion HTTPv1 and HTTPv2 reads, locks and HTTPv2 commits.
+// Package dav serves Subversion HTTPv1 and HTTPv2 reads, locks and commits.
 package dav
 
 import (
@@ -116,8 +116,14 @@ func parseResource(p, label string, head svn.Revnum) (resource, error) {
 			if a.kind == "vcc" && rest != "default" || a.kind == "me" && rest != "" {
 				return a, svn.ErrFSNotFound
 			}
-		case "txn", "txr", "vtxn", "vtxr": // mod_dav_svn/repos.c:490-595.
+		case "txn", "txr", "vtxn", "vtxr", "act", "wrk", "wbl":
 			a.id, a.name, _ = strings.Cut(rest, "/")
+			if a.kind == "wbl" {
+				if _, e := revision(a.name); e != nil {
+					return a, svn.ErrFSNotFound
+				}
+				a.name = ""
+			}
 			if a.id == "" || a.stub() && a.name != "" {
 				return a, svn.ErrFSNotFound
 			}
@@ -274,15 +280,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e == nil && q.id != "" {
-		if !q.v2 {
-			e = svn.ErrFSNotFound
-		} else {
+		switch {
+		case q.kind == "act":
+			if r.Method != "MKACTIVITY" && r.Method != "DELETE" {
+				e = httpError(405)
+			}
+		case q.kind == "wbl" && r.Method != "PROPPATCH":
+			e = httpError(405)
+		default:
 			e = q.openTxn()
 		}
 	}
 	if e == nil {
 		switch r.Method {
-		case "POST", "PUT", "DELETE", "COPY", "MKCOL", "MERGE", "PROPPATCH":
+		case "MKACTIVITY", "CHECKOUT", "POST", "PUT", "DELETE", "COPY", "MKCOL", "MERGE", "PROPPATCH":
 			e = q.writeRequest()
 		case "LOCK", "UNLOCK":
 			e = q.lockRequest()
@@ -384,7 +395,7 @@ func sendError(w http.ResponseWriter, status int, code svn.Code, message string)
 func (q *request) requestAllowed() bool {
 	p := "/" + q.name
 	switch q.kind {
-	case "vcc", "me", "bln", "rev", "txn", "vtxn":
+	case "vcc", "me", "bln", "rev", "txn", "vtxn", "act", "wbl":
 		p = ""
 	}
 	// mod_authz_svn.c:596-672,799-816. MERGE needs write access somewhere.
@@ -498,18 +509,18 @@ func (q *request) options(v1 bool) error {
 	var b bytes.Buffer
 	b.WriteString(declaration + `<D:options-response xmlns:D="` + davxml.DAV + `">` + "\n")
 	if x.Activity != nil {
-		h.Set(davxml.YoungestRev, fmt.Sprint(q.youngest))
-		h.Set(davxml.RepositoryUUID, q.uuid)
-		h.Set(davxml.RepositoryMergeInfo, "yes")
+		// Preserve svn_dav.h spelling: SVNKit matches OPTIONS header names case-sensitively.
+		h[davxml.YoungestRev] = []string{fmt.Sprint(q.youngest)}
+		h[davxml.RepositoryUUID] = []string{q.uuid}
+		h[davxml.RepositoryMergeInfo] = []string{"yes"}
 		if !v1 {
 			caps("replay-rev-resource")
-			h.Set(davxml.RepositoryRoot, q.root)
+			h[davxml.RepositoryRoot] = []string{q.root}
 			for k, v := range map[string]string{davxml.MeResource: "me", davxml.RevRootStub: "rvr", davxml.RevStub: "rev", davxml.TxnRootStub: "txr", davxml.TxnStub: "txn", davxml.VTxnRootStub: "vtxr", davxml.VTxnStub: "vtxn"} {
-				h.Set(k, q.root+"/!svn/"+v)
+				h[k] = []string{q.root + "/!svn/" + v}
 			}
-			h.Set(davxml.AllowBulkUpdates, "Prefer")
-			h.Add(davxml.SupportedPosts, "create-txn")
-			h.Add(davxml.SupportedPosts, "create-txn-with-props")
+			h[davxml.AllowBulkUpdates] = []string{"Prefer"}
+			h[davxml.SupportedPosts] = []string{"create-txn", "create-txn-with-props"}
 		}
 		caps("ephemeral-txnprops svndiff1 svndiff2 put-result-checksum")
 		fmt.Fprintf(&b, "<D:activity-collection-set><D:href>%s/!svn/act/</D:href></D:activity-collection-set>", escape(q.root))

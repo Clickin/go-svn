@@ -131,7 +131,7 @@ func (q *request) merge() error {
 	if e != nil {
 		return e
 	}
-	if !a.stub() {
+	if !a.stub() || a.kind == "wbl" {
 		return davError{405, "MERGE can only be performed using an activity or transaction resource as the source"}
 	}
 	tokens, e := q.tokens("/"+q.name, m.List)
@@ -147,7 +147,12 @@ func (q *request) merge() error {
 		return e
 	}
 	q.ctx = context.WithoutCancel(q.ctx)
-	if a.kind == "vtxn" {
+	if a.kind == "act" {
+		// version.c:1587-1597: DELETE must not abort a published transaction.
+		if e = q.storeActivity(a.id, ""); e != nil {
+			return e
+		}
+	} else if a.kind == "vtxn" {
 		_ = os.Remove(q.activity(a.id))
 	}
 	options := q.r.Header.Get(davxml.Options)

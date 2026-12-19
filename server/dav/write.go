@@ -3,6 +3,7 @@ package dav
 import (
 	"context"
 	"crypto/md5"
+	"encoding/xml"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -17,15 +18,19 @@ import (
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
-func (a resource) stub() bool { return a.kind == "txn" || a.kind == "vtxn" }
+func (a resource) stub() bool {
+	return a.kind == "txn" || a.kind == "vtxn" || a.kind == "act" || a.kind == "wbl"
+}
 func (q *request) writing() bool {
 	switch q.r.Method {
+	case "MKACTIVITY", "CHECKOUT":
+		return true
 	case "POST":
 		return q.kind == "me"
 	case "MERGE", "LOCK", "UNLOCK":
 		return q.kind == ""
 	case "PROPPATCH":
-		return q.id != "" || q.kind == "rev"
+		return q.id != "" || q.kind == "rev" || q.kind == "bln"
 	case "PUT", "DELETE", "MKCOL":
 		return q.id != ""
 	}
@@ -57,6 +62,10 @@ func (q *request) storeActivity(id, name string) error {
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if name != "" {
+		// Never replace another client's live activity.
+		return os.Link(f.Name(), file)
 	}
 	return os.Rename(f.Name(), file)
 }
@@ -101,6 +110,10 @@ func (q *request) createTxn() error {
 	if !valid(id) || strings.Contains(id, "/") {
 		return svn.ErrIncorrectParams
 	}
+	return q.beginActivity(id, props)
+}
+
+func (q *request) beginActivity(id string, props svn.Props) error {
 	// repos.c:2418-2424.
 	repo := q.repository
 	if strings.Contains(strings.Join(q.r.Header.Values("DAV"), ","), "/svn/mergeinfo") {
@@ -113,7 +126,14 @@ func (q *request) createTxn() error {
 	if id != "" {
 		if e = q.storeActivity(id, txn.Name()); e != nil {
 			_ = txn.Abort(q.ctx)
+			if os.IsExist(e) {
+				return httpError(409)
+			}
 			return e
+		}
+		if q.kind == "act" {
+			q.created()
+			return nil
 		}
 		q.w.Header().Set("SVN-VTxn-Name", id)
 	} else {
@@ -125,13 +145,22 @@ func (q *request) createTxn() error {
 
 // repos.c:949-1043,1121-1142. Never reuse a transaction handle across requests.
 func (q *request) openTxn() error {
+	if !q.v2 && q.kind != "act" && q.kind != "wrk" && q.kind != "wbl" {
+		return svn.ErrFSNotFound
+	}
 	name := q.id
-	if strings.HasPrefix(q.kind, "v") {
+	if q.kind != "txn" && q.kind != "txr" {
 		data, e := os.ReadFile(q.activity(q.id))
 		if e != nil {
 			return svn.ErrFSNotFound
 		}
 		name, _, _ = strings.Cut(string(data), "\n")
+		if name == "" {
+			if q.kind == "act" && q.r.Method == "DELETE" {
+				return nil
+			}
+			return svn.ErrFSNotFound
+		}
 	}
 	var e error
 	q.txn, e = q.repository.OpenTxn(q.ctx, name)
@@ -179,17 +208,79 @@ func (q *request) created() {
 	if q.r.TLS != nil {
 		scheme = "https"
 	}
-	q.w.Header().Set("Location", scheme+"://"+q.r.Host+q.root+"/!svn/"+q.kind+"/"+uri(q.id+"/"+q.name))
+	q.w.Header().Set("Location", scheme+"://"+q.r.Host+q.root+"/!svn/"+q.kind+"/"+uri(strings.TrimSuffix(q.id+"/"+q.name, "/")))
 	q.w.WriteHeader(201)
 }
 
-func (q *request) writeRequest() error {
-	if !q.v2 {
-		q.w.WriteHeader(405)
-		return nil
+// mod_dav_svn/version.c:596-794. CHECKOUT selects a working URL; the
+// transaction belongs to the activity, not to the HTTP connection.
+func (q *request) checkout() error {
+	if q.kind != "ver" && q.kind != "bln" {
+		return httpError(405)
 	}
+	var body struct {
+		XMLName xml.Name `xml:"DAV: checkout"`
+		Href    []string `xml:"DAV: activity-set>href"`
+	}
+	if q.decode(&body) != nil || len(body.Href) != 1 {
+		return svn.ErrIncorrectParams
+	}
+	a, err := q.target(strings.TrimSpace(body.Href[0]))
+	if err != nil || a.kind != "act" {
+		return svn.ErrIncorrectParams
+	}
+	v := q.rev
+	q.id = a.id
+	if q.kind == "bln" {
+		if v != q.youngest {
+			sendError(q.w, 409, svn.ErrApmodBadBaseline, "The specified baseline is not the latest baseline, so it may not be checked out")
+			return nil
+		}
+		q.kind = "wbl"
+	} else {
+		q.kind = "wrk"
+	}
+	if err = q.openTxn(); err != nil {
+		return err
+	}
+	if q.kind == "wbl" {
+		q.name = fmt.Sprint(v)
+	} else {
+		p := "/" + q.name
+		cr, err := q.createdRev(p)
+		if err != nil {
+			return err
+		}
+		if v < cr {
+			return svn.NewError(svn.ErrFSConflict, "resource out of date; try updating")
+		}
+		if cr.IsValid() && v > cr {
+			same, err := q.baseUnchanged(p, v)
+			if err != nil {
+				return err
+			}
+			if !same {
+				return svn.NewError(svn.ErrFSConflict, "version resource newer than txn (restart the commit)")
+			}
+		}
+	}
+	q.created()
+	return nil
+}
+
+func (q *request) writeRequest() error {
 	switch q.r.Method {
+	case "MKACTIVITY":
+		if q.kind == "act" {
+			return q.beginActivity(q.id, nil)
+		}
+		return httpError(405)
+	case "CHECKOUT":
+		return q.checkout()
 	case "POST":
+		if !q.v2 {
+			return httpError(405)
+		}
 		if q.kind == "me" {
 			return q.createTxn()
 		}
@@ -202,15 +293,28 @@ func (q *request) writeRequest() error {
 	case "COPY":
 		return q.copyResource()
 	case "PROPPATCH":
+		if q.kind == "rev" && !q.v2 {
+			return httpError(405)
+		}
+		if q.kind == "bln" {
+			q.kind = "rev"
+		}
 		if q.stub() || q.kind == "rev" {
 			return q.patch()
 		}
 	case "DELETE":
-		if q.stub() { // repos.c:4297-4315.
-			if e := q.txn.Abort(q.ctx); e != nil {
+		if q.kind == "act" {
+			if e := q.openTxn(); e != nil {
 				return e
 			}
-			if q.kind == "vtxn" {
+		}
+		if q.stub() { // repos.c:4297-4315.
+			if q.txn != nil {
+				if e := q.txn.Abort(q.ctx); e != nil {
+					return e
+				}
+			}
+			if q.kind == "vtxn" || q.kind == "act" {
 				if e := os.Remove(q.activity(q.id)); e != nil {
 					return e
 				}
@@ -288,6 +392,16 @@ func (q *request) createdRev(p string) (svn.Revnum, error) {
 	return root.NodeCreatedRevision(q.ctx, p)
 }
 
+func (q *request) baseUnchanged(p string, v svn.Revnum) (bool, error) {
+	root, ok := q.tree.(interface {
+		BaseNodeUnchanged(context.Context, string, svn.Revnum) (bool, error)
+	})
+	if !ok {
+		return false, svn.ErrUnsupportedFeature
+	}
+	return root.BaseNodeUnchanged(q.ctx, p, v)
+}
+
 // repos.c:1919-2052,4337-4378. Mutable directories still need the
 // base-node comparison when their children were edited first (issue 4480).
 func (q *request) checkVersion(p string, kind svn.NodeKind) error {
@@ -315,13 +429,7 @@ func (q *request) checkVersion(p string, kind svn.NodeKind) error {
 	}
 	stale := v < cr
 	if !cr.IsValid() {
-		root, ok := q.tree.(interface {
-			BaseNodeUnchanged(context.Context, string, svn.Revnum) (bool, error)
-		})
-		if !ok {
-			return svn.ErrUnsupportedFeature
-		}
-		same, e := root.BaseNodeUnchanged(q.ctx, p, v)
+		same, e := q.baseUnchanged(p, v)
 		if e != nil {
 			return e
 		}
@@ -347,7 +455,7 @@ func (q *request) copyResource() error {
 	if e != nil {
 		return e
 	}
-	if dst.kind != "txr" && dst.kind != "vtxr" {
+	if dst.kind != "txr" && dst.kind != "vtxr" && dst.kind != "wrk" {
 		q.w.WriteHeader(405)
 		return nil
 	}
