@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/svn"
@@ -154,6 +155,18 @@ func TestConcurrentTransactionMergeAndConflict(t *testing.T) {
 	left := beginWithFile("/left", 0)
 	right := beginWithFile("/right", 0)
 	if _, err := left.Commit(context.Background(), nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := filesystem.Lock(t.Context(), "/right", "token", "user", "", time.Time{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := right.Commit(t.Context(), nil, false); !errors.Is(err, svn.ErrFSBadLockToken) {
+		t.Fatal(err)
+	}
+	if right.base != 0 || right.root.node.children["left"] != nil {
+		t.Fatal("failed commit leaked merge")
+	}
+	if err := filesystem.Unlock(t.Context(), "/right", "token", false); err != nil {
 		t.Fatal(err)
 	}
 	if revision, err := right.Commit(context.Background(), nil, false); err != nil || revision != 2 {

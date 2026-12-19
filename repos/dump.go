@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"sort"
 	"strings"
@@ -149,7 +150,9 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 	}
 	includeProperties := change.PropsModified || (change.Kind == fs.ChangeAdd || change.Kind == fs.ChangeReplace) && !change.CopyFromRev.IsValid()
 	includeText := change.NodeKind == svn.NodeFile && (change.TextModified || (change.Kind == fs.ChangeAdd || change.Kind == fs.ChangeReplace) && !change.CopyFromRev.IsValid())
-	var propertyData, textData []byte
+	var propertyData []byte
+	var textLength int64
+	var encoded *os.File
 	var err error
 	if includeProperties {
 		properties, readErr := root.NodeProps(ctx, nodePath)
@@ -161,14 +164,16 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 			return err
 		}
 	}
-	if change.NodeKind == svn.NodeFile {
-		var content bytes.Buffer
-		if err := root.FileContents(ctx, nodePath, &content); err != nil {
+	if change.NodeKind == svn.NodeFile && (includeText || change.CopyFromRev.IsValid()) {
+		md5, err := root.FileChecksum(ctx, nodePath, svn.ChecksumMD5)
+		if err != nil {
 			return err
 		}
-		fulltext := content.Bytes()
+		sha1, err := root.FileChecksum(ctx, nodePath, svn.ChecksumSHA1)
+		if err != nil {
+			return err
+		}
 		if includeText {
-			textData = fulltext
 			if useDeltas {
 				var sourceRoot fs.Root
 				sourcePath := nodePath
@@ -191,14 +196,23 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 					}
 					fmt.Fprintf(writer, "Text-delta-base-md5: %s\nText-delta-base-sha1: %s\n", baseMD5.Hex(), baseSHA1.Hex())
 				}
-				var encoded bytes.Buffer
-				encoder, err := delta.NewEncoder(&encoded, 1)
+				// Dump headers need the encoded length before any text can be sent.
+				encoded, err = os.CreateTemp("", "svn-dump-*")
+				if err != nil {
+					return err
+				}
+				defer os.Remove(encoded.Name())
+				defer encoded.Close()
+				encoder, err := delta.NewEncoder(encoded, 1)
 				if err != nil {
 					return err
 				}
 				windows, err := root.GetFileDelta(ctx, sourceRoot, sourcePath, nodePath)
 				if err != nil {
 					return err
+				}
+				if closer, ok := windows.(io.Closer); ok {
+					defer closer.Close()
 				}
 				for err == nil {
 					var window *delta.Window
@@ -213,24 +227,32 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 				if err := encoder.Close(); err != nil {
 					return err
 				}
-				textData = encoded.Bytes()
+				textLength, err = encoded.Seek(0, io.SeekCurrent)
+				if err != nil {
+					return err
+				}
+			} else {
+				textLength, err = root.FileLength(ctx, nodePath)
+				if err != nil {
+					return err
+				}
 			}
-			fmt.Fprintf(writer, "Text-content-md5: %s\nText-content-sha1: %s\n", svn.Sum(svn.ChecksumMD5, fulltext).Hex(), svn.Sum(svn.ChecksumSHA1, fulltext).Hex())
+			fmt.Fprintf(writer, "Text-content-md5: %s\nText-content-sha1: %s\n", md5.Hex(), sha1.Hex())
 			if useDeltas {
 				fmt.Fprintln(writer, "Text-delta: true")
 			}
 		} else if change.CopyFromRev.IsValid() {
-			fmt.Fprintf(writer, "Text-copy-source-md5: %s\nText-copy-source-sha1: %s\n", svn.Sum(svn.ChecksumMD5, fulltext).Hex(), svn.Sum(svn.ChecksumSHA1, fulltext).Hex())
+			fmt.Fprintf(writer, "Text-copy-source-md5: %s\nText-copy-source-sha1: %s\n", md5.Hex(), sha1.Hex())
 		}
 	}
 	if includeProperties {
 		fmt.Fprintf(writer, "Prop-content-length: %d\n", len(propertyData))
 	}
 	if includeText {
-		fmt.Fprintf(writer, "Text-content-length: %d\n", len(textData))
+		fmt.Fprintf(writer, "Text-content-length: %d\n", textLength)
 	}
-	if len(propertyData)+len(textData) != 0 {
-		fmt.Fprintf(writer, "Content-length: %d\n", len(propertyData)+len(textData))
+	if int64(len(propertyData))+textLength != 0 {
+		fmt.Fprintf(writer, "Content-length: %d\n", int64(len(propertyData))+textLength)
 	}
 	if _, err := io.WriteString(writer, "\n"); err != nil {
 		return err
@@ -238,8 +260,14 @@ func (repository *Repository) dumpNode(ctx context.Context, writer io.Writer, re
 	if _, err := writer.Write(propertyData); err != nil {
 		return err
 	}
-	if _, err := writer.Write(textData); err != nil {
-		return err
+	if encoded != nil {
+		if _, err := io.CopyN(writer, io.NewSectionReader(encoded, 0, textLength), textLength); err != nil {
+			return err
+		}
+	} else if includeText {
+		if err := root.FileContents(ctx, nodePath, writer); err != nil {
+			return err
+		}
 	}
 	_, err = io.WriteString(writer, "\n\n")
 	return err

@@ -1,6 +1,7 @@
 package radav
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -20,6 +21,10 @@ import (
 )
 
 func (session *Session) report(ctx context.Context, rawURL string, body []byte, decode func(*xml.Decoder) error) error {
+	return session.reportBody(ctx, rawURL, body, func(r *bufio.Reader) error { return decode(xml.NewDecoder(r)) })
+}
+
+func (session *Session) reportBody(ctx context.Context, rawURL string, body []byte, decode func(*bufio.Reader) error) error {
 	response, err := session.transport.request(ctx, "REPORT", rawURL, body, http.Header{"Content-Type": []string{contentXML}})
 	if err != nil {
 		return err
@@ -28,7 +33,7 @@ func (session *Session) report(ctx context.Context, rawURL string, body []byte, 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return responseError(response)
 	}
-	return decode(xml.NewDecoder(response.Body))
+	return decode(bufio.NewReader(response.Body))
 }
 
 func xmlText(builder *strings.Builder, name, value string) {

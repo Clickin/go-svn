@@ -199,7 +199,7 @@ func (repository *Repository) DatedRevision(ctx context.Context, date time.Time)
 	low, high := svn.Revnum(0), youngest
 	for low <= high {
 		middle := low + (high-low)/2
-		props, err := repository.RevisionProps(ctx, middle)
+		props, err := repository.fs.RevisionProps(ctx, middle)
 		if err != nil {
 			return svn.InvalidRevnum, err
 		}

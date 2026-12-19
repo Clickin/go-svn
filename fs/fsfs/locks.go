@@ -67,6 +67,9 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 			if err != nil {
 				return err
 			}
+			if kind == svn.NodeNone {
+				return svn.ErrFSNotFound
+			}
 			if kind != svn.NodeFile {
 				return svn.ErrFSNotFile
 			}

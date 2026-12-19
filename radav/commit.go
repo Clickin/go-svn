@@ -221,9 +221,6 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 	}
 	editor.done = true
 	editor.txnURL = ""
-	if info.Revision.IsValid() {
-		editor.session.info.Youngest = info.Revision
-	}
 	if editor.callback != nil {
 		return editor.callback(info)
 	}

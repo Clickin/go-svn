@@ -20,6 +20,7 @@ import (
 
 type Session struct {
 	conn          *connection
+	user          *url.Userinfo
 	url           string
 	repositoryURL string
 	uuid          string
@@ -55,10 +56,21 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 		repositoryURL = repository.String()
 	}
 	session := &Session{
-		conn: conn, url: wireURL.String(), repositoryURL: repositoryURL,
+		conn: conn, user: parsed.User, url: wireURL.String(), repositoryURL: repositoryURL,
 		uuid: info.uuid, capabilities: info.capabilities,
 	}
 	return session, session.url, nil
+}
+
+// Reopen starts an independent session with the original credentials and callbacks.
+func (session *Session) Reopen(ctx context.Context) (ra.Session, error) {
+	parsed, err := url.Parse(session.url)
+	if err != nil {
+		return nil, err
+	}
+	parsed.User = session.user
+	fresh, _, err := openSession(ctx, parsed, session.conn.callbacks)
+	return fresh, err
 }
 
 func (session *Session) URL() string { return session.url }

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -20,7 +22,16 @@ var gatesMu sync.Mutex
 var lockGates = make(map[string]*lockGate)
 
 func (filesystem *FS) withDBLock(ctx context.Context, base string, action func() error) error {
-	return filesystem.withRepoLock(ctx, base, false, action)
+	return filesystem.withRepoLock(ctx, base, false, func() error {
+		if base == "write-lock" && filesystem.format.Number >= 4 && filesystem.format.Layout == LayoutSharded {
+			minimum, err := readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
+			if err != nil || minimum < 0 || minimum%filesystem.format.ShardSize != 0 {
+				return svn.ErrFSCorrupt
+			}
+			filesystem.minUnpackedRev.Store(minimum)
+		}
+		return action()
+	})
 }
 
 func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, action func() error) error {
@@ -104,6 +115,21 @@ func withKeyedLock(ctx context.Context, key, name string, try bool, action func(
 				return svn.ErrFSRepBeingWritten
 			}
 			return err
+		}
+	} else if ctx.Done() != nil {
+		for delay := time.Millisecond; ; delay = min(delay*2, 50*time.Millisecond) {
+			err := tryLockFile(file)
+			if err == nil {
+				break
+			}
+			if !lockBusy(err) && !errors.Is(err, syscall.EINTR) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
 		}
 	} else if err := lockFile(file); err != nil {
 		return err

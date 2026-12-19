@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +36,7 @@ type LoadOptions struct {
 type dumpRecord struct {
 	headers map[string]string
 	content []byte
+	text    *io.LimitedReader
 }
 
 type loadRevision struct {
@@ -240,27 +244,13 @@ func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadR
 	if action == "delete" {
 		return nil
 	}
-	propertyLength, err := dumpLength(record.headers, "Prop-content-length")
-	if err != nil {
-		return err
-	}
-	textLength, err := dumpLength(record.headers, "Text-content-length")
-	if err != nil {
-		return err
-	}
-	if propertyLength+textLength > len(record.content) {
-		return svn.NewError(svn.ErrIncompleteData, "node content is truncated")
-	}
-	if propertyLength+textLength != len(record.content) {
-		return fmt.Errorf("%w: node content lengths do not match Content-length", svn.ErrMalformedFile)
-	}
-	if propertyLength != 0 {
+	if len(record.content) != 0 {
 		current, err := revision.root.NodeProps(ctx, nodePath)
 		if err != nil {
 			return err
 		}
 		deltaProps := record.headers["Prop-delta"] == "true"
-		desired, err := parseDumpProperties(record.content[:propertyLength], deltaProps, current)
+		desired, err := parseDumpProperties(record.content, deltaProps, current)
 		if err != nil {
 			return err
 		}
@@ -279,10 +269,9 @@ func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadR
 			}
 		}
 	}
-	if textLength != 0 || record.headers["Text-content-length"] != "" {
-		text := record.content[propertyLength : propertyLength+textLength]
+	if record.text != nil {
 		if record.headers["Text-delta"] == "true" {
-			decoder, err := delta.NewSvndiffReader(bytes.NewReader(text))
+			decoder, err := delta.NewSvndiffReader(record.text)
 			if err != nil {
 				return err
 			}
@@ -319,21 +308,20 @@ func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadR
 			if err := handler.Close(); err != nil {
 				return err
 			}
-		} else if err := revision.root.ApplyText(ctx, nodePath, bytes.NewReader(text)); err != nil {
+		} else if err := revision.root.ApplyText(ctx, nodePath, record.text); err != nil {
 			return err
 		}
-		if record.headers["Text-content-md5"] != "" || record.headers["Text-content-sha1"] != "" {
-			var actual bytes.Buffer
-			if err := revision.root.FileContents(ctx, nodePath, &actual); err != nil {
+		if record.text.N != 0 {
+			return svn.NewError(svn.ErrIncompleteData, "dump content is truncated")
+		}
+		md5Hex, sha1Hex := record.headers["Text-content-md5"], record.headers["Text-content-sha1"]
+		if md5Hex != "" || sha1Hex != "" {
+			m, s := md5.New(), sha1.New()
+			if err := revision.root.FileContents(ctx, nodePath, io.MultiWriter(m, s)); err != nil {
 				return err
 			}
-			for _, candidate := range []struct {
-				name string
-				kind svn.ChecksumKind
-			}{{"Text-content-md5", svn.ChecksumMD5}, {"Text-content-sha1", svn.ChecksumSHA1}} {
-				if expected := record.headers[candidate.name]; expected != "" && svn.Sum(candidate.kind, actual.Bytes()).Hex() != expected {
-					return fmt.Errorf("%w: text content for %s", svn.ErrChecksumMismatch, nodePath)
-				}
+			if md5Hex != "" && hex.EncodeToString(m.Sum(nil)) != md5Hex || sha1Hex != "" && hex.EncodeToString(s.Sum(nil)) != sha1Hex {
+				return fmt.Errorf("%w: text content for %s", svn.ErrChecksumMismatch, nodePath)
 			}
 		}
 	}
@@ -395,11 +383,37 @@ func readDumpRecord(reader *bufio.Reader) (dumpRecord, error) {
 	if err != nil {
 		return dumpRecord{}, err
 	}
-	content := make([]byte, length)
-	if _, err := io.ReadFull(reader, content); err != nil {
-		return dumpRecord{}, svn.Wrap(svn.ErrIncompleteData, "dump content is truncated", err)
+	record := dumpRecord{headers: headers}
+	if headers["Node-path"] != "" && headers["Node-action"] != "delete" {
+		props, err := dumpLength(headers, "Prop-content-length")
+		if err != nil {
+			return dumpRecord{}, err
+		}
+		text, err := dumpLength(headers, "Text-content-length")
+		if err != nil {
+			return dumpRecord{}, err
+		}
+		if text > length-props {
+			return dumpRecord{}, svn.NewError(svn.ErrIncompleteData, "node content is truncated")
+		}
+		if text != length-props {
+			return dumpRecord{}, fmt.Errorf("%w: node content lengths do not match Content-length", svn.ErrMalformedFile)
+		}
+		length = props
+		if headers["Text-content-length"] != "" {
+			record.text = &io.LimitedReader{R: reader, N: int64(text)}
+		}
 	}
-	return dumpRecord{headers: headers, content: content}, nil
+	if length > 0 {
+		record.content, err = io.ReadAll(io.LimitReader(reader, int64(length)))
+		if err != nil {
+			return dumpRecord{}, err
+		}
+		if len(record.content) != length {
+			return dumpRecord{}, svn.Wrap(svn.ErrIncompleteData, "dump content is truncated", io.ErrUnexpectedEOF)
+		}
+	}
+	return record, nil
 }
 
 func joinLoadPath(parentDir, value string) (string, error) {

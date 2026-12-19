@@ -3,8 +3,12 @@ package repos
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"errors"
 	"fmt"
+	"hash"
+	"hash/fnv"
 	"maps"
 	"path"
 	"slices"
@@ -490,11 +494,21 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 	if checksum == nil {
 		return nil
 	}
-	var content bytes.Buffer
-	if err := file.editor.root.FileContents(ctx, file.nodePath, &content); err != nil {
+	var digest hash.Hash
+	switch checksum.Kind {
+	case svn.ChecksumMD5:
+		digest = md5.New()
+	case svn.ChecksumSHA1:
+		digest = sha1.New()
+	case svn.ChecksumFNV1a32:
+		digest = fnv.New32a()
+	default:
+		return svn.ErrBadChecksumKind
+	}
+	if err := file.editor.root.FileContents(ctx, file.nodePath, digest); err != nil {
 		return err
 	}
-	if !svn.Sum(checksum.Kind, content.Bytes()).Equal(*checksum) {
+	if !bytes.Equal(digest.Sum(nil), checksum.Digest) {
 		return fmt.Errorf("%w: result checksum", svn.ErrChecksumMismatch)
 	}
 	return nil
