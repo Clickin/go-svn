@@ -4,17 +4,21 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestOpenDiscoversRedirectedRepository(t *testing.T) {
+	var advanced atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.URL.Path == "/repo" {
 			http.Redirect(writer, request, "/repo/", http.StatusMovedPermanently)
@@ -30,6 +34,9 @@ func TestOpenDiscoversRedirectedRepository(t *testing.T) {
 		writer.Header().Set("SVN-Repository-Root", "/repo/")
 		writer.Header().Set("SVN-Repository-UUID", "uuid")
 		writer.Header().Set("SVN-Youngest-Rev", "12")
+		if advanced.Load() {
+			writer.Header().Set("SVN-Youngest-Rev", "13")
+		}
 		writer.Header().Set("SVN-Me-Resource", "/repo/!svn/me")
 		writer.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
 		writer.Header().Set("DAV", "1, 2, http://subversion.tigris.org/xmlns/dav/svn/depth, http://subversion.tigris.org/xmlns/dav/svn/mergeinfo, http://subversion.tigris.org/xmlns/dav/svn/svndiff2")
@@ -52,6 +59,10 @@ func TestOpenDiscoversRedirectedRepository(t *testing.T) {
 	}
 	if revision, _ := session.LatestRevision(context.Background()); revision != 12 {
 		t.Fatalf("revision=%d", revision)
+	}
+	advanced.Store(true)
+	if r, err := session.LatestRevision(t.Context()); r != 13 || err != nil {
+		t.Fatalf("after external commit: %d %v", r, err)
 	}
 	if capable, _ := session.HasCapability(context.Background(), ra.CapabilityDepth); !capable {
 		t.Fatal("depth capability not discovered")
@@ -101,4 +112,48 @@ func mustURL(t *testing.T, raw string) *url.URL {
 		t.Fatal(err)
 	}
 	return parsed
+}
+
+func TestCloseIdlePool(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		closed := make(chan struct{}, 1)
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			io.Copy(io.Discard, r.Body)
+			w.Header().Set("SVN-Repository-Root", "/repo")
+			w.Header().Set("SVN-Repository-UUID", "uuid")
+			w.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
+		}))
+		srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+			if s == http.StateClosed {
+				select {
+				case closed <- struct{}{}:
+				default:
+				}
+			}
+		}
+		srv.Start()
+		defer srv.Close()
+		cb := &ra.Callbacks{}
+		if shared {
+			cb.HTTP = srv.Client()
+		}
+		session, _, err := openSession(t.Context(), mustURL(t, srv.URL+"/repo"), cb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.Close()
+		if shared {
+			select {
+			case <-closed:
+				t.Fatal("closed shared pool")
+			case <-time.After(50 * time.Millisecond):
+			}
+		} else {
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Fatal("idle pool still open")
+			}
+		}
+	}
 }

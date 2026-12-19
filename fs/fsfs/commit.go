@@ -86,6 +86,13 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 			return err
 		}
 		if youngest != transaction.base {
+			// The merge is private to this attempt until current is published.
+			base, root := transaction.base, transaction.root.node
+			defer func() {
+				if !committed.IsValid() {
+					transaction.base, transaction.root.node = base, root
+				}
+			}()
 			if err := transaction.mergeYoungest(ctx, youngest); err != nil {
 				return err
 			}

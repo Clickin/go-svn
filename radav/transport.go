@@ -28,6 +28,7 @@ import (
 
 type transport struct {
 	client *http.Client
+	owned  *http.Transport
 }
 
 func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
@@ -46,7 +47,7 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 		if hasHTTPAuthProvider(callbacks) {
 			client.Transport = newAuthRoundTripper(client.Transport, &callbacks.Auth)
 		}
-		return &transport{client: client}, nil
+		return &transport{client: client, owned: httpTransport}, nil
 	}
 	servers := callbacks.Config
 	proxyHost := servers.ServerOption(host, "http-proxy-host", "")
@@ -113,7 +114,7 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 	if hasHTTPAuthProvider(callbacks) {
 		client.Transport = newAuthRoundTripper(client.Transport, &callbacks.Auth)
 	}
-	return &transport{client: client}, nil
+	return &transport{client: client, owned: httpTransport}, nil
 }
 
 func hasHTTPAuthProvider(callbacks *ra.Callbacks) bool {

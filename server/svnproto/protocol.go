@@ -297,7 +297,14 @@ func (c *connection) commands(ctx context.Context) error {
 		c.sent = 0
 		var name string
 		var params []rasvn.Item
-		err := c.read("wl", &name, &params)
+		// NewLimitedReader enforces MaxRequestSize per command.
+		item, err := c.reader.Decode()
+		if err == nil {
+			if item.Kind != rasvn.ListKind {
+				return svn.ErrRASvnMalformedData
+			}
+			err = rasvn.ParseTuple(item.List, "wl", &name, &params)
+		}
 		if err == io.EOF {
 			return nil
 		}

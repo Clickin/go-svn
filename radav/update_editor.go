@@ -1,6 +1,8 @@
 package radav
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -13,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
@@ -134,11 +137,11 @@ func (reporter *updateReporter) FinishReport(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	err = reporter.session.report(ctx, reportURL, body, func(decoder *xml.Decoder) error {
-		return reporter.session.driveEditor(ctx, decoder, reporter.editor, reporter.operation, reporter.textDeltas)
+	err = reporter.session.reportBody(ctx, reportURL, body, func(r *bufio.Reader) error {
+		return reporter.session.driveEditor(ctx, r, xml.NewDecoder(r), reporter.editor, reporter.operation, reporter.textDeltas)
 	})
 	if err != nil {
-		if abortErr := reporter.editor.AbortEdit(ctx); abortErr != nil {
+		if abortErr := editcleanup.Abort(ctx, reporter.editor); abortErr != nil {
 			return fmt.Errorf("%w; abort edit: %v", err, abortErr)
 		}
 	}
@@ -220,7 +223,7 @@ func (reporter *updateReporter) requestBody() []byte {
 	return []byte(body.String())
 }
 
-func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor, operation string, textDeltas bool) error {
+func (session *Session) driveEditor(ctx context.Context, r *bufio.Reader, decoder *xml.Decoder, editor delta.Editor, operation string, textDeltas bool) error {
 	explicitClose := operation == "replay"
 	// Serf processes inline deletions while skelta GETs are pending
 	// (libsvn_ra_serf/update.c:243-256,1846-1864). Queue batons, not bodies.
@@ -403,10 +406,7 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 				if len(stack) == 0 || stack[len(stack)-1].file == nil {
 					return malformed("txdelta without file")
 				}
-				var text string
-				if err := decoder.DecodeElement(&text, &value); err != nil {
-					return err
-				}
+				text := &deltaText{r: r, decoder: decoder}
 				checksum := attribute(value, "base-checksum")
 				if checksum == "" {
 					checksum = attribute(value, "checksum")
@@ -507,7 +507,77 @@ func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, e
 	return editor.CloseEdit(ctx)
 }
 
-func applyEncodedDelta(ctx context.Context, file delta.FileEditor, baseChecksum, encoded string) error {
+// encoding/xml buffers an entire run of character data. Share its ByteReader
+// for plain base64, leaving markup, CDATA and entities to the XML decoder.
+type deltaText struct {
+	r       *bufio.Reader
+	decoder *xml.Decoder
+	data    []byte
+	done    bool
+}
+
+func (d *deltaText) Read(p []byte) (int, error) {
+	for !d.done {
+		if len(d.data) > 0 {
+			n := copy(p, d.data)
+			d.data = d.data[n:]
+			return n, nil
+		}
+		if d.r != nil {
+			if _, err := d.r.Peek(1); err != nil {
+				if err == io.EOF {
+					err = io.ErrUnexpectedEOF
+				}
+				return 0, err
+			}
+			b, _ := d.r.Peek(d.r.Buffered())
+			if i := bytes.IndexAny(b, "<&"); i >= 0 {
+				b = b[:i]
+			}
+			if len(b) > 0 {
+				// Peek's slice expires on Discard, so copy before advancing.
+				n := copy(p, b)
+				d.r.Discard(n)
+				n = stripSpaces(p[:n])
+				if n > 0 {
+					return n, nil
+				}
+				continue
+			}
+			// Entity decoding can read ahead into the next tag.
+			if first, _ := d.r.Peek(1); first[0] == '&' {
+				d.r = nil
+			}
+		}
+		tok, err := d.decoder.Token()
+		if err != nil {
+			return 0, err
+		}
+		switch v := tok.(type) {
+		case xml.EndElement:
+			d.done = true
+		case xml.CharData:
+			d.data = v[:stripSpaces(v)]
+		case xml.StartElement:
+			return 0, malformed("unexpected element in text delta")
+		}
+	}
+	return 0, io.EOF
+}
+
+// base64.NewDecoder already skips CR and LF.
+func stripSpaces(p []byte) int {
+	n := 0
+	for _, c := range p {
+		if c != ' ' && c != '\t' {
+			p[n] = c
+			n++
+		}
+	}
+	return n
+}
+
+func applyEncodedDelta(ctx context.Context, file delta.FileEditor, baseChecksum string, encoded io.Reader) error {
 	var base *svn.Checksum
 	if baseChecksum != "" {
 		parsed, err := svn.ParseChecksum(baseChecksum)
@@ -520,7 +590,7 @@ func applyEncodedDelta(ctx context.Context, file delta.FileEditor, baseChecksum,
 	if err != nil {
 		return err
 	}
-	reader := base64.NewDecoder(base64.StdEncoding, strings.NewReader(strings.TrimSpace(encoded)))
+	reader := base64.NewDecoder(base64.StdEncoding, encoded)
 	windows, err := delta.NewSvndiffReader(reader)
 	if err != nil {
 		return err

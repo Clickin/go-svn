@@ -1,6 +1,7 @@
 package radav
 
 import (
+	"bufio"
 	"bytes"
 	"compress/zlib"
 	"context"
@@ -86,4 +87,31 @@ func FuzzMultistatusXML(fuzzer *testing.F) {
 			_, _ = versionedProps(successfulProperties(item))
 		}
 	})
+}
+
+func TestDriveRejectsBadDeltaBeforeReadingWholeElement(t *testing.T) {
+	body := strings.NewReader(`<S:update-report xmlns:S="svn:" send-all="true"><S:open-directory rev="1"><S:add-file name="f"><S:txdelta>` + strings.Repeat("A", 1<<20) + `</S:txdelta></S:add-file></S:open-directory></S:update-report>`)
+	r := bufio.NewReader(body)
+	err := (&Session{}).driveEditor(t.Context(), r, xml.NewDecoder(r), delta.Noop(), "update", true)
+	if err == nil || body.Len() < 512<<10 {
+		t.Fatalf("unread=%d err=%v", body.Len(), err)
+	}
+}
+
+func TestEditorDeltaXMLBoundaries(t *testing.T) {
+	for _, s := range []string{" U1ZOAA==  ", "U1Z<!--split-->OAA==", "U1ZOAA=&#61;", "<![CDATA[U1ZOAA==]]>"} {
+		r := bufio.NewReader(strings.NewReader("<delta>" + s + "</delta><next/>"))
+		decoder := xml.NewDecoder(r)
+		if _, err := decoder.Token(); err != nil {
+			t.Fatal(err)
+		}
+		text := &deltaText{r: r, decoder: decoder}
+		if err := applyEncodedDelta(t.Context(), &recordingDAVFile{editor: &recordingDAVEditor{}}, "", text); err != nil {
+			t.Errorf("%q: %v", s, err)
+			continue
+		}
+		if tok, err := decoder.Token(); err != nil || tok.(xml.StartElement).Name.Local != "next" {
+			t.Errorf("after %q: %v %v", s, tok, err)
+		}
+	}
 }

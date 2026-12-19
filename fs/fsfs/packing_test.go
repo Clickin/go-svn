@@ -43,8 +43,19 @@ func TestExternalPack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer before.reader.Close()
+	txn, err := f.BeginTxn(ctx, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if out, e := exec.Command("svnadmin", "pack", f.path).CombinedOutput(); e != nil {
 		t.Fatalf("%v: %s", e, out)
+	}
+
+	if _, err := txn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if f.minUnpackedRev.Load() != 4 {
+		t.Fatal("stale packing boundary")
 	}
 	if _, err := before.readRange(0, 1); err != nil {
 		t.Errorf("in-flight read: %v", err)

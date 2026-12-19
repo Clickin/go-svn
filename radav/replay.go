@@ -1,6 +1,7 @@
 package radav
 
 import (
+	"bufio"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -75,7 +77,8 @@ func (session *Session) replay(ctx context.Context, revision, lowWaterMark svn.R
 		xmlText(&body, "S:send-deltas", "0")
 	}
 	body.WriteString(`</S:replay-report>`)
-	err := session.report(ctx, target, []byte(body.String()), func(decoder *xml.Decoder) error {
+	err := session.reportBody(ctx, target, []byte(body.String()), func(r *bufio.Reader) error {
+		decoder := xml.NewDecoder(r)
 		token, err := replayTag(decoder)
 		if err != nil {
 			return err
@@ -94,10 +97,10 @@ func (session *Session) replay(ctx context.Context, revision, lowWaterMark svn.R
 			}
 			editor = opened
 		}
-		return session.driveEditor(ctx, decoder, editor, "replay", true)
+		return session.driveEditor(ctx, r, decoder, editor, "replay", true)
 	})
 	if err != nil && editor != nil {
-		if abortErr := editor.AbortEdit(ctx); abortErr != nil {
+		if abortErr := editcleanup.Abort(ctx, editor); abortErr != nil {
 			return fmt.Errorf("%w; abort edit: %v", err, abortErr)
 		}
 	}

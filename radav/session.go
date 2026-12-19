@@ -132,7 +132,14 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	if !session.info.Youngest.IsValid() {
 		return session.legacyLatestRevision(ctx)
 	}
-	return session.info.Youngest, nil
+	info, _, err := discover(ctx, session.transport, session.url)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	if !info.Youngest.IsValid() {
+		return svn.InvalidRevnum, svn.ErrRADAVResponseHeaderBadness
+	}
+	return info.Youngest, nil
 }
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
 	// libsvn_ra_serf/serf.c: serf__rev_proplist. A labelled VCC
@@ -291,4 +298,9 @@ func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.R
 func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
 	return session.unlock(ctx, pathTokens, breakLock, callback)
 }
-func (*Session) Close() error { return nil }
+func (session *Session) Close() error {
+	if session.transport != nil && session.transport.owned != nil {
+		session.transport.owned.CloseIdleConnections()
+	}
+	return nil
+}

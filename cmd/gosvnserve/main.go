@@ -218,9 +218,9 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 			return err
 		}
 		defer file.Close()
-		s.Logger = slog.New(logHandler{out: file})
+		s.Logger = slog.New(&logHandler{out: file})
 	} else if once && !quiet {
-		s.Logger = slog.New(logHandler{out: stderr})
+		s.Logger = slog.New(&logHandler{out: stderr})
 	}
 	if tunnel && *identity == "" {
 		u, err := user.Current()

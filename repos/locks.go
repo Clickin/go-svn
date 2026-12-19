@@ -136,11 +136,24 @@ func (repository *Repository) changeLocks(ctx context.Context, targets []lockTar
 		if unlock {
 			err = repository.fs.Unlock(ctx, target.path, target.token, force)
 		} else {
+			lockCtx := ctx
 			if checkRevision {
-				err = repository.checkLockTarget(ctx, target)
+				lockCtx = fsaccess.WithLockTarget(ctx, fsaccess.LockTarget{Revision: target.revision})
 			}
-			if err == nil {
-				lock, err = repository.fs.Lock(ctx, target.path, target.token, user, comment, expiration, force)
+			lock, err = repository.fs.Lock(lockCtx, target.path, target.token, user, comment, expiration, force)
+			if checkRevision {
+				switch err {
+				case svn.ErrFSNotFound:
+					code := svn.ErrFSNotFound
+					if target.revision.IsValid() {
+						code = svn.ErrFSOutOfDate
+					}
+					err = svn.NewError(code, fmt.Sprintf("Path '%s' doesn't exist in HEAD revision", target.path))
+				case svn.ErrFSOutOfDate:
+					err = svn.NewError(svn.ErrFSOutOfDate, fmt.Sprintf("Lock failed: newer version of '%s' exists", target.path))
+				case svn.ErrFSNotFile:
+					err = fmt.Errorf("%w: %s", svn.ErrFSNotFile, target.name)
+				}
 			}
 		}
 		if err == nil {
@@ -165,35 +178,4 @@ func (repository *Repository) changeLocks(ctx context.Context, targets []lockTar
 		return errors.Join(err, callbackErr)
 	}
 	return err
-}
-
-func (repository *Repository) checkLockTarget(ctx context.Context, target lockTarget) error {
-	root, _, err := repository.Root(ctx, svn.InvalidRevnum)
-	if err != nil {
-		return err
-	}
-	kind, err := root.CheckPath(ctx, target.path)
-	if err != nil {
-		return err
-	}
-	if kind == svn.NodeNone {
-		code := svn.ErrFSNotFound
-		if target.revision.IsValid() {
-			code = svn.ErrFSOutOfDate
-		}
-		return svn.NewError(code, fmt.Sprintf("Path '%s' doesn't exist in HEAD revision", target.path))
-	}
-	if kind != svn.NodeFile {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotFile, target.name)
-	}
-	if target.revision.IsValid() {
-		created, err := root.NodeCreatedRevision(ctx, target.path)
-		if err != nil {
-			return err
-		}
-		if created > target.revision {
-			return svn.NewError(svn.ErrFSOutOfDate, fmt.Sprintf("Lock failed: newer version of '%s' exists", target.path))
-		}
-	}
-	return nil
 }

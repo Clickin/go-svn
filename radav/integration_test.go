@@ -88,7 +88,15 @@ func TestSessionAgainstHTTPD(t *testing.T) {
 						LatestTime: time.Date(2020, 1, 5, 0, 0, 0, 0, time.UTC), RevProp: "svn:log", RevValue: "delete executable",
 					})
 					writeURL := strings.TrimSuffix(server.URL, "/") + "/write"
+					observer := open(writeURL)(t)
+					defer observer.Close()
+					if head, err := observer.LatestRevision(t.Context()); err != nil || head != 0 {
+						t.Fatalf("initial HEAD: %d, %v", head, err)
+					}
 					conformance.RunWrites(t, conformance.WriteFixture{Open: open(writeURL), RootURL: writeURL})
+					if head, err := observer.LatestRevision(t.Context()); err != nil || head <= 0 {
+						t.Fatalf("HEAD after second session committed: %d, %v", head, err)
+					}
 					if output, err := exec.Command(svnadmin, "verify", "--quiet", writeRepository).CombinedOutput(); err != nil {
 						t.Fatalf("svnadmin verify: %v:\n%s", err, output)
 					}

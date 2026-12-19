@@ -30,7 +30,7 @@ type Server struct {
 
 	// Optional net.Conn deadlines. Zero leaves the corresponding I/O unrestricted.
 	HandshakeTimeout time.Duration // Total greeting through initial authentication.
-	IdleTimeout      time.Duration // Per read after the handshake.
+	IdleTimeout      time.Duration // Inactivity after the handshake.
 	WriteTimeout     time.Duration // Per write, including during the handshake.
 	MaxAuthAttempts  int           // Attempts per authentication exchange; zero is unlimited.
 
@@ -131,7 +131,12 @@ func (c *timedConn) Write(b []byte) (int, error) {
 			return 0, err
 		}
 	}
-	return c.Conn.Write(b)
+	n, err := c.Conn.Write(b)
+	// During an editor drive the peer's final status read runs concurrently.
+	if n > 0 && err == nil && c.handshake.IsZero() && c.idle > 0 {
+		err = c.SetReadDeadline(time.Now().Add(c.idle))
+	}
+	return n, err
 }
 
 // ServeConn serves a single stream, closing it on return or cancellation if

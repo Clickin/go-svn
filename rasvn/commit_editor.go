@@ -107,11 +107,20 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) (resultErr error) {
 		_ = editor.writeCommand("abort-edit")
 		return normalizeContextError(ctx, err)
 	}
+	stop, err := editor.conn.interruptOnCancel(ctx)
+	if err != nil {
+		_ = editor.conn.closeStream()
+		return err
+	}
 	if err := editor.conn.authenticate(ctx); err != nil {
+		stop()
+		_ = editor.conn.closeStream()
 		return normalizeContextError(ctx, err)
 	}
 	item, err := editor.conn.reader.Decode()
+	stop()
 	if err != nil {
+		_ = editor.conn.closeStream()
 		return normalizeContextError(ctx, err)
 	}
 	info, err := parseCommitInfo(item, editor.repositoryURL)
@@ -140,6 +149,9 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) (resultErr error) {
 func (editor *commitEditor) finish(ctx context.Context, command string) (resultErr error) {
 	stop, err := editor.conn.interruptOnCancel(ctx)
 	if err != nil {
+		_ = editor.conn.closeStream()
+		<-editor.response
+		editor.response = nil
 		return err
 	}
 	defer stop()
@@ -150,8 +162,15 @@ func (editor *commitEditor) finish(ctx context.Context, command string) (resultE
 		select {
 		case writeErr = <-written:
 			written = nil
+			if writeErr != nil {
+				_ = editor.conn.closeStream()
+			}
 		case responseErr = <-editor.response:
 			editor.response = nil
+			var peer *svn.Error
+			if responseErr != nil && !errors.As(responseErr, &peer) {
+				_ = editor.conn.closeStream()
+			}
 		}
 	}
 	var peer *svn.Error
@@ -164,6 +183,10 @@ func (editor *commitEditor) finish(ctx context.Context, command string) (resultE
 func (editor *commitEditor) pendingResponse() error {
 	select {
 	case err := <-editor.response:
+		var peer *svn.Error
+		if !errors.As(err, &peer) {
+			_ = editor.conn.closeStream()
+		}
 		if err == nil {
 			return malformed("successful edit response arrived before close-edit")
 		}

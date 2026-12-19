@@ -241,3 +241,59 @@ func TestPermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestLargeLockMany(t *testing.T) {
+	var input strings.Builder
+	input.WriteString(hello + "( EXTERNAL ( ) ) ( lock-many ( ( ) false ( ")
+	for i := range 5000 {
+		fmt.Fprintf(&input, "( 5:%05d ( ) ) ", i)
+	}
+	input.WriteString(") ) ) ")
+	c := connection{reader: rasvn.NewLimitedReader(strings.NewReader(input.String()), 1<<20), writer: rasvn.NewWriter(io.Discard), tunnelUser: "alice"}
+	if err := c.handshake(t.Context(), newServer(t)); err != nil {
+		t.Fatal(err)
+	}
+	defer c.session.Close()
+	if err := c.commands(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHandshakeStringLimit(t *testing.T) {
+	c := connection{reader: rasvn.NewReader(strings.NewReader("( 2 ( ) 70000:" + strings.Repeat("a", 70000) + " ) ")), writer: rasvn.NewWriter(io.Discard)}
+	if err := c.handshake(t.Context(), newServer(t)); !errors.Is(err, svn.ErrRASvnMalformedData) {
+		t.Fatal(err)
+	}
+}
+
+func TestDriveIdleTimeout(t *testing.T) {
+	server, client := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	c := timedConn{Conn: server, idle: 200 * time.Millisecond}
+	peer := editPeer{c: &connection{reader: rasvn.NewReader(&c), writer: rasvn.NewWriter(&c)}}
+	go io.Copy(io.Discard, client)
+	block := make([]byte, 64<<10)
+	for range 16 {
+		if err := peer.pending(); err != nil {
+			t.Fatalf("active drive: %v", err)
+		}
+		time.Sleep(25 * time.Millisecond)
+		if err := peer.c.reply("w(cs)", "textdelta-chunk", "f", block); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := peer.pending(); err != nil {
+		t.Fatal(err)
+	}
+	client.SetWriteDeadline(time.Now().Add(time.Second))
+	if _, err := io.WriteString(client, "( success ( ) ) "); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.finish(t.Context(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal(err)
+	}
+}

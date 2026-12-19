@@ -44,8 +44,9 @@ func TestCommitTokens(t *testing.T) {
 func TestCommitWire(t *testing.T) {
 	s := newServer(t)
 	ctx := t.Context()
+	msg := strings.Repeat("x", 200<<10)
 	input := hello + "( EXTERNAL ( ) ) " +
-		"( commit ( 3:msg ) ) ( open-root ( ( 0 ) 1:r ) ) ( add-dir ( 1:d 1:r 1:d ( ) ) ) ( close-dir ( 1:d ) ) ( close-dir ( 1:r ) ) ( close-edit ( ) ) " +
+		"( commit ( 204800:" + msg + " ) ) ( open-root ( ( 0 ) 1:r ) ) ( add-dir ( 1:d 1:r 1:d ( ) ) ) ( close-dir ( 1:d ) ) ( close-dir ( 1:r ) ) ( close-edit ( ) ) " +
 		"( commit ( 0: ( ) true ) ) ( abort-edit ( ) ) ( get-latest-rev ( ) ) "
 	var out bytes.Buffer
 	c := connection{reader: rasvn.NewReader(strings.NewReader(input)), writer: rasvn.NewWriter(&out), tunnelUser: "alice"}
@@ -63,7 +64,7 @@ func TestCommitWire(t *testing.T) {
 		t.Fatal(out.String())
 	}
 	props, err := c.session.RevProps(ctx, 1)
-	if err != nil || string(props["svn:log"]) != "msg" {
+	if err != nil || string(props["svn:log"]) != msg {
 		t.Fatalf("%v: %v", props, err)
 	}
 }

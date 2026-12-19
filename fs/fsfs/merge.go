@@ -3,6 +3,7 @@ package fsfs
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path"
 	"strings"
 
@@ -34,9 +35,11 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 		return err
 	}
 	latest := rootValue.(*Root)
-	if err := mergeTxnDirectory(ctx, transaction.root.node, latest, "/"); err != nil {
+	merged := *transaction.root.node
+	if err := mergeTxnDirectory(ctx, &merged, latest, "/"); err != nil {
 		return err
 	}
+	transaction.root.node = &merged
 	transaction.base = youngest
 	return nil
 }
@@ -94,6 +97,8 @@ func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePat
 	if err != nil {
 		return err
 	}
+	// Only copy directories and dirty children touched by the merge.
+	node.children = maps.Clone(node.children)
 	// tree.c:merge leaves the target alone when the source ID is unchanged.
 	for name := range ancestor {
 		if _, exists := entries[name]; !exists {
@@ -106,7 +111,9 @@ func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePat
 		}
 		childPath := path.Join(nodePath, name)
 		if child := node.children[name]; child != nil && child.dirty {
-			if err := mergeTxnDirectory(ctx, child, latest, childPath); err != nil {
+			copyChild := *child
+			node.children[name] = &copyChild
+			if err := mergeTxnDirectory(ctx, &copyChild, latest, childPath); err != nil {
 				return err
 			}
 			continue

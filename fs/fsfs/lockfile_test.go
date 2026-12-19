@@ -3,9 +3,12 @@ package fsfs
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestWithWriteLockSerializes(t *testing.T) {
@@ -61,5 +64,27 @@ func TestWithWriteLockRejectsCancelledContext(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || called {
 		t.Fatalf("error = %v, action called = %t", err, called)
+	}
+}
+
+func TestExternalLockCancellation(t *testing.T) {
+	if name := os.Getenv("SVN_TEST_LOCK"); name != "" {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		if err := withWriteLock(ctx, name, func() error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		return
+	}
+	name := filepath.Join(t.TempDir(), "write-lock")
+	err := withWriteLock(t.Context(), name, func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestExternalLockCancellation$")
+		cmd.Env = append(os.Environ(), "SVN_TEST_LOCK="+name)
+		return cmd.Run()
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
