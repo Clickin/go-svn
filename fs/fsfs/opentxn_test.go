@@ -67,6 +67,7 @@ func TestOpenTxn(t *testing.T) {
 		txnOK(t, r.MakeFile(ctx, "/a/g"))
 		txnOK(t, r.Delete(ctx, "/a/g"))
 		if again {
+			txnOK(t, f.Close())
 			old := tx
 			tx = reopen(t, repo, tx.Name())
 			r, err = tx.Root(ctx)
@@ -258,9 +259,7 @@ func TestOpenTxnInterruptedProto(t *testing.T) {
 	txnOK(t, err)
 	txnOK(t, r.MakeFile(ctx, "/a"))
 	txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("first")))
-	if f.cache == nil {
-		t.Fatal("expected filesystem to retain rep-cache across transaction handoff")
-	}
+	txnOK(t, f.Close())
 	file := tx.(*Transaction).protorevPath()
 	txnOK(t, appendFile(file, []byte("partial delta")))
 	tx = reopen(t, f.Path(), tx.Name())
@@ -287,6 +286,7 @@ func TestOpenTxnPhysical(t *testing.T) {
 	txnOK(t, r.MakeFile(ctx, "/a"))
 	txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("old")))
 	txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("new")))
+	txnOK(t, f.Close())
 	tx = reopen(t, repo, tx.Name())
 	_, err = tx.Commit(ctx, nil, false)
 	txnOK(t, err)

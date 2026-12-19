@@ -31,6 +31,9 @@ type Transaction struct {
 	nextCopy   int64
 	changeSize int64
 
+	batchReps  bool // OpenTxn may serve just one DAV request, unlike BeginTxn.
+	deltaBases map[*os.File]struct{}
+
 	legacyIDs     map[string]string
 	legacyChanges os.FileInfo // Pre-1.5 transaction names can be reused.
 
@@ -67,7 +70,7 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 			return fmt.Errorf("%w: invalid transaction sequence", svn.ErrFSCorrupt)
 		}
 		name := strconv.FormatInt(int64(base), 10) + "-" + strconv.FormatInt(sequence, 36)
-		transaction = &Transaction{filesystem: filesystem, name: name, base: base}
+		transaction = &Transaction{filesystem: filesystem, name: name, base: base, batchReps: true}
 		if createErr := transaction.create(ctx); createErr != nil {
 			return createErr
 		}
@@ -135,6 +138,7 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 }
 
 func (transaction *Transaction) Abort(ctx context.Context) error {
+	defer transaction.filesystem.Close()
 	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
@@ -240,6 +244,11 @@ func (transaction *Transaction) finishRemoval() error {
 }
 
 func (transaction *Transaction) removeData() error {
+	// A failed edit may abandon a window handler without calling Close.
+	for base := range transaction.deltaBases {
+		base.Close()
+	}
+	transaction.deltaBases = nil
 	if transaction.filesystem.format.Number < 3 {
 		// Invalidate under lock; Windows needs rev-lock closed before removing the directory.
 		return os.Remove(transaction.path("changes"))

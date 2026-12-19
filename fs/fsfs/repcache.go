@@ -154,6 +154,10 @@ func (t *Transaction) sharedRep(ctx context.Context, fresh repCandidate, props m
 		if err == nil {
 			err = fs.cache.QueryRowContext(ctx, `SELECT revision,offset,size,expanded_size FROM rep_cache WHERE hash=?`, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
 		}
+		// Property lookups always run inside Commit, even on a resumed txn.
+		if !t.batchReps && props == nil {
+			fs.closeRepCache()
+		}
 		fs.cacheMu.Unlock()
 		if err == nil {
 			head, err := t.filesystem.YoungestRevision(ctx)
