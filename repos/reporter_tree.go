@@ -1,7 +1,6 @@
 package repos
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"path"
@@ -217,21 +216,9 @@ func (b *Report) optimalOrder(ctx context.Context, to string, entries map[string
 		slices.Sort(names)
 		return names, nil
 	}
-	ids := make(map[string]fsfs.ID, len(entries))
-	for _, name := range names {
-		node, err := b.root.(*fsfs.Root).NodeRevisionAt(ctx, path.Join(to, name))
-		if err != nil {
-			return nil, err
-		}
-		ids[name] = node.ID
+	if err := b.root.(*fsfs.Root).SortDirEntries(ctx, to, names); err != nil {
+		return nil, err
 	}
-	slices.SortFunc(names, func(x, y string) int {
-		a, c := ids[x], ids[y]
-		if a.Revision != c.Revision {
-			return cmp.Compare(c.Revision, a.Revision)
-		}
-		return cmp.Compare(a.Item, c.Item)
-	})
 	return names, nil
 }
 

@@ -2,6 +2,7 @@ package fsfs
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -10,8 +11,8 @@ import (
 	"hash"
 	"hash/fnv"
 	"io"
-	"os"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -68,15 +69,44 @@ func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirE
 	return result, nil
 }
 
-func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.Writer) error {
+// SortDirEntries orders a subset of directory names by physical location
+// (libsvn_fs_fs/pack.c:649) without opening each child node.
+func (root *Root) SortDirEntries(ctx context.Context, nodePath string, names []string) error {
 	node, err := root.nodeAt(ctx, nodePath)
 	if err != nil {
 		return err
 	}
-	if node.Kind != svn.NodeFile {
-		return fmt.Errorf("%w: %s is not a file", svn.ErrFSNotFile, nodePath)
+	entries, err := root.directoryEntries(ctx, node)
+	if err != nil {
+		return err
 	}
-	return root.filesystem.writeRepresentation(ctx, node.Text, writer)
+	slices.SortFunc(names, func(x, y string) int {
+		a, b := entries[x].id, entries[y].id
+		if a.Revision != b.Revision {
+			return cmp.Compare(b.Revision, a.Revision)
+		}
+		return cmp.Compare(a.Item, b.Item)
+	})
+	return nil
+}
+
+func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.Writer) error {
+	rep, err := root.fileRep(ctx, nodePath)
+	if err != nil {
+		return err
+	}
+	return root.filesystem.writeRepresentation(ctx, rep, writer)
+}
+
+func (root *Root) fileRep(ctx context.Context, nodePath string) (*Representation, error) {
+	node, err := root.nodeAt(ctx, nodePath)
+	if err != nil {
+		return nil, err
+	}
+	if node.Kind != svn.NodeFile {
+		return nil, fmt.Errorf("%w: %s is not a file", svn.ErrFSNotFile, nodePath)
+	}
+	return node.Text, nil
 }
 
 func (root *Root) FileLength(ctx context.Context, nodePath string) (int64, error) {
@@ -425,72 +455,84 @@ func (root *Root) collectMergeinfo(ctx context.Context, nodePath string, descend
 }
 
 func (root *Root) GetFileDelta(ctx context.Context, source fsapi.Root, sourcePath, targetPath string) (delta.WindowReader, error) {
-	target, err := root.fileTemp(ctx, targetPath)
+	rep, err := root.fileRep(ctx, targetPath)
 	if err != nil {
 		return nil, err
 	}
-	files := []*os.File{target}
-	var base io.Reader
-	if source != nil {
-		baseFile, err := rootToTemp(ctx, source, sourcePath)
+	target, err := root.filesystem.openBase(ctx, rep)
+	if err != nil {
+		return nil, err
+	}
+	reader := &cleanupWindowReader{target: target}
+	var dest io.Reader
+	if target != nil {
+		if source == nil && target.windows != nil && target.parent == nil {
+			reader.WindowReader = target
+			return reader, nil
+		}
+		dest = target
+	}
+	if src, ok := source.(*Root); ok {
+		base, err := src.fileRep(ctx, sourcePath)
 		if err != nil {
-			closeTempFiles(files)
+			target.close()
 			return nil, err
 		}
-		files = append(files, baseFile)
-		base = baseFile
+		// cached_data.c:2476: reuse the stored delta only for the same base.
+		if target != nil && target.parent != nil && base != nil && src.filesystem == root.filesystem {
+			if b := target.header.base; b.Revision == base.Revision && b.Item == base.Item && b.Length == base.Length {
+				target.parent.verify(base)
+				reader.WindowReader = target
+				return reader, nil
+			}
+		}
+		if base != nil {
+			stream, err := src.filesystem.openBase(ctx, base)
+			if err != nil {
+				target.close()
+				return nil, err
+			}
+			reader.source = stream
+		}
+	} else if source != nil {
+		pr, pw := io.Pipe()
+		reader.source = pr
+		go func() { pw.CloseWithError(source.FileContents(ctx, sourcePath, pw)) }()
 	}
-	return &cleanupWindowReader{WindowReader: delta.NewTxDeltaStream(base, target), files: files}, nil
-}
-
-func (root *Root) fileTemp(ctx context.Context, nodePath string) (*os.File, error) {
-	return rootToTemp(ctx, root, nodePath)
-}
-
-func rootToTemp(ctx context.Context, root fsapi.Root, nodePath string) (*os.File, error) {
-	file, err := os.CreateTemp("", "go-svn-fsfs-delta-*")
-	if err != nil {
-		return nil, err
-	}
-	if err := root.FileContents(ctx, nodePath, file); err != nil {
-		file.Close()
-		os.Remove(file.Name())
-		return nil, err
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		file.Close()
-		os.Remove(file.Name())
-		return nil, err
-	}
-	return file, nil
+	reader.WindowReader = delta.NewTxDeltaStream(reader.source, dest)
+	return reader, nil
 }
 
 type cleanupWindowReader struct {
 	delta.WindowReader
-	files []*os.File
+	target *baseStream
+	source io.Reader
 }
 
 func (reader *cleanupWindowReader) NextWindow() (*delta.Window, error) {
 	window, err := reader.WindowReader.NextWindow()
 	if err != nil {
+		if err == io.EOF && reader.source != nil {
+			if _, e := io.Copy(io.Discard, reader.source); e != nil {
+				err = e
+			}
+		}
 		reader.Close()
 	}
 	return window, err
 }
 
-// Close also releases the temporary files if an editor stops before EOF.
 func (reader *cleanupWindowReader) Close() error {
-	closeTempFiles(reader.files)
-	reader.files = nil
-	return nil
-}
-
-func closeTempFiles(files []*os.File) {
-	for _, file := range files {
-		name := file.Name()
-		file.Close()
-		os.Remove(name)
+	reader.target.close()
+	reader.target = nil
+	switch s := reader.source.(type) {
+	case *baseStream:
+		s.close()
+	case *io.PipeReader:
+		s.Close()
 	}
+	reader.source = nil
+	return nil
 }
 
 type directoryEntry struct {

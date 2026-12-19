@@ -248,6 +248,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	defer repo.Close()
 	root := uri(mount)
 	base := "http://localhost" + root
 	s, e := ralocal.NewSession(repo, base, base)
