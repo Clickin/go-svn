@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"strings"
 
@@ -23,6 +24,9 @@ type baseStream struct {
 	view, pending []byte
 	offset        int64
 	done          bool
+	rep           *Representation
+	md, sha       hash.Hash
+	count         int64
 }
 
 func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, error) {
@@ -33,7 +37,11 @@ func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, e
 	if err != nil {
 		return nil, err
 	}
-	return fs.openStream(ctx, h)
+	stream, err := fs.openStream(ctx, h)
+	if err == nil {
+		stream.verify(rep)
+	}
+	return stream, err
 }
 
 func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStream, error) {
@@ -77,39 +85,87 @@ func (r *baseStream) close() {
 	}
 }
 
+func (r *baseStream) verify(rep *Representation) {
+	r.rep, r.md, r.sha = rep, md5.New(), sha1.New()
+}
+
+func (r *baseStream) record(p []byte) {
+	if r.rep != nil {
+		r.count += int64(len(p))
+		r.md.Write(p)
+		r.sha.Write(p)
+	}
+}
+
+func (r *baseStream) finish() error {
+	r.done = true
+	if err := r.header.finish(); err != nil {
+		return err
+	}
+	// Even a shorter target must validate the unused tail and ENDREP of its base.
+	if r.parent != nil {
+		if _, err := io.Copy(io.Discard, r.parent); err != nil {
+			return err
+		}
+	}
+	if rep := r.rep; rep != nil {
+		if rep.ExpandedSize >= 0 && r.count != rep.ExpandedSize {
+			return fmt.Errorf("%w: representation expanded to %d bytes, want %d", svn.ErrFSCorrupt, r.count, rep.ExpandedSize)
+		}
+		if rep.MD5 != "" && !strings.EqualFold(hex.EncodeToString(r.md.Sum(nil)), rep.MD5) {
+			return fmt.Errorf("%w: representation MD5 mismatch", svn.ErrChecksumMismatch)
+		}
+		if rep.SHA1 != "" && !strings.EqualFold(hex.EncodeToString(r.sha.Sum(nil)), rep.SHA1) {
+			return fmt.Errorf("%w: representation SHA1 mismatch", svn.ErrChecksumMismatch)
+		}
+	}
+	return io.EOF
+}
+
+// NextWindow passes stored instructions through while checking their fulltext.
+func (r *baseStream) NextWindow() (*delta.Window, error) {
+	if r.done {
+		return nil, io.EOF
+	}
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+	w, err := r.windows.NextWindow()
+	if err == io.EOF {
+		return nil, r.finish()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = r.next(w); err != nil {
+		return nil, err
+	}
+	r.record(r.pending)
+	return w, nil
+}
+
 func (r *baseStream) Read(p []byte) (int, error) {
 	if r.done {
 		return 0, io.EOF
 	}
-	for len(r.pending) == 0 {
+	if r.header.plain {
 		if err := r.ctx.Err(); err != nil {
 			return 0, err
 		}
-		if r.header.plain {
-			n, err := r.header.data.Read(p)
-			if err != io.EOF {
-				return n, err
-			}
-			if n != 0 {
+		n, err := r.header.data.Read(p)
+		r.record(p[:n])
+		if err == io.EOF {
+			if n > 0 {
 				return n, nil
 			}
-		} else {
-			w, err := r.windows.NextWindow()
-			if err == nil {
-				if err = r.next(w); err != nil {
-					return 0, err
-				}
-				continue
-			}
-			if err != io.EOF {
-				return 0, err
-			}
+			err = r.finish()
 		}
-		if err := r.header.finish(); err != nil {
+		return n, err
+	}
+	for len(r.pending) == 0 {
+		if _, err := r.NextWindow(); err != nil {
 			return 0, err
 		}
-		r.done = true
-		return 0, io.EOF
 	}
 	n := copy(p, r.pending)
 	r.pending = r.pending[n:]
@@ -159,18 +215,9 @@ func (t *Transaction) sendDelta(ctx context.Context, base *Representation, targe
 		return svn.Checksum{}, err
 	}
 	defer stream.close()
-	md, sha := md5.New(), sha1.New()
-	count := &countingWriter{writer: io.MultiWriter(md, sha)}
-	source := io.TeeReader(stream, count)
-	sum, err := delta.SendStream(source, target, encoder)
-	if err != nil {
-		return sum, err
+	sum, err := delta.SendStream(stream, target, encoder)
+	if err == nil {
+		_, err = io.Copy(io.Discard, stream)
 	}
-	if _, err = io.Copy(io.Discard, source); err != nil {
-		return sum, err
-	}
-	if count.count != base.ExpandedSize || base.MD5 != "" && !strings.EqualFold(base.MD5, hex.EncodeToString(md.Sum(nil))) || base.SHA1 != "" && !strings.EqualFold(base.SHA1, hex.EncodeToString(sha.Sum(nil))) {
-		return sum, fmt.Errorf("%w: delta base", svn.ErrChecksumMismatch)
-	}
-	return sum, nil
+	return sum, err
 }

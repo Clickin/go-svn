@@ -28,12 +28,13 @@ import (
 )
 
 type Session struct {
-	repository  *repos.Repository
-	rootURL     string
-	url         string
-	base        string
-	authz       AuthzFunc
-	credentials *auth.Baton
+	repository     *repos.Repository
+	rootURL        string
+	url            string
+	base           string
+	authz          AuthzFunc
+	credentials    *auth.Baton
+	ownsRepository bool
 }
 
 func init() { ra.Register("file", open) }
@@ -80,6 +81,7 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	if callbacks != nil {
 		session.credentials = &callbacks.Auth
 	}
+	session.ownsRepository = true
 	// Historically file sessions expose the decoded child path in their URL.
 	if base != "" && !strings.ContainsAny(base, "#?") {
 		session.url = rootURL + "/" + base
@@ -701,7 +703,12 @@ func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string
 	})
 }
 
-func (*Session) Close() error { return nil }
+func (s *Session) Close() error {
+	if s.ownsRepository {
+		return s.repository.Close()
+	}
+	return nil
+}
 
 func (session *Session) join(name string) string { return clean(path.Join(session.base, name)) }
 

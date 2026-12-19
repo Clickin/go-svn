@@ -1,0 +1,198 @@
+package fsfs
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func TestStoredAndGeneratedDeltas(t *testing.T) {
+	ctx := t.Context()
+	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{ShardSize: 3})
+	txnOK(t, err)
+	defer f.Close()
+	data := bytes.Repeat([]byte("abcdef"), 50000)
+	cacheCommit(t, f, data, "/a", "/shared")
+	db := f.cache
+	tx, err := f.BeginTxn(ctx, 1)
+	txnOK(t, err)
+	root, err := tx.Root(ctx)
+	txnOK(t, err)
+	want := data[1 : len(data)/2]
+	txnOK(t, root.ApplyText(ctx, "/a", bytes.NewReader(want)))
+	_, err = tx.Commit(ctx, nil, false)
+	txnOK(t, err)
+	if db == nil || db != f.cache || db.Stats().OpenConnections != 1 {
+		t.Fatal("expected one persistent rep-cache connection")
+	}
+	src, err := f.RevisionRoot(ctx, 1)
+	txnOK(t, err)
+	dst, err := f.RevisionRoot(ctx, 2)
+	txnOK(t, err)
+	// Exercise the same stream through a pack when stock tools are available.
+	if admin, err := exec.LookPath("svnadmin"); err == nil {
+		if out, err := exec.Command(admin, "pack", f.path).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		txnOK(t, f.Verify(ctx, 0, 2))
+	}
+	// A read must not need a writable temporary directory.
+	for _, key := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(key, filepath.Join(f.path, "missing"))
+	}
+	var full bytes.Buffer
+	txnOK(t, dst.FileContents(ctx, "/a", &full))
+	if !bytes.Equal(full.Bytes(), want) {
+		t.Fatal("wrong expanded contents")
+	}
+	for _, tc := range []struct {
+		from, to       fs.Root
+		source, target []byte
+		stored         bool
+	}{
+		{nil, src, nil, data, true}, {src, dst, data, want, true}, {dst, src, data, data, false}, {nil, dst, nil, want, false},
+	} {
+		stream, err := tc.to.GetFileDelta(ctx, tc.from, "/shared", "/a")
+		txnOK(t, err)
+		if _, stored := stream.(*cleanupWindowReader).WindowReader.(*baseStream); stored != tc.stored {
+			t.Fatalf("stored=%v, want %v", stored, tc.stored)
+		}
+		var out bytes.Buffer
+		_, err = delta.Apply(bytes.NewReader(tc.source), &out, stream, nil)
+		txnOK(t, err)
+		if !bytes.Equal(out.Bytes(), tc.target) {
+			t.Fatal("wrong delta result")
+		}
+	}
+	stream, err := dst.GetFileDelta(ctx, src, "/a", "/a")
+	txnOK(t, err)
+	// Force a bad checksum on the stored path; it must not be bypassed.
+	r := stream.(*cleanupWindowReader)
+	rep := *r.target.rep
+	rep.SHA1 = "bad"
+	r.target.rep = &rep
+	_, err = delta.Apply(bytes.NewReader(data), io.Discard, stream, nil)
+	if !errors.Is(err, svn.ErrChecksumMismatch) {
+		t.Fatal(err)
+	}
+	txnOK(t, f.Close())
+	if db.Ping() == nil {
+		t.Fatal("rep cache still open")
+	}
+}
+
+func TestCommitConfiguredPages(t *testing.T) {
+	ctx := t.Context()
+	repo := concurrentRepo(t).path
+	config := filepath.Join(repo, "db", "fsfs.conf")
+	txnOK(t, os.WriteFile(config, []byte("[io]\nl2p-page-size = 4\np2l-page-size = 1\n"), 0644))
+	f, err := Open(ctx, repo)
+	txnOK(t, err)
+	defer f.Close()
+	data := make([]byte, 8192)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for i := range data {
+		data[i] = byte(rng.Uint32())
+	}
+	cacheCommit(t, f, data, "/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h")
+	txnOK(t, f.Verify(ctx, 0, 1))
+	file, err := f.openRevision(1)
+	txnOK(t, err)
+	defer file.reader.Close()
+	pages := file.index.revisions[0]
+	if len(pages) < 2 || file.index.pageSize != 4 {
+		t.Fatal(pages)
+	}
+	var total int64
+	for _, p := range pages {
+		total += p.entries
+	}
+	footer := file.index.footer
+	raw, err := file.readRange(footer.p2lOffset, footer.p2lOffset+32)
+	txnOK(t, err)
+	v := varintReader{data: raw[len("P2L-INDEX\n"):]}
+	_, err = v.unsigned()
+	txnOK(t, err)
+	_, err = v.unsigned()
+	txnOK(t, err)
+	size, err := v.unsigned()
+	txnOK(t, err)
+	count, err := v.unsigned()
+	txnOK(t, err)
+	if size != 1024 || count < 8 {
+		t.Fatal(size, count)
+	}
+	t.Logf("L2P: %d entries, %d pages; P2L: %d bytes, %d pages", total, len(pages), footer.l2pOffset, count)
+	root, err := f.RevisionRoot(ctx, 1)
+	txnOK(t, err)
+	var got bytes.Buffer
+	txnOK(t, root.FileContents(ctx, "/h", &got))
+	if !bytes.Equal(got.Bytes(), data) {
+		t.Fatal("wrong contents")
+	}
+	t.Run("svnadmin", func(t *testing.T) {
+		if _, err := exec.LookPath("svnadmin"); err != nil {
+			t.Skip(err)
+		}
+		if out, err := exec.Command("svnadmin", "verify", f.path).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	})
+}
+
+func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
+	ctx := t.Context()
+	f := concurrentRepo(t)
+	defer f.Close()
+	cacheCommit(t, f, []byte("abc"), "/a", "/b")
+	tx, err := f.BeginTxn(ctx, 1)
+	txnOK(t, err)
+	defer tx.Abort(ctx)
+	root := tx.(*Transaction).root
+	_, err = root.DirEntries(ctx, "/")
+	txnOK(t, err)
+	bad := svn.Sum(svn.ChecksumMD5, []byte("other"))
+	if _, err = root.ApplyTextDelta(ctx, "/a", &bad); !errors.Is(err, svn.ErrChecksumMismatch) {
+		t.Fatal(err)
+	}
+	if root.node.children["a"].lazy || !root.node.children["b"].lazy {
+		t.Fatal("should read only a")
+	}
+	h, err := root.ApplyTextDelta(ctx, "/a", nil)
+	txnOK(t, err)
+	if err = h.Window(&delta.Window{SourceLength: 4}); !errors.Is(err, svn.ErrSvndiffInvalidOps) {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"source-", "delta-"} {
+		names, err := filepath.Glob(tx.(*Transaction).path(prefix + "*"))
+		txnOK(t, err)
+		if len(names) != 0 {
+			t.Fatal(names)
+		}
+	}
+}
+
+func TestIndexedConflicts(t *testing.T) {
+	local := map[string]fs.PathChange{"/a/b": {Kind: fs.ChangeDelete}, "/foo": {Kind: fs.ChangeModify, TextModified: true}}
+	parents := changedParents(local)
+	for _, tc := range []struct {
+		name string
+		kind fs.ChangeKind
+		want string
+	}{
+		{"/", fs.ChangeDelete, "/"}, {"/a", fs.ChangeReplace, "/a"}, {"/a", fs.ChangeModify, ""}, {"/a/b/c", fs.ChangeAdd, "/a/b"}, {"/a/bb", fs.ChangeDelete, ""}, {"/foo", fs.ChangeModify, ""}, {"/foo", fs.ChangeDelete, "/foo"},
+	} {
+		if got := conflictPath(local, parents, tc.name, fs.PathChange{Kind: tc.kind, PropsModified: true}); got != tc.want {
+			t.Errorf("%s: got %q want %q", tc.name, got, tc.want)
+		}
+	}
+}

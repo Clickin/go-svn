@@ -232,7 +232,7 @@ func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writ
 	if err != nil {
 		return err
 	}
-	return t.filesystem.expand(ctx, node.text, h, w, 0)
+	return t.filesystem.expand(ctx, node.text, h, w)
 }
 
 func (b *commitBuilder) container(ctx context.Context, node *txnNode, kind uint64, content []byte) (*Representation, error) {

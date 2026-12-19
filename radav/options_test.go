@@ -64,6 +64,9 @@ func TestOpenDiscoversRedirectedRepository(t *testing.T) {
 	if r, err := session.LatestRevision(t.Context()); r != 13 || err != nil {
 		t.Fatalf("after external commit: %d %v", r, err)
 	}
+	if capable, _ := session.HasCapability(t.Context(), ra.CapabilityCommitRevprops); !capable {
+		t.Fatal("missing commit-revprops")
+	}
 	if capable, _ := session.HasCapability(context.Background(), ra.CapabilityDepth); !capable {
 		t.Fatal("depth capability not discovered")
 	}

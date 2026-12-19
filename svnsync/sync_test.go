@@ -12,9 +12,20 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/inmem"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
+	"github.com/otuschhoff/go-svn/radav"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestDAVCommitRevprops(t *testing.T) {
+	session := new(radav.Session)
+	capable, err := session.HasCapability(t.Context(), ra.CapabilityCommitRevprops)
+	check(t, err)
+	props := svn.Props{"custom": []byte("one"), "custom:second": []byte("two")}
+	if after := filter(props, capable, false); len(after) != 0 {
+		t.Fatalf("%d unnecessary post-commit revprop writes", len(after))
+	}
+}
 
 func check(t *testing.T, err error) {
 	t.Helper()

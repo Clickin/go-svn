@@ -4,16 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"strconv"
 	"strings"
 
-	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -28,72 +24,28 @@ type representationHeader struct {
 }
 
 func (filesystem *FS) writeRepresentation(ctx context.Context, representation *Representation, writer io.Writer) error {
-	return filesystem.writeRepresentationDepth(ctx, representation, writer, 0)
-}
-
-func (filesystem *FS) writeRepresentationDepth(ctx context.Context, representation *Representation, writer io.Writer, depth int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if representation == nil {
 		return nil
 	}
-	if depth > maxRepresentationDepth {
-		return fmt.Errorf("%w: representation delta chain is too deep", svn.ErrFSCorrupt)
-	}
 	header, err := filesystem.readRepresentation(representation)
 	if err != nil {
 		return err
 	}
-	return filesystem.expand(ctx, representation, header, writer, depth)
+	return filesystem.expand(ctx, representation, header, writer)
 }
 
-func (filesystem *FS) expand(ctx context.Context, representation *Representation, header representationHeader, writer io.Writer, depth int) error {
-	defer header.close()
-	md5Digest := md5.New()
-	sha1Digest := sha1.New()
-	counted := &countingWriter{writer: io.MultiWriter(writer, md5Digest, sha1Digest)}
-	contextual := contextWriter{ctx: ctx, writer: counted}
-	if header.plain {
-		if _, err := io.Copy(&contextual, header.data); err != nil {
-			return err
-		}
-	} else {
-		// low_level.c:1269-1273: a self-delta uses the empty stream.
-		var base io.ReadSeeker
-		if header.base != nil {
-			f, err := os.CreateTemp("", "go-svn-fsfs-base-*")
-			if err != nil {
-				return err
-			}
-			defer os.Remove(f.Name())
-			defer f.Close()
-			if err := filesystem.writeRepresentationDepth(ctx, header.base, f, depth+1); err != nil {
-				return err
-			}
-			base = f
-		}
-		decoder, err := delta.NewDecoder(header.data)
-		if err != nil {
-			return err
-		}
-		if _, err := delta.Apply(base, &contextual, decoder, nil); err != nil {
-			return err
-		}
-	}
-	if err := header.finish(); err != nil {
+func (filesystem *FS) expand(ctx context.Context, rep *Representation, h representationHeader, writer io.Writer) error {
+	stream, err := filesystem.openStream(ctx, h)
+	if err != nil {
 		return err
 	}
-	if representation.ExpandedSize >= 0 && counted.count != representation.ExpandedSize {
-		return fmt.Errorf("%w: representation expanded to %d bytes, want %d", svn.ErrFSCorrupt, counted.count, representation.ExpandedSize)
-	}
-	if representation.MD5 != "" && !strings.EqualFold(hex.EncodeToString(md5Digest.Sum(nil)), representation.MD5) {
-		return fmt.Errorf("%w: representation MD5 mismatch", svn.ErrChecksumMismatch)
-	}
-	if representation.SHA1 != "" && !strings.EqualFold(hex.EncodeToString(sha1Digest.Sum(nil)), representation.SHA1) {
-		return fmt.Errorf("%w: representation SHA1 mismatch", svn.ErrChecksumMismatch)
-	}
-	return nil
+	defer stream.close()
+	stream.verify(rep)
+	_, err = io.Copy(writer, stream)
+	return err
 }
 
 func (filesystem *FS) readRepresentation(representation *Representation) (representationHeader, error) {
