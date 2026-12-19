@@ -16,9 +16,10 @@ import (
 )
 
 type Session struct {
-	transport *transport
-	url       string
-	info      ServerInfo
+	transport  *transport
+	url        string
+	optionsURL string // Reparent may move the editor anchor to an unreadable ancestor.
+	info       ServerInfo
 }
 
 func init() {
@@ -36,7 +37,7 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 	if err != nil {
 		return nil, corrected, err
 	}
-	session := &Session{transport: transport, url: corrected, info: info}
+	session := &Session{transport: transport, url: corrected, optionsURL: corrected, info: info}
 	if info.RevRootStub == "" {
 		if err := session.completeLegacyIdentity(ctx); err != nil {
 			return nil, corrected, err
@@ -103,7 +104,14 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	if !session.info.Youngest.IsValid() {
 		return session.legacyLatestRevision(ctx)
 	}
-	return session.info.Youngest, nil
+	info, _, err := discover(ctx, session.transport, session.optionsURL)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	if !info.Youngest.IsValid() {
+		return svn.InvalidRevnum, svn.ErrRADAVResponseHeaderBadness
+	}
+	return info.Youngest, nil
 }
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
 	// libsvn_ra_serf/serf.c: serf__rev_proplist. A labelled VCC

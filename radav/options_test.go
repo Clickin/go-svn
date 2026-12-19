@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/ra"
@@ -58,6 +59,40 @@ func TestOpenDiscoversRedirectedRepository(t *testing.T) {
 	}
 	if capable, _ := session.HasCapability(context.Background(), ra.CapabilitySvndiff2); !capable {
 		t.Fatal("svndiff2 capability not discovered")
+	}
+}
+
+func TestLatestRevisionAfterReparentToForbiddenRoot(t *testing.T) {
+	var committed atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "OPTIONS" || r.URL.Path != "/repo/public" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.Header().Set("SVN-Repository-Root", "/repo")
+		w.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
+		w.Header().Set("SVN-Youngest-Rev", "1")
+		if committed.Load() {
+			w.Header().Set("SVN-Youngest-Rev", "2")
+		}
+	}))
+	defer server.Close()
+
+	root := server.URL + "/repo"
+	session, _, err := openSession(t.Context(), mustURL(t, root+"/public"), &ra.Callbacks{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Reparent(t.Context(), root); err != nil {
+		t.Fatal(err)
+	}
+	committed.Store(true)
+	if head, err := session.LatestRevision(t.Context()); err != nil || head != 2 {
+		t.Fatalf("after external commit: %d %v", head, err)
+	}
+	if session.URL() != root {
+		t.Fatalf("editor anchor changed to %q", session.URL())
 	}
 }
 
