@@ -1,6 +1,6 @@
 # Apache cmdline acceptance tests
 
-For the separate Java client comparison over svn:// and DAV v1/v2, see the [SVNKit lane](../svnkit/README.md).
+For the separate Java client comparison over svn:// and DAV v1/v2, see the [SVNKit lane](../svnkit/README.md) and its [optional weekly or manual workflow](../svnkit/README.md#github-actions).
 
 From the repository root, with Docker, Go and a clean Apache Subversion 1.15.0 source tree:
 

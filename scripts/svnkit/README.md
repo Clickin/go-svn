@@ -24,4 +24,8 @@ The main lane copies one Apache-created r1 repository (including UUID, hooks and
 
 The printed `$TMPDIR/gosvn-jsvn.*` contains `<transport>-<server>/{steps.jsonl,server.log,repo.dump}`. Compare exit codes, stdout, stderr and full `svnadmin dump` bytes; only log timestamps and `svn:date` values are normalized in memory. Unexpected exit codes fail even on both sides. Bad password, denied path and stale commit must fail. In opt-in v2, 1.10.13 sends the revprop **write** to `/` rather than a revision resource and reports E175008 even on Apache. That step must fail on both servers; its output and subsequent read and dumps still have to match. v1 and svn require success.
 
-**CI proposal:** keep this optional. Use a manual or scheduled Linux job with the Apache image, run `scripts/svnkit/run.sh` and upload the printed result directory even on failure. Cache the image only on a private runner; do not replace the native Apache release gates.
+## GitHub Actions
+
+Once [svnkit.yml](../../.github/workflows/svnkit.yml) is on the default branch, choose **Actions → SVNKit → Run workflow** or run `gh workflow run svnkit.yml`. It also runs Mondays at 04:17 UTC. Before merge, push to a branch matching `server-CI-svnkit-*` to test it. No other pushes or pull requests trigger this lane.
+
+The Ubuntu x86_64 job caches the Apache image but rebuilds the SVNKit image and verifies the ZIP on every run. All three transports must match. Download **svnkit-results** from the run summary even on failure; it contains the printed results directory minus the vendor ZIP. This optional comparison does not replace the native Apache release gates.

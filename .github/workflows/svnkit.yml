@@ -1,0 +1,51 @@
+name: SVNKit
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 1'
+  push:
+    branches: ['server-CI-svnkit-*']
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - uses: actions/cache@v5
+        id: apache
+        with:
+          path: ${{ runner.temp }}/gosvn-accept.tar
+          key: gosvn-accept-1.15.0-x64-${{ hashFiles('scripts/acceptance/Dockerfile*') }}
+      - name: Build Apache Subversion 1.15.0
+        if: steps.apache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://archive.apache.org/dist/subversion/subversion-1.15.0.tar.gz -o svn.tar.gz
+          echo 'cd75df45c549682e94037d3a49a521096960ca4b2b83ecd698938960f242533f87c82fac466ca2e937f46812ee52aa6214483cc0d3f7920dfc83826e3ce6219f  svn.tar.gz' | sha512sum -c -
+          tar -xzf svn.tar.gz
+          docker build --load -t gosvn-accept:1.15.0 -f "$GITHUB_WORKSPACE/scripts/acceptance/Dockerfile" subversion-1.15.0
+          docker save -o gosvn-accept.tar gosvn-accept:1.15.0
+      - name: Load cached Apache image
+        if: steps.apache.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/gosvn-accept.tar"
+      - name: Compare SVNKit against Apache and Go
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: ./scripts/svnkit/run.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: svnkit-results
+          path: |
+            ${{ runner.temp }}/gosvn-jsvn.*
+            !${{ runner.temp }}/gosvn-jsvn.*/build/svnkit.zip
+          if-no-files-found: error
