@@ -48,12 +48,18 @@ removal deletes matching disk records. The default `store-plaintext-passwords = 
 does not store passwords non-interactively. Explicitly enabling plaintext
 storage writes unencrypted secrets; protect the config directory.
 
-RA sessions use the user's Subversion config and disk cache by default.
+**Change for embedders:** Library sessions no longer load user configuration
+or register a disk auth provider automatically. To opt into the same defaults
+as `gosvn` and `gosvnsync`, call `cfg, err := config.Load("")` (or pass a
+config directory), check the error, then pass
+`&ra.Callbacks{Config: cfg, Auth: auth.NewCommandLineBaton(cfg, false)}` to
+`ra.Open`. The baton is non-interactive unless you set its `Prompt` callbacks.
+Pass `true` for `--no-auth-cache` semantics (read but do not save).
+Supplying only `Config` does not enable the cache. You can still supply your
+own providers. `DisableDiskCache` is deprecated and ignored.
+
 For local replay, `ra.Open` with a `file:` URL and nil callbacks preserves
-the caller's revision author; pass `&ra.Callbacks{}` to use cached identity.
-Set `auth.Baton.NoAuthCache` to prevent writes or `DisableDiskCache` to
-omit the automatic disk provider entirely. An explicit provider list replaces
-the default list. Callers driving authentication themselves should call
+the caller's revision author. Callers driving authentication themselves should call
 `Baton.Accepted` only after a credential succeeds. Platform password stores
 selected by `[auth] password-stores` (Keychain, GNOME Keyring, KWallet,
 Wincrypt, etc.) are not available. Go neither decrypts these records nor

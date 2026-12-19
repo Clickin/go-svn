@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/auth"
+	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
@@ -43,13 +44,13 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 	httpTransport := http.DefaultTransport.(*http.Transport).Clone()
 	client := &http.Client{Transport: httpTransport}
 	installRedirectPolicy(client)
-	if callbacks == nil || callbacks.Config == nil {
-		if hasHTTPAuthProvider(callbacks) {
-			client.Transport = newAuthRoundTripper(client.Transport, &callbacks.Auth)
-		}
+	if callbacks == nil {
 		return &transport{client: client, owned: httpTransport}, nil
 	}
 	servers := callbacks.Config
+	if servers == nil {
+		servers = &config.Config{}
+	}
 	proxyHost := servers.ServerOption(host, "http-proxy-host", "")
 	if proxyHost == "" {
 		proxyHost = servers.ServerOption(host, "proxy-host", "")

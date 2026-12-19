@@ -407,7 +407,9 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 			return nil, err
 		}
 	}
-	baton := auth.Baton{ScopedPrompts: true, DefaultUsername: options.username, NoAuthCache: options.noAuthCache}
+	baton := auth.NewCommandLineBaton(configuration, options.noAuthCache)
+	baton.ScopedPrompts = true
+	baton.DefaultUsername = options.username
 	if options.passwordSet || options.password != "" {
 		baton.DefaultPassword = &options.password
 	}

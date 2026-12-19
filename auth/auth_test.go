@@ -25,7 +25,7 @@ func TestPassphrasePolicy(t *testing.T) {
 		if err := cfg.ApplyOverride("servers:global:store-ssl-client-cert-pp-plaintext=" + setting); err != nil {
 			t.Fatal(err)
 		}
-		b, err := (Baton{}).ForSession(cfg, "host")
+		b, err := NewCommandLineBaton(cfg, false).ForSession(cfg, "host")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,7 +63,9 @@ func TestSessionStoragePolicy(t *testing.T) {
 				}
 			}
 			password := "private"
-			b, err := (Baton{DefaultUsername: "alice", DefaultPassword: &password}).ForSession(cfg, "host.example")
+			b := NewCommandLineBaton(cfg, false)
+			b.DefaultUsername, b.DefaultPassword = "alice", &password
+			b, err = b.ForSession(cfg, "host.example")
 			if err != nil {
 				t.Fatal(err)
 			}

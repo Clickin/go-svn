@@ -44,7 +44,7 @@ func TestTLSTrustPromptIsCachedForSession(t *testing.T) {
 		_, _ = writer.Write([]byte("trusted"))
 	}))
 	defer server.Close()
-	callbacks := &ra.Callbacks{Config: config.New()}
+	callbacks := &ra.Callbacks{}
 	callbacks.Auth.Prompt.SSLServerTrust = func(_ context.Context, _ string, failures uint32, certificate string, _ bool) (*auth.Credentials, error) {
 		prompts.Add(1)
 		if failures&sslUnknownCA == 0 || certificate == "" {

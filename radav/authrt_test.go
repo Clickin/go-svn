@@ -37,7 +37,7 @@ func TestDAVDiskAuthentication(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, pw := range []string{"wrong", "correct", ""} {
-		b, err := (auth.Baton{}).ForSession(cfg, "localhost")
+		b, err := auth.NewCommandLineBaton(cfg, false).ForSession(cfg, "localhost")
 		if err != nil {
 			t.Fatal(err)
 		}

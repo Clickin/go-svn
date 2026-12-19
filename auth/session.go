@@ -12,24 +12,21 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
+// NewCommandLineBaton opts into the auth cache of a config.Load directory.
+// NoAuthCache disables writes, not reads. Set Prompt for interactive use;
+// ra.Open applies the config's per-server storage policy via ForSession.
+func NewCommandLineBaton(cfg *config.Config, noAuthCache bool) Baton {
+	b := Baton{NoAuthCache: noAuthCache, StorePasswords: true, StorePlaintext: PlaintextAsk}
+	if cfg != nil && cfg.Directory() != "" {
+		b.Providers = []Provider{NewDiskProvider(filepath.Join(cfg.Directory(), "auth"))}
+	}
+	return b
+}
+
 // ForSession applies libsvn_subr/auth.c's per-server policy to a copy.
-// Explicit provider lists replace the default on-disk provider.
 func (b Baton) ForSession(cfg *config.Config, host string) (Baton, error) {
 	if cfg == nil {
-		cfg = config.New()
-	}
-	if len(b.Providers) == 0 && !b.DisableDiskCache {
-		dir := cfg.Directory()
-		if dir == "" {
-			var err error
-			dir, err = config.DefaultDirectory()
-			if err != nil {
-				return b, err
-			}
-		}
-		b.Providers = []Provider{NewDiskProvider(filepath.Join(dir, "auth"))}
-		b.StorePasswords = true
-		b.StorePlaintext = PlaintextAsk
+		cfg = &config.Config{}
 	}
 	for _, opt := range []string{"store-passwords", "store-auth-creds"} {
 		enabled, err := cfg.GetBool("auth", opt, true)

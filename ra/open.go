@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -58,12 +57,6 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 		var local Callbacks
 		if callbacks != nil {
 			local = *callbacks
-		}
-		if local.Config == nil {
-			local.Config, err = config.Load("")
-			if err != nil {
-				return nil, "", err
-			}
 		}
 		local.Auth, err = local.Auth.ForSession(local.Config, parsed.Hostname())
 		if err != nil {

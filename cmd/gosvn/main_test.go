@@ -180,6 +180,18 @@ func TestAuthListing(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.Accepted(t.Context(), c)
+	cb, err = makeCallbacks(globalOptions{configDir: dir, nonInteractive: true, noAuthCache: true}, nil, io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err = cb.Auth.ForSession(cb.Config, "host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = b.GetCredentials(t.Context(), auth.Simple, "realm", "")
+	if err != nil || c.Username != "alice" || c.Password != "private" || !b.NoAuthCache {
+		t.Fatalf("expected --no-auth-cache to allow cache reads only: %v", err)
+	}
 	got := runCLI(t, "auth", "--config-dir", dir)
 	if !strings.Contains(got, "Username: alice") || !strings.Contains(got, "Password: [not shown]") || strings.Contains(got, "private") {
 		t.Fatal("bad auth listing")

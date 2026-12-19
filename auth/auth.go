@@ -63,7 +63,7 @@ type Baton struct {
 	StorePlaintext PlaintextPolicy
 	// NoAuthCache prevents saving; as in svn, existing credentials remain readable.
 	NoAuthCache bool
-	// DisableDiskCache also disables the automatic RA disk provider.
+	// Deprecated: ignored. Disk providers must now be registered explicitly.
 	DisableDiskCache bool
 	// ScopedPrompts includes the svn:// endpoint in SASL prompt realms.
 	ScopedPrompts    bool
