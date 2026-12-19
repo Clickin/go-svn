@@ -32,7 +32,8 @@ type connection struct {
 	password           string
 	realmPrefix        string
 	authenticatedRealm string
-	secure             bool
+	tunneled           bool
+	confidential       bool // A configurable tunnel does not guarantee confidentiality.
 	mu                 sync.Mutex
 	closed             atomic.Bool
 }
@@ -68,13 +69,13 @@ func dialConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callback
 	return conn, nil
 }
 
-func newConnection(stream io.ReadWriteCloser, callbacks *ra.Callbacks, username, password string, secure bool) *connection {
+func newConnection(stream io.ReadWriteCloser, callbacks *ra.Callbacks, username, password string, tunneled bool) *connection {
 	if callbacks == nil {
 		callbacks = &ra.Callbacks{}
 	}
 	return &connection{
 		stream: stream, reader: NewReader(stream), writer: NewWriter(stream), callbacks: callbacks,
-		username: username, password: password, secure: secure,
+		username: username, password: password, tunneled: tunneled,
 	}
 }
 

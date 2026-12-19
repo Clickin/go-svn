@@ -7,25 +7,25 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
-	"os"
-	"strings"
+	"slices"
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func (conn *connection) runSASL(ctx context.Context, mechanisms []string, serverRealm string) error {
-	available := make(map[string]bool, len(mechanisms))
-	for _, mechanism := range mechanisms {
-		available[mechanism] = true
+	if conn.tunneled && slices.Contains(mechanisms, "EXTERNAL") {
+		_, err := conn.exchangeSASL("EXTERNAL", []byte{}, nil)
+		return err
 	}
-	if available["ANONYMOUS"] {
-		hostname, _ := os.Hostname()
-		return conn.exchangeSASL("ANONYMOUS", encodeSASL("anonymous@"+hostname), nil)
+	if slices.Contains(mechanisms, "ANONYMOUS") {
+		_, err := conn.exchangeSASL("ANONYMOUS", []byte{}, nil)
+		return err
 	}
-	if available["EXTERNAL"] && conn.secure {
-		return conn.exchangeSASL("EXTERNAL", encodeSASL(conn.username), nil)
+	cram := slices.Contains(mechanisms, "CRAM-MD5")
+	plain := conn.confidential && slices.Contains(mechanisms, "PLAIN")
+	if !cram && !plain {
+		return svn.ErrRASvnNoMechanisms
 	}
 	// Scope provider lookups and saves, but keep custom prompts on the raw realm.
 	baton := conn.callbacks.Auth
@@ -41,37 +41,42 @@ func (conn *connection) runSASL(ctx context.Context, mechanisms []string, server
 	}
 	realm := conn.realmPrefix + serverRealm
 	credentials, err := conn.credentials(ctx, &baton, realm)
+	if credentialsExhausted(err) {
+		return svn.Wrap(svn.ErrRANotAuthorized, "Can't get password", err)
+	}
 	if err != nil {
 		return err
 	}
-	rejected := make([]*auth.Credentials, 0)
+	var rejected []*auth.Credentials
 	for {
-		var exchangeErr error
-		if available["CRAM-MD5"] {
-			challenge := func(token string) (string, error) {
+		var retry bool
+		if cram {
+			challenge := func(token []byte) string {
 				mac := hmac.New(md5.New, []byte(credentials.Password))
-				_, _ = mac.Write([]byte(token))
-				return credentials.Username + " " + hex.EncodeToString(mac.Sum(nil)), nil
+				_, _ = mac.Write(token)
+				return credentials.Username + " " + hex.EncodeToString(mac.Sum(nil))
 			}
-			exchangeErr = conn.exchangeSASL("CRAM-MD5", "", challenge)
-		} else if available["PLAIN"] && conn.secure {
-			token := "\x00" + credentials.Username + "\x00" + credentials.Password
-			exchangeErr = conn.exchangeSASL("PLAIN", encodeSASL(token), nil)
+			retry, err = conn.exchangeSASL("CRAM-MD5", nil, challenge)
 		} else {
-			return fmt.Errorf("%w: server mechanisms %s", svn.ErrAuthnFailed, strings.Join(mechanisms, ", "))
+			token := "\x00" + credentials.Username + "\x00" + credentials.Password
+			retry, err = conn.exchangeSASL("PLAIN", []byte(base64.StdEncoding.EncodeToString([]byte(token))), nil)
 		}
-		if exchangeErr == nil {
+		if err == nil {
 			baton.Accepted(ctx, credentials)
 			conn.authenticatedRealm = realm
 		}
-		if exchangeErr == nil || !errors.Is(exchangeErr, svn.ErrAuthnFailed) {
-			return exchangeErr
-		}
-		rejected = append(rejected, credentials)
-		credentials, err = baton.GetCredentialsAfter(ctx, auth.Simple, realm, credentials.Username, rejected...)
-		if err != nil {
+		if !retry {
 			return err
 		}
+		rejected = append(rejected, credentials)
+		next, nextErr := baton.GetCredentialsAfter(ctx, auth.Simple, realm, credentials.Username, rejected...)
+		if credentialsExhausted(nextErr) {
+			return err
+		}
+		if nextErr != nil {
+			return nextErr
+		}
+		credentials = next
 		conn.username, conn.password = credentials.Username, credentials.Password
 	}
 }
@@ -88,46 +93,44 @@ func (conn *connection) credentials(ctx context.Context, baton *auth.Baton, real
 	return credentials, nil
 }
 
-func (conn *connection) exchangeSASL(mechanism, initial string, challenge func(string) (string, error)) error {
-	initialItems := []Item{}
-	if initial != "" {
-		initialItems = append(initialItems, String([]byte(initial)))
+func credentialsExhausted(err error) bool {
+	return errors.Is(err, svn.ErrAuthnNoProvider) || errors.Is(err, svn.ErrAuthnProvidersExhausted) || errors.Is(err, svn.ErrAuthnCredsUnavailable)
+}
+
+// Only an explicit server rejection permits a retry with new credentials.
+func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge func([]byte) string) (retry bool, err error) {
+	var initialItems []Item
+	if initial != nil {
+		initialItems = append(initialItems, String(initial))
 	}
 	if err := conn.write(List(Word(mechanism), List(initialItems...))); err != nil {
-		return err
+		return false, err
 	}
 	for {
 		item, err := conn.reader.Decode()
 		if err != nil {
-			return err
+			return false, err
 		}
 		if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind {
-			return malformed("invalid SASL challenge")
+			return false, malformed("invalid SASL challenge")
 		}
-		switch item.List[0].Word {
-		case "success":
-			return nil
-		case "failure":
-			message := "authentication failed"
-			if len(item.List[1].List) > 0 && item.List[1].List[0].Kind == StringKind {
-				message = string(item.List[1].List[0].String)
-			}
-			return fmt.Errorf("%w: %s", svn.ErrAuthnFailed, message)
-		case "step":
-			if challenge == nil || len(item.List[1].List) != 1 || item.List[1].List[0].Kind != StringKind {
-				return malformed("unexpected SASL step")
-			}
-			response, err := challenge(string(item.List[1].List[0].String))
-			if err != nil {
-				return err
-			}
+		status, args := item.List[0].Word, item.List[1].List
+		if len(args) > 1 || (len(args) == 1 && args[0].Kind != StringKind) {
+			return false, malformed("invalid SASL argument")
+		}
+		switch {
+		case status == "failure" && len(args) == 1:
+			return true, svn.NewError(svn.ErrRANotAuthorized, "Authentication error from server: "+string(args[0].String))
+		case status == "step" && challenge != nil && len(args) == 1:
+			response := challenge(args[0].String)
+			challenge = nil
 			if err := conn.write(String([]byte(response))); err != nil {
-				return err
+				return false, err
 			}
+		case status == "success" && challenge == nil && len(args) == 0:
+			return false, nil
 		default:
-			return malformed("unknown SASL status %q", item.List[0].Word)
+			return false, svn.NewError(svn.ErrRANotAuthorized, "Unexpected server response to authentication")
 		}
 	}
 }
-
-func encodeSASL(value string) string { return base64.StdEncoding.EncodeToString([]byte(value)) }
