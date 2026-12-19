@@ -179,8 +179,13 @@ func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
 	h, err = root.ApplyTextDelta(ctx, "/a", nil)
 	txnOK(t, err)
 	txnOK(t, tx.Abort(ctx))
-	if _, err := h.(*txnWindowHandler).base.Stat(); !errors.Is(err, os.ErrClosed) {
+	base := h.(*txnWindowHandler).base
+	// On Windows, File.Stat reports an invalid handle instead of os.ErrClosed.
+	if _, err := base.ReadAt(make([]byte, 1), 0); !errors.Is(err, os.ErrClosed) {
 		t.Fatal("abort did not close abandoned delta base", err)
+	}
+	if _, err := os.Stat(base.Name()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("abort did not remove abandoned delta base", err)
 	}
 }
 
