@@ -17,10 +17,11 @@ import (
 )
 
 type Session struct {
-	transport *transport
-	url       string
-	info      ServerInfo
-	redirect  string
+	transport  *transport
+	url        string
+	optionsURL string // Reparent may move the editor anchor to an unreadable ancestor.
+	info       ServerInfo
+	redirect   string
 }
 
 func init() {
@@ -38,7 +39,7 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 	if err != nil {
 		return nil, corrected, err
 	}
-	session := &Session{transport: transport, url: corrected, info: info}
+	session := &Session{transport: transport, url: corrected, optionsURL: corrected, info: info}
 	if parsed.String() != corrected {
 		session.redirect = corrected
 	}
@@ -132,7 +133,7 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	if !session.info.Youngest.IsValid() {
 		return session.legacyLatestRevision(ctx)
 	}
-	info, _, err := discover(ctx, session.transport, session.url)
+	info, _, err := discover(ctx, session.transport, session.optionsURL)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
