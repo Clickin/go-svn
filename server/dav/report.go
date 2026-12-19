@@ -107,8 +107,9 @@ func (q *request) report() error {
 				return svn.ErrIncorrectParams
 			}
 		case "low-water-mark", "revision", "peg-revision", "start-revision", "end-revision", "target-revision":
-			// reports/get-location-segments.c:145-174 uses -1 for the default revision.
-			if x.XMLName.Local == "get-location-segments" && strings.TrimSpace(v) == "-1" {
+			// reports/{get-location-segments,mergeinfo}.c accept SVN_INVALID_REVNUM.
+			if strings.TrimSpace(v) == "-1" && (x.XMLName.Local == "get-location-segments" ||
+				x.XMLName.Local == "mergeinfo-report" && k == "revision") {
 				continue
 			}
 			n, e := revision(strings.TrimSpace(v))

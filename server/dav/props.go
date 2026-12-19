@@ -67,8 +67,15 @@ func (q *request) propfind() error {
 	switch depth {
 	case "0", "1":
 	case "", "infinity":
-		q.w.WriteHeader(403)
-		return nil
+		// DAVDepthInfinity restricts recursive collection walks, not single files.
+		kind, err := q.resourceKind()
+		if err != nil {
+			return err
+		}
+		if kind != svn.NodeFile {
+			q.w.WriteHeader(403)
+			return nil
+		}
 	default:
 		return svn.ErrIncorrectParams
 	}
