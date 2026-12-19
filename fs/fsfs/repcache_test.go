@@ -153,6 +153,55 @@ func TestRepCacheRows(t *testing.T) {
 	}
 }
 
+func TestRepCacheLifetime(t *testing.T) {
+	ctx := t.Context()
+	f := concurrentRepo(t)
+	path := filepath.Join(f.path, "db", "rep-cache.db")
+	checkIdle := func() {
+		t.Helper()
+		if f.cache != nil {
+			t.Fatal("idle filesystem retained rep-cache")
+		}
+		txnOK(t, os.Rename(path, path+".old"))
+		txnOK(t, os.Rename(path+".old", path))
+	}
+	tx, err := f.BeginTxn(ctx, 0)
+	txnOK(t, err)
+	root, err := tx.Root(ctx)
+	txnOK(t, err)
+	txnOK(t, root.MakeFile(ctx, "/a"))
+	txnOK(t, root.ApplyText(ctx, "/a", bytes.NewBufferString("one")))
+	db := f.cache
+	txnOK(t, root.ApplyText(ctx, "/a", bytes.NewBufferString("two")))
+	if db == nil || db != f.cache || db.Stats().OpenConnections != 1 {
+		t.Fatal("expected one connection across transaction edits")
+	}
+	_, err = tx.Commit(ctx, nil, false)
+	txnOK(t, err)
+	checkIdle()
+	if db.Ping() == nil {
+		t.Fatal("commit detached but did not close rep-cache")
+	}
+
+	tx, err = f.BeginTxn(ctx, 1)
+	txnOK(t, err)
+	resumed, err := f.OpenTxn(ctx, tx.Name())
+	txnOK(t, err)
+	root, err = resumed.Root(ctx)
+	txnOK(t, err)
+	txnOK(t, root.ApplyText(ctx, "/a", bytes.NewBufferString("two")))
+	checkIdle()
+	txnOK(t, resumed.Abort(ctx))
+
+	tx, err = f.BeginTxn(ctx, 1)
+	txnOK(t, err)
+	root, err = tx.Root(ctx)
+	txnOK(t, err)
+	txnOK(t, root.ApplyText(ctx, "/a", bytes.NewBufferString("three")))
+	txnOK(t, tx.Abort(ctx))
+	checkIdle()
+}
+
 func TestRepCachePublication(t *testing.T) {
 	ctx := t.Context()
 	f := concurrentRepo(t)
@@ -191,6 +240,9 @@ func TestRepCachePublication(t *testing.T) {
 		t.Fatal("expected revision rename to fail")
 	}
 	checkEmpty()
+	if f.cache != nil {
+		t.Fatal("failed commit retained rep-cache")
+	}
 	if err = os.Remove(f.unpackedRevisionPath(1)); err != nil {
 		t.Fatal(err)
 	}

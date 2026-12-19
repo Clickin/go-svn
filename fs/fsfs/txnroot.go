@@ -296,7 +296,7 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 }
 
 // Keep seekable source views and unfinished deltas in the txn directory.
-// Handlers may be abandoned without Close, so keep no open descriptors.
+// The handler owns the base descriptor until completion or a window error.
 func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (handler delta.WindowHandler, err error) {
 	t := root.transaction
 	t.mu.Lock()
@@ -316,7 +316,7 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	h.base = base
 	defer func() {
 		if handler == nil {
-			h.cleanup()
+			h.removeFiles()
 		}
 	}()
 	var out io.Writer = base
@@ -346,6 +346,10 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	if err = os.WriteFile(h.target, nil, 0600); err != nil {
 		return nil, err
 	}
+	if t.deltaBases == nil {
+		t.deltaBases = make(map[*os.File]struct{})
+	}
+	t.deltaBases[base] = struct{}{}
 	return h, nil
 }
 
@@ -359,6 +363,14 @@ type txnWindowHandler struct {
 }
 
 func (h *txnWindowHandler) cleanup() {
+	t := h.root.transaction
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.deltaBases, h.base)
+	h.removeFiles()
+}
+
+func (h *txnWindowHandler) removeFiles() {
 	h.closed = true
 	h.base.Close()
 	os.Remove(h.base.Name())

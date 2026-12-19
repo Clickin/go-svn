@@ -22,7 +22,6 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	defer f.Close()
 	data := bytes.Repeat([]byte("abcdef"), 50000)
 	cacheCommit(t, f, data, "/a", "/shared")
-	db := f.cache
 	tx, err := f.BeginTxn(ctx, 1)
 	txnOK(t, err)
 	root, err := tx.Root(ctx)
@@ -31,9 +30,6 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	txnOK(t, root.ApplyText(ctx, "/a", bytes.NewReader(want)))
 	_, err = tx.Commit(ctx, nil, false)
 	txnOK(t, err)
-	if db == nil || db != f.cache || db.Stats().OpenConnections != 1 {
-		t.Fatal("expected one persistent rep-cache connection")
-	}
 	src, err := f.RevisionRoot(ctx, 1)
 	txnOK(t, err)
 	dst, err := f.RevisionRoot(ctx, 2)
@@ -69,6 +65,9 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 		var out bytes.Buffer
 		_, err = delta.Apply(bytes.NewReader(tc.source), &out, stream, nil)
 		txnOK(t, err)
+		if r := stream.(*cleanupWindowReader); r.target != nil || r.source != nil {
+			t.Fatal("delta readers still open at EOF")
+		}
 		if !bytes.Equal(out.Bytes(), tc.target) {
 			t.Fatal("wrong delta result")
 		}
@@ -84,9 +83,8 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	if !errors.Is(err, svn.ErrChecksumMismatch) {
 		t.Fatal(err)
 	}
-	txnOK(t, f.Close())
-	if db.Ping() == nil {
-		t.Fatal("rep cache still open")
+	if r.target != nil || r.source != nil {
+		t.Fatal("delta readers still open after checksum error")
 	}
 }
 
@@ -156,7 +154,6 @@ func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
 	cacheCommit(t, f, []byte("abc"), "/a", "/b")
 	tx, err := f.BeginTxn(ctx, 1)
 	txnOK(t, err)
-	defer tx.Abort(ctx)
 	root := tx.(*Transaction).root
 	_, err = root.DirEntries(ctx, "/")
 	txnOK(t, err)
@@ -178,6 +175,12 @@ func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
 		if len(names) != 0 {
 			t.Fatal(names)
 		}
+	}
+	h, err = root.ApplyTextDelta(ctx, "/a", nil)
+	txnOK(t, err)
+	txnOK(t, tx.Abort(ctx))
+	if _, err := h.(*txnWindowHandler).base.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatal("abort did not close abandoned delta base", err)
 	}
 }
 

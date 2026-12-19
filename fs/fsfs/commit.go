@@ -57,6 +57,7 @@ type commitBuilder struct {
 }
 
 func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[string]string, keepLocks bool) (svn.Revnum, error) {
+	defer transaction.filesystem.Close()
 	if err := ctx.Err(); err != nil {
 		return svn.InvalidRevnum, err
 	}
