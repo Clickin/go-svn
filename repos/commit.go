@@ -171,17 +171,15 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 func (*commitEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
 
 func (editor *commitEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (delta.DirEditor, error) {
+	// An omitted open-root revision means this transaction's HEAD, not a later commit.
+	if revision == svn.InvalidRevnum {
+		revision = editor.base
+	}
 	if editor.done || !revision.IsValid() || revision > editor.base {
 		return nil, fmt.Errorf("%w: invalid commit root revision", svn.ErrIncorrectParams)
 	}
+	// libsvn_repos/commit.c: open_root leaves existence checks to the edit.
 	basePath := cleanCommitPath(editor.options.BasePath)
-	kind, err := editor.root.CheckPath(ctx, basePath)
-	if err != nil {
-		return nil, err
-	}
-	if kind != svn.NodeDir {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, basePath)
-	}
 	return &commitDir{editor: editor, nodePath: basePath, base: revision}, nil
 }
 
