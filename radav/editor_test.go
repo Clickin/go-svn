@@ -37,7 +37,7 @@ func TestUpdateAndReplayDriveEditors(t *testing.T) {
 			if !strings.Contains(string(body), `send-all="true"`) || !strings.Contains(string(body), `<S:src-path>/repo</S:src-path>`) {
 				t.Fatalf("update body=%s", body)
 			}
-			_, _ = io.WriteString(writer, `<S:update-report xmlns:S="svn:"><S:target-revision rev="3"/><S:open-directory rev="1"><S:add-directory name="dir"><S:add-file name="file"><S:set-prop name="custom">value</S:set-prop></S:add-file></S:add-directory></S:open-directory></S:update-report>`)
+			_, _ = io.WriteString(writer, `<S:update-report xmlns:S="svn:" send-all="true"><S:target-revision rev="3"/><S:open-directory rev="1"><S:add-directory name="dir"><S:add-file name="file"><S:set-prop name="custom">value</S:set-prop></S:add-file></S:add-directory></S:open-directory></S:update-report>`)
 			return
 		}
 		if strings.Contains(string(body), "replay-report") {
@@ -72,7 +72,7 @@ func TestUpdateAndReplayDriveEditors(t *testing.T) {
 	if err := session.Replay(ctx, 3, 0, false, replayEditor); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(replayEditor.calls, ","); got != "target:3,root:2,add-dir:dir,add-file:dir/file,prop:custom=value,close-file,close-dir,close-dir,close-edit" {
+	if got := strings.Join(replayEditor.calls, ","); got != "target:3,root:2,add-dir:dir,add-file:dir/file,prop:custom=value,close-file,close-dir,close-dir" {
 		t.Fatalf("replay calls=%s", got)
 	}
 }
@@ -102,7 +102,7 @@ func TestSkeltaUpdateFetchesFulltext(t *testing.T) {
 		if strings.Contains(string(body), "send-all") || !strings.Contains(string(body), `<S:include-props>yes</S:include-props>`) {
 			t.Fatalf("skelta body=%s", body)
 		}
-		_, _ = io.WriteString(writer, `<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1"><S:add-file name="file"><D:checked-in><D:href>/repo/content</D:href></D:checked-in><S:fetch-file/></S:add-file></S:open-directory></S:update-report>`)
+		_, _ = io.WriteString(writer, `<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1"><S:add-file name="file"><D:checked-in><D:href>/repo/content</D:href></D:checked-in></S:add-file></S:open-directory></S:update-report>`)
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")

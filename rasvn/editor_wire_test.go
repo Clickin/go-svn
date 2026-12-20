@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
@@ -44,13 +45,9 @@ func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		response, err := reader.Decode()
-		if err != nil {
-			serverDone <- err
-			return
-		}
-		if response.Kind != ListKind || response.List[0].Word != "success" {
-			serverDone <- malformed("expected abort success")
+		// editorp.c: svn_ra_svn_drive_editor2 drains abort-edit without a reply.
+		if _, err := reader.Decode(); !errors.Is(err, io.EOF) {
+			serverDone <- malformed("unexpected reply after drained abort-edit")
 			return
 		}
 		serverDone <- nil
@@ -58,6 +55,7 @@ func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 	if err := conn.driveEditor(context.Background(), editor, false); !errors.Is(err, want) {
 		t.Fatalf("drive error = %v", err)
 	}
+	clientStream.Close()
 	if editor.aborts != 1 {
 		t.Fatalf("abort calls = %d", editor.aborts)
 	}
@@ -102,6 +100,26 @@ func TestCloseEditFailureDoesNotWaitForAbort(t *testing.T) {
 	}
 }
 
+func TestReportEarlyServerFailure(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	conn := newConnection(client, nil, "", "", false)
+	go func() {
+		_, _ = NewReader(server).Decode()
+		w := NewWriter(server)
+		_ = writeTestItem(w, commandResponse("success", List(), String(nil)))
+		_ = writeTestItem(w, commandResponse("failure", List(Number(uint64(svn.ErrFSNoSuchRevision)), String([]byte("No such revision 2")), String(nil), Number(0))))
+	}()
+	conn.mu.Lock()
+	report := &reporter{conn: conn, editor: delta.Noop()}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := report.FinishReport(ctx); !errors.Is(err, svn.ErrFSNoSuchRevision) || ctx.Err() != nil {
+		t.Fatalf("finish: %v, context: %v", err, ctx.Err())
+	}
+}
+
 func TestReportCallbackFailureConsumesOuterResponse(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
 	defer clientStream.Close()
@@ -131,10 +149,7 @@ func TestReportCallbackFailureConsumesOuterResponse(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		if _, err := reader.Decode(); err != nil {
-			serverDone <- err
-			return
-		}
+		// editorp.c: the next tuple is the outer response, not an abort ack.
 		if err := writeTestItem(writer, List(Word("success"), List())); err != nil {
 			serverDone <- err
 			return

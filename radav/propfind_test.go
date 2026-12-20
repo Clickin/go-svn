@@ -11,13 +11,14 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestDecodeDAVXMLWithColonInCustomProperty(t *testing.T) {
 	body := []byte(`<D:multistatus xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:response><D:propstat><D:prop><C:matrix:root>value</C:matrix:root></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
 	var result multistatus
-	if err := decodeDAVXML(body, &result); err != nil {
+	if err := davxml.PropertyDecoder(body).Decode(&result); err != nil {
 		t.Fatal(err)
 	}
 	properties, err := versionedProps(result.Responses[0].Propstats[0].Properties.Values)
@@ -40,7 +41,7 @@ func TestPropfindAndGetReads(t *testing.T) {
 			writer.Header().Set("Content-Type", "application/xml")
 			writer.WriteHeader(http.StatusMultiStatus)
 			if request.URL.Path == "/repo/!svn/rev/3" {
-				_, _ = io.WriteString(writer, multistatusXML(propResponseXML(request.URL.Path, `<D:resourcetype/><D:creator-displayname>alice</D:creator-displayname><D:creationdate>2020-01-01T00:00:00Z</D:creationdate><D:comment>message</D:comment><S:custom>value</S:custom>`)))
+				_, _ = io.WriteString(writer, multistatusXML(propResponseXML(request.URL.Path, `<D:resourcetype/><S:author>alice</S:author><S:log>message</S:log><D:creator-displayname>other</D:creator-displayname><D:creationdate>2020-01-01T00:00:00Z</D:creationdate><D:comment>other</D:comment><S:custom>value</S:custom>`)))
 				return
 			}
 			root := propResponseXML("/repo/!svn/rvr/3/trunk", `<D:resourcetype><D:collection/></D:resourcetype><D:version-name>3</D:version-name><V:deadprop-count>1</V:deadprop-count><C:project>yes</C:project>`)
@@ -71,7 +72,7 @@ func TestPropfindAndGetReads(t *testing.T) {
 		t.Fatalf("revision=%d content=%q props=%v error=%v", fileRevision, output.Bytes(), fileProps, err)
 	}
 	revisionProps, err := session.RevProps(context.Background(), 3)
-	if err != nil || string(revisionProps["svn:author"]) != "alice" || string(revisionProps["svn:log"]) != "message" || string(revisionProps["svn:custom"]) != "value" {
+	if err != nil || len(revisionProps) != 3 || string(revisionProps["svn:author"]) != "alice" || string(revisionProps["svn:log"]) != "message" || string(revisionProps["svn:custom"]) != "value" {
 		t.Fatalf("revision props=%v error=%v", revisionProps, err)
 	}
 }

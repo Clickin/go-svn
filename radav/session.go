@@ -4,19 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"path"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 type Session struct {
-	transport *transport
-	url       string
-	info      ServerInfo
+	transport  *transport
+	url        string
+	optionsURL string // Reparent may move the editor anchor to an unreadable ancestor.
+	info       ServerInfo
 }
 
 func init() {
@@ -34,7 +37,7 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 	if err != nil {
 		return nil, corrected, err
 	}
-	session := &Session{transport: transport, url: corrected, info: info}
+	session := &Session{transport: transport, url: corrected, optionsURL: corrected, info: info}
 	if info.RevRootStub == "" {
 		if err := session.completeLegacyIdentity(ctx); err != nil {
 			return nil, corrected, err
@@ -101,36 +104,46 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	if !session.info.Youngest.IsValid() {
 		return session.legacyLatestRevision(ctx)
 	}
-	return session.info.Youngest, nil
+	info, _, err := discover(ctx, session.transport, session.optionsURL)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
+	if !info.Youngest.IsValid() {
+		return svn.InvalidRevnum, svn.ErrRADAVResponseHeaderBadness
+	}
+	return info.Youngest, nil
 }
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
-	resource, err := session.revisionPropURL(ctx, revision)
+	// libsvn_ra_serf/serf.c: serf__rev_proplist. A labelled VCC
+	// PROPFIND returns the baseline's properties, not a checked-in href.
+	var resource string
+	var headers http.Header
+	var err error
+	if session.info.RevStub == "" {
+		if !revision.IsValid() {
+			revision, err = session.LatestRevision(ctx)
+			if err != nil {
+				return nil, err
+			}
+		}
+		resource, err = session.legacyVCC(ctx)
+		headers = http.Header{davxml.Label: {fmt.Sprint(revision)}}
+	} else {
+		resource, err = session.revisionPropURL(ctx, revision)
+	}
 	if err != nil {
 		return nil, err
 	}
-	responses, err := session.propfind(ctx, resource, "0")
+	responses, err := session.propfindHeaders(ctx, resource, "0", headers)
 	if err != nil {
 		return nil, err
 	}
 	if len(responses) != 1 {
 		return nil, malformed("revision PROPFIND returned %d responses", len(responses))
 	}
-	properties := successfulProperties(responses[0])
-	props, err := versionedProps(properties)
-	if err != nil {
-		return nil, err
-	}
-	for _, value := range properties {
-		switch {
-		case value.Name.Space == nsDAV && value.Name.Local == "creator-displayname":
-			props["svn:author"] = []byte(value.Text)
-		case value.Name.Space == nsDAV && value.Name.Local == "creationdate":
-			props["svn:date"] = []byte(value.Text)
-		case value.Name.Space == nsDAV && value.Name.Local == "comment":
-			props["svn:log"] = []byte(value.Text)
-		}
-	}
-	return props, nil
+	// ra_serf/property.c: svnname_from_wirename and keep_only_regular_props
+	// discard DAV live metadata, even when authz hides the actual revprops.
+	return versionedProps(successfulProperties(responses[0]))
 }
 func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name string) ([]byte, bool, error) {
 	props, err := session.RevProps(ctx, revision)
@@ -145,7 +158,7 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 }
 func (session *Session) CheckPath(ctx context.Context, name string, revision svn.Revnum) (svn.NodeKind, error) {
 	entry, err := session.Stat(ctx, name, revision)
-	if errors.Is(err, svn.ErrRADAVPathNotFound) || errors.Is(err, svn.ErrFSNotFound) {
+	if err == nil && entry == nil {
 		return svn.NodeNone, nil
 	}
 	if err != nil {
@@ -159,6 +172,10 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 		return nil, err
 	}
 	responses, err := session.propfind(ctx, resource, "0")
+	// libsvn_ra_serf/stat.c:275: missing paths have no dirent.
+	if errors.Is(err, svn.ErrFSNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -182,10 +182,7 @@ func (conn *connection) authenticate(ctx context.Context) error {
 }
 
 func (conn *connection) write(item Item) error {
-	if err := conn.writer.Encode(item); err != nil {
-		return err
-	}
-	return conn.writer.Flush()
+	return conn.writer.write(item)
 }
 
 func (conn *connection) readResponse() ([]Item, error) {

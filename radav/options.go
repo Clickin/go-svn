@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -29,7 +30,8 @@ type ServerInfo struct {
 }
 
 var capabilityURIs = map[string]ra.Capability{
-	"depth": ra.CapabilityDepth, "mergeinfo": ra.CapabilityMergeinfo,
+	"replay-rev-resource": "replay-rev-resource",
+	"depth":               ra.CapabilityDepth, "mergeinfo": ra.CapabilityMergeinfo,
 	"log-revprops": ra.CapabilityLogRevprops, "partial-replay": ra.CapabilityPartialReplay,
 	"atomic-revprops": ra.CapabilityAtomicRevprops, "inherited-props": ra.CapabilityInheritedProps,
 	"ephemeral-txnprops": ra.CapabilityEphemeralTxnprops, "reverse-file-revs": ra.CapabilityFileRevsReverse,
@@ -48,13 +50,13 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 		return ServerInfo{}, corrected, responseError(response)
 	}
 	info := ServerInfo{
-		UUID: response.Header.Get("SVN-Repository-UUID"), MeResource: response.Header.Get("SVN-Me-Resource"),
-		RevRootStub: response.Header.Get("SVN-Rev-Root-Stub"), RevStub: response.Header.Get("SVN-Rev-Stub"),
-		TxnRootStub: response.Header.Get("SVN-Txn-Root-Stub"), TxnStub: response.Header.Get("SVN-Txn-Stub"),
-		VTxnRootStub: response.Header.Get("SVN-VTxn-Root-Stub"), VTxnStub: response.Header.Get("SVN-VTxn-Stub"),
-		BulkUpdates: response.Header.Get("SVN-Allow-Bulk-Updates"), SupportedPosts: make(map[string]bool), Capabilities: make(map[ra.Capability]bool),
+		UUID: response.Header.Get(davxml.RepositoryUUID), MeResource: response.Header.Get(davxml.MeResource),
+		RevRootStub: response.Header.Get(davxml.RevRootStub), RevStub: response.Header.Get(davxml.RevStub),
+		TxnRootStub: response.Header.Get(davxml.TxnRootStub), TxnStub: response.Header.Get(davxml.TxnStub),
+		VTxnRootStub: response.Header.Get(davxml.VTxnRootStub), VTxnStub: response.Header.Get(davxml.VTxnStub),
+		BulkUpdates: response.Header.Get(davxml.AllowBulkUpdates), SupportedPosts: make(map[string]bool), Capabilities: make(map[ra.Capability]bool),
 	}
-	root := response.Header.Get("SVN-Repository-Root")
+	root := response.Header.Get(davxml.RepositoryRoot)
 	if root == "" {
 		root = corrected
 	}
@@ -62,7 +64,7 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	if err != nil {
 		return ServerInfo{}, corrected, err
 	}
-	if raw := response.Header.Get("SVN-Youngest-Rev"); raw != "" {
+	if raw := response.Header.Get(davxml.YoungestRev); raw != "" {
 		number, parseErr := strconv.ParseInt(raw, 10, 64)
 		if parseErr != nil || number < 0 {
 			return ServerInfo{}, corrected, fmt.Errorf("%w: invalid youngest revision %q", svn.ErrRADAVResponseHeaderBadness, raw)
@@ -71,10 +73,10 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	} else {
 		info.Youngest = svn.InvalidRevnum
 	}
-	for _, token := range strings.FieldsFunc(response.Header.Get("SVN-Supported-Posts"), func(r rune) bool { return r == ',' || r == ' ' }) {
+	for _, token := range strings.FieldsFunc(strings.Join(response.Header.Values(davxml.SupportedPosts), ","), func(r rune) bool { return r == ',' || r == ' ' }) {
 		info.SupportedPosts[token] = true
 	}
-	for _, value := range response.Header.Values("DAV") {
+	for _, value := range response.Header.Values(davxml.DAVHeader) {
 		for _, token := range strings.Split(value, ",") {
 			token = strings.TrimSpace(token)
 			for suffix, capability := range capabilityURIs {

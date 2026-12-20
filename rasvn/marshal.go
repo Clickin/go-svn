@@ -44,7 +44,10 @@ func String(value []byte) Item {
 func List(values ...Item) Item { return Item{Kind: ListKind, List: values} }
 
 type Decoder struct {
-	reader *bufio.Reader
+	reader               *bufio.Reader
+	limited              *io.LimitedReader
+	limit                int64
+	itemsLeft, bytesLeft int
 }
 
 type Reader = Decoder
@@ -55,15 +58,45 @@ func NewDecoder(reader io.Reader) *Decoder {
 	return &Decoder{reader: bufio.NewReader(reader)}
 }
 
-func (decoder *Decoder) Decode() (Item, error) {
-	first, err := decoder.readNonWhitespace()
-	if err != nil {
-		return Item{}, err
+// NewLimitedReader bounds the wire bytes per item, including nested lists.
+func NewLimitedReader(r io.Reader, limit int64) *Reader {
+	if limit <= 0 {
+		return NewReader(r)
 	}
-	return decoder.decode(first, 0)
+	lr := &io.LimitedReader{R: r}
+	return &Decoder{reader: bufio.NewReader(lr), limited: lr, limit: limit}
+}
+
+func (decoder *Decoder) Decode() (Item, error) {
+	return decoder.DecodeLimited(-1, -1)
+}
+
+// DecodeLimited bounds the total item count (including lists) and aggregate
+// string payload of one Decode. Negative limits disable the respective budget.
+func (decoder *Decoder) DecodeLimited(items, stringBytes int) (Item, error) {
+	if decoder.limited != nil {
+		decoder.limited.N = decoder.limit - int64(decoder.reader.Buffered())
+	}
+	decoder.itemsLeft, decoder.bytesLeft = items, stringBytes
+	first, err := decoder.readNonWhitespace()
+	var item Item
+	if err == nil {
+		item, err = decoder.decode(first, 0)
+	}
+	// A LimitedReader synthesizes EOF at its boundary, even mid-token.
+	if decoder.limited != nil && decoder.limited.N == 0 && errors.Is(err, io.EOF) {
+		return Item{}, svn.ErrRASvnRequestSize
+	}
+	return item, err
 }
 
 func (decoder *Decoder) decode(first byte, depth int) (Item, error) {
+	if decoder.itemsLeft == 0 {
+		return Item{}, malformed("too many items")
+	}
+	if decoder.itemsLeft > 0 {
+		decoder.itemsLeft--
+	}
 	if depth >= MaxNestingDepth {
 		return Item{}, malformed("items are nested too deeply")
 	}
@@ -98,12 +131,27 @@ func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
 			return Item{}, malformed("number is larger than maximum")
 		}
 		if value == ':' {
+			if decoder.limited != nil && number > uint64(decoder.limited.N+int64(decoder.reader.Buffered())) {
+				return Item{}, svn.ErrRASvnRequestSize
+			}
 			if number > MaxStringLength {
 				return Item{}, malformed("string length %d exceeds limit %d", number, MaxStringLength)
 			}
-			data := make([]byte, int(number))
-			if _, err := io.ReadFull(decoder.reader, data); err != nil {
-				return Item{}, malformedCause(err, "short string")
+			if decoder.bytesLeft >= 0 {
+				if int(number) > decoder.bytesLeft {
+					return Item{}, malformed("string payload exceeds limit")
+				}
+				decoder.bytesLeft -= int(number)
+			}
+			// marshal.c: read_string grows only as payload arrives.
+			const chunk = 1 << 20
+			data := make([]byte, 0, min(int(number), chunk))
+			for len(data) < int(number) {
+				start := len(data)
+				data = append(data, make([]byte, min(int(number)-start, chunk))...)
+				if _, err := io.ReadFull(decoder.reader, data[start:]); err != nil {
+					return Item{}, malformedCause(err, "short string")
+				}
 			}
 			if err := decoder.requireWhitespace(); err != nil {
 				return Item{}, err
@@ -199,6 +247,13 @@ func (encoder *Encoder) Encode(item Item) error {
 }
 
 func (encoder *Encoder) Flush() error { return encoder.writer.Flush() }
+
+func (encoder *Encoder) write(item Item) error {
+	if err := encoder.Encode(item); err != nil {
+		return err
+	}
+	return encoder.Flush()
+}
 
 func (encoder *Encoder) WriteTuple(pattern string, values ...any) error {
 	items, wrapped, err := buildTuple(pattern, values)

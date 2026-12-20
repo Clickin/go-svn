@@ -15,6 +15,51 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+type readProbe struct{ largest int }
+
+func (p *readProbe) Read(b []byte) (int, error) { p.largest = max(p.largest, len(b)); return 0, io.EOF }
+
+func TestIncrementalString(t *testing.T) {
+	probe := new(readProbe)
+	_, err := NewReader(io.MultiReader(strings.NewReader("8388608:"), probe)).Decode()
+	if err == nil || probe.largest > 1<<20 {
+		t.Fatalf("read buffer %d, err %v", probe.largest, err)
+	}
+}
+
+func TestWireLimit(t *testing.T) {
+	const wire = "( 2:ab ( 2:cd ) ) "
+	r := NewLimitedReader(strings.NewReader("ok "+wire+wire), int64(len(wire)))
+	for range 3 {
+		if _, err := r.Decode(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, input := range []string{wire, "hello ", "12 ", "   x", "2:ab "} {
+		if _, err := NewLimitedReader(strings.NewReader(input), int64(len(input)-1)).Decode(); err != svn.ErrRASvnRequestSize {
+			t.Errorf("%q: %v", input, err)
+		}
+	}
+	if _, err := NewLimitedReader(strings.NewReader("50000000:"), 100).Decode(); !errors.Is(err, svn.ErrRASvnRequestSize) {
+		t.Fatal(err)
+	}
+}
+
+func TestDecodeLimited(t *testing.T) {
+	const wire = "( 2:ab ( 2:cd ) ) "
+	for _, limits := range [][2]int{{3, 4}, {4, 3}} {
+		if _, err := NewReader(strings.NewReader(wire)).DecodeLimited(limits[0], limits[1]); err == nil {
+			t.Fatalf("accepted over-budget list with limits %v", limits)
+		}
+	}
+	r := NewReader(strings.NewReader(wire + wire))
+	for range 2 {
+		if _, err := r.DecodeLimited(4, 4); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestDecodeReferenceGreeting(t *testing.T) {
 	wire := "( success ( 2 2 ( ) ( edit-pipeline svndiff1 accepts-svndiff2 ) ) ) "
 	item, err := NewReader(strings.NewReader(wire)).Decode()

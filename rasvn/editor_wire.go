@@ -5,13 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"net"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// A failure in place of editor commands is the report's final response.
+type peerFailure struct{ error }
+
+func (e peerFailure) Unwrap() error { return e.error }
+
 type editorDriver struct {
-	conn   *connection
+	conn   interface{ write(Item) error }
 	editor delta.Editor
 	dirs   map[string]delta.DirEditor
 	files  map[string]delta.FileEditor
@@ -24,38 +31,56 @@ type deltaStream struct {
 }
 
 func (conn *connection) driveEditor(ctx context.Context, editor delta.Editor, replay bool) error {
+	return DriveEditor(ctx, conn.reader, conn.writer, editor, replay)
+}
+
+// DriveEditor reads ra_svn commands from r and drives editor through close-edit
+// or abort-edit, or finish-replay when forReplay is true. It writes status to w
+// and drains remaining commands after an editor failure. If DriveEditor returns
+// an error from the local editor, it has already written the failure to the peer;
+// callers must not write it again. Apache returns SVN_NO_ERROR in this case.
+func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor, forReplay bool) error {
 	if editor == nil {
 		return fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
 	}
-	driver := &editorDriver{conn: conn, editor: editor, dirs: make(map[string]delta.DirEditor), files: make(map[string]delta.FileEditor), deltas: make(map[string]*deltaStream)}
+	driver := &editorDriver{
+		conn: w, editor: editor,
+		dirs:   make(map[string]delta.DirEditor),
+		files:  make(map[string]delta.FileEditor),
+		deltas: make(map[string]*deltaStream),
+	}
+	defer driver.abortDeltas(io.ErrUnexpectedEOF)
 	for {
-		item, err := conn.reader.Decode()
+		item, err := r.DecodeLimited(4096, MaxStringLength)
+		if err == nil && (item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind) {
+			err = malformed("invalid editor command")
+		}
+		if err == nil && item.List[0].Word == "failure" {
+			err = peerFailure{decodeFailure(item.List[1].List)}
+		}
 		if err != nil {
+			driver.abortDeltas(err)
 			_ = editor.AbortEdit(ctx)
 			return err
 		}
-		if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind {
-			_ = editor.AbortEdit(ctx)
-			return malformed("invalid editor command")
-		}
 		command := item.List[0].Word
-		if command == "finish-replay" && replay {
+		if command == "finish-replay" && forReplay && len(driver.deltas) == 0 {
 			return nil
 		}
 		finished, err := driver.dispatch(ctx, command, item.List[1].List)
 		if err != nil {
-			writeErr := conn.writeFailure(err)
+			writeErr := w.writeFailure(err)
 			driver.abortDeltas(err)
-			_ = editor.AbortEdit(ctx)
+			if command != "abort-edit" {
+				_ = editor.AbortEdit(ctx)
+			}
 			if writeErr != nil {
 				return writeErr
 			}
-			if command == "close-edit" {
-				return err
-			}
-			drainErr := conn.drainEditor(replay)
-			if drainErr != nil {
-				return drainErr
+			if command != "close-edit" && command != "abort-edit" && !(forReplay && command == "finish-replay") {
+				if drainErr := drainEditor(r); drainErr != nil {
+					return drainErr
+				}
 			}
 			return err
 		}
@@ -66,9 +91,13 @@ func (conn *connection) driveEditor(ctx context.Context, editor delta.Editor, re
 }
 
 func (driver *editorDriver) dispatch(ctx context.Context, command string, params []Item) (bool, error) {
+	// svn_delta.h rule 6: finish every window before any other editor call.
+	if len(driver.deltas) != 0 && command != "textdelta-chunk" && command != "textdelta-end" && command != "abort-edit" {
+		return false, malformed("apply-textdelta already active")
+	}
 	switch command {
 	case "target-rev":
-		if len(params) != 1 || params[0].Kind != NumberKind {
+		if len(params) != 1 || params[0].Kind != NumberKind || params[0].Number > math.MaxInt64 {
 			return false, malformed("invalid target-rev")
 		}
 		return false, driver.editor.SetTargetRevision(ctx, svn.Revnum(params[0].Number))
@@ -142,11 +171,10 @@ func (driver *editorDriver) dispatch(ctx context.Context, command string, params
 		return true, driver.conn.write(commandResponse("success"))
 	case "abort-edit":
 		driver.abortDeltas(errors.New("server aborted edit"))
-		err := driver.editor.AbortEdit(ctx)
-		if writeErr := driver.conn.write(commandResponse("success")); err == nil {
-			err = writeErr
+		if err := driver.editor.AbortEdit(ctx); err != nil {
+			return true, err
 		}
-		return true, err
+		return true, driver.conn.write(commandResponse("success"))
 	default:
 		return false, malformed("unknown editor command %q", command)
 	}
@@ -358,7 +386,7 @@ func parseCopySource(item Item) (*delta.CopySource, error) {
 	if len(item.List) == 0 {
 		return nil, nil
 	}
-	if item.List[0].Kind != StringKind || item.List[1].Kind != NumberKind {
+	if item.List[0].Kind != StringKind || item.List[1].Kind != NumberKind || item.List[1].Number > math.MaxInt64 {
 		return nil, malformed("invalid copy source")
 	}
 	return &delta.CopySource{Path: string(item.List[0].String), Rev: svn.Revnum(item.List[1].Number)}, nil
@@ -371,8 +399,8 @@ func optionalRevisionValue(item Item) (svn.Revnum, error) {
 	if len(item.List) == 0 {
 		return svn.InvalidRevnum, nil
 	}
-	if item.List[0].Kind != NumberKind {
-		return svn.InvalidRevnum, malformed("revision is not a number")
+	if item.List[0].Kind != NumberKind || item.List[0].Number > math.MaxInt64 {
+		return svn.InvalidRevnum, malformed("invalid revision")
 	}
 	return svn.Revnum(item.List[0].Number), nil
 }
@@ -394,32 +422,36 @@ func optionalChecksum(item Item) (*svn.Checksum, error) {
 	return &checksum, nil
 }
 
-func (conn *connection) writeFailure(err error) error {
+func (w *Writer) writeFailure(err error) error {
 	code, ok := svn.ErrorCode(err)
 	if !ok {
-		code = svn.ErrRASvnCmdErr
+		code = svn.ErrFSGeneral
 	}
-	return conn.write(commandResponse("failure", List(Number(uint64(code)), String([]byte(err.Error())), String(nil), Number(0))))
+	msg := code.DefaultMessage()
+	var e *svn.Error
+	if errors.As(err, &e) && e.Code == code {
+		msg = e.Error()
+	}
+	return w.write(commandResponse("failure", List(Number(uint64(code)), String([]byte(msg)), String(nil), Number(0))))
 }
 
 func commandResponse(status string, items ...Item) Item { return List(Word(status), List(items...)) }
 
-func (conn *connection) drainEditor(replay bool) error {
+func drainEditor(r *Reader) error {
 	for {
-		item, err := conn.reader.Decode()
+		item, err := r.DecodeLimited(4096, MaxStringLength)
 		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, svn.ErrRASvnConnectionClosed) {
+				return nil
+			}
 			return err
 		}
 		if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind {
 			return malformed("invalid editor command while aborting")
 		}
 		switch item.List[0].Word {
-		case "abort-edit":
-			return conn.write(commandResponse("success"))
-		case "finish-replay":
-			if replay {
-				return nil
-			}
+		case "abort-edit", "success":
+			return nil
 		}
 	}
 }

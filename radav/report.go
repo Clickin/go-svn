@@ -50,7 +50,7 @@ func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	body := `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>` + date.UTC().Format(time.RFC3339Nano) + `</D:creationdate></S:dated-rev-report>`
+	body := `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>` + svn.FormatDate(date) + `</D:creationdate></S:dated-rev-report>`
 	var response struct {
 		Revision svn.Revnum `xml:"version-name"`
 	}

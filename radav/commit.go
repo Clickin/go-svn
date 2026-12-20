@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -15,10 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
@@ -457,7 +456,7 @@ func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
 	if file.deltaName == "" {
 		headers.Set("Content-Type", "text/plain")
 	} else {
-		headers.Set("Content-Type", "application/vnd.svn-svndiff")
+		headers.Set("Content-Type", davxml.Svndiff)
 	}
 	if file.baseChecksum != nil {
 		headers.Set("X-SVN-Base-Fulltext-MD5", file.baseChecksum.Hex())
@@ -526,7 +525,7 @@ func (editor *commitEditor) copy(ctx context.Context, name string, source *delta
 	headers.Set("Destination", editor.nodeURL(name))
 	headers.Set("Overwrite", "F")
 	if directory {
-		headers.Set("Depth", "infinity")
+		headers.Set(davxml.Depth, "infinity")
 	}
 	return editor.expectEmpty(ctx, "COPY", sourceURL, nil, headers, http.StatusCreated)
 }
@@ -637,7 +636,7 @@ func checkProppatchResponse(response *http.Response) error {
 	if err != nil {
 		return err
 	}
-	if err := decodeDAVXML(body, &multistatus); err != nil {
+	if err := davxml.PropertyDecoder(body).Decode(&multistatus); err != nil {
 		if valid, statusErr := malformedProppatchStatuses(body); valid {
 			return statusErr
 		}
@@ -753,7 +752,7 @@ func propertyUpdateXML(properties svn.Props, oldValues map[string]*[]byte) ([]by
 		}
 	}
 	var output strings.Builder
-	output.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:V="http://subversion.tigris.org/xmlns/dav/" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:S="http://subversion.tigris.org/xmlns/svn/">`)
+	output.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="` + davxml.DAV + `" xmlns:V="` + davxml.DAVSVN + `" xmlns:C="` + davxml.Custom + `" xmlns:S="` + davxml.SVNProp + `">`)
 	if len(sets) > 0 {
 		output.WriteString(`<D:set><D:prop>`)
 		output.WriteString(strings.Join(sets, ""))
@@ -769,9 +768,10 @@ func propertyUpdateXML(properties svn.Props, oldValues map[string]*[]byte) ([]by
 }
 
 func propertyElement(name string, value []byte, old *[]byte, hasOld bool) (string, error) {
-	prefix, local := "C", name
-	if strings.HasPrefix(name, "svn:") {
-		prefix, local = "S", strings.TrimPrefix(name, "svn:")
+	wire := davxml.WireName(name)
+	prefix, local := "C", wire.Local
+	if wire.Space == davxml.SVNProp {
+		prefix = "S"
 	}
 	if local == "" || strings.ContainsAny(local, "<>\"' \t\r\n") {
 		return "", fmt.Errorf("%w: invalid property name %q", svn.ErrBadPropertyValue, name)
@@ -781,18 +781,18 @@ func propertyElement(name string, value []byte, old *[]byte, hasOld bool) (strin
 	output.WriteString(prefix)
 	output.WriteByte(':')
 	output.WriteString(local)
-	encoded, encoding := encodePropertyValue(value)
+	encoded, encoding := davxml.EncodeValue(value)
 	if value == nil {
-		output.WriteString(` V:old-value-absent="1"`)
+		output.WriteString(` V:` + davxml.Absent + `="1"`)
 	} else if encoding != "" {
 		output.WriteString(` V:encoding="base64"`)
 	}
 	output.WriteString(">")
 	if hasOld {
-		oldEncoded, oldEncoding := encodePropertyValue(pointerBytes(old))
+		oldEncoded, oldEncoding := davxml.EncodeValue(pointerBytes(old))
 		output.WriteString(`<V:old-value`)
 		if old == nil {
-			output.WriteString(` V:old-value-absent="1"`)
+			output.WriteString(` V:` + davxml.Absent + `="1"`)
 		} else if oldEncoding != "" {
 			output.WriteString(` V:encoding="base64"`)
 		}
@@ -807,32 +807,6 @@ func propertyElement(name string, value []byte, old *[]byte, hasOld bool) (strin
 	output.WriteString(local)
 	output.WriteByte('>')
 	return output.String(), nil
-}
-
-func encodePropertyValue(value []byte) (string, string) {
-	if value == nil {
-		return "", ""
-	}
-	if !xmlSafe(value) {
-		return base64.StdEncoding.EncodeToString(value), "base64"
-	}
-	var output strings.Builder
-	_ = xml.EscapeText(&output, value)
-	return output.String(), ""
-}
-
-func xmlSafe(value []byte) bool {
-	if !utf8.Valid(value) {
-		return false
-	}
-	for len(value) > 0 {
-		character, size := utf8.DecodeRune(value)
-		if character != '\t' && character != '\n' && character != '\r' && (character < 0x20 || character == 0xfffe || character == 0xffff) {
-			return false
-		}
-		value = value[size:]
-	}
-	return true
 }
 
 func pointerBytes(value *[]byte) []byte {
@@ -857,7 +831,8 @@ func cloneDAVProps(properties svn.Props) svn.Props {
 	}
 	copy := make(svn.Props, len(properties))
 	for name, value := range properties {
-		copy[name] = append([]byte(nil), value...)
+		// A new transaction sets every supplied revprop; nil means remove in PROPPATCH.
+		copy[name] = append([]byte{}, value...)
 	}
 	return copy
 }

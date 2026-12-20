@@ -80,9 +80,9 @@ func TestDirectiveQuoteEscapesControlCharacters(t *testing.T) {
 }
 
 func TestRenderHTTPDConfig(t *testing.T) {
-	options := HTTPDOptions{Host: "127.0.0.1", Auth: HTTPAuthDigest, Realm: "realm", BulkUpdates: BulkUpdatesOff}
+	options := HTTPDOptions{Host: "127.0.0.1", Auth: HTTPAuthDigest, Realm: "realm", BulkUpdates: BulkUpdatesOff, DisableV2: true, AuthzFile: "/tmp/access rules"}
 	config := renderHTTPDConfig("/tmp/root", "/tmp/repos", "127.0.0.1:1234", "/tmp/passwd", "", "", []string{"LoadModule dav_module \"/tmp/mod_dav.so\""}, options)
-	for _, value := range []string{"Listen 127.0.0.1:1234", "SVNParentPath \"/tmp/repos\"", "SVNAllowBulkUpdates Off", "AuthType Digest"} {
+	for _, value := range []string{"Listen 127.0.0.1:1234", "SVNParentPath \"/tmp/repos\"", "SVNAllowBulkUpdates Off", "AuthType Digest", "SVNAdvertiseV2Protocol Off", `AuthzSVNAccessFile "/tmp/access rules"`} {
 		if !strings.Contains(config, value) {
 			t.Fatalf("config does not contain %q:\n%s", value, config)
 		}
