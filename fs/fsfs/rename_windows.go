@@ -23,6 +23,21 @@ func renameFile(from, to string) error {
 	}
 }
 
+// libsvn_subr/io.c:92-138: retry transient sharing/access errors while another
+// writer replaces a small metadata file (such as db/current).
+func readFile(path string) ([]byte, error) {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		data, err := os.ReadFile(path)
+		if retries == 100 || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+			errors.Is(err, windows.ERROR_SHARING_VIOLATION)) {
+			return data, err
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, 128*time.Millisecond)
+	}
+}
+
 func renameOnce(from, to string) error {
 	err := os.Rename(from, to)
 	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) &&

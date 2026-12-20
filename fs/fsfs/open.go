@@ -155,7 +155,7 @@ func (filesystem *FS) YoungestRevision(ctx context.Context) (svn.Revnum, error) 
 }
 
 func readNumber(path string) (int64, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return 0, err
 	}
