@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -163,7 +164,20 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			defer cancel()
-			err = errors.Join(err, dst.ChangeRevProp(cleanup, 0, lock, nil, token, false))
+			releaseErr := dst.ChangeRevProp(cleanup, 0, lock, nil, token, false)
+			// svn:// cancellation interrupts the stream. Retry only the token-guarded deletion.
+			if reopen, ok := dst.(interface {
+				Reopen(context.Context) (ra.Session, error)
+			}); ok && ctx.Err() != nil && releaseErr != nil {
+				fresh, e := reopen.Reopen(cleanup)
+				if e == nil {
+					defer fresh.Close()
+					releaseErr = fresh.ChangeRevProp(cleanup, 0, lock, nil, token, false)
+				} else {
+					releaseErr = errors.Join(releaseErr, e)
+				}
+			}
+			err = errors.Join(err, releaseErr)
 		}()
 		// Check the write as well as the CAS for older, non-atomic lock users.
 		current, _, e := dst.RevProp(ctx, 0, lock)
@@ -348,7 +362,7 @@ func (o *operation) sync() error {
 	p := replay{operation: o, next: merged + 1, commitProps: commitProps}
 	err = o.Source.ReplayRange(o.ctx, p.next, latest, 0, true, p.begin, p.finish)
 	if p.active != nil {
-		err = errors.Join(err, p.active.AbortEdit(context.WithoutCancel(o.ctx)))
+		err = errors.Join(err, editcleanup.Abort(o.ctx, p.active))
 	}
 	if err == nil && p.next != latest+1 {
 		return fmt.Errorf("incomplete replay at r%d", p.next)
