@@ -3,7 +3,6 @@ package fsfs
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -28,10 +27,12 @@ type Transaction struct {
 	nextNode   int64
 	protoSize  int64
 	entries    []p2lEntry
-	cache      *sql.DB
 	textReps   map[string]repCandidate
 	nextCopy   int64
 	changeSize int64
+
+	batchReps  bool // OpenTxn may serve just one DAV request, unlike BeginTxn.
+	deltaBases map[*os.File]struct{}
 
 	legacyIDs     map[string]string
 	legacyChanges os.FileInfo // Pre-1.5 transaction names can be reused.
@@ -69,7 +70,7 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 			return fmt.Errorf("%w: invalid transaction sequence", svn.ErrFSCorrupt)
 		}
 		name := strconv.FormatInt(int64(base), 10) + "-" + strconv.FormatInt(sequence, 36)
-		transaction = &Transaction{filesystem: filesystem, name: name, base: base}
+		transaction = &Transaction{filesystem: filesystem, name: name, base: base, batchReps: true}
 		if createErr := transaction.create(ctx); createErr != nil {
 			return createErr
 		}
@@ -137,6 +138,7 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 }
 
 func (transaction *Transaction) Abort(ctx context.Context) error {
+	defer transaction.filesystem.Close()
 	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
@@ -214,7 +216,6 @@ func (transaction *Transaction) create(ctx context.Context) error {
 func (transaction *Transaction) withLock(ctx context.Context, action func() error) error {
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
-	defer transaction.closeRepCache()
 	// transaction.c:303-353: fail rather than wait for another writer.
 	return transaction.filesystem.withRepoLock(ctx, transaction.protoRelative()+"-lock", true, func() error {
 		if transaction.legacyChanges != nil {
@@ -243,6 +244,11 @@ func (transaction *Transaction) finishRemoval() error {
 }
 
 func (transaction *Transaction) removeData() error {
+	// A failed edit may abandon a window handler without calling Close.
+	for base := range transaction.deltaBases {
+		base.Close()
+	}
+	transaction.deltaBases = nil
 	if transaction.filesystem.format.Number < 3 {
 		// Invalidate under lock; Windows needs rev-lock closed before removing the directory.
 		return os.Remove(transaction.path("changes"))
@@ -299,6 +305,10 @@ func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
 }
 
 func replaceFile(name string, data []byte, mode os.FileMode) error {
+	return replaceFileAtomic(name, data, mode, true)
+}
+
+func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) error {
 	dir := filepath.Dir(name)
 	info, err := os.Stat(name)
 	if err != nil && !os.IsNotExist(err) {
@@ -317,7 +327,7 @@ func replaceFile(name string, data []byte, mode os.FileMode) error {
 	if err == nil && info != nil {
 		err = temporary.Chmod(info.Mode().Perm())
 	}
-	if err == nil {
+	if err == nil && flush {
 		err = syncFile(temporary)
 	}
 	if closeErr := temporary.Close(); err == nil {

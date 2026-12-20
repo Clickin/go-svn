@@ -201,5 +201,6 @@ func writeTxnHash(name string, values svn.Props) error {
 	if err := hashfile.Write(&data, values); err != nil {
 		return err
 	}
-	return writeFileAtomic(name, data.Bytes(), 0o666)
+	// transaction.c:1214: txn state needs atomic replacement, not durability.
+	return replaceFileAtomic(name, data.Bytes(), 0666, false)
 }

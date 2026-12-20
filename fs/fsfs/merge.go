@@ -4,13 +4,13 @@ import (
 	"context"
 	"fmt"
 	"path"
-	"strings"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.Revnum) error {
+	parents := changedParents(transaction.changes)
 	for revision := transaction.base + 1; revision <= youngest; revision++ {
 		rootValue, err := transaction.filesystem.RevisionRoot(ctx, revision)
 		if err != nil {
@@ -20,12 +20,9 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 		if err != nil {
 			return err
 		}
-		for localPath, localChange := range transaction.changes {
-			for upstreamPath, upstreamChange := range upstream {
-				if changesConflict(localPath, localChange, upstreamPath, upstreamChange) {
-					// libsvn_fs_fs/tree.c:1716.
-					return svn.NewError(svn.ErrFSConflict, fmt.Sprintf("Conflict at '%s'", conflictPath(localPath, upstreamPath)))
-				}
+		for name, change := range upstream {
+			if conflict := conflictPath(transaction.changes, parents, name, change); conflict != "" {
+				return svn.NewError(svn.ErrFSConflict, fmt.Sprintf("Conflict at '%s'", conflict))
 			}
 		}
 	}
@@ -41,32 +38,42 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 	return nil
 }
 
-func changesConflict(localPath string, local fsapi.PathChange, upstreamPath string, upstream fsapi.PathChange) bool {
-	localPath, upstreamPath = path.Clean(localPath), path.Clean(upstreamPath)
-	if localPath == upstreamPath {
-		if local.Kind != fsapi.ChangeModify || upstream.Kind != fsapi.ChangeModify {
-			return true
+// Changes are keyed by canonical absolute paths. Index proper ancestors once
+// so an upstream deletion can find local descendants without a subtree scan.
+func changedParents(changes map[string]fsapi.PathChange) map[string]bool {
+	parents := make(map[string]bool)
+	for name := range changes {
+		for name != "/" {
+			name = path.Dir(name)
+			if parents[name] {
+				break
+			}
+			parents[name] = true
 		}
-		return local.TextModified && upstream.TextModified || local.PropsModified && upstream.PropsModified
 	}
-	if isPathAncestor(upstreamPath, localPath) {
-		return upstream.Kind == fsapi.ChangeDelete || upstream.Kind == fsapi.ChangeReplace
-	}
-	if isPathAncestor(localPath, upstreamPath) {
-		return local.Kind == fsapi.ChangeAdd || local.Kind == fsapi.ChangeDelete || local.Kind == fsapi.ChangeReplace
-	}
-	return false
+	return parents
 }
 
-func isPathAncestor(parent, child string) bool {
-	return parent == "/" || strings.HasPrefix(child, strings.TrimSuffix(parent, "/")+"/")
-}
-
-func conflictPath(left, right string) string {
-	if len(left) <= len(right) {
-		return left
+func conflictPath(changes map[string]fsapi.PathChange, parents map[string]bool, name string, upstream fsapi.PathChange) string {
+	if parents[name] && (upstream.Kind == fsapi.ChangeDelete || upstream.Kind == fsapi.ChangeReplace) {
+		return name
 	}
-	return right
+	if local, ok := changes[name]; ok {
+		if local.Kind != fsapi.ChangeModify || upstream.Kind != fsapi.ChangeModify ||
+			local.TextModified && upstream.TextModified || local.PropsModified && upstream.PropsModified {
+			return name
+		}
+	}
+	for name != "/" {
+		name = path.Dir(name)
+		if local, ok := changes[name]; ok {
+			switch local.Kind {
+			case fsapi.ChangeAdd, fsapi.ChangeDelete, fsapi.ChangeReplace:
+				return name
+			}
+		}
+	}
+	return ""
 }
 
 func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePath string) error {
@@ -111,11 +118,8 @@ func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePat
 			}
 			continue
 		}
-		current, err := latest.filesystem.readNode(entry.id)
-		if err != nil {
-			return err
-		}
-		node.children[name] = newTxnNode(latest, childPath, current)
+		node.children[name] = newTxnNode(latest, childPath, NodeRevision{ID: entry.id, Kind: entry.kind})
+		node.children[name].lazy = true
 	}
 	if !node.newNode {
 		node.base, node.baseNode, node.basePath = latest, latestNode, nodePath

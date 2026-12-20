@@ -3,9 +3,13 @@ package lz4
 import (
 	"encoding/binary"
 	"fmt"
+	"sync"
 )
 
 const maxOffset = 65535
+const hashBits = 16
+
+var matchTables = sync.Pool{New: func() any { return new([1 << hashBits]int) }}
 
 const (
 	lastLiterals   = 5
@@ -66,12 +70,15 @@ func EncodeBlock(source []byte) []byte {
 	if len(source) == 0 {
 		return []byte{0}
 	}
-	const hashBits = 16
-	table := make([]int, 1<<hashBits)
+	if len(source) < matchFindLimit {
+		return appendLastLiterals(nil, source)
+	}
+	table := matchTables.Get().(*[1 << hashBits]int)
+	defer matchTables.Put(table)
 	for index := range table {
 		table[index] = -1
 	}
-	output := make([]byte, 0, len(source))
+	output := make([]byte, 0, min(len(source), 512))
 	anchor := 0
 	position := 0
 	for position+matchFindLimit <= len(source) {

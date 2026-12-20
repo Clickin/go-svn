@@ -327,6 +327,21 @@ func TestServerAbortClosesActiveDeltas(t *testing.T) {
 	}
 }
 
+func TestGetDeletedRevMissingRevision(t *testing.T) {
+	stream := &bufferStream{new(bytes.Buffer)}
+	writer := NewWriter(stream)
+	if err := writeTestItem(writer, response("success", List(), String(nil))); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.writeFailure(svn.ErrEntryMissingRevision); err != nil {
+		t.Fatal(err)
+	}
+	session := &Session{conn: newConnection(stream, nil, "", "", false)}
+	if rev, err := session.GetDeletedRev(t.Context(), "file", 1, 2); err != nil || rev != svn.InvalidRevnum {
+		t.Fatalf("deleted revision = %d, %v", rev, err)
+	}
+}
+
 type bufferStream struct{ *bytes.Buffer }
 
 func (*bufferStream) Close() error { return nil }

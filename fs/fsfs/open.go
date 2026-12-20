@@ -2,9 +2,11 @@ package fsfs
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +21,9 @@ type FS struct {
 	format         Format
 	config         Config
 	minUnpackedRev atomic.Int64
+	cacheMu        sync.Mutex
+	cache          *sql.DB
+	cacheCleanup   runtime.Cleanup
 	uuidMu         sync.RWMutex
 	uuid           string
 	instanceID     string

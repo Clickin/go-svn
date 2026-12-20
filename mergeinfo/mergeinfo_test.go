@@ -84,6 +84,16 @@ func TestReferenceInheritanceAlgebra(t *testing.T) {
 	}
 }
 
+func TestCombineForked(t *testing.T) {
+	got, ok := CombineForked([]byte("/A:3*"), []byte("/A:3"), []byte("/A:3*,5"))
+	if !ok || string(got) != "/A:3,5" {
+		t.Fatalf("combined mergeinfo = %q, ok=%v", got, ok)
+	}
+	if _, ok := CombineForked(nil, []byte("bad"), []byte("/A:5")); ok {
+		t.Fatal("accepted invalid property")
+	}
+}
+
 func TestMergeinfoMapDiffIntersectAndRemove(t *testing.T) {
 	from, _ := Parse("/trunk:1,3-4,7,9,11-12,31-34\n/old:2")
 	to, _ := Parse("/trunk:1-6,12-16,30-32\n/new:4")
@@ -111,6 +121,20 @@ func TestMergeinfoAndCatalogOperations(t *testing.T) {
 	catalog := MergeCatalogs(Catalog{"/wc": first}, Catalog{"/wc": second, "/other": first})
 	if len(catalog) != 2 || String(catalog["/wc"]) != "/branch:7\n/trunk:1-5" {
 		t.Fatalf("catalog = %#v", catalog)
+	}
+}
+
+func TestMergeinfoDiagnostics(t *testing.T) {
+	for value, want := range map[string]string{
+		"/a":      "Pathname not terminated by ':'",
+		"/a:one":  "Could not parse mergeinfo string 'one'",
+		"/a:4-1":  "Unable to parse reversed revision range '4-1'",
+		"/a:":     "Mergeinfo for '/a' maps to an empty revision range",
+		"/a:3,3*": "Unable to parse overlapping revision ranges '3' and '3*' with different inheritance types",
+	} {
+		if _, err := Parse(value); err == nil || err.Error() != want {
+			t.Errorf("%q: %v", value, err)
+		}
 	}
 }
 

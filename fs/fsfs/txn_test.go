@@ -75,6 +75,7 @@ func TestLiveTransactionWithSVNLook(t *testing.T) {
 				t.Fatal(err)
 			}
 			transaction := transactionValue.(*Transaction)
+			defer transaction.Abort(t.Context())
 			rootValue, err := transaction.Root(context.Background())
 			if err != nil {
 				t.Fatal(err)

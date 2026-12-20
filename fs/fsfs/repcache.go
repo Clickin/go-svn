@@ -4,23 +4,24 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/otuschhoff/go-svn/svn"
 	_ "modernc.org/sqlite"
 )
 
-// libsvn_fs_fs/rep-cache.c: open_rep_cache. Keep one connection per
-// locked operation: callers can reopen a transaction and discard this handle.
-func (t *Transaction) openRepCache(ctx context.Context) error {
-	if t.cache != nil {
+// rep-cache.c:123. Caller holds cacheMu through the SQLite operation.
+func (fs *FS) openRepCache(ctx context.Context) error {
+	if fs.cache != nil {
 		return nil
 	}
-	dir := filepath.Join(t.filesystem.path, "db")
+	dir := filepath.Join(fs.path, "db")
 	path := filepath.Join(dir, "rep-cache.db")
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		current, err := os.Stat(filepath.Join(dir, "current"))
@@ -61,7 +62,7 @@ func (t *Transaction) openRepCache(ctx context.Context) error {
 	}
 	if err == nil && version <= 0 {
 		suffix := "; PRAGMA user_version=1;"
-		if t.filesystem.format.Number >= 8 {
+		if fs.format.Number >= 8 {
 			suffix = " WITHOUT ROWID; PRAGMA user_version=2;"
 		}
 		_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS rep_cache (
@@ -72,31 +73,51 @@ func (t *Transaction) openRepCache(ctx context.Context) error {
 		db.Close()
 		return err
 	}
-	t.cache = db
+	fs.cache = db
+	// Older FS callers have no Close method in their interface.
+	fs.cacheCleanup = runtime.AddCleanup(fs, func(db *sql.DB) { db.Close() }, db)
 	return nil
 }
 
-func (t *Transaction) closeRepCache() {
-	if t.cache != nil {
-		t.cache.Close()
-		t.cache = nil
+// Close releases the filesystem's lazy representation cache.
+func (fs *FS) Close() error {
+	fs.cacheMu.Lock()
+	defer fs.cacheMu.Unlock()
+	return fs.closeRepCache()
+}
+
+func (fs *FS) closeRepCache() error {
+	if fs.cache == nil {
+		return nil
 	}
+	fs.cacheCleanup.Stop()
+	db := fs.cache
+	fs.cache = nil
+	return db.Close()
 }
 
 // Like svn_fs_fs__commit, populate the cache only after publishing current
 // and releasing write-lock. A concurrent writer may have won the same hash.
-func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) error {
-	if err := t.openRepCache(ctx); err != nil {
+func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) (err error) {
+	fs := t.filesystem
+	fs.cacheMu.Lock()
+	defer fs.cacheMu.Unlock()
+	if err := fs.openRepCache(ctx); err != nil {
 		return err
 	}
 	if len(reps) == 0 {
 		return nil
 	}
-	tx, err := t.cache.BeginTx(ctx, nil)
+	tx, err := fs.cache.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	// transaction.c:4008: never reuse a connection after a failed rollback.
+	defer func() {
+		if rollback := tx.Rollback(); rollback != nil && rollback != sql.ErrTxDone {
+			err = errors.Join(err, rollback, fs.closeRepCache())
+		}
+	}()
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO rep_cache (hash,revision,offset,size,expanded_size) VALUES (?,?,?,?,?)`)
 	if err != nil {
 		return err
@@ -107,7 +128,11 @@ func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) err
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		// database/sql marks the transaction done even on a failed COMMIT.
+		return errors.Join(err, fs.closeRepCache())
+	}
+	return nil
 }
 
 type repCandidate struct {
@@ -121,9 +146,19 @@ type repCandidate struct {
 func (t *Transaction) sharedRep(ctx context.Context, fresh repCandidate, props map[string]repCandidate) (repCandidate, error) {
 	hash := fresh.rep.SHA1
 	old, ok := props[hash]
-	if !ok && t.openRepCache(ctx) == nil {
+	if !ok {
 		r := &Representation{SHA1: hash}
-		err := t.cache.QueryRowContext(ctx, `SELECT revision,offset,size,expanded_size FROM rep_cache WHERE hash=?`, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
+		fs := t.filesystem
+		fs.cacheMu.Lock()
+		err := fs.openRepCache(ctx)
+		if err == nil {
+			err = fs.cache.QueryRowContext(ctx, `SELECT revision,offset,size,expanded_size FROM rep_cache WHERE hash=?`, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
+		}
+		// Property lookups always run inside Commit, even on a resumed txn.
+		if !t.batchReps && props == nil {
+			fs.closeRepCache()
+		}
+		fs.cacheMu.Unlock()
 		if err == nil {
 			head, err := t.filesystem.YoungestRevision(ctx)
 			if err != nil {
