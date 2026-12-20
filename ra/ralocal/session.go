@@ -261,7 +261,7 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 	return entry, err
 }
 
-// Ported from subversion/svnserve/serve.c (1.15.0): get_file.
+// Ported from subversion/libsvn_ra_local/ra_plugin.c (1.15.0): get_file.
 func (session *Session) GetFile(ctx context.Context, name string, revision svn.Revnum, destination io.Writer, wantProps bool) (svn.Revnum, svn.Props, error) {
 	fullPath := session.join(name)
 	root, resolved, err := session.readRoot(ctx, fullPath, revision)
@@ -272,8 +272,11 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 	if err != nil {
 		return svn.InvalidRevnum, nil, err
 	}
-	if kind != svn.NodeFile {
+	if kind == svn.NodeNone {
 		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, name)
+	}
+	if kind != svn.NodeFile {
+		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file", "/"+fullPath))
 	}
 	if destination != nil {
 		if err := root.FileContents(ctx, fullPath, destination); err != nil {

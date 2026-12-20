@@ -106,10 +106,14 @@ func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Rev
 		if err != nil {
 			return err
 		}
-		if err := session.Replay(ctx, revision, low, send, editor); err != nil {
-			return err
+		err = session.Replay(ctx, revision, low, send, editor)
+		if err == nil {
+			err = finish(revision, props.Clone(), editor)
 		}
-		if err := finish(revision, props.Clone(), editor); err != nil {
+		if err != nil {
+			if editor != nil {
+				_ = editor.AbortEdit(context.WithoutCancel(ctx))
+			}
 			return err
 		}
 	}

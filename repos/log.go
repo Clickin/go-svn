@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/otuschhoff/go-svn/fs"
@@ -44,17 +45,6 @@ func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, ha
 			}
 		}
 	}
-	var paths map[svn.Revnum][]string
-	if !rootLog {
-		paths, err = repository.logHistory(ctx, options.Paths, low, high, options.StrictNodeHistory, false)
-		if err != nil {
-			return err
-		}
-	}
-	step := svn.Revnum(1)
-	if start > end {
-		step = -1
-	}
 	walk := logWalk{
 		Repository: repository, options: options, natural: natural, handler: handler,
 		seen: make(map[svn.Revnum]bool), active: make(map[svn.Revnum]bool),
@@ -62,68 +52,155 @@ func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, ha
 	if start >= end {
 		walk.processed = make(mergeinfo.Mergeinfo)
 	}
-	count := 0
-	for rev := start; ; rev += step {
-		if err := ctx.Err(); err != nil {
-			return err
+	if rootLog {
+		step := svn.Revnum(1)
+		if start > end {
+			step = -1
 		}
-		targets := paths[rev]
-		if rootLog {
-			targets = []string{"/"}
-		}
-		if len(targets) > 0 {
-			if err := walk.sendLog(ctx, rev, targets, false, false); err != nil {
+		for rev, count := start, 1; ; rev, count = rev+step, count+1 {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			count++
-			if options.Limit > 0 && count >= options.Limit {
+			if err := walk.sendLog(ctx, rev, []string{"/"}, false, false); err != nil {
+				return err
+			}
+			if rev == end || count == options.Limit {
 				return nil
 			}
 		}
-		if rev == end {
+	}
+
+	// do_logs walks youngest first. Only ascending requests need buffering.
+	type result struct {
+		rev   svn.Revnum
+		paths []string
+	}
+	var pending []result
+	limit := options.Limit
+	if start < end {
+		limit = 0
+	}
+	err = walk.logHistory(ctx, options.Paths, low, high, limit, false, func(rev svn.Revnum, paths []string) error {
+		if start >= end {
+			return walk.sendLog(ctx, rev, paths, false, false)
+		}
+		pending = append(pending, result{rev, paths})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	slices.Reverse(pending)
+	for i, item := range pending {
+		if err := walk.sendLog(ctx, item.rev, item.paths, false, false); err != nil {
+			return err
+		}
+		if i+1 == options.Limit {
 			return nil
 		}
 	}
+	return nil
 }
 
-// Ported from subversion/libsvn_repos/log.c (1.15.0): get_path_histories, get_history, check_history.
-func (repository *Repository) logHistory(ctx context.Context, paths []string, low, high svn.Revnum, strict, merged bool) (map[svn.Revnum][]string, error) {
-	root, _, err := repository.Root(ctx, high)
+// Ported from libsvn_repos/log.c: get_history, check_history. Jump to the
+// last change or intervening directory copy, not every revision in between.
+type logCursor struct {
+	rev    svn.Revnum
+	next   fs.HistoryEntry
+	nodeID string
+}
+
+func (walk *logWalk) advance(ctx context.Context, c *logCursor, low svn.Revnum, merged bool) error {
+	c.rev = svn.InvalidRevnum
+	name, rev := c.next.Path, c.next.Revision
+	if rev < low {
+		return nil
+	}
+	root, err := walk.fs.RevisionRoot(ctx, rev)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	result := make(map[svn.Revnum][]string)
-	for _, name := range paths {
-		if err := repository.requireReadable(ctx, name); err != nil {
-			return nil, err
-		}
-		history, err := root.NodeHistory(ctx, name, !strict)
-		if merged && errors.Is(err, svn.ErrFSNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		for i, item := range history {
-			if item.Revision < low {
-				break
-			}
-			ok, err := repository.readable(ctx, item.Path)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				break
-			}
-			// check_history advances to the predecessor before looking up mergeinfo.
-			target := item.Path
-			if i+1 < len(history) {
-				target = history[i+1].Path
-			}
-			result[item.Revision] = append(result[item.Revision], target)
-		}
+	id, err := root.NodeID(ctx, name)
+	if errors.Is(err, svn.ErrFSNotFound) && (merged || c.nodeID != "") {
+		return nil
 	}
-	return result, nil
+	if err != nil {
+		return err
+	}
+	if c.nodeID != "" && id != c.nodeID {
+		return nil
+	}
+	c.nodeID = id
+	created, err := root.NodeCreatedRevision(ctx, name)
+	if err != nil {
+		return err
+	}
+	copyPath, copied, err := root.ClosestCopy(ctx, name)
+	if err != nil {
+		return err
+	}
+	current := max(created, copied)
+	if current > rev {
+		return svn.ErrFSCorrupt
+	}
+	if current < low {
+		return nil
+	}
+	ok, err := walk.readable(ctx, name)
+	if err != nil || !ok {
+		return err
+	}
+	c.rev = current
+	c.next.Revision = current - 1
+	if current == copied {
+		if walk.options.StrictNodeHistory {
+			c.next.Revision = svn.InvalidRevnum
+			return nil
+		}
+		_, c.next, err = walk.copyLocation(ctx, name, copyPath, copied)
+		c.nodeID = ""
+	}
+	return err
+}
+
+// Ported from libsvn_repos/log.c: get_path_histories, do_logs.
+func (walk *logWalk) logHistory(ctx context.Context, paths []string, low, high svn.Revnum, limit int, merged bool, send func(svn.Revnum, []string) error) error {
+	cursors := make([]logCursor, len(paths))
+	for i, name := range paths {
+		if err := walk.requireReadable(ctx, name); err != nil {
+			return err
+		}
+		cursors[i].next = fs.HistoryEntry{Path: "/" + clean(name), Revision: high}
+		cursors[i].rev = high
+	}
+	for current, count := high, 1; ; count++ {
+		latest := svn.InvalidRevnum
+		for i := range cursors {
+			c := &cursors[i]
+			if c.rev == current {
+				if err := walk.advance(ctx, c, low, merged); err != nil {
+					return err
+				}
+			}
+			latest = max(latest, c.rev)
+		}
+		if !latest.IsValid() {
+			return nil
+		}
+		var targets []string
+		for _, c := range cursors {
+			if c.rev == latest {
+				targets = append(targets, c.next.Path)
+			}
+		}
+		if err := send(latest, targets); err != nil {
+			return err
+		}
+		if count == limit || latest == low {
+			return nil
+		}
+		current = latest
+	}
 }
 
 // Ported from subversion/libsvn_repos/log.c (1.15.0): interesting_merge.
@@ -245,42 +322,59 @@ func (walk *logWalk) reduceSearch(source string, span mergeinfo.Range) (svn.Revn
 	return low, high
 }
 
+// libsvn_repos/log.c: combine_mergeinfo_path_lists, handle_merged_revisions.
+// Search one band at a time: a newer revision may recursively merge a
+// lower band before we reach it. Do not mark that band processed yet.
 func (walk *logWalk) sendChildren(ctx context.Context, merged map[string]mergeinfoChange) error {
-	type child struct {
-		paths       []string
-		subtractive bool
+	type event struct {
+		source             string
+		subtractive, enter bool
 	}
-	children := make(map[svn.Revnum]child)
-	var revisions []svn.Revnum
+	events := make(map[svn.Revnum][]event)
 	for source, delta := range merged {
 		for i, ranges := range []mergeinfo.Rangelist{delta.added, delta.deleted} {
 			for _, span := range ranges {
+				events[span.End] = append(events[span.End], event{source, i == 1, true})
+				events[span.Start] = append(events[span.Start], event{source, i == 1, false})
+			}
+		}
+	}
+	bounds := slices.Sorted(maps.Keys(events))
+	active := map[bool]map[string]bool{false: {}, true: {}}
+	for i := len(bounds) - 1; i > 0; i-- {
+		span := mergeinfo.Range{Start: bounds[i-1], End: bounds[i]}
+		for _, e := range events[span.End] {
+			if e.enter {
+				active[e.subtractive][e.source] = true
+			} else {
+				delete(active[e.subtractive], e.source)
+			}
+		}
+		for _, subtractive := range []bool{false, true} {
+			children := make(map[svn.Revnum][]string)
+			var revisions []svn.Revnum
+			for source := range active[subtractive] {
 				low, high := walk.reduceSearch(source, span)
 				if low > high {
 					continue
 				}
-				history, err := walk.logHistory(ctx, []string{source}, low, high, walk.options.StrictNodeHistory, true)
+				err := walk.logHistory(ctx, []string{source}, low, high, 0, true, func(r svn.Revnum, paths []string) error {
+					if _, ok := children[r]; !ok {
+						revisions = append(revisions, r)
+					}
+					children[r] = append(children[r], paths...)
+					return nil
+				})
 				if err != nil {
 					return err
 				}
-				for r, paths := range history {
-					c, ok := children[r]
-					if !ok {
-						revisions = append(revisions, r)
-						c.subtractive = i == 1
-					}
-					c.paths = append(c.paths, paths...)
-					children[r] = c
+			}
+			slices.Sort(revisions)
+			for _, r := range slices.Backward(revisions) {
+				if err := walk.sendLog(ctx, r, children[r], true, subtractive); err != nil {
+					return err
 				}
 			}
-		}
-	}
-	slices.Sort(revisions)
-	slices.Reverse(revisions)
-	for _, r := range revisions {
-		c := children[r]
-		if err := walk.sendLog(ctx, r, c.paths, true, c.subtractive); err != nil {
-			return err
 		}
 	}
 	return nil
