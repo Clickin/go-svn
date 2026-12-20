@@ -69,6 +69,7 @@ func historyFixture(t *testing.T) *Session {
 
 func TestAuthzRevisionProperties(t *testing.T) {
 	s := historyFixture(t)
+	s.repository = s.repository.WithRevpropHooks(false, false)
 	ctx := t.Context()
 	for _, tc := range []struct {
 		rev    svn.Revnum

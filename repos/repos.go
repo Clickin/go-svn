@@ -22,12 +22,21 @@ import (
 )
 
 type Repository struct {
-	path         string
-	fs           fs.FS
-	user         *string
-	capabilities string
-	hooksEnv     string
-	readHistory  func(context.Context, string) (bool, error)
+	path                            string
+	fs                              fs.FS
+	user                            *string
+	capabilities                    string
+	hooksEnv                        string
+	skipPreRevprop, skipPostRevprop bool
+	readHistory                     func(context.Context, string) (bool, error)
+}
+
+// WithRevpropHooks returns a view selecting the pre- and post-revprop-change
+// hooks for ChangeRevisionProp. Both default to true. With pre false, even
+// an installed veto hook is skipped. Keep such views private to trusted callers.
+func (repository Repository) WithRevpropHooks(pre, post bool) *Repository {
+	repository.skipPreRevprop, repository.skipPostRevprop = !pre, !post
+	return &repository
 }
 
 // WithUser returns a view that attributes writes to name, overriding supplied
@@ -120,6 +129,9 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 	if access != fullAccess {
 		return svn.ErrAuthzUnreadable
 	}
+	if err := ValidateWriteProp(name, value); err != nil {
+		return err
+	}
 	if dontCare {
 		properties, err := repository.fs.RevisionProps(ctx, revision)
 		if err != nil {
@@ -134,13 +146,17 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 		action = "A"
 	}
 	arguments := []string{repository.path, fmt.Sprint(revision), repository.Username(), name, action}
-	if _, err := repository.RunHook(ctx, "pre-revprop-change", arguments, value); err != nil {
-		return err
+	if !repository.skipPreRevprop {
+		if _, err := repository.RunHook(ctx, "pre-revprop-change", arguments, value); err != nil {
+			return err
+		}
 	}
 	if err := repository.fs.ChangeRevisionProp(ctx, revision, name, value, oldValue, false); err != nil {
 		return err
 	}
-	_, err = repository.RunHook(ctx, "post-revprop-change", arguments, oldValue)
+	if !repository.skipPostRevprop {
+		_, err = repository.RunHook(ctx, "post-revprop-change", arguments, oldValue)
+	}
 	return err
 }
 

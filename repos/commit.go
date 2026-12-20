@@ -87,6 +87,10 @@ func ValidateWriteProp(name string, value []byte) error {
 		return svn.Wrap(svn.ErrBadPropertyValue, "Invalid property value", svn.NewError(svn.ErrBadPropertyValueEol, fmt.Sprintf("Cannot accept non-LF line endings in '%s' property", name)))
 	}
 	if name == "svn:date" {
+		// libsvn_subr/time.c:145-169 stops at Z; dumps can include a trailing LF.
+		if z := bytes.IndexByte(value, 'Z'); z >= 0 {
+			value = value[:z+1]
+		}
 		if _, err := svn.ParseDate(string(value)); err != nil {
 			return svn.Wrap(svn.ErrBadPropertyValue, "", err)
 		}
