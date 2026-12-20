@@ -493,6 +493,15 @@ func (editor *commitEditor) fullPath(name string) (string, error) {
 	return cleanCommitPath(path.Join(editor.options.BasePath, name)), nil
 }
 
+// StaleNodeError identifies the node that changed since the editor's base revision.
+type StaleNodeError struct {
+	Path string
+	Kind svn.NodeKind
+}
+
+func (e *StaleNodeError) Error() string { return svn.ErrFSOutOfDate.Error() + ": " + e.Path }
+func (e *StaleNodeError) Unwrap() error { return svn.ErrFSOutOfDate }
+
 func (editor *commitEditor) checkOutOfDate(ctx context.Context, nodePath string, revision svn.Revnum) error {
 	if !revision.IsValid() {
 		return nil
@@ -517,7 +526,7 @@ func (editor *commitEditor) checkOutOfDate(ctx context.Context, nodePath string,
 		return err
 	}
 	if createdRevision > revision {
-		return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, nodePath)
+		return &StaleNodeError{Path: nodePath, Kind: kind}
 	}
 	return nil
 }
