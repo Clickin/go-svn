@@ -22,4 +22,5 @@ services:
     ports:
       - "${GOSVN_HTTPD_PORT:-8080}:8080"
     volumes:
+      - "${GOSVN_HTTPD_OPTIONS:-.}:/run/go-svn/options:ro"
       - "${GOSVN_REPOS_ROOT:?set GOSVN_REPOS_ROOT}:/var/svn"

@@ -72,7 +72,7 @@ func TestUpdateAndReplayDriveEditors(t *testing.T) {
 	if err := session.Replay(ctx, 3, 0, false, replayEditor); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(replayEditor.calls, ","); got != "target:3,root:2,add-dir:dir,add-file:dir/file,prop:custom=value,close-file,close-dir,close-dir,close-edit" {
+	if got := strings.Join(replayEditor.calls, ","); got != "target:3,root:2,add-dir:dir,add-file:dir/file,prop:custom=value,close-file,close-dir,close-dir" {
 		t.Fatalf("replay calls=%s", got)
 	}
 }

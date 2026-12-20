@@ -29,7 +29,8 @@ type ServerInfo struct {
 }
 
 var capabilityURIs = map[string]ra.Capability{
-	"depth": ra.CapabilityDepth, "mergeinfo": ra.CapabilityMergeinfo,
+	"replay-rev-resource": "replay-rev-resource",
+	"depth":               ra.CapabilityDepth, "mergeinfo": ra.CapabilityMergeinfo,
 	"log-revprops": ra.CapabilityLogRevprops, "partial-replay": ra.CapabilityPartialReplay,
 	"atomic-revprops": ra.CapabilityAtomicRevprops, "inherited-props": ra.CapabilityInheritedProps,
 	"ephemeral-txnprops": ra.CapabilityEphemeralTxnprops, "reverse-file-revs": ra.CapabilityFileRevsReverse,
