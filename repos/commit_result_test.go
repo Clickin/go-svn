@@ -35,6 +35,65 @@ func (txn *failingCommit) Abort(ctx context.Context) error {
 	return txn.Txn.Abort(ctx)
 }
 
+func TestValidateWritePropName(t *testing.T) {
+	for _, value := range [][]byte{[]byte("value"), nil} {
+		if err := ValidateWriteProp("odd name", value); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"", "a\x00b"} {
+			if !errors.Is(ValidateWriteProp(name, value), svn.ErrIncorrectParams) {
+				t.Errorf("accepted %q", name)
+			}
+		}
+	}
+}
+
+func TestNamedCommit(t *testing.T) {
+	ctx := t.Context()
+	r, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r = r.WithUser("alice")
+	stale, err := r.BeginTxnForCommit(ctx, CommitOptions{Properties: svn.Props{"svn:author": []byte("forged"), "svn:txn-user-agent": []byte("test")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stale.ChangeProperty(ctx, "svn:client-date", []byte("1")); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("internal flag: %v", err)
+	}
+	txn, err := r.OpenTxn(ctx, stale.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = root.MakeDir(ctx, "/new"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.CommitTxn(ctx, stale, CommitOptions{}); !errors.Is(err, svn.ErrFSTxnOutOfDate) {
+		t.Fatalf("stale commit: %v", err)
+	}
+	txn, err = r.OpenTxn(ctx, txn.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	props, err := txn.Properties(ctx)
+	if err != nil || string(props["svn:txn-user-agent"]) != "test" {
+		t.Fatalf("txn props: %v %v", props, err)
+	}
+	info, err := r.CommitTxn(ctx, txn, CommitOptions{})
+	if err != nil || info.Author != "alice" || info.Revision != 1 {
+		t.Fatalf("commit: %+v %v", info, err)
+	}
+	props, err = r.RevisionProps(ctx, 1)
+	if err != nil || props["svn:txn-user-agent"] != nil {
+		t.Fatalf("revprops: %v %v", props, err)
+	}
+}
+
 func TestCommitResult(t *testing.T) {
 	for _, tc := range []struct {
 		name                       string
