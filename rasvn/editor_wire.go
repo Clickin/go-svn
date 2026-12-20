@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -50,7 +51,7 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 	}
 	defer driver.abortDeltas(io.ErrUnexpectedEOF)
 	for {
-		item, err := r.Decode()
+		item, err := r.DecodeLimited(4096, MaxStringLength)
 		if err == nil && (item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind) {
 			err = malformed("invalid editor command")
 		}
@@ -63,7 +64,7 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 			return err
 		}
 		command := item.List[0].Word
-		if command == "finish-replay" && forReplay {
+		if command == "finish-replay" && forReplay && len(driver.deltas) == 0 {
 			return nil
 		}
 		finished, err := driver.dispatch(ctx, command, item.List[1].List)
@@ -76,7 +77,7 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 			if writeErr != nil {
 				return writeErr
 			}
-			if command != "close-edit" && command != "abort-edit" {
+			if command != "close-edit" && command != "abort-edit" && !(forReplay && command == "finish-replay") {
 				if drainErr := drainEditor(r); drainErr != nil {
 					return drainErr
 				}
@@ -90,9 +91,13 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 }
 
 func (driver *editorDriver) dispatch(ctx context.Context, command string, params []Item) (bool, error) {
+	// svn_delta.h rule 6: finish every window before any other editor call.
+	if len(driver.deltas) != 0 && command != "textdelta-chunk" && command != "textdelta-end" && command != "abort-edit" {
+		return false, malformed("apply-textdelta already active")
+	}
 	switch command {
 	case "target-rev":
-		if len(params) != 1 || params[0].Kind != NumberKind {
+		if len(params) != 1 || params[0].Kind != NumberKind || params[0].Number > math.MaxInt64 {
 			return false, malformed("invalid target-rev")
 		}
 		return false, driver.editor.SetTargetRevision(ctx, svn.Revnum(params[0].Number))
@@ -267,9 +272,6 @@ func (driver *editorDriver) applyTextDelta(ctx context.Context, params []Item) e
 	if err != nil {
 		return err
 	}
-	if driver.deltas[token] != nil {
-		return malformed("apply-textdelta already active")
-	}
 	handler, err := file.ApplyTextDelta(ctx, checksum)
 	if err != nil {
 		return err
@@ -384,7 +386,7 @@ func parseCopySource(item Item) (*delta.CopySource, error) {
 	if len(item.List) == 0 {
 		return nil, nil
 	}
-	if item.List[0].Kind != StringKind || item.List[1].Kind != NumberKind {
+	if item.List[0].Kind != StringKind || item.List[1].Kind != NumberKind || item.List[1].Number > math.MaxInt64 {
 		return nil, malformed("invalid copy source")
 	}
 	return &delta.CopySource{Path: string(item.List[0].String), Rev: svn.Revnum(item.List[1].Number)}, nil
@@ -397,8 +399,8 @@ func optionalRevisionValue(item Item) (svn.Revnum, error) {
 	if len(item.List) == 0 {
 		return svn.InvalidRevnum, nil
 	}
-	if item.List[0].Kind != NumberKind {
-		return svn.InvalidRevnum, malformed("revision is not a number")
+	if item.List[0].Kind != NumberKind || item.List[0].Number > math.MaxInt64 {
+		return svn.InvalidRevnum, malformed("invalid revision")
 	}
 	return svn.Revnum(item.List[0].Number), nil
 }
@@ -423,16 +425,21 @@ func optionalChecksum(item Item) (*svn.Checksum, error) {
 func (w *Writer) writeFailure(err error) error {
 	code, ok := svn.ErrorCode(err)
 	if !ok {
-		code = svn.ErrRASvnCmdErr
+		code = svn.ErrFSGeneral
 	}
-	return w.write(commandResponse("failure", List(Number(uint64(code)), String([]byte(err.Error())), String(nil), Number(0))))
+	msg := code.DefaultMessage()
+	var e *svn.Error
+	if errors.As(err, &e) && e.Code == code {
+		msg = e.Error()
+	}
+	return w.write(commandResponse("failure", List(Number(uint64(code)), String([]byte(msg)), String(nil), Number(0))))
 }
 
 func commandResponse(status string, items ...Item) Item { return List(Word(status), List(items...)) }
 
 func drainEditor(r *Reader) error {
 	for {
-		item, err := r.Decode()
+		item, err := r.DecodeLimited(4096, MaxStringLength)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, svn.ErrRASvnConnectionClosed) {
 				return nil
