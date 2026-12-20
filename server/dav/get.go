@@ -1,0 +1,352 @@
+package dav
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/authz"
+	"strconv"
+	"strings"
+
+	"github.com/otuschhoff/go-svn/delta"
+	subst "github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/radav/davxml"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func (q *request) diffVersion() int {
+	best, quality := 0, 0.0
+	for token := range strings.SplitSeq(q.r.Header.Get("Accept-Encoding")+","+q.r.Header.Get("Accept"), ",") {
+		k, opt, _ := strings.Cut(strings.TrimSpace(token), ";")
+		v, ok := map[string]int{"svndiff": 0, "svndiff1": 1, "svndiff2": 2}[k]
+		if !ok {
+			continue
+		}
+		weight := 1.0
+		if opt != "" {
+			weight, _ = strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(opt), "q="), 64)
+		}
+		if weight > quality || weight == quality && weight > 0 && v > best {
+			best, quality = v, weight
+		}
+	}
+	return best
+}
+func (q *request) relative(raw string) (string, error) {
+	u, e := url.Parse(raw)
+	if e != nil || !valid(u.Path) && !valid(strings.TrimSuffix(u.Path, "/")) {
+		return "", svn.ErrIncorrectParams
+	}
+	root, _ := url.PathUnescape(q.root)
+	p := strings.TrimSuffix(u.Path, "/")
+	if p == root {
+		return "", nil
+	}
+	if !strings.HasPrefix(p, root+"/") {
+		return "", svn.ErrIncorrectParams
+	}
+	return p[len(root)+1:], nil
+}
+
+// Adapt RA's push API to the streaming delta and substitution readers.
+// Callers close the pipe even when the target ends before the source.
+func (q *request) fulltext(a resource) *io.PipeReader {
+	r, w := io.Pipe()
+	go func() { _, _, err := q.GetFile(q.ctx, a.name, a.rev, w, false); _ = w.CloseWithError(err) }()
+	return r
+}
+
+func (q *request) sendDelta(base resource, w delta.WindowHandler) error {
+	srcInfo, e := q.Stat(q.ctx, base.name, base.rev)
+	if e != nil {
+		return e
+	}
+	if srcInfo == nil || srcInfo.Kind != svn.NodeFile {
+		return svn.ErrFSNotFound
+	}
+	src := q.fulltext(base)
+	defer src.Close()
+	dst := q.fulltext(q.resource)
+	defer dst.Close()
+	_, e = delta.SendStream(src, dst, w)
+	return e
+}
+
+func (q *request) indexType() string {
+	if q.indexXSLT != "" {
+		return "text/xml"
+	}
+	return "text/html; charset=UTF-8"
+}
+
+// repos.c: emit_collection_head.
+const indexDTD = `<!DOCTYPE svn [
+  <!ELEMENT svn   (index)>
+  <!ATTLIST svn   version CDATA #REQUIRED
+                  href    CDATA #REQUIRED>
+  <!ELEMENT index (updir?, (file | dir)*)>
+  <!ATTLIST index name    CDATA #IMPLIED
+                  path    CDATA #IMPLIED
+                  rev     CDATA #IMPLIED
+                  base    CDATA #IMPLIED>
+  <!ELEMENT updir EMPTY>
+  <!ATTLIST updir href    CDATA #REQUIRED>
+  <!ELEMENT file  EMPTY>
+  <!ATTLIST file  name    CDATA #REQUIRED
+                  href    CDATA #REQUIRED>
+  <!ELEMENT dir   EMPTY>
+  <!ATTLIST dir   name    CDATA #REQUIRED
+                  href    CDATA #REQUIRED>
+]>
+`
+
+// mod_dav_svn/repos.c:2231-2252,3718-3771. Check each child as a GET.
+func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
+	user := ""
+	if h.Access != nil {
+		var ok bool
+		user, ok = h.login(w, r, true)
+		if !ok {
+			return
+		}
+	} else if h.User != nil {
+		user = h.User(r)
+	}
+	if r.Method != "GET" && r.Method != "HEAD" {
+		w.Header().Set("Allow", "GET,HEAD")
+		h.sendHTML(w, r, 405, "")
+		return
+	}
+	if !strings.HasSuffix(r.URL.Path, "/") {
+		redirectDir(w, r)
+		return
+	}
+	dirs, err := os.ReadDir(h.ParentPath)
+	if err != nil {
+		h.sendHTML(w, r, 500, "")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=UTF-8")
+	if r.Method == "HEAD" {
+		return
+	}
+	fmt.Fprint(w, "<html><head><title>Collection of Repositories</title></head>\n<body>\n <h2>Collection of Repositories</h2>\n <ul>\n")
+	for _, d := range dirs {
+		dir := filepath.Join(h.ParentPath, d.Name())
+		if info, e := os.Stat(dir); e != nil || !info.IsDir() {
+			continue
+		}
+		if h.AuthzFile != "" && !h.Access.member(user) {
+			q := request{ctx: r.Context(), youngest: svn.InvalidRevnum}
+			if strings.HasPrefix(h.AuthzFile, "^/") {
+				q.repository, err = repos.Open(q.ctx, dir)
+				if err != nil {
+					continue
+				}
+			}
+			rules, e := q.loadRules(h.AuthzFile)
+			if e != nil || !rules.Check(d.Name(), "/", h.Access.username(user), authz.Read) {
+				continue
+			}
+		}
+		fmt.Fprintf(w, "  <li><a href=\"%s/\">%s/</a></li>\n", escape(uri(d.Name())), escape(d.Name()))
+	}
+	fmt.Fprint(w, " </ul>\n</body></html>")
+}
+
+func redirectDir(w http.ResponseWriter, r *http.Request) {
+	target := *r.URL
+	target.Path += "/"
+	target.RawPath = ""
+	target.Scheme = "http"
+	if r.TLS != nil {
+		target.Scheme = "https"
+	}
+	target.Host = r.Host
+	http.Redirect(w, r, target.String(), http.StatusMovedPermanently)
+}
+
+// repos.c: set_headers, deliver and deliver_directory.
+func (q *request) get() error {
+	switch q.kind {
+	case "me", "vcc", "rev", "bln":
+		q.w.WriteHeader(409)
+		return nil
+	}
+	h := q.w.Header()
+	query := q.r.URL.Query()
+	n := query.Get("p")
+	if n != "" {
+		peg, e := revision(n)
+		if e != nil {
+			return e
+		}
+		q.rev = peg
+	}
+	if query.Has("r") {
+		work, e := revision(query.Get("r"))
+		if e != nil || work > q.rev {
+			return svn.ErrIncorrectParams
+		}
+		if work < q.rev {
+			locations, e := q.GetLocations(q.ctx, q.name, q.rev, []svn.Revnum{work})
+			if e != nil {
+				return e
+			}
+			loc, ok := locations[work]
+			if !ok {
+				return svn.ErrFSNotFound
+			}
+			status := http.StatusFound
+			if n != "" {
+				status = http.StatusMovedPermanently
+			}
+			to := fmt.Sprintf("%s/%s?p=%d", q.root, uri(strings.TrimPrefix(loc, "/")), work)
+			if query.Get("kw") == "1" {
+				to += "&kw=1"
+			}
+			http.Redirect(q.w, q.r, to, status)
+			return nil
+		}
+	}
+	d, props, _, e := q.node(q.name)
+	if e != nil {
+		return e
+	}
+	h.Set("Cache-Control", "max-age=0")
+	// mod_dav_svn/repos.c:3199-3217: listings include dynamic, authz-filtered data.
+	if d.Kind == svn.NodeFile && (q.kind != "" || n != "") {
+		h.Set("Cache-Control", "max-age=604800")
+	}
+	if q.kind == "" && !d.Time.IsZero() {
+		h.Set("Last-Modified", d.Time.UTC().Format(http.TimeFormat))
+	}
+	h.Set("ETag", etag(d, q.name))
+	h.Set("Accept-Ranges", "bytes")
+	if q.r.Header.Get("If-None-Match") == h.Get("ETag") {
+		q.w.WriteHeader(http.StatusNotModified)
+		return nil
+	}
+	var b bytes.Buffer
+	if d.Kind == svn.NodeDir {
+		if !strings.HasSuffix(q.r.URL.Path, "/") {
+			redirectDir(q.w, q.r)
+			return nil
+		}
+		title := fmt.Sprintf("%s - Revision %d: /%s", escape(q.repo), q.rev, escape(q.name))
+		children, _, _, e := q.GetDir(q.ctx, q.name, q.rev, svn.DirentKind)
+		if e != nil {
+			return e
+		}
+		typ := q.indexType()
+		xmlListing := q.indexXSLT != ""
+		if xmlListing {
+			fmt.Fprintf(&b, `<?xml version="1.0"?>
+<?xml-stylesheet type="text/xsl" href="%s"?>
+%s<svn version="1.15.0 (r1937767)"
+     href="https://subversion.apache.org/">
+  <index rev="%d" path="/%s" base="%s">
+`, escape(q.indexXSLT), indexDTD, q.rev, escape(q.name), escape(q.repo))
+		} else {
+			fmt.Fprintf(&b, "<html><head><title>%s</title></head>\n<body>\n <h2>%s</h2>\n <ul>\n", title, title)
+		}
+		if q.name != "" || q.root != "" {
+			up := "../"
+			if n != "" {
+				up += "?p=" + n
+			}
+			if xmlListing {
+				fmt.Fprintf(&b, "    <updir href=\"%s\"/>\n", up)
+			} else {
+				fmt.Fprintf(&b, "  <li><a href=\"%s\">..</a></li>\n", up)
+			}
+		}
+		for _, c := range children {
+			label := c.Path
+			if c.Kind == svn.NodeDir {
+				label += "/"
+			}
+			link := uri(label)
+			if n != "" {
+				link += "?p=" + n
+			}
+			if xmlListing {
+				fmt.Fprintf(&b, "    <%s name=\"%s\" href=\"%s\" />\n", c.Kind, escape(c.Path), escape(link))
+			} else {
+				fmt.Fprintf(&b, "  <li><a href=\"%s\">%s</a></li>\n", escape(link), escape(label))
+			}
+		}
+		if xmlListing {
+			b.WriteString("  </index>\n</svn>\n")
+		} else if q.hideSignature {
+			b.WriteString(" </ul>\n</body></html>")
+		} else {
+			b.WriteString(" </ul>\n <hr noshade><em>Powered by <a href=\"https://subversion.apache.org/\">Apache Subversion</a> version 1.15.0 (r1937767).</em>\n</body></html>")
+		}
+		h.Set("Vary", "Accept-Encoding")
+		q.send(200, typ, &b)
+		return nil
+	}
+	if base := q.r.Header.Get(davxml.DeltaBase); base != "" {
+		p, err := q.relative(base)
+		if err != nil {
+			return err
+		}
+		a, err := parseResource(p, "", q.youngest)
+		if err != nil {
+			return err
+		}
+		if a.kind == "ver" || a.kind == "rvr" || a.kind == "bc" {
+			var out io.Writer = q
+			if q.r.Method == "HEAD" {
+				out = io.Discard
+			}
+			buf := bufio.NewWriterSize(out, 32<<10)
+			h.Set("Content-Type", davxml.Svndiff)
+			h.Set("Vary", davxml.DeltaBase)
+			h.Set(davxml.DeltaBase, base)
+			if err = q.sendDelta(a, delta.NewSvndiffWriter(buf, q.diffVersion(), -1)); err != nil {
+				return err
+			}
+			return buf.Flush()
+		}
+	}
+	typ := string(props["svn:mime-type"])
+	if typ == "" && !strings.HasPrefix(q.r.UserAgent(), "SVN/") {
+		typ = mappedType(q.name)
+	}
+	if typ == "" || strings.ContainsAny(typ, "\x00\r\n") {
+		typ = "text/plain"
+	}
+	h.Set("Content-Type", typ)
+	if spec := string(props["svn:keywords"]); spec != "" && query.Get("kw") == "1" {
+		if q.r.Method == "HEAD" {
+			return nil
+		}
+		scheme := "http"
+		if q.r.TLS != nil {
+			scheme = "https"
+		}
+		root := scheme + "://" + q.r.Host + q.root
+		values := subst.ParseKeywords(spec, subst.KeywordContext{Author: d.LastAuthor, Basename: path.Base(q.name), Date: d.Time, Path: q.name, Revision: d.CreatedRev, RootURL: root, URL: root + "/" + uri(q.name)})
+		src := q.fulltext(q.resource)
+		defer src.Close()
+		return subst.Translate(src, q, "", values, true, false)
+	}
+	h.Set("Content-Length", fmt.Sprint(d.Size))
+	if q.r.Method != "HEAD" {
+		if strings.HasPrefix(typ, "text/") {
+			h.Set("Vary", "Accept-Encoding")
+		}
+		_, _, e = q.GetFile(q.ctx, q.name, q.rev, q, false)
+	}
+	return e
+}

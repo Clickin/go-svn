@@ -1,0 +1,532 @@
+// Package dav serves Subversion HTTPv1 and HTTPv2 reads, locks and commits.
+package dav
+
+import (
+	"bytes"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"log/slog"
+	"mime"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/ra/ralocal"
+	"github.com/otuschhoff/go-svn/radav/davxml"
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/authz"
+	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+// Handler serves exactly one of ParentPath and RootPath. Configure before use.
+type Handler struct {
+	ParentPath        string                     // SVNParentPath: the first URL component names a repository.
+	RootPath          string                     // SVNPath: serve this repository directly.
+	MountPath         string                     // Decoded URL prefix, e.g. /svn; empty for the server root.
+	User              func(*http.Request) string // Authenticated identity supplied by middleware; nil means anonymous.
+	AuthzFile         string                     // AuthzSVNAccessFile, reloaded for each request; empty allows all access.
+	Access            *AccessPolicy              // Optional Basic policy, instead of User.
+	ListParentPath    bool                       // Serve a collection of repositories at the parent URL.
+	HideSignature     bool                       // ServerSignature Off.
+	DenyRecursiveRoot bool                       // DontDoThat [recursive-actions] / = deny.
+	IndexXSLT         string                     // SVNIndexXSLT stylesheet URI; empty serves HTML directory listings.
+	DisableV2         bool                       // Advertise only HTTPv1 discovery resources.
+	Logger            *slog.Logger               // Optional diagnostics; requests and credentials are not logged.
+}
+
+const (
+	xmlType     = `text/xml; charset="utf-8"`
+	declaration = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+)
+
+type resource struct {
+	kind, name, id string
+	rev            svn.Revnum
+}
+type request struct {
+	*ralocal.Session
+	repository                       *repos.Repository
+	rules                            *authz.Authz
+	txn                              fs.Txn
+	tree                             fs.TxnRoot
+	ctx                              context.Context
+	r                                *http.Request
+	w                                http.ResponseWriter
+	root, repo, uuid                 string
+	indexXSLT, authzUser             string
+	hideSignature, denyRecursiveRoot bool
+	v2, started                      bool
+	youngest                         svn.Revnum
+	resource
+}
+
+// Protocol errors have public messages; never send arbitrary filesystem errors.
+type davError struct {
+	status  int
+	message string
+}
+
+func (e davError) Error() string { return e.message }
+
+func escape(s string) string {
+	var b strings.Builder
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+func uri(s string) string { return svnpath.URIEncode(s) }
+func mappedType(name string) string {
+	ext := strings.ToLower(path.Ext(name))
+	if ext == ".bin" {
+		return "application/octet-stream"
+	}
+	typ, _, _ := strings.Cut(mime.TypeByExtension(ext), ";")
+	return typ
+}
+func hasControl(s string) bool { return strings.IndexFunc(s, unicode.IsControl) >= 0 }
+
+func valid(s string) bool {
+	return utf8.ValidString(s) && !hasControl(s) && (s == "" || path.Clean(s) == s && s != "." && s != ".." && !strings.HasPrefix(s, "../"))
+}
+func revision(s string) (svn.Revnum, error) {
+	n, e := strconv.ParseUint(s, 10, 63)
+	if e != nil {
+		return -1, svn.ErrIncorrectParams
+	}
+	return svn.Revnum(n), nil
+}
+
+// repos.c: parse the special URI space separately from public paths.
+func parseResource(p, label string, head svn.Revnum) (resource, error) {
+	a := resource{name: p, rev: head}
+	if strings.HasPrefix(p, "!svn/") {
+		var rest string
+		a.kind, rest, _ = strings.Cut(p[5:], "/")
+		a.name = ""
+		switch a.kind {
+		case "vcc", "me":
+			if a.kind == "vcc" && rest != "default" || a.kind == "me" && rest != "" {
+				return a, svn.ErrFSNotFound
+			}
+		case "txn", "txr", "vtxn", "vtxr", "act", "wrk", "wbl":
+			a.id, a.name, _ = strings.Cut(rest, "/")
+			if a.kind == "wbl" {
+				if _, e := revision(a.name); e != nil {
+					return a, svn.ErrFSNotFound
+				}
+				a.name = ""
+			}
+			if a.id == "" || a.stub() && a.name != "" {
+				return a, svn.ErrFSNotFound
+			}
+		case "rev", "bln", "rvr", "bc", "ver":
+			n, name, _ := strings.Cut(rest, "/")
+			v, e := revision(n)
+			if e != nil || name != "" && (a.kind == "rev" || a.kind == "bln") {
+				return a, svn.ErrFSNotFound
+			}
+			a.name = name
+			a.rev = v
+		default:
+			return a, svn.ErrFSNotFound
+		}
+	}
+	if label != "" && a.kind == "vcc" {
+		v, e := revision(label)
+		if e != nil {
+			return a, e
+		}
+		a.rev = v
+		a.kind = "bln"
+	}
+	return a, nil
+}
+
+type httpError int
+
+func (s httpError) Error() string { return http.StatusText(int(s)) }
+
+func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, extra string) {
+	w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
+	w.WriteHeader(status)
+	if r.Method == "HEAD" {
+		return
+	}
+	message := http.StatusText(status)
+	detail := map[int]string{
+		401: "This server could not verify that you\nare authorized to access the document\nrequested.  Either you supplied the wrong\ncredentials (e.g., bad password), or your\nbrowser doesn't understand how to supply\nthe credentials required.",
+		400: "Your browser sent a request that this server could not understand.<br />\n" + extra,
+		403: "You don't have permission to access this resource.",
+		404: "The requested URL was not found on this server.",
+		405: "The requested method " + r.Method + " is not allowed for this URL.",
+		412: "The precondition on the request for this URL evaluated to false.",
+		423: "The requested resource is currently locked.\nThe lock must be released or proper identification\ngiven before the method can be applied.",
+		500: "The server encountered an internal error or\nmisconfiguration and was unable to complete\nyour request.</p>\n<p>Please contact the server administrator at \n [no address given] to inform them of the time this error occurred,\n and the actions you performed just before this error.</p>\n<p>More information about this error may be available\nin the server error log.",
+		501: r.Method + " not supported for current URL.<br />\n",
+	}[status]
+	separator := "<hr>\n"
+	if h.HideSignature {
+		separator = ""
+	}
+	fmt.Fprintf(w, `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head>
+<title>%d %s</title>
+</head><body>
+<h1>%s</h1>
+<p>%s</p>
+%s</body></html>
+`, status, message, message, detail, separator)
+}
+
+// ServeHTTP opens a separate authenticated RA session for each request.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// httpd.h:197-198 LimitRequestFieldSize; ra_serf/commit.c:1450-1468
+	// retries a DELETE with a lock-token-list body after a 400.
+	for _, v := range r.Header.Values("If") {
+		if len("If: ")+len(v) > 8190 {
+			h.sendHTML(w, r, 400, "Size of a request header field exceeds server limit.")
+			return
+		}
+	}
+	mount := strings.TrimSuffix(h.MountPath, "/")
+	p := strings.TrimSuffix(r.URL.Path, "/")
+	if p != mount && !strings.HasPrefix(p, mount+"/") || strings.Contains(strings.ToLower(r.URL.EscapedPath()), "%2f") {
+		http.NotFound(w, r)
+		return
+	}
+	if !valid(p) {
+		// mod_dav_svn/repos.c:2931,4133. COPY validates Destination in target.
+		if (r.Method == "MKCOL" || r.Method == "PUT") && hasControl(p) {
+			sendError(w, 400, svn.ErrFSPathSyntax, "Request specifies an invalid path.")
+		} else {
+			http.NotFound(w, r)
+		}
+		return
+	}
+	p = strings.TrimPrefix(strings.TrimPrefix(p, mount), "/")
+	dir := h.RootPath
+	name := filepath.Base(dir)
+	if (dir == "") == (h.ParentPath == "") {
+		http.Error(w, "configure one repository root", 500)
+		return
+	}
+	if h.ParentPath != "" {
+		if p == "" && h.ListParentPath {
+			h.parentIndex(w, r)
+			return
+		}
+		name, p, _ = strings.Cut(p, "/")
+		if !filepath.IsLocal(name) || name == "." || strings.Contains(name, `\`) {
+			http.NotFound(w, r)
+			return
+		}
+		dir = filepath.Join(h.ParentPath, name)
+		mount += "/" + name
+	}
+	ctx := r.Context()
+	repo, e := repos.Open(ctx, dir)
+	if e != nil {
+		if h.Access != nil {
+			if _, ok := h.login(w, r, false); !ok {
+				return
+			}
+		}
+		if strings.HasPrefix(h.AuthzFile, "^/") {
+			if h.Access != nil && h.Access.Verify != nil {
+				w.Header().Set("WWW-Authenticate", basicRealm)
+			}
+			h.sendHTML(w, r, 403, "")
+			return
+		}
+		// mod_dav_svn/repos.c:2475-2487: sanitize storage errors.
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			sendError(w, 404, 2, "Could not find the requested SVN filesystem")
+		} else {
+			http.NotFound(w, r)
+		}
+		return
+	}
+	defer repo.Close()
+	root := uri(mount)
+	base := "http://localhost" + root
+	s, e := ralocal.NewSession(repo, base, base)
+	if e != nil {
+		http.Error(w, "cannot open session", 500)
+		return
+	}
+	defer s.Close()
+	q := &request{Session: s, repository: repo, hideSignature: h.HideSignature, denyRecursiveRoot: h.DenyRecursiveRoot, ctx: ctx, r: r, w: w, root: root, repo: name, indexXSLT: h.IndexXSLT, v2: !h.DisableV2}
+	q.youngest, e = s.LatestRevision(ctx)
+	if e == nil {
+		q.uuid, e = s.UUID(ctx)
+	}
+	if e == nil {
+		label := r.Header.Get(davxml.Label)
+		// version.c:1113 disables Label selection for REPORT.
+		if r.Method == "REPORT" {
+			label = ""
+		}
+		q.resource, e = parseResource(p, label, q.youngest)
+	}
+	if e == nil && !q.authorize(h) {
+		return
+	}
+	if e == nil && q.id != "" {
+		switch {
+		case q.kind == "act":
+			if r.Method != "MKACTIVITY" && r.Method != "DELETE" {
+				e = httpError(405)
+			}
+		case q.kind == "wbl" && r.Method != "PROPPATCH":
+			e = httpError(405)
+		default:
+			e = q.openTxn()
+		}
+	}
+	if e == nil {
+		switch r.Method {
+		case "MKACTIVITY", "CHECKOUT", "POST", "PUT", "DELETE", "COPY", "MKCOL", "MERGE", "PROPPATCH":
+			e = q.writeRequest()
+		case "LOCK", "UNLOCK":
+			e = q.lockRequest()
+		case "OPTIONS":
+			e = q.options(h.DisableV2)
+		case "PROPFIND":
+			e = q.propfind()
+		case "GET", "HEAD":
+			if q.id != "" {
+				e = svn.ErrFSNotFound
+			} else {
+				e = q.get()
+			}
+		case "REPORT":
+			e = q.report()
+		default:
+			w.Header().Set("Allow", "OPTIONS,GET,HEAD,PROPFIND,REPORT")
+			w.WriteHeader(405)
+		}
+	}
+	if e != nil {
+		if q.started {
+			panic(http.ErrAbortHandler)
+		}
+		code, _ := svn.ErrorCode(e)
+		status := 500
+		switch code {
+		case svn.ErrAuthzUnwritable, svn.ErrAuthzUnreadable, svn.ErrAuthzRootUnreadable, svn.ErrRANotAuthorized:
+			status = 403
+		case svn.ErrFSAlreadyExists:
+			status = 405
+		case svn.ErrRAOutOfDate, svn.ErrFSConflict:
+			status = 409
+		case svn.ErrFSLockOwnerMismatch, svn.ErrFSPathAlreadyLocked:
+			status = 423
+		case svn.ErrFSPropBasevalueMismatch:
+			status = 412
+		case svn.ErrFSNoSuchTransaction, svn.ErrFSMalformedTxnID, svn.ErrFSNotFound, svn.ErrFSNoSuchRevision:
+			status = 404
+		case svn.ErrUnsupportedFeature:
+			status = 501
+		case svn.ErrIncorrectParams:
+			status = 400
+		}
+		message := http.StatusText(status)
+		// mod_dav_svn/util.c:139-166. Only protocol and hook messages are public.
+		switch code {
+		case svn.ErrReposPostUnlockHookFailed, svn.ErrFSAlreadyExists, svn.ErrReposHookFailure, svn.ErrRAOutOfDate, svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrChecksumMismatch, svn.ErrFSConflict, svn.ErrReposDisabledFeature:
+			message = e.Error()
+		}
+		if de, ok := e.(davError); ok {
+			status, message, code = de.status, de.message, svn.ErrRADAVRequestFailed
+		}
+		if h.Logger != nil {
+			h.Logger.DebugContext(ctx, "DAV request failed", "status", status, "code", int(code))
+		}
+		// repos.c:4243-4250: COPY errors identify the missing destination, not the source URI.
+		copyTargetMissing := code == svn.ErrFSNotFound && r.Method == "COPY" && q.tree != nil
+		if copyTargetMissing {
+			message = fmt.Sprintf("File not found: transaction '%s', path '/%s'", q.txn.Name(), q.name)
+		}
+		// mod_dav delegates these errors to httpd. Omit its server signature.
+		if htmlStatus, ok := e.(httpError); ok {
+			h.sendHTML(w, r, int(htmlStatus), "")
+			return
+		}
+		if r.Method == "LOCK" && (code == svn.ErrFSPathAlreadyLocked || code == svn.ErrFSNotFile || code == svn.ErrFSOutOfDate) {
+			message = e.Error()
+		}
+		if code == svn.ErrFSPathAlreadyLocked && r.Method != "LOCK" || status == 403 || code == svn.ErrFSNoSuchTransaction || code == svn.ErrFSNotFound && r.Method != "REPORT" && !copyTargetMissing {
+			h.sendHTML(w, r, status, "")
+			return
+		}
+		if code == svn.ErrUnsupportedFeature {
+			message = "The requested report is unknown"
+		}
+		if code == svn.ErrFSNoSuchRevision {
+			message = fmt.Sprintf("No such revision %d", q.rev)
+		}
+		if r.Method == "COPY" && code == svn.ErrFSPathSyntax {
+			status, message = 400, "Request specifies an invalid path."
+		}
+		if r.Method == "REPORT" {
+			if public, ok := e.(*svn.Error); ok && (code == svn.ErrFSPathSyntax || code == svn.ErrFSNotFile || code == svn.ErrFSNotFound) {
+				message = public.Message
+			}
+		}
+		sendError(w, status, code, message)
+	}
+}
+func sendError(w http.ResponseWriter, status int, code svn.Code, message string) {
+	w.Header().Set("Content-Type", xmlType)
+	w.WriteHeader(status)
+	// util.c:775-794. ra_serf's multistatus parser needs explicit prefixes.
+	fmt.Fprintf(w, declaration+`<D:error xmlns:D="%s" xmlns:m="http://apache.org/dav/xmlns" xmlns:C="%s"><C:error/><m:human-readable errcode="%d">
+%s
+</m:human-readable></D:error>`, davxml.DAV, davxml.SVN, code, escape(message))
+}
+func (q *request) requestAllowed() bool {
+	p := "/" + q.name
+	switch q.kind {
+	case "vcc", "me", "bln", "rev", "txn", "vtxn", "act", "wbl":
+		p = ""
+	}
+	// mod_authz_svn.c:596-672,799-816. MERGE needs write access somewhere.
+	need := authz.Read
+	if q.writing() {
+		need = authz.Write
+	}
+	switch q.r.Method {
+	case "COPY", "DELETE":
+		need |= authz.Recursive
+	case "MERGE":
+		p = ""
+	}
+	return q.allowed(p, need)
+}
+
+// Once streaming has begun the only safe error response is to abort the
+// transfer, not append an XML error to file contents or a partial REPORT.
+func (q *request) Write(p []byte) (int, error) {
+	if !q.started && q.r.Method == "REPORT" {
+		q.w.Header().Set("Content-Type", xmlType)
+		vary := "Accept-Encoding"
+		if q.r.Header.Get(davxml.Label) != "" {
+			vary = davxml.Label + "," + vary
+		}
+		q.w.Header().Set("Vary", vary)
+	}
+	q.started = true
+	return q.w.Write(p)
+}
+
+func (q *request) decode(v any) error {
+	return decodeXML(xml.NewDecoder(q.r.Body), v)
+}
+
+func decodeXML(d *xml.Decoder, v any) error {
+	if e := d.Decode(v); e != nil {
+		if e == io.EOF {
+			return e
+		}
+		return svn.ErrIncorrectParams
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return svn.ErrIncorrectParams
+	}
+	return nil
+}
+func (q *request) send(status int, typ string, b *bytes.Buffer) {
+	h := q.w.Header()
+	h.Set("Content-Type", typ)
+	h.Set("Content-Length", strconv.Itoa(b.Len()))
+	q.w.WriteHeader(status)
+	if q.r.Method != "HEAD" {
+		_, _ = b.WriteTo(q.w)
+	}
+}
+
+// mod_dav_svn/repos.c:88-114 treats a file in an intermediate component as missing.
+func (q *request) resourceKind() (svn.NodeKind, error) {
+	k, e := q.CheckPath(q.ctx, q.name, q.rev)
+	if code, _ := svn.ErrorCode(e); code == svn.ErrFSNotDirectory {
+		return svn.NodeNone, nil
+	}
+	return k, e
+}
+
+// version.c: get_vsn_options and get_option.
+func (q *request) options(v1 bool) error {
+	h := q.w.Header()
+	for _, v := range []string{"1,2", "version-control,checkout,working-resource", "merge,baseline,activity,version-controlled-collection"} {
+		h.Add(davxml.DAVHeader, v)
+	}
+	caps := func(list string) {
+		for c := range strings.FieldsSeq(list) {
+			h.Add(davxml.DAVHeader, davxml.DAVSVN+"svn/"+c)
+		}
+	}
+	caps("depth log-revprops atomic-revprops partial-replay inherited-props inline-props reverse-file-revs list mergeinfo")
+	h.Set("MS-Author-Via", davxml.DAVHeader)
+	kind := svn.NodeFile
+	switch q.kind {
+	case "", "rvr", "bc":
+		var err error
+		kind, err = q.resourceKind()
+		if err != nil {
+			return err
+		}
+	}
+	allow := "OPTIONS,GET,HEAD,POST,DELETE,PROPFIND,PROPPATCH,COPY,MOVE,"
+	if kind == svn.NodeFile {
+		allow += "PUT,"
+	}
+	allow += "LOCK,UNLOCK,CHECKOUT"
+	if kind == svn.NodeNone {
+		allow = "OPTIONS,MKCOL,PUT,LOCK"
+	}
+	h.Set("Allow", allow)
+	var x struct {
+		XMLName  xml.Name  `xml:"DAV: options"`
+		Activity *struct{} `xml:"DAV: activity-collection-set"`
+	}
+	if e := q.decode(&x); e != nil {
+		if e == io.EOF {
+			if typ := mappedType(q.name); typ != "" {
+				h.Set("Content-Type", typ)
+			}
+			return nil
+		}
+		return e
+	}
+	var b bytes.Buffer
+	b.WriteString(declaration + `<D:options-response xmlns:D="` + davxml.DAV + `">` + "\n")
+	if x.Activity != nil {
+		// Preserve svn_dav.h spelling: SVNKit matches OPTIONS header names case-sensitively.
+		h[davxml.YoungestRev] = []string{fmt.Sprint(q.youngest)}
+		h[davxml.RepositoryUUID] = []string{q.uuid}
+		h[davxml.RepositoryMergeInfo] = []string{"yes"}
+		if !v1 {
+			caps("replay-rev-resource")
+			h[davxml.RepositoryRoot] = []string{q.root}
+			for k, v := range map[string]string{davxml.MeResource: "me", davxml.RevRootStub: "rvr", davxml.RevStub: "rev", davxml.TxnRootStub: "txr", davxml.TxnStub: "txn", davxml.VTxnRootStub: "vtxr", davxml.VTxnStub: "vtxn"} {
+				h[k] = []string{q.root + "/!svn/" + v}
+			}
+			h[davxml.AllowBulkUpdates] = []string{"Prefer"}
+			h[davxml.SupportedPosts] = []string{"create-txn", "create-txn-with-props"}
+		}
+		caps("ephemeral-txnprops svndiff1 svndiff2 put-result-checksum")
+		fmt.Fprintf(&b, "<D:activity-collection-set><D:href>%s/!svn/act/</D:href></D:activity-collection-set>", escape(q.root))
+	}
+	b.WriteString("</D:options-response>\n")
+	h.Set("Vary", "Accept-Encoding")
+	q.send(200, xmlType, &b)
+	return nil
+}

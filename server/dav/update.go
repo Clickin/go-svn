@@ -1,0 +1,290 @@
+package dav
+
+import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"fmt"
+	"path"
+	"strings"
+
+	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/radav/davxml"
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+// reports/update.c drives a repository reporter with an XML delta editor.
+func (q *request) update(b *bufio.Writer, x *report) error {
+	src, e := q.relative(x.get("src-path"))
+	if e != nil || !x.has("src-path") {
+		return svn.ErrIncorrectParams
+	}
+	base := q.URL()
+	ctx := q.ctx
+	if e = q.Reparent(ctx, base+"/"+uri(src)); e != nil {
+		return e
+	}
+	d, e := depth(x.get("depth"))
+	if e != nil {
+		return e
+	}
+	if !x.has("depth") && x.get("recursive") == "no" {
+		d = svn.DepthFiles
+	}
+	target := x.get("update-target")
+	rev := x.rev("target-revision")
+	if !rev.IsValid() {
+		rev = q.youngest
+	}
+	ed := &updateEditor{q: q, b: b, rev: rev, src: src, target: target, bulk: x.SendAll == "true", inline: x.SendAll == "true" || x.get("include-props") == "yes"}
+	b.WriteString(declaration + `<S:update-report xmlns:S="` + davxml.SVN + `" xmlns:D="` + davxml.DAV + `" xmlns:V="` + davxml.DAVSVN + `"`)
+	if ed.bulk {
+		b.WriteString(` send-all="true"`)
+	}
+	if ed.inline {
+		b.WriteString(` inline-props="true"`)
+	}
+	b.WriteByte('>')
+	copyfrom, ignore := x.get("send-copyfrom-args") == "yes", x.get("ignore-ancestry") == "yes"
+	var rp ra.Reporter
+	if x.has("dst-path") {
+		ed.dst, e = q.relative(x.get("dst-path"))
+		if e != nil {
+			return e
+		}
+		ed.switched = true
+		dst := base + "/" + uri(ed.dst)
+		if copyfrom {
+			rp, e = q.DoSwitch(ctx, rev, target, d, dst, true, ignore, ed)
+		} else {
+			rp, e = q.DoDiff(ctx, rev, target, d, ignore, ed.bulk && x.get("text-deltas") != "no", dst, ed)
+		}
+	} else if !ed.bulk && !copyfrom && !ignore {
+		rp, e = q.DoStatus(ctx, target, rev, d, ed)
+	} else {
+		rp, e = q.DoUpdate(ctx, rev, target, d, copyfrom, ignore, ed)
+	}
+	if e != nil {
+		return e
+	}
+	defer rp.AbortReport(ctx)
+	// BeginReport captured the source. Checked-in URLs refer to repository paths.
+	if e = q.Reparent(ctx, base); e != nil {
+		return e
+	}
+	for _, i := range x.Items {
+		if i.XMLName.Space != davxml.SVN {
+			continue
+		}
+		switch i.XMLName.Local {
+		case "missing":
+			e = rp.DeletePath(ctx, i.Text)
+		case "entry":
+			n, err := revision(i.attr("rev"))
+			if err != nil {
+				return err
+			}
+			dep, err := depth(i.attr("depth"))
+			if err != nil {
+				return err
+			}
+			empty, token := i.attr("start-empty") == "true", i.attr("lock-token")
+			if link := i.attr("linkpath"); link != "" {
+				if strings.Contains(link, "://") {
+					v, err := q.relative(link)
+					if err != nil {
+						return err
+					}
+					link = "/" + v
+				}
+				if !valid(link) || !strings.HasPrefix(link, "/") {
+					return svn.ErrIncorrectParams
+				}
+				if !ed.switched {
+					if ed.links == nil {
+						ed.links = map[string]string{}
+					}
+					ed.links[i.Text] = strings.TrimPrefix(link, "/")
+				}
+				e = rp.LinkPath(ctx, i.Text, base+uri(link), n, dep, empty, token)
+			} else {
+				e = rp.SetPath(ctx, i.Text, n, dep, empty, token)
+			}
+		}
+		if e != nil {
+			return e
+		}
+	}
+	if !x.has("entry") {
+		return svn.ErrIncorrectParams
+	}
+	if e = rp.FinishReport(ctx); e != nil {
+		return e
+	}
+	b.WriteString("</S:update-report>\n")
+	return nil
+}
+
+type updateEditor struct {
+	q                      *request
+	b                      *bufio.Writer
+	src, dst, target       string
+	rev                    svn.Revnum
+	bulk, inline, switched bool
+	links                  map[string]string
+}
+type item struct {
+	*updateEditor
+	tag, sha, base string
+	added, changed bool
+}
+type directory struct{ *item }
+type file struct{ *item }
+
+func (ed *updateEditor) SetTargetRevision(_ context.Context, n svn.Revnum) error {
+	fmt.Fprintf(ed.b, `<S:target-revision rev="%d"/>`, n)
+	return nil
+}
+func (ed *updateEditor) OpenRoot(_ context.Context, n svn.Revnum) (delta.DirEditor, error) {
+	i, e := ed.open("", "directory", n, nil)
+	return directory{i}, e
+}
+func (*updateEditor) CloseEdit(context.Context) error { return nil }
+func (*updateEditor) AbortEdit(context.Context) error { return nil }
+func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopySource) (*item, error) {
+	q := ed.q
+	full := path.Join(ed.src, p)
+	if ed.switched && (ed.target == "" || p == ed.target || strings.HasPrefix(p, ed.target+"/")) {
+		full = path.Join(ed.dst, strings.TrimPrefix(p, ed.target))
+	}
+	if ed.switched && ed.target != "" && p == "" {
+		full = path.Dir(ed.dst)
+	}
+	for anchor := p; len(ed.links) > 0; anchor = path.Dir(anchor) {
+		if link, ok := ed.links[anchor]; ok {
+			full = path.Join(link, strings.TrimPrefix(p, anchor))
+			break
+		}
+		if anchor == "" || anchor == "." || anchor == "/" {
+			break
+		}
+	}
+	if full == "." {
+		full = ""
+	}
+	i := &item{updateEditor: ed, tag: "open-" + kind, added: !n.IsValid()}
+	if i.added {
+		i.tag = "add-" + kind
+	}
+	fmt.Fprintf(ed.b, "<S:%s", i.tag)
+	if p != "" {
+		fmt.Fprintf(ed.b, ` name="%s"`, escape(path.Base(p)))
+	}
+	if !i.added {
+		fmt.Fprintf(ed.b, ` rev="%d"`, n)
+	}
+	if copyfrom != nil {
+		fmt.Fprintf(ed.b, ` copyfrom-path="%s" copyfrom-rev="%d"`, escape(copyfrom.Path), copyfrom.Rev)
+	}
+	_, created, e := q.NodeMetadata(q.ctx, full, ed.rev)
+	// util.c:197-230: an update anchor can itself have been deleted.
+	if code, _ := svn.ErrorCode(e); p == "" && code == svn.ErrFSNotFound {
+		created = ed.rev
+	} else if e != nil {
+		return nil, e
+	}
+	if kind == "file" {
+		sum, e := q.FileChecksum(q.ctx, full, ed.rev, svn.ChecksumSHA1)
+		if e != nil {
+			return nil, e
+		}
+		if sum != nil {
+			i.sha = ` sha1-checksum="` + sum.Hex() + `"`
+		}
+		if i.added {
+			ed.b.WriteString(i.sha)
+		}
+	} else if i.added {
+		fmt.Fprintf(ed.b, ` bc-url="%s/!svn/bc/%d/%s"`, escape(q.root), created, escape(uri(full)))
+	}
+	stub := "ver"
+	if q.kind == "me" && q.v2 {
+		stub = "rvr"
+	}
+	fmt.Fprintf(ed.b, "><D:checked-in>%s</D:checked-in>", href(fmt.Sprintf("%s/!svn/%s/%d/%s", q.root, stub, created, uri(full))))
+	return i, nil
+}
+func (i *item) ChangeProp(_ context.Context, k string, v []byte) error {
+	if !i.added || i.inline || v == nil {
+		prop(i.b, "set-prop", k, v)
+	}
+	return nil
+}
+func (d directory) DeleteEntry(_ context.Context, p string, n svn.Revnum) error {
+	fmt.Fprintf(d.b, `<S:delete-entry name="%s" rev="%d"/>`, escape(path.Base(p)), n)
+	return nil
+}
+func (d directory) AbsentDirectory(_ context.Context, p string) error {
+	fmt.Fprintf(d.b, `<S:absent-directory name="%s"/>`, escape(path.Base(p)))
+	return nil
+}
+func (d directory) AbsentFile(_ context.Context, p string) error {
+	fmt.Fprintf(d.b, `<S:absent-file name="%s"/>`, escape(path.Base(p)))
+	return nil
+}
+func (d directory) AddDirectory(_ context.Context, p string, c *delta.CopySource) (delta.DirEditor, error) {
+	i, e := d.open(p, "directory", -1, c)
+	return directory{i}, e
+}
+func (d directory) OpenDirectory(_ context.Context, p string, n svn.Revnum) (delta.DirEditor, error) {
+	i, e := d.open(p, "directory", n, nil)
+	return directory{i}, e
+}
+func (d directory) AddFile(_ context.Context, p string, c *delta.CopySource) (delta.FileEditor, error) {
+	i, e := d.open(p, "file", -1, c)
+	return file{i}, e
+}
+func (d directory) OpenFile(_ context.Context, p string, n svn.Revnum) (delta.FileEditor, error) {
+	i, e := d.open(p, "file", n, nil)
+	return file{i}, e
+}
+func (d directory) Close(context.Context) error { fmt.Fprintf(d.b, "</S:%s>", d.tag); return nil }
+func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
+	f.changed = true
+	if base != nil {
+		f.base = ` base-checksum="` + base.Hex() + `"`
+	}
+	if !f.bulk {
+		return nil, nil
+	}
+	fmt.Fprintf(f.b, "<S:txdelta%s>", f.base)
+	return textDelta(f.b, f.q.diffVersion(), "</S:txdelta>"), nil
+}
+func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
+	enc := base64.NewEncoder(base64.StdEncoding, b)
+	w := delta.NewSvndiffWriter(enc, version, -1)
+	return delta.WindowHandlerFunc(func(win *delta.Window) error {
+		if win != nil {
+			return w.Window(win)
+		}
+		if e := w.Close(); e != nil {
+			return e
+		}
+		if e := enc.Close(); e != nil {
+			return e
+		}
+		_, e := b.WriteString(end)
+		return e
+	})
+}
+func (f file) Close(_ context.Context, sum *svn.Checksum) error {
+	if !f.bulk && !f.added && f.changed {
+		fmt.Fprintf(f.b, "<S:fetch-file%s%s/>", f.base, f.sha)
+	}
+	if sum != nil {
+		fmt.Fprintf(f.b, "<S:prop><V:md5-checksum>%s</V:md5-checksum></S:prop>", sum.Hex())
+	}
+	fmt.Fprintf(f.b, "</S:%s>", f.tag)
+	return nil
+}
