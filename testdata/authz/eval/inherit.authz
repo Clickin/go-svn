@@ -1,0 +1,11 @@
+[/]
+* = r
+alice = rw
+[/private]
+* =
+[/private/open]
+$authenticated = r
+[/private/open/edit]
+alice = rw
+[/docs]
+bob = rw

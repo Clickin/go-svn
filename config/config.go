@@ -155,16 +155,25 @@ func (config *Config) GetFile(file, section, option, fallback string) string {
 }
 
 func (document *Document) Get(section, option, fallback string) string {
-	section, option = normalize(section), normalize(option)
-	value, ok := document.rawValue(section, option)
+	value, ok := document.Lookup(section, option)
 	if !ok {
 		return fallback
 	}
+	return value
+}
+
+// Lookup is like Get but reports whether the option is set (svn_config_get with a NULL default).
+func (document *Document) Lookup(section, option string) (string, bool) {
+	section, option = normalize(section), normalize(option)
+	value, ok := document.rawValue(section, option)
+	if !ok {
+		return "", false
+	}
 	expanded, valid := document.expand(section, value, map[string]bool{section + "\x00" + option: true})
 	if !valid {
-		return ""
+		return "", true
 	}
-	return expanded
+	return expanded, true
 }
 
 func (config *Config) GetBool(section, option string, fallback bool) (bool, error) {

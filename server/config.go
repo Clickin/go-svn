@@ -1,0 +1,260 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/authz"
+	"github.com/otuschhoff/go-svn/server/userdb"
+	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+// Access is the repository-wide access level before path authorization.
+type Access uint8
+
+const (
+	NoAccess Access = iota
+	ReadAccess
+	WriteAccess
+)
+
+// RepoConfig holds the svnserve.conf settings for one repository. Treat the
+// returned snapshot as read-only. Absent databases are nil.
+type RepoConfig struct {
+	AnonAccess, AuthAccess Access
+	Realm                  string
+	Users                  *userdb.DB
+	Authz                  *authz.Authz
+	ForceUsernameCase      string
+	UseSASL                bool
+	HooksEnv               string
+}
+
+func access(value string) Access {
+	switch value {
+	case "write":
+		return WriteAccess
+	case "read":
+		return ReadAccess
+	default:
+		return NoAccess
+	}
+}
+
+func configPath(base, name string) string {
+	return svnpath.DirentLocalStyle(svnpath.DirentJoin(base, name))
+}
+
+// serve.c:238,3965 uses config_pool.c:108-129. Match config_file.c:192,226:
+// validate content even when mtime and size are unchanged (including at HEAD).
+type configStamp struct {
+	modified int64
+	digest   [sha256.Size]byte
+}
+type configData struct {
+	data  []byte
+	stamp configStamp
+}
+
+func diskConfig(path string) (configData, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return configData{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return configData{}, err
+	}
+	data, err := io.ReadAll(f)
+	return configData{data, configStamp{info.ModTime().UnixNano(), sha256.Sum256(data)}}, err
+}
+
+// Cache immutable parse results only; each connection gets its own access flags.
+type configPool[T any] struct {
+	mu      sync.Mutex
+	entries map[[2]configStamp]*T
+}
+
+func (p *configPool[T]) get(file, groups configData, parse func() (*T, error)) (*T, error) {
+	key := [2]configStamp{file.stamp, groups.stamp}
+	p.mu.Lock()
+	v := p.entries[key]
+	p.mu.Unlock()
+	if v != nil {
+		return v, nil
+	}
+	v, err := parse()
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.entries == nil {
+		p.entries = make(map[[2]configStamp]*T)
+	}
+	if len(p.entries) >= 64 {
+		for k := range p.entries {
+			delete(p.entries, k)
+			break
+		}
+	}
+	p.entries[key] = v
+	return v, nil
+}
+
+var configs configPool[config.Document]
+var passwords configPool[userdb.DB]
+var rulesets configPool[authz.Authz]
+
+// LoadRepoConfig loads configFile (--config-file) or the repository's optional
+// conf/svnserve.conf. Relative database paths use the config file's directory.
+// Errors include operator diagnostics. Protocol front-ends must send clients
+// only the generic error, never the wrapped detail.
+//
+// Ported from subversion/svnserve/serve.c (1.15.0): find_repos, load_pwdb_config,
+// load_authz_config, handle_config_error, set_access.
+func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*RepoConfig, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	conf := filepath.Join(loc.ReposRoot, "conf")
+	local := configFile == ""
+	if local {
+		configFile = filepath.Join(conf, "svnserve.conf")
+	}
+	data, err := diskConfig(configFile)
+	if err != nil && !(local && errors.Is(err, os.ErrNotExist)) {
+		return nil, err
+	}
+	doc, err := configs.get(data, configData{}, func() (*config.Document, error) { return config.Parse(bytes.NewReader(data.data)) })
+	if err != nil {
+		// config.Parse can quote a whole line containing credentials.
+		if reason, _, quoted := strings.Cut(err.Error(), ` "`); quoted {
+			err = errors.New(reason)
+		}
+		return nil, fmt.Errorf("%w: %s: %w", svn.ErrMalformedFile, configFile, err)
+	}
+	base := filepath.Dir(configFile)
+	c := &RepoConfig{}
+	if name, ok := doc.Lookup("general", "password-db"); ok {
+		path := configPath(base, name)
+		file, err := diskConfig(path)
+		if err == nil {
+			c.Users, err = passwords.get(file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
+		}
+		// Like load_pwdb_config, omit password authentication in these two cases.
+		if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, svn.ErrBadFilename) {
+			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthnFailed, path, err)
+		}
+	}
+	if name, ok := doc.Lookup("general", "authz-db"); ok {
+		path := accessPath(base, name)
+		rules, err := readAccessFile(ctx, loc, path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, err)
+		}
+		var groups configData
+		if name, ok := doc.Lookup("general", "groups-db"); ok {
+			groupPath := accessPath(base, name)
+			groups, err = readAccessFile(ctx, loc, groupPath)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, groupPath, err)
+			}
+			path += " (groups: " + groupPath + ")"
+		}
+		c.Authz, err = rulesets.get(rules, groups, func() (*authz.Authz, error) {
+			var g io.Reader
+			if groups.stamp != (configStamp{}) {
+				g = bytes.NewReader(groups.data)
+			}
+			return authz.Parse(bytes.NewReader(rules.data), g)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, err)
+		}
+		force := doc.Get("general", "force-username-case", "")
+		if force == "upper" || force == "lower" {
+			c.ForceUsernameCase = force
+		}
+	}
+	switch strings.ToLower(doc.Get("sasl", "use-sasl", "false")) {
+	case "true", "yes", "on", "1":
+		return nil, svn.NewError(svn.ErrBadConfigValue, "SASL requested but not compiled in; set 'use-sasl' to 'false' or recompile svnserve with SASL support")
+	case "false", "no", "off", "0":
+	default:
+		return nil, svn.ErrBadConfigValue
+	}
+	uuid, err := loc.Repository.UUID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.Realm = doc.Get("general", "realm", uuid)
+	c.AnonAccess = access(doc.Get("general", "anon-access", "read"))
+	c.AuthAccess = access(doc.Get("general", "auth-access", "write"))
+	if name, ok := doc.Lookup("general", "hooks-env"); ok {
+		// svn_repos_hooks_setenv always uses the repository's conf directory.
+		c.HooksEnv = configPath(conf, name)
+	}
+	return c, nil
+}
+
+func accessPath(base, name string) string {
+	if strings.HasPrefix(name, "^/") || svnpath.IsURL(name) {
+		return name
+	}
+	return configPath(base, name)
+}
+
+// canonicalize_access_file and get_repos_config: file URLs identify versioned
+// files at HEAD, possibly in a different repository, never plain disk files.
+func readAccessFile(ctx context.Context, loc *Location, name string) (configData, error) {
+	if strings.HasPrefix(name, "^/") {
+		name = loc.Repository.URL() + name[1:]
+	} else if !svnpath.IsURL(name) {
+		return diskConfig(name)
+	}
+	path, err := svnpath.URIToDirent(name)
+	if err != nil {
+		return configData{}, fmt.Errorf("%w: %w", svn.ErrBadURL, err)
+	}
+	if !svnpath.DirentIsAbsolute(path) {
+		return configData{}, svn.ErrBadURL
+	}
+	repo := loc.Repository
+	root := filepath.ToSlash(loc.ReposRoot)
+	if !svnpath.DirentIsAncestor(root, path) {
+		root, err = findRoot(ctx, path)
+		if err != nil {
+			return configData{}, err
+		}
+		if root == "" {
+			return configData{}, svn.ErrRASvnReposNotFound
+		}
+		repo, err = repos.Open(ctx, filepath.FromSlash(root))
+		if err != nil {
+			return configData{}, err
+		}
+	}
+	rel, ok := svnpath.DirentIsChild(root, path)
+	if !ok || !validPath(rel) {
+		return configData{}, svn.ErrBadFilename
+	}
+	head, _, err := repo.Root(ctx, svn.InvalidRevnum)
+	if err != nil {
+		return configData{}, err
+	}
+	data, err := repos.ReadFile(ctx, head, "/"+rel)
+	return configData{data, configStamp{digest: sha256.Sum256(data)}}, err
+}

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/otuschhoff/go-svn/ra"
@@ -30,7 +31,7 @@ type connection struct {
 	password  string
 	secure    bool
 	mu        sync.Mutex
-	closed    bool
+	closed    atomic.Bool
 }
 
 type handshakeInfo struct {
@@ -232,29 +233,32 @@ func (conn *connection) interruptOnCancel(ctx context.Context) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if deadline, ok := ctx.Deadline(); ok {
-		if deadlineConn, ok := conn.stream.(interface{ SetDeadline(time.Time) error }); ok {
-			if err := deadlineConn.SetDeadline(deadline); err != nil {
-				return nil, err
-			}
-			stop := context.AfterFunc(ctx, func() { _ = deadlineConn.SetDeadline(time.Now()) })
-			return func() {
-				stop()
-				_ = deadlineConn.SetDeadline(time.Time{})
-			}, nil
-		}
+	if conn.closed.Load() {
+		return nil, svn.ErrRASvnConnectionClosed
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.stream.Close() })
-	return func() { stop() }, nil
+	if ctx.Done() == nil {
+		return func() {}, nil
+	}
+	// A cancelled operation can leave a partial frame. Never reuse the stream.
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { _ = conn.closeStream(); close(done) })
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}, nil
 }
 
 func (conn *connection) Close() error {
 	conn.mu.Lock()
 	defer conn.mu.Unlock()
-	if conn.closed {
+	return conn.closeStream()
+}
+
+func (conn *connection) closeStream() error {
+	if conn.closed.Swap(true) {
 		return nil
 	}
-	conn.closed = true
 	return conn.stream.Close()
 }
 

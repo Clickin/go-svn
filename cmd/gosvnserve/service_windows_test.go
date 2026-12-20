@@ -1,0 +1,44 @@
+package main
+
+import (
+	"net"
+	"testing"
+	"time"
+
+	"github.com/otuschhoff/go-svn/server/svnproto"
+	"golang.org/x/sys/windows/svc"
+)
+
+func TestServiceHandler(t *testing.T) {
+	var l net.Listener
+	h := &serviceHandler{ctx: t.Context(), server: &svnproto.Server{}, open: func() (net.Listener, error) {
+		var err error
+		l, err = net.Listen("tcp4", "127.0.0.1:0")
+		return l, err
+	}}
+	requests := make(chan svc.ChangeRequest, 2)
+	statuses := make(chan svc.Status, 4)
+	done := make(chan uint32, 1)
+	go func() { _, code := h.Execute(nil, requests, statuses); done <- code }()
+	requests <- svc.ChangeRequest{Cmd: svc.Interrogate}
+	requests <- svc.ChangeRequest{Cmd: svc.Stop}
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exit %d: %v", code, h.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("service did not stop")
+	}
+	close(statuses)
+	for _, want := range []svc.State{svc.StartPending, svc.Running, svc.Running, svc.StopPending} {
+		if got := <-statuses; got.State != want || want == svc.Running && got.Accepts&svc.AcceptStop == 0 {
+			t.Fatalf("got %+v, want %v", got, want)
+		}
+	}
+	rebound, err := net.Listen("tcp4", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebound.Close()
+}

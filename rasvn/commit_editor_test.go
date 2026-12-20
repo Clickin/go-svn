@@ -302,3 +302,33 @@ func TestCommitAbortReleasesConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCancelledCommitAbort(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	session := &Session{conn: newConnection(client, nil, "", "", false)}
+	go func() {
+		reader, writer := NewReader(server), NewWriter(server)
+		if _, err := reader.Decode(); err != nil {
+			return
+		}
+		_ = writeTestItem(writer, response("success", List(), String(nil)))
+		_ = writeTestItem(writer, response("success"))
+	}()
+	editor, err := session.GetCommitEditor(t.Context(), svn.Props{"svn:log": {}}, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := editor.AbortEdit(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if !session.conn.closed.Load() {
+		t.Fatal("connection still usable with outstanding reader")
+	}
+	if _, err := session.LatestRevision(t.Context()); err == nil {
+		t.Fatal("broken session accepted command")
+	}
+}

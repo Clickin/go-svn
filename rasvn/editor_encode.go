@@ -3,6 +3,7 @@ package rasvn
 import (
 	"compress/zlib"
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -19,18 +20,25 @@ func NewEditor(w *Writer, svndiffVersion int, pending func() error) delta.Editor
 }
 
 func newEditor(w *Writer, svndiffVersion int, pending func() error) *wireEditor {
-	return &wireEditor{w: w, svndiffVersion: svndiffVersion, pending: pending}
+	return &wireEditor{w: w, svndiffVersion: svndiffVersion, pending: pending, compression: zlib.DefaultCompression}
+}
+
+// NewCompressedEditor is NewEditor with an explicit svndiff1 zlib level.
+func NewCompressedEditor(w *Writer, version, level int, pending func() error) delta.Editor {
+	editor := newEditor(w, version, pending)
+	editor.compression = level
+	return editor
 }
 
 type wireEditor struct {
-	w                 *Writer
-	svndiffVersion    int
-	pending           func() error
-	interruptOnCancel func(context.Context) (func(), error)
-	onEarlyAbort      func()
-	mu                sync.Mutex
-	nextToken         uint64
-	done              bool
+	w                           *Writer
+	svndiffVersion, compression int
+	pending                     func() error
+	interruptOnCancel           func(context.Context) (func(), error)
+	onEarlyAbort                func()
+	mu                          sync.Mutex
+	nextToken                   uint64
+	done                        bool
 }
 
 func (editor *wireEditor) CloseEdit(ctx context.Context) error {
@@ -175,7 +183,7 @@ func (file *wireFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (d
 	if err := file.editor.send(ctx, "apply-textdelta", String([]byte(file.token)), optionalChecksumItem(base)); err != nil {
 		return nil, err
 	}
-	handler := delta.NewSvndiffWriter(deltaChunkWriter{ctx: ctx, file: file}, file.editor.svndiffVersion, zlib.DefaultCompression)
+	handler := delta.NewSvndiffWriter(deltaChunkWriter{ctx: ctx, file: file}, file.editor.svndiffVersion, file.editor.compression)
 	return &wireDelta{file: file, handler: handler, ctx: ctx}, nil
 }
 
@@ -198,7 +206,16 @@ func (deltaStream *wireDelta) Window(window *delta.Window) error {
 	if deltaStream.closed {
 		return fmt.Errorf("text delta is closed")
 	}
-	return deltaStream.handler.Window(window)
+	return deltaError(deltaStream.handler.Window(window))
+}
+
+// The pipelined peer can reject an earlier edit during any svndiff write.
+func deltaError(err error) error {
+	var peer *svn.Error
+	if errors.As(err, &peer) {
+		return peer
+	}
+	return err
 }
 
 func (deltaStream *wireDelta) Close() error {
@@ -207,7 +224,7 @@ func (deltaStream *wireDelta) Close() error {
 	}
 	deltaStream.closed = true
 	if err := deltaStream.handler.Close(); err != nil {
-		return err
+		return deltaError(err)
 	}
 	return deltaStream.file.editor.send(deltaStream.ctx, "textdelta-end", String([]byte(deltaStream.file.token)))
 }

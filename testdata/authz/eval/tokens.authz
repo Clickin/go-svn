@@ -1,0 +1,11 @@
+[/]
+$anonymous = r
+$authenticated = rw
+[/guest]
+~$authenticated = rw
+~$anonymous =
+[/team]
+$anonymous =
+$authenticated = r
+[/except]
+~alice =

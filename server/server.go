@@ -1,0 +1,157 @@
+// Package server implements a Subversion server core shared by protocol front-ends.
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+// Locator finds repositories under Root like svnserve -r Root [--virtual-host].
+type Locator struct {
+	Root        string // Local directory; required.
+	VirtualHost bool   // Include the URL authority as the first path component.
+}
+
+// Location is the result of Locate.
+type Location struct {
+	Repository     *repos.Repository
+	ReposRoot      string // Local repository directory.
+	FSPath         string // Decoded path within the repository, starting with /.
+	ReposURL       string // Canonical client URL with the FSPath components removed.
+	AuthzReposName string // Name for [name:/path]; "" means only rules without a repository name apply.
+}
+
+// Locate opens the nearest repository enclosing the requested svn:// path.
+func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
+	url := svnpath.URICanonicalize(rawURL)
+	scheme, path, _ := strings.Cut(url, "://")
+	if !svnpath.IsURL(url) || (scheme != "svn" && !strings.HasPrefix(scheme, "svn+")) {
+		return nil, fmt.Errorf("%w: Non-svn URL passed to svn server: '%s'", svn.ErrBadURL, url)
+	}
+	host, rest, _ := strings.Cut(path, "/")
+	if !l.VirtualHost {
+		path = rest
+	}
+	path, err := svnpath.URIDecode(svnpath.RelpathCanonicalize(path))
+	// A vhost authority with a port cannot name a Windows directory.
+	// Never pass e.g. "a:1234" to DirentJoin as a drive-relative path.
+	unmappableHost := os.PathSeparator == '\\' && l.VirtualHost && strings.Contains(host, ":")
+	if unmappableHost {
+		// Validate the entire decoded path without interpreting the host as a volume.
+		path = "vhost/" + path
+	}
+	if err != nil || !validPath(path) {
+		return nil, fmt.Errorf("%w: Couldn't determine repository path for '%s'", svn.ErrBadFilename, url)
+	}
+	if l.Root == "" {
+		return nil, fmt.Errorf("%w: server root is required for '%s'", svn.ErrBadFilename, url)
+	}
+	root, err := svnpath.DirentAbsolute(filepath.ToSlash(l.Root))
+	if err != nil {
+		return nil, err
+	}
+	// Like svnserve, follow symlinks placed under Root by the administrator.
+	var full, candidate, suffix string
+	if !unmappableHost {
+		// serve.c:3924-3949 splits on '/' only. A literal backslash belongs
+		// to the FS suffix, not to a Windows directory separator.
+		if i := strings.IndexByte(path, '\\'); os.PathSeparator == '\\' && i >= 0 {
+			cut := strings.LastIndexByte(path[:i], '/') + 1
+			path, suffix = path[:cut], path[cut:]
+		}
+		full = svnpath.DirentJoin(root, path)
+		candidate, err = findRoot(ctx, full)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if candidate == "" {
+		return nil, fmt.Errorf("%w: No repository found in '%s'", svn.ErrRASvnReposNotFound, url)
+	}
+	local := svnpath.DirentLocalStyle(candidate)
+	repo, err := repos.Open(ctx, local)
+	if err != nil {
+		return nil, err
+	}
+	name, _ := svnpath.DirentIsChild(root, candidate)
+	fsPath := svnpath.FspathJoin(strings.TrimPrefix(full, candidate), suffix)
+	reposURL := url
+	// Like svn_path_remove_components, cut the canonical URL once per nonempty FS component.
+	for part := range strings.SplitSeq(fsPath, "/") {
+		if part != "" {
+			reposURL = reposURL[:max(0, strings.LastIndexByte(reposURL, '/'))]
+		}
+	}
+	return &Location{Repository: repo, ReposRoot: local, FSPath: fsPath, ReposURL: reposURL, AuthzReposName: name}, nil
+}
+
+func validPath(path string) bool {
+	if !utf8.ValidString(path) || strings.IndexFunc(path, unicode.IsControl) >= 0 {
+		return false
+	}
+	path = filepath.ToSlash(path)
+	if filepath.VolumeName(path) != "" || strings.HasPrefix(path, "/") {
+		return false
+	}
+	for part := range strings.SplitSeq(path, "/") {
+		if part == ".." || (os.PathSeparator == '\\' && len(part) >= 2 && strings.Trim(part, ". ") == "") {
+			return false
+		}
+	}
+	return true
+}
+
+func findRoot(ctx context.Context, candidate string) (string, error) {
+	for !isRepository(candidate) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if svnpath.DirentIsRoot(candidate) {
+			return "", nil
+		}
+		candidate = svnpath.DirentDirname(candidate)
+	}
+	return candidate, nil
+}
+
+func isRepository(dir string) bool {
+	format, err := os.Lstat(filepath.Join(dir, "format"))
+	if err != nil {
+		return probeFailed(err)
+	}
+	if !format.Mode().IsRegular() && format.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	db, err := os.Stat(filepath.Join(dir, "db"))
+	if err != nil {
+		return probeFailed(err)
+	}
+	return db.IsDir()
+}
+
+// On unexpected probe errors, let repos.Open report the failure rather than
+// silently falling back to an enclosing repository (check_repos_path).
+func probeFailed(err error) bool {
+	// svn_types.h:277-287, io.c:2154-2164: valid FS names may be invalid on disk.
+	if os.PathSeparator == '\\' {
+		const (
+			errorInvalidName = syscall.Errno(123)
+			errorDirectory   = syscall.Errno(267)
+		)
+		if errors.Is(err, errorInvalidName) || errors.Is(err, errorDirectory) {
+			return false
+		}
+	}
+	return !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR)
+}

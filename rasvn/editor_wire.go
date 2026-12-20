@@ -9,6 +9,7 @@ import (
 	"net"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -60,7 +61,7 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 		}
 		if err != nil {
 			driver.abortDeltas(err)
-			_ = editor.AbortEdit(ctx)
+			_ = editcleanup.Abort(ctx, editor)
 			return err
 		}
 		command := item.List[0].Word
@@ -72,7 +73,7 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 			writeErr := w.writeFailure(err)
 			driver.abortDeltas(err)
 			if command != "abort-edit" {
-				_ = editor.AbortEdit(ctx)
+				_ = editcleanup.Abort(ctx, editor)
 			}
 			if writeErr != nil {
 				return writeErr
