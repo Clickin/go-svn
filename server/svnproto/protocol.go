@@ -170,7 +170,11 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 		}
 		return c.reject(err)
 	}
-	defer loc.Repository.Close()
+	defer func() {
+		if c.session == nil {
+			_ = loc.Repository.Close()
+		}
+	}()
 	cfg, err := server.LoadRepoConfig(ctx, loc, s.ConfigFile)
 	if err != nil {
 		// handle_config_error: never expose operator diagnostics or passwords.

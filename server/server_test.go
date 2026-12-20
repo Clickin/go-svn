@@ -57,8 +57,6 @@ func TestLocate(t *testing.T) {
 		{"vhost", "SVN://A:3690/b/nested/x", "", true, "a/b/nested", "/x", "svn://a/b/nested", "a/b/nested"},
 		{"no_path", "svn://host", "proj", false, "proj", "/", "svn://host", ""},
 		{"root_is_repo", "svn://host/x", "proj", false, "proj", "/x", "svn://host", ""},
-		{"inside_no_path", "svn://host", "a/b/nested/inner", false, "a/b/nested", "/inner", "svn:/", ""},
-		{"inside", "svn://host/x", "a/b/nested/inner", false, "a/b/nested", "/inner/x", "svn:/", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := server.Locator{Root: filepath.Join(root, tc.base), VirtualHost: tc.vhost}
@@ -144,5 +142,21 @@ func TestLocateOracle(t *testing.T) {
 				t.Fatalf("got %q %q, svn info: %q %q", got.ReposURL, got.FSPath, wantURL, wantFS)
 			}
 		})
+	}
+}
+
+func TestLocateDoesNotEscapeRoot(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "parent-repo")
+	repo, err := repos.Create(t.Context(), parent, repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = repo.Close()
+	sub := filepath.Join(parent, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (server.Locator{Root: sub}).Locate(t.Context(), "svn://host/missing"); !errors.Is(err, svn.ErrRASvnReposNotFound) {
+		t.Fatalf("Locate escaped Locator.Root: got %v, want %v", err, svn.ErrRASvnReposNotFound)
 	}
 }

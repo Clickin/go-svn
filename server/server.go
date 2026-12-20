@@ -76,7 +76,7 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 			return nil, err
 		}
 	}
-	if candidate == "" {
+	if candidate == "" || !svnpath.DirentIsAncestor(root, candidate) {
 		return nil, fmt.Errorf("%w: No repository found in '%s'", svn.ErrRASvnReposNotFound, url)
 	}
 	local := svnpath.DirentLocalStyle(candidate)
