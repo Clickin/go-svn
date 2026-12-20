@@ -18,6 +18,17 @@ func lockFile(file *os.File) error {
 	})
 }
 
+func tryLockFile(file *os.File) error {
+	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return err
+	}
+	return unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_WRLCK})
+}
+
+func lockBusy(err error) bool {
+	return err == unix.EACCES || err == unix.EAGAIN || err == unix.EWOULDBLOCK
+}
+
 func unlockFile(file *os.File) error {
 	// Both locks are also released by the deferred Close on any error.
 	if err := unix.FcntlFlock(file.Fd(), unix.F_OFD_SETLK, &unix.Flock_t{Type: unix.F_UNLCK}); err != nil {

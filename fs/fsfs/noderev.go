@@ -40,6 +40,10 @@ type NodeRevision struct {
 }
 
 func parseNodeRevision(data []byte) (NodeRevision, error) {
+	return readNodeRevision(data, "")
+}
+
+func readNodeRevision(data []byte, txn string) (NodeRevision, error) {
 	fields := make(map[string]string)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, min(len(data), 4096)), 16*1024*1024)
@@ -57,7 +61,7 @@ func parseNodeRevision(data []byte) (NodeRevision, error) {
 	if err := scanner.Err(); err != nil {
 		return NodeRevision{}, err
 	}
-	id, err := ParseID(fields["id"])
+	id, err := parseNodeID(fields["id"], txn)
 	if err != nil {
 		return NodeRevision{}, err
 	}
@@ -89,19 +93,19 @@ func parseNodeRevision(data []byte) (NodeRevision, error) {
 		}
 	}
 	if value := fields["text"]; value != "" {
-		node.Text, err = parseRepresentation(value)
+		node.Text, err = readRepresentationField(value, txn != "")
 		if err != nil {
 			return NodeRevision{}, err
 		}
 	}
 	if value := fields["props"]; value != "" {
-		node.Properties, err = parseRepresentation(value)
+		node.Properties, err = readRepresentationField(value, txn != "")
 		if err != nil {
 			return NodeRevision{}, err
 		}
 	}
 	if value := fields["copyroot"]; value != "" {
-		node.CopyRootRev, node.CopyRootPath, err = parseRevisionPath(value)
+		node.CopyRootRev, node.CopyRootPath, err = readRevisionPath(value, txn != "")
 		if err != nil {
 			return NodeRevision{}, err
 		}
@@ -124,6 +128,13 @@ func parseNodeRevision(data []byte) (NodeRevision, error) {
 }
 
 func parseRepresentation(value string) (*Representation, error) {
+	return readRepresentationField(value, false)
+}
+
+func readRepresentationField(value string, mutable bool) (*Representation, error) {
+	if mutable && value == "-1" {
+		return &Representation{Revision: svn.InvalidRevnum}, nil
+	}
 	fields := strings.Fields(value)
 	if len(fields) < 5 || len(fields) > 7 {
 		return nil, fmt.Errorf("%w: invalid representation %q", svn.ErrFSCorrupt, value)
@@ -131,7 +142,7 @@ func parseRepresentation(value string) (*Representation, error) {
 	numbers := make([]int64, 4)
 	for index := range numbers {
 		parsed, err := strconv.ParseInt(fields[index], 10, 64)
-		if err != nil || parsed < 0 {
+		if err != nil || parsed < 0 && !(mutable && index == 0 && parsed == -1) {
 			return nil, fmt.Errorf("%w: invalid representation %q", svn.ErrFSCorrupt, value)
 		}
 		numbers[index] = parsed
@@ -153,12 +164,16 @@ func parseRepresentation(value string) (*Representation, error) {
 }
 
 func parseRevisionPath(value string) (svn.Revnum, string, error) {
+	return readRevisionPath(value, false)
+}
+
+func readRevisionPath(value string, mutable bool) (svn.Revnum, string, error) {
 	revisionText, path, ok := strings.Cut(value, " ")
 	if !ok {
 		return svn.InvalidRevnum, "", fmt.Errorf("%w: invalid revision path %q", svn.ErrFSCorrupt, value)
 	}
 	revision, err := strconv.ParseInt(revisionText, 10, 64)
-	if err != nil || revision < 0 || !canonicalAbsolutePath(path) {
+	if err != nil || revision < 0 && !(mutable && revision == -1) || !canonicalAbsolutePath(path) {
 		return svn.InvalidRevnum, "", fmt.Errorf("%w: invalid revision path %q", svn.ErrFSCorrupt, value)
 	}
 	return svn.Revnum(revision), path, nil

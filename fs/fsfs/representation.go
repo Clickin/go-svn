@@ -45,6 +45,10 @@ func (filesystem *FS) writeRepresentationDepth(ctx context.Context, representati
 	if err != nil {
 		return err
 	}
+	return filesystem.expand(ctx, representation, header, writer, depth)
+}
+
+func (filesystem *FS) expand(ctx context.Context, representation *Representation, header representationHeader, writer io.Writer, depth int) error {
 	defer header.close()
 	md5Digest := md5.New()
 	sha1Digest := sha1.New()

@@ -29,7 +29,7 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 	if options.Format == 0 {
 		options.Format = 8
 	}
-	if options.Format < 6 || options.Format > 8 {
+	if options.Format < 1 || options.Format == 5 || options.Format > 8 {
 		return nil, fmt.Errorf("%w: writable FSFS format %d", svn.ErrFSUnsupportedFormat, options.Format)
 	}
 	if options.ShardSize == 0 {
@@ -51,15 +51,21 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 			_ = os.RemoveAll(absolute)
 		}
 	}()
-	directories := []string{
-		"conf", "hooks", "locks", "db/revs/0", "db/revprops/0", "db/transactions", "db/txn-protorevs", "db/locks", "db/node-origins",
+	// fs_fs.c:1827-1906: before format 3, r0 is a file directly under revs.
+	revs, revprops := "db/revs", "db/revprops"
+	formatData := fmt.Sprintf("%d\n", options.Format)
+	directories := []string{"conf", "hooks", "locks", "db/transactions", "db/locks", "db/node-origins"}
+	if options.Format >= 3 {
+		revs, revprops = revs+"/0", revprops+"/0"
+		formatData += fmt.Sprintf("layout sharded %d\n", options.ShardSize)
+		directories = append(directories, "db/txn-protorevs")
 	}
+	directories = append(directories, revs, revprops)
 	for _, directory := range directories {
 		if err := os.MkdirAll(filepath.Join(absolute, directory), 0o755); err != nil {
 			return nil, err
 		}
 	}
-	formatData := fmt.Sprintf("%d\nlayout sharded %d\n", options.Format, options.ShardSize)
 	if options.Format >= 7 {
 		formatData += "addressing logical\n"
 	}
@@ -74,12 +80,8 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 		"db/format":                      formatData,
 		"db/fs-type":                     "fsfs\n",
 		"db/current":                     "0\n",
-		"db/txn-current":                 "0\n",
-		"db/min-unpacked-rev":            "0\n",
 		"db/uuid":                        uuidData,
-		"db/fsfs.conf":                   createFSFSConfig(options),
 		"db/write-lock":                  "",
-		"db/txn-current-lock":            "",
 		"locks/db.lock":                  "",
 		"locks/db-logs.lock":             "",
 		"conf/svnserve.conf":             "[general]\n",
@@ -96,6 +98,19 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 		"hooks/pre-revprop-change.tmpl":  "#!/bin/sh\nexit 0\n",
 		"hooks/post-revprop-change.tmpl": "#!/bin/sh\nexit 0\n",
 	}
+	if options.Format == 1 {
+		files["format"] = "3\n"
+	}
+	if options.Format < 3 {
+		files["db/current"] = "0 1 1\n"
+	} else {
+		files["db/txn-current"] = "0\n"
+		files["db/txn-current-lock"] = ""
+	}
+	if options.Format >= 4 {
+		files["db/min-unpacked-rev"] = "0\n"
+		files["db/fsfs.conf"] = createFSFSConfig(options)
+	}
 	for name, data := range files {
 		mode := os.FileMode(0o666)
 		if strings.HasPrefix(name, "hooks/") && strings.HasSuffix(name, ".tmpl") {
@@ -105,22 +120,22 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 			return nil, err
 		}
 	}
-	format := Format{Number: options.Format, Layout: LayoutSharded, ShardSize: options.ShardSize, Addressing: AddressingPhysical}
-	if options.Format >= 7 {
-		format.Addressing = AddressingLogical
+	format, err := parseFormat([]byte(formatData))
+	if err != nil {
+		return nil, err
 	}
 	revisionData, err := initialRevision(format)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(absolute, "db", "revs", "0", "0"), revisionData, 0o444); err != nil {
+	if err := os.WriteFile(filepath.Join(absolute, revs, "0"), revisionData, 0o444); err != nil {
 		return nil, err
 	}
-	var revprops bytes.Buffer
-	if err := writeInitialRevprops(&revprops); err != nil {
+	var props bytes.Buffer
+	if err := writeInitialRevprops(&props); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(filepath.Join(absolute, "db", "revprops", "0", "0"), revprops.Bytes(), 0o444); err != nil {
+	if err := os.WriteFile(filepath.Join(absolute, revprops, "0"), props.Bytes(), 0o444); err != nil {
 		return nil, err
 	}
 	cleanup = false
@@ -146,7 +161,7 @@ func initialRevision(format Format) ([]byte, error) {
 		{number: 2, kind: p2lNodeRevision, data: record},
 		{number: 1, kind: p2lChanges, data: []byte("\n")},
 	}}
-	return builder.logicalRevision()
+	return builder.revisionSuffix()
 }
 
 func writeInitialRevprops(buffer *bytes.Buffer) error {

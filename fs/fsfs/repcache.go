@@ -1,0 +1,214 @@
+package fsfs
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+
+	"github.com/otuschhoff/go-svn/svn"
+	_ "modernc.org/sqlite"
+)
+
+// libsvn_fs_fs/rep-cache.c: open_rep_cache. Keep one connection per
+// locked operation: callers can reopen a transaction and discard this handle.
+func (t *Transaction) openRepCache(ctx context.Context) error {
+	if t.cache != nil {
+		return nil
+	}
+	dir := filepath.Join(t.filesystem.path, "db")
+	path := filepath.Join(dir, "rep-cache.db")
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		current, err := os.Stat(filepath.Join(dir, "current"))
+		if err != nil {
+			return err
+		}
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, current.Mode().Perm())
+		if err == nil {
+			err = f.Chmod(current.Mode().Perm())
+			closeErr := f.Close()
+			if err != nil {
+				return err
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		} else if !os.IsExist(err) {
+			return err
+		}
+	}
+	name := filepath.ToSlash(path)
+	if name[0] != '/' {
+		name = "/" + name
+	}
+	u := url.URL{Scheme: "file", Path: name}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	// libsvn_subr/sqlite.c: svn_sqlite__open.
+	_, err = db.ExecContext(ctx, `PRAGMA busy_timeout=10000; PRAGMA case_sensitive_like=1;
+ PRAGMA synchronous=OFF; PRAGMA recursive_triggers=ON; PRAGMA foreign_keys=OFF;
+ PRAGMA locking_mode=NORMAL; PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY;`)
+	var version int
+	if err == nil {
+		err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
+	}
+	if err == nil && version <= 0 {
+		suffix := "; PRAGMA user_version=1;"
+		if t.filesystem.format.Number >= 8 {
+			suffix = " WITHOUT ROWID; PRAGMA user_version=2;"
+		}
+		_, err = db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS rep_cache (
+ hash TEXT NOT NULL PRIMARY KEY, revision INTEGER NOT NULL, offset INTEGER NOT NULL,
+ size INTEGER NOT NULL, expanded_size INTEGER NOT NULL)`+suffix)
+	}
+	if err != nil {
+		db.Close()
+		return err
+	}
+	t.cache = db
+	return nil
+}
+
+func (t *Transaction) closeRepCache() {
+	if t.cache != nil {
+		t.cache.Close()
+		t.cache = nil
+	}
+}
+
+// Like svn_fs_fs__commit, populate the cache only after publishing current
+// and releasing write-lock. A concurrent writer may have won the same hash.
+func (t *Transaction) cacheReps(ctx context.Context, reps []*Representation) error {
+	if err := t.openRepCache(ctx); err != nil {
+		return err
+	}
+	if len(reps) == 0 {
+		return nil
+	}
+	tx, err := t.cache.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO rep_cache (hash,revision,offset,size,expanded_size) VALUES (?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, r := range reps {
+		if _, err = stmt.ExecContext(ctx, r.SHA1, r.Revision, r.Item, r.Length, r.ExpandedSize); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+type repCandidate struct {
+	rep         *Representation
+	offset, end int64  // protorev byte offset, not logical item number
+	props       []byte // property containers are still in memory until finalize
+}
+
+// transaction.c: get_shared_rep. A failed SQLite lookup is a miss, but a
+// successful lookup pointing beyond HEAD is corruption, not a miss.
+func (t *Transaction) sharedRep(ctx context.Context, fresh repCandidate, props map[string]repCandidate) (repCandidate, error) {
+	hash := fresh.rep.SHA1
+	old, ok := props[hash]
+	if !ok && t.openRepCache(ctx) == nil {
+		r := &Representation{SHA1: hash}
+		err := t.cache.QueryRowContext(ctx, `SELECT revision,offset,size,expanded_size FROM rep_cache WHERE hash=?`, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
+		if err == nil {
+			head, err := t.filesystem.YoungestRevision(ctx)
+			if err != nil {
+				return repCandidate{}, err
+			}
+			if !r.Revision.IsValid() || r.Revision > head {
+				return repCandidate{}, fmt.Errorf("%w: checksum %s in rep-cache is beyond HEAD", svn.ErrFSCorrupt, hash)
+			}
+			// Legacy PLAIN reps used zero to denote an uncompressed payload.
+			if r.ExpandedSize == 0 && hash != "da39a3ee5e6b4b0d3255bfef95601890afd80709" {
+				r.ExpandedSize = r.Length
+			}
+			old = repCandidate{rep: r}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return repCandidate{}, err
+	}
+	if old.rep == nil {
+		old = t.textReps[hash]
+	}
+	if old.rep == nil {
+		return repCandidate{}, nil
+	}
+	previous, closeOld, err := t.repReader(ctx, old)
+	if err != nil {
+		return repCandidate{}, err
+	}
+	defer closeOld()
+	if old.rep.ExpandedSize != fresh.rep.ExpandedSize {
+		return repCandidate{}, nil
+	}
+	current, closeNew, err := t.repReader(ctx, fresh)
+	if err != nil {
+		return repCandidate{}, err
+	}
+	defer closeNew()
+	// Compare fulltexts, not just digests: a corrupt cache or a SHA1 collision
+	// must never turn into a noderev pointing at different contents.
+	var a, b [32768]byte
+	for left := fresh.rep.ExpandedSize; ; {
+		size := min(int64(len(a)), left)
+		if size == 0 {
+			size = 1
+		}
+		_, e := io.ReadFull(previous, a[:size])
+		_, f := io.ReadFull(current, b[:size])
+		if err := ctx.Err(); err != nil {
+			return repCandidate{}, err
+		}
+		if left == 0 && e == io.EOF && f == io.EOF {
+			break
+		}
+		if left == 0 || e != nil || f != nil || !bytes.Equal(a[:size], b[:size]) {
+			return repCandidate{}, fmt.Errorf("%w: SHA1 %s matches but contents differ", svn.ErrFSAmbiguousChecksumRep, hash)
+		}
+		left -= size
+	}
+	r := *old.rep
+	r.MD5, r.Uniquifier = fresh.rep.MD5, fresh.rep.Uniquifier
+	old.rep = &r
+	return old, nil
+}
+
+func (t *Transaction) repReader(ctx context.Context, c repCandidate) (io.Reader, func(), error) {
+	if c.props != nil {
+		return bytes.NewReader(c.props), func() {}, nil
+	}
+	var h representationHeader
+	var err error
+	if c.rep.Revision.IsValid() {
+		h, err = t.filesystem.readRepresentation(c.rep)
+	} else {
+		f, errOpen := os.Open(t.protorevPath())
+		if errOpen != nil {
+			return nil, nil, errOpen
+		}
+		h, err = headerAt(f, c.offset, c.end, c.rep)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	stream, err := t.filesystem.openStream(ctx, h)
+	if err != nil {
+		return nil, nil, err
+	}
+	return stream, stream.close, nil
+}

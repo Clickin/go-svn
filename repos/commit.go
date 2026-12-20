@@ -102,9 +102,10 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 		_ = editor.transaction.Abort(ctx)
 		return err
 	}
-	revision, err := editor.transaction.Commit(ctx, editor.options.LockTokens, editor.options.KeepLocks)
-	if err != nil {
-		return err
+	revision, fsErr := editor.transaction.Commit(ctx, editor.options.LockTokens, editor.options.KeepLocks)
+	if !revision.IsValid() {
+		_ = editor.transaction.Abort(ctx)
+		return fsErr
 	}
 	_, postCommitErr := editor.repository.RunHook(ctx, "post-commit", []string{editor.repository.path, fmt.Sprint(revision), editor.transaction.Name()}, nil)
 	if editor.options.Callback == nil {
@@ -116,8 +117,15 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 	}
 	date, _ := revisionDate(properties)
 	info := &ra.CommitInfo{Revision: revision, Date: date, Author: string(properties["svn:author"]), ReposRoot: editor.options.RepositoryURL}
+	// libsvn_repos/commit.c:735-795 reports the FS error first, then the hook's own message.
+	if fsErr != nil {
+		info.PostCommitError = "post commit FS processing had error:\n" + fsErr.Error()
+	}
 	if postCommitErr != nil {
-		info.PostCommitError = postCommitErr.Error()
+		if fsErr != nil {
+			info.PostCommitError += "\n"
+		}
+		info.PostCommitError += postCommitErr.Error()
 	}
 	return editor.options.Callback(info)
 }

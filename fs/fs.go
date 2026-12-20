@@ -92,12 +92,18 @@ type FS interface {
 	GetLocks(context.Context, string, svn.Depth) (map[string]*svn.Lock, error)
 }
 
+// TxnOpener is implemented by filesystems that can resume a named transaction.
+type TxnOpener interface {
+	OpenTxn(context.Context, string) (Txn, error)
+}
+
 type Txn interface {
 	Name() string
 	BaseRevision() svn.Revnum
 	Properties(context.Context) (svn.Props, error)
 	ChangeProperty(context.Context, string, []byte) error
 	Root(context.Context) (TxnRoot, error)
+	// Commit returns a valid revision iff published, even on a later error.
 	Commit(context.Context, map[string]string, bool) (svn.Revnum, error)
 	Abort(context.Context) error
 }

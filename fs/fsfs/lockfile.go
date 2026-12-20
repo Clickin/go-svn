@@ -2,9 +2,12 @@ package fsfs
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 // POSIX record locks are process-wide. Count holders and waiters alike.
@@ -17,17 +20,24 @@ var gatesMu sync.Mutex
 var lockGates = make(map[string]*lockGate)
 
 func (filesystem *FS) withDBLock(ctx context.Context, base string, action func() error) error {
+	return filesystem.withRepoLock(ctx, base, false, action)
+}
+
+func (filesystem *FS) withRepoLock(ctx context.Context, base string, try bool, action func() error) error {
 	// UUID changes must not split the gate for an open repository.
 	key := filesystem.instanceID
 	if key == "" {
 		var err error
-		key, err = filepath.EvalSymlinks(filesystem.path)
+		key, err = filepath.Abs(filesystem.path)
+		if err == nil {
+			key, err = filepath.EvalSymlinks(key)
+		}
 		if err != nil {
 			return err
 		}
 	}
 	key += ":" + base
-	return withKeyedLock(ctx, key, filepath.Join(filesystem.path, "db", base), action)
+	return withKeyedLock(ctx, key, filepath.Join(filesystem.path, "db", base), try, action)
 }
 
 func withWriteLock(ctx context.Context, name string, action func() error) error {
@@ -35,10 +45,10 @@ func withWriteLock(ctx context.Context, name string, action func() error) error 
 	if err != nil {
 		return err
 	}
-	return withKeyedLock(ctx, key, name, action)
+	return withKeyedLock(ctx, key, name, false, action)
 }
 
-func withKeyedLock(ctx context.Context, key, name string, action func() error) error {
+func withKeyedLock(ctx context.Context, key, name string, try bool, action func() error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -58,21 +68,44 @@ func withKeyedLock(ctx context.Context, key, name string, action func() error) e
 		}
 		gatesMu.Unlock()
 	}()
-	select {
-	case gate.busy <- struct{}{}:
-		defer func() { <-gate.busy }()
-	case <-ctx.Done():
-		return ctx.Err()
+	if try {
+		select {
+		case gate.busy <- struct{}{}:
+			defer func() { <-gate.busy }()
+		default:
+			return svn.ErrFSRepBeingWritten
+		}
+	} else {
+		select {
+		case gate.busy <- struct{}{}:
+			defer func() { <-gate.busy }()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
-		return err
+	flags := os.O_RDWR
+	if !try {
+		flags |= os.O_CREATE
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			return err
+		}
 	}
-	file, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o666)
+	file, err := os.OpenFile(name, flags, 0o666)
+	if try && errors.Is(err, os.ErrNotExist) {
+		return svn.ErrFSNoSuchTransaction
+	}
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	if err := lockFile(file); err != nil {
+	if try {
+		if err := tryLockFile(file); err != nil {
+			if lockBusy(err) {
+				return svn.ErrFSRepBeingWritten
+			}
+			return err
+		}
+	} else if err := lockFile(file); err != nil {
 		return err
 	}
 	defer unlockFile(file)

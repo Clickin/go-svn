@@ -143,6 +143,42 @@ func checksumHash(kind svn.ChecksumKind) (hash.Hash, error) {
 }
 
 func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange, error) {
+	changes, err := root.readChangedPaths(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// libsvn_repos/log.c:299-334: pre-1.6 changes omit node kinds, even after upgrade.
+	for name, change := range changes {
+		if change.NodeKind != svn.NodeUnknown {
+			continue
+		}
+		var checkRoot fsapi.Root = root
+		checkPath := name
+		if change.Kind == fsapi.ChangeDelete {
+			// Follow the parent's history across a copy made in this revision.
+			rev := root.revision - 1
+			for parent := path.Dir(name); parent != "/"; parent = path.Dir(parent) {
+				if src := changes[parent]; src.CopyFromPath != "" {
+					rev = src.CopyFromRev
+					checkPath = path.Join(src.CopyFromPath, strings.TrimPrefix(name, parent))
+					break
+				}
+			}
+			checkRoot, err = root.filesystem.RevisionRoot(ctx, rev)
+			if err != nil {
+				return nil, err
+			}
+		}
+		change.NodeKind, err = checkRoot.CheckPath(ctx, checkPath)
+		if err != nil {
+			return nil, err
+		}
+		changes[name] = change
+	}
+	return changes, nil
+}
+
+func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathChange, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -173,9 +209,6 @@ func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange
 			return nil, fmt.Errorf("%w: invalid changed paths range", svn.ErrFSCorrupt)
 		}
 		data = trimmed[:end]
-	}
-	if err != nil {
-		return nil, err
 	}
 	return parseChanges(data)
 }
@@ -318,7 +351,7 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 		return nil, err
 	}
 	copyRoot := copyRootValue.(*Root)
-	changes, err := copyRoot.PathsChanged(ctx)
+	changes, err := copyRoot.readChangedPaths(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -459,6 +492,12 @@ type directoryEntry struct {
 	id   ID
 }
 
+// NodeRevisionAt returns read-only metadata for comparing node-revision and
+// representation identities. NodeID alone identifies only the lineage.
+func (root *Root) NodeRevisionAt(ctx context.Context, nodePath string) (NodeRevision, error) {
+	return root.nodeAt(ctx, nodePath)
+}
+
 func (root *Root) nodeAt(ctx context.Context, nodePath string) (NodeRevision, error) {
 	node, found, err := root.findNode(ctx, nodePath)
 	if err != nil {
@@ -537,6 +576,10 @@ func parseDirectoryEntries(data []byte) (map[string]directoryEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	return directoryValues(values, "")
+}
+
+func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, error) {
 	entries := make(map[string]directoryEntry, len(values))
 	for name, value := range values {
 		kindText, idText, ok := strings.Cut(string(value), " ")
@@ -547,7 +590,7 @@ func parseDirectoryEntries(data []byte) (map[string]directoryEntry, error) {
 		if err != nil || kind != svn.NodeFile && kind != svn.NodeDir {
 			return nil, fmt.Errorf("%w: invalid directory entry kind %q", svn.ErrFSCorrupt, kindText)
 		}
-		id, err := ParseID(idText)
+		id, err := parseNodeID(idText, txn)
 		if err != nil {
 			return nil, err
 		}
