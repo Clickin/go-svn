@@ -492,6 +492,12 @@ type directoryEntry struct {
 	id   ID
 }
 
+// NodeRevisionAt returns read-only metadata for comparing node-revision and
+// representation identities. NodeID alone identifies only the lineage.
+func (root *Root) NodeRevisionAt(ctx context.Context, nodePath string) (NodeRevision, error) {
+	return root.nodeAt(ctx, nodePath)
+}
+
 func (root *Root) nodeAt(ctx context.Context, nodePath string) (NodeRevision, error) {
 	node, found, err := root.findNode(ctx, nodePath)
 	if err != nil {

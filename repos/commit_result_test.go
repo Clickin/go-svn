@@ -70,7 +70,7 @@ func TestCommitResult(t *testing.T) {
 						t.Skip("POSIX hook")
 					}
 					writeHook(t, r.path, "post-commit", "#!/bin/sh\necho warning >&2\nexit 1\n")
-					warning += "\npost-commit hook failed (exit code 1) with output:\nwarning\n"
+					warning += "\nA repository hook failed: post-commit hook: warning"
 				}
 				err = e.CloseEdit(ctx)
 			}

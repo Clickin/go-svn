@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
