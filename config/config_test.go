@@ -9,6 +9,22 @@ import (
 	"testing"
 )
 
+func TestLookup(t *testing.T) {
+	document, err := Parse(strings.NewReader("[DEFAULT]\nkey = inherited\n[section]\nempty =\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if value, ok := document.Lookup("section", "KEY"); !ok || value != "inherited" {
+		t.Fatalf("DEFAULT lookup = (%q, %v)", value, ok)
+	}
+	if value, ok := document.Lookup("section", "empty"); !ok || value != "" {
+		t.Fatalf("empty lookup = (%q, %v)", value, ok)
+	}
+	if value, ok := document.Lookup("section", "missing"); ok || value != "" {
+		t.Fatalf("missing lookup = (%q, %v)", value, ok)
+	}
+}
+
 func TestParsePreservesAndExpands(t *testing.T) {
 	input := "# comment\n[DEFAULT]\nWho = world\n[Section]\nBase = earth\nGreeting = hello %(who)s\nLong = first\n  second\n"
 	document, err := Parse(strings.NewReader(input))

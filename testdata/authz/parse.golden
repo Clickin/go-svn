@@ -1,0 +1,60 @@
+Access check for ('wunga', 'bloop')
+Global rights: min=r, max=rw (explicit)
+
+[rules]
+Match = rw
+   Sequence:   1
+   Repository: []
+   Rule:       [/]
+       * = r
+       $authenticated = rw
+       luser = rw
+
+
+   Sequence:   2
+   Repository: [bloop]
+   Rule:       [/]
+       @x = r
+       @y = rw
+
+
+Match = r
+   Sequence:   3
+   Repository: [bloop]
+   Rule:  glob:[/#*abc/#def*/*/**/%ghi?jkl/**//mno\/**]
+       luser = rw
+      ~@x = r
+      ~luser = 
+
+
+[groups]
+   @x = a
+   @y = a, b, c
+
+
+[users]
+   $anonymous
+      [all] = all:  some:r
+      [any] = all:r  some:r
+      bloop = all:  some:
+   $authenticated
+      [all] = all:rw  some:rw
+      [any] = all:rw  some:rw
+   a
+      [all] = all:  some:rw
+      [any] = all:rw  some:rw
+      bloop = all:  some:rw
+   b
+      [all] = all:r  some:rw
+      [any] = all:rw  some:rw
+      bloop = all:r  some:rw
+   c
+      [all] = all:r  some:rw
+      [any] = all:rw  some:rw
+      bloop = all:r  some:rw
+   luser
+      [all] = all:rw  some:rw
+      [any] = all:rw  some:rw
+      bloop = all:rw  some:rw
+
+

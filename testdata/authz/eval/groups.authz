@@ -1,0 +1,13 @@
+[aliases]
+lead = alice
+[groups]
+team = &lead
+all = @team, bob
+[/]
+@all = r
+[/src]
+&lead = rw
+[/src/test]
+~@team =
+[/incoming]
+~@all = rw

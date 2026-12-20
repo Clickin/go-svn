@@ -1,0 +1,14 @@
+[proj:/]
+bob = r
+[/]
+* = rw
+[proj:/src]
+alice =
+[/src]
+* = r
+[/src/lib]
+* =
+[proj:/src/lib]
+bob = rw
+[other:/src]
+* = rw

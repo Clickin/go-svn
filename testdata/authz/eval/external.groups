@@ -1,0 +1,3 @@
+[groups]
+core = bob
+staff = alice, @core
