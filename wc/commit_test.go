@@ -629,6 +629,10 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatalf("deleted directory property remains: %#v", properties)
 		}
 	})
+	// Apache rejects a root property change from an out-of-date root (libsvn_repos/commit.c change_dir_prop); update it first like `svn update --depth empty`.
+	if _, err := database.Update(ctx, session, working, svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthEmpty}); err != nil {
+		t.Fatal(err)
+	}
 	t.Run("modify-root-property", func(t *testing.T) {
 		if err := database.SetProperty(ctx, working, "matrix:root", []byte("changed"), false); err != nil {
 			t.Fatal(err)

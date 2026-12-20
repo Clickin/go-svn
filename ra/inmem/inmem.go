@@ -680,9 +680,7 @@ func (report *report) FinishReport(ctx context.Context) error {
 		base = cloneNode(findNode(previous.Root, report.source))
 	}
 	editor := delta.DepthFilter(report.editor, report.depth, "")
-	missingTarget := base == nil && report.target != "" && (target != nil || hasRootEntry && rootEntry.deleted)
-	deletedTarget := target == nil && base != nil && report.target != ""
-	if target != nil && target.Kind != svn.NodeDir || base != nil && base.Kind != svn.NodeDir || missingTarget || deletedTarget {
+	if report.target != "" || target != nil && target.Kind != svn.NodeDir || base != nil && base.Kind != svn.NodeDir {
 		name := path.Base(report.target)
 		if report.target == "" {
 			name = path.Base(report.source)

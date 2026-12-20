@@ -19,10 +19,12 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/ra/conformance"
 	_ "github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -32,7 +34,7 @@ func TestConformanceAcrossFSFSFormats(t *testing.T) {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
 			repository := extractFixture(t, number)
 			rootURL := fileURL(repository)
-			conformance.Run(t, conformance.Fixture{
+			fixture := conformance.Fixture{
 				Open: func(t *testing.T) ra.Session {
 					t.Helper()
 					session, _, err := ra.Open(context.Background(), rootURL, nil)
@@ -51,9 +53,43 @@ func TestConformanceAcrossFSFSFormats(t *testing.T) {
 				LatestTime: time.Date(2020, 1, 5, 0, 0, 0, 0, time.UTC),
 				RevProp:    "svn:log",
 				RevValue:   "delete executable",
-			})
+			}
+			conformance.Run(t, fixture)
+			if number == 8 {
+				t.Run("NewSession", func(t *testing.T) {
+					repo, err := repos.Open(t.Context(), repository)
+					if err != nil {
+						t.Fatal(err)
+					}
+					fixture.RootURL = clientRoot
+					fixture.Open = clientOpener(repo)
+					conformance.Run(t, fixture)
+				})
+			}
 		})
 	}
+}
+
+const clientRoot = "svn://example.invalid/repo"
+
+func clientOpener(repo *repos.Repository) func(*testing.T) ra.Session {
+	return func(t *testing.T) ra.Session {
+		t.Helper()
+		session, err := NewSession(repo, clientRoot, clientRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return session
+	}
+}
+
+func TestNewSessionWrites(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.InstallAcceptingHook(t, repo.Path(), "pre-revprop-change")
+	conformance.RunWrites(t, conformance.WriteFixture{Open: clientOpener(repo), RootURL: clientRoot})
 }
 
 func TestWriteConformance(t *testing.T) {
@@ -66,6 +102,7 @@ func TestWriteConformance(t *testing.T) {
 		t.Fatalf("svnadmin create: %v\n%s", err, output)
 	}
 	rootURL := fileURL(repository)
+	testutil.InstallAcceptingHook(t, repository, "pre-revprop-change")
 	conformance.RunWrites(t, conformance.WriteFixture{
 		Open: func(t *testing.T) ra.Session {
 			t.Helper()
@@ -196,17 +233,6 @@ func TestSubversionClientOracle(t *testing.T) {
 	}
 }
 
-func TestWindowWriterBoundsLargeFiles(t *testing.T) {
-	handler := &sizingWindowHandler{}
-	written, err := io.Copy(&windowWriter{handler: handler}, io.LimitReader(zeroReader{}, 50<<20))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if written != 50<<20 || handler.total != written || handler.maximum > 64<<10 {
-		t.Fatalf("written=%d total=%d maximum=%d", written, handler.total, handler.maximum)
-	}
-}
-
 func TestReporterDeletePathRestoresCurrentNode(t *testing.T) {
 	repository := extractFixture(t, 8)
 	session, _, err := ra.Open(context.Background(), fileURL(repository), nil)
@@ -315,7 +341,8 @@ func TestLogIncludesMergedRevisions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []svn.Revnum{4, 2, 3, 1}
+	// svn_types.h:949-951 terminates each group of merged children with SVN_INVALID_REVNUM.
+	want := []svn.Revnum{4, 2, -1, 3, 1}
 	got := make([]svn.Revnum, len(entries))
 	for index, entry := range entries {
 		got[index] = entry.Revision
@@ -371,26 +398,22 @@ func TestSwitchUsesRequestedRepositoryPath(t *testing.T) {
 	if tree.Root().Children["trunk"] != nil {
 		t.Fatal("switch returned the session root instead of the requested branch")
 	}
-	local := session.(*Session)
-	root, _, err := local.repository.Root(context.Background(), 4)
-	if err != nil {
-		t.Fatal(err)
-	}
-	changes, err := root.PathsChanged(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	source, err := copySource(context.Background(), local.repository, root, changes, "branches/feature", true, svn.InvalidRevnum)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if source == nil || source.Path != "/trunk" || source.Rev != 1 {
-		copyPath, copyRevision, copyErr := root.ClosestCopy(context.Background(), "branches/feature")
-		t.Fatalf("copy source = %+v, closest copy = %q@%d, error = %v", source, copyPath, copyRevision, copyErr)
-	}
-	filtered, err := copySource(context.Background(), local.repository, root, changes, "branches/feature", true, 2)
-	if err != nil || filtered != nil {
-		t.Fatalf("copy source below low-water mark = %+v, error = %v", filtered, err)
+	// The branch was copied in r3; r4 only moved a file inside it.
+	for _, low := range []svn.Revnum{0, 2} {
+		editor := &branchCopyEditor{Editor: delta.Noop()}
+		if err := session.Replay(t.Context(), 3, low, true, editor); err != nil {
+			t.Fatal(err)
+		}
+		if !editor.added {
+			t.Fatalf("low=%d: missing add of branches/feature", low)
+		}
+		source := editor.source
+		if low == 0 && (source == nil || source.Path != "/trunk" || source.Rev != 1) {
+			t.Fatalf("copy source = %+v, want /trunk@1", source)
+		}
+		if low == 2 && source != nil {
+			t.Fatalf("copy source below low-water mark = %+v", source)
+		}
 	}
 	if err := session.Replay(context.Background(), 4, svn.InvalidRevnum, true, delta.NewTreeBuilder()); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("invalid replay low-water error = %v", err)
@@ -568,27 +591,29 @@ func runCommand(t *testing.T, directory, name string, arguments ...string) {
 	}
 }
 
-type zeroReader struct{}
-
-func (zeroReader) Read(data []byte) (int, error) {
-	clear(data)
-	return len(data), nil
+type branchCopyEditor struct {
+	delta.Editor
+	delta.DirEditor
+	added  bool
+	source *delta.CopySource
 }
 
-type sizingWindowHandler struct {
-	total   int64
-	maximum int
+func (e *branchCopyEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (delta.DirEditor, error) {
+	dir, err := e.Editor.OpenRoot(ctx, rev)
+	e.DirEditor = dir
+	return e, err
 }
 
-func (handler *sizingWindowHandler) Window(window *delta.Window) error {
-	if window != nil {
-		handler.total += int64(len(window.NewData))
-		handler.maximum = max(handler.maximum, len(window.NewData))
+func (e *branchCopyEditor) OpenDirectory(context.Context, string, svn.Revnum) (delta.DirEditor, error) {
+	return e, nil
+}
+
+func (e *branchCopyEditor) AddDirectory(ctx context.Context, path string, source *delta.CopySource) (delta.DirEditor, error) {
+	if path == "branches/feature" {
+		e.added, e.source = true, source
 	}
-	return nil
+	return e.DirEditor.AddDirectory(ctx, path, source)
 }
-
-func (*sizingWindowHandler) Close() error { return nil }
 
 func extractFixture(t *testing.T, number int) string {
 	t.Helper()

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -95,8 +96,13 @@ func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakL
 		if lock == nil {
 			return fmt.Errorf("%w: %s", svn.ErrFSNoSuchLock, canonical)
 		}
-		if !breakLock && token != lock.Token {
-			return fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, canonical)
+		if !breakLock {
+			if token != lock.Token {
+				return fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, canonical)
+			}
+			if err := fsaccess.CheckOwner(ctx, lock); err != nil {
+				return err
+			}
 		}
 		digest := lockDigest(canonical)
 		if err := os.Remove(filesystem.lockPath(digest)); err != nil && !os.IsNotExist(err) {

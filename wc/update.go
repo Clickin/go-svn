@@ -3,7 +3,6 @@ package wc
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,13 +31,10 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 	if err != nil {
 		return nil, err
 	}
-	initialRevision := svn.Revnum(0)
-	if isNetworkSession(session) {
-		initialRevision = revision
-	}
+	// Matches libsvn_client/checkout.c: initialize_area seeds the incomplete root at pathrev->rev.
 	database, err := Create(ctx, destination, CreateOptions{
 		RepositoryRoot: root, RepositoryUUID: uuid, RepositoryPath: strings.TrimPrefix(sessionPath(root, session.URL()), "/"),
-		Revision: initialRevision, Depth: options.Depth,
+		Revision: revision, Depth: options.Depth,
 	})
 	if err != nil {
 		return nil, err
@@ -51,76 +47,15 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 }
 
 func (database *Database) Update(ctx context.Context, session ra.Session, targetPath string, revision svn.Revnum, options UpdateOptions) (svn.Revnum, error) {
-	if !revision.IsValid() {
-		var err error
-		revision, err = session.LatestRevision(ctx)
-		if err != nil {
-			return svn.InvalidRevnum, err
-		}
-	}
-	target, err := database.localRelpath(targetPath)
-	if err != nil {
-		return svn.InvalidRevnum, err
-	}
-	editorAnchor := targetPath
-	info, infoErr := database.Info(ctx, targetPath)
-	isFile := infoErr == nil && info.Kind != svn.NodeDir
-	if infoErr != nil {
-		kind, checkErr := session.CheckPath(ctx, target, revision)
-		if checkErr != nil {
-			return svn.InvalidRevnum, checkErr
-		}
-		isFile = kind == svn.NodeFile
-	}
-	sessionURL, parseErr := url.Parse(session.URL())
-	protocolTarget := parseErr == nil && target != "" && (sessionURL.Scheme == "svn" || sessionURL.Scheme == "svn+ssh" || sessionURL.Scheme == "http" || sessionURL.Scheme == "https")
-	reportTarget := target
-	suppressRootLink := false
-	if protocolTarget {
-		editorAnchor = database.wcRoot
-		expectedURL := strings.TrimSuffix(session.URL(), "/") + "/" + target
-		if infoErr == nil && strings.TrimSuffix(info.URL, "/") != strings.TrimSuffix(expectedURL, "/") {
-			originalURL := session.URL()
-			if err := session.Reparent(ctx, info.URL); err != nil {
-				return svn.InvalidRevnum, err
-			}
-			defer session.Reparent(context.Background(), originalURL)
-			reportTarget = ""
-			editorAnchor = targetPath
-			suppressRootLink = true
-		}
-	} else if isFile || infoErr != nil {
-		editorAnchor = filepath.Dir(targetPath)
-	}
-	if options.SetDepth != nil {
-		options.Depth = *options.SetDepth
-		if err := database.checkDepthPrune(ctx, target, options.Depth, options.Force); err != nil {
-			return svn.InvalidRevnum, err
-		}
-	}
-	editor, err := NewUpdateEditor(ctx, database, editorAnchor, options)
-	if err != nil {
-		return svn.InvalidRevnum, err
-	}
-	reporter, err := session.DoUpdate(ctx, revision, reportTarget, options.Depth, !isNetworkSession(session), false, editor)
-	if err != nil {
-		_ = editor.AbortEdit(ctx)
-		return svn.InvalidRevnum, err
-	}
-	if err := database.crawl(ctx, targetPath, options.Depth, reporter, isNetworkSession(session), suppressRootLink); err != nil {
-		_ = reporter.AbortReport(ctx)
-		_ = editor.AbortEdit(ctx)
-		return svn.InvalidRevnum, err
-	}
-	if options.SetDepth != nil {
-		if err := database.pruneDepth(ctx, target, options.Depth); err != nil {
-			return svn.InvalidRevnum, err
-		}
-	}
-	return revision, nil
+	return database.update(ctx, session, targetPath, "", revision, options)
 }
 
 func (database *Database) Switch(ctx context.Context, session ra.Session, targetPath, switchURL string, revision svn.Revnum, options UpdateOptions) (svn.Revnum, error) {
+	options.SwitchURL = switchURL
+	return database.update(ctx, session, targetPath, switchURL, revision, options)
+}
+
+func (database *Database) update(ctx context.Context, session ra.Session, targetPath, switchURL string, revision svn.Revnum, options UpdateOptions) (svn.Revnum, error) {
 	if !revision.IsValid() {
 		var err error
 		revision, err = session.LatestRevision(ctx)
@@ -132,17 +67,27 @@ func (database *Database) Switch(ctx context.Context, session ra.Session, target
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
+	// Matches libsvn_wc/lock.c: svn_wc__acquire_write_lock and
+	// libsvn_client/{update,switch}.c: the editor and RA share an anchor.
 	editorAnchor := targetPath
-	info, infoErr := database.Info(ctx, targetPath)
-	isFile := infoErr == nil && info.Kind != svn.NodeDir
-	if isNetworkSession(session) && target != "" {
-		editorAnchor = database.wcRoot
-		options.switchTarget = target
-	} else if isFile {
-		editorAnchor = filepath.Dir(targetPath)
-		options.switchTarget = filepath.Base(targetPath)
+	if target != "" {
+		info, err := database.Info(ctx, targetPath)
+		if err != nil || info.Kind != svn.NodeDir || !database.isSwitched(ctx, info) {
+			editorAnchor = filepath.Dir(targetPath)
+			options.switchTarget = filepath.Base(targetPath)
+		}
+		anchor, err := database.Info(ctx, editorAnchor)
+		if err != nil {
+			return svn.InvalidRevnum, err
+		}
+		originalURL := session.URL()
+		if anchor.URL != "" && anchor.URL != originalURL {
+			if err := session.Reparent(ctx, anchor.URL); err != nil {
+				return svn.InvalidRevnum, err
+			}
+			defer session.Reparent(context.Background(), originalURL)
+		}
 	}
-	options.SwitchURL = switchURL
 	if options.SetDepth != nil {
 		options.Depth = *options.SetDepth
 		if err := database.checkDepthPrune(ctx, target, options.Depth, options.Force); err != nil {
@@ -153,12 +98,18 @@ func (database *Database) Switch(ctx context.Context, session ra.Session, target
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	reporter, err := session.DoSwitch(ctx, revision, target, options.Depth, switchURL, !isNetworkSession(session), false, editor)
+	// Matches libsvn_client/update.c and switch.c: both disable send_copyfrom_args.
+	var reporter ra.Reporter
+	if switchURL == "" {
+		reporter, err = session.DoUpdate(ctx, revision, options.switchTarget, options.Depth, false, false, editor)
+	} else {
+		reporter, err = session.DoSwitch(ctx, revision, options.switchTarget, options.Depth, switchURL, false, false, editor)
+	}
 	if err != nil {
 		_ = editor.AbortEdit(ctx)
 		return svn.InvalidRevnum, err
 	}
-	if err := database.crawl(ctx, targetPath, options.Depth, reporter, isNetworkSession(session), false); err != nil {
+	if err := database.Crawl(ctx, targetPath, options.Depth, reporter); err != nil {
 		_ = reporter.AbortReport(ctx)
 		_ = editor.AbortEdit(ctx)
 		return svn.InvalidRevnum, err
@@ -169,14 +120,6 @@ func (database *Database) Switch(ctx context.Context, session ra.Session, target
 		}
 	}
 	return revision, nil
-}
-
-func isNetworkSession(session ra.Session) bool {
-	sessionURL, err := url.Parse(session.URL())
-	if err != nil {
-		return false
-	}
-	return sessionURL.Scheme == "svn" || sessionURL.Scheme == "svn+ssh" || sessionURL.Scheme == "http" || sessionURL.Scheme == "https"
 }
 
 func (database *Database) depthPruneCandidates(ctx context.Context, target string, depth svn.Depth) ([]string, error) {

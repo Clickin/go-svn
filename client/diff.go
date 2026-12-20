@@ -158,10 +158,7 @@ func (client *Client) diffSnapshot(ctx context.Context, value DiffTarget, depth 
 		rootRepositoryPath = target.workingInfo.RepositoryPath
 	}
 	nodes["."] = diffNode{kind: svn.NodeDir, properties: rootProperties, displayPath: displayPath, repositoryPath: rootRepositoryPath}
-	err = target.session.List(ctx, target.path, target.revision, nil, depth, svn.DirentKind, func(name string, entry *svn.Dirent) error {
-		if entry == nil {
-			return nil
-		}
+	err = target.listChildren(ctx, nil, depth, svn.DirentKind, func(name string, entry *svn.Dirent) error {
 		nodeDisplayPath := name
 		if target.workingInfo != nil {
 			nodeDisplayPath = filepath.Join(target.workingInfo.Path, filepath.FromSlash(name))

@@ -201,7 +201,12 @@ func (directory *statusDir) AddDirectory(_ context.Context, name string, _ *delt
 func (directory *statusDir) OpenDirectory(_ context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
 	return &statusDir{editor: directory.editor, path: path.Join(directory.path, name)}, nil
 }
-func (directory *statusDir) ChangeProp(_ context.Context, _ string, _ []byte) error {
+
+// Matches libsvn_wc/status.c: change_dir_prop and change_file_prop count only regular props.
+func (directory *statusDir) ChangeProp(_ context.Context, name string, _ []byte) error {
+	if !svn.IsRegularProp(name) {
+		return nil
+	}
 	directory.editor.mark(directory.path, svn.NodeDir, StatusModified)
 	return nil
 }
@@ -213,7 +218,6 @@ func (directory *statusDir) AddFile(_ context.Context, name string, _ *delta.Cop
 }
 func (directory *statusDir) OpenFile(_ context.Context, name string, _ svn.Revnum) (delta.FileEditor, error) {
 	name = path.Join(directory.path, name)
-	directory.editor.mark(name, svn.NodeFile, StatusModified)
 	return &statusFile{editor: directory.editor, path: name}, nil
 }
 func (directory *statusDir) AbsentFile(context.Context, string) error { return nil }
@@ -228,7 +232,10 @@ func (file *statusFile) ApplyTextDelta(context.Context, *svn.Checksum) (delta.Wi
 	file.editor.mark(file.path, svn.NodeFile, StatusModified)
 	return delta.WindowHandlerFunc(func(*delta.Window) error { return nil }), nil
 }
-func (file *statusFile) ChangeProp(context.Context, string, []byte) error {
+func (file *statusFile) ChangeProp(_ context.Context, name string, _ []byte) error {
+	if !svn.IsRegularProp(name) {
+		return nil
+	}
 	file.editor.mark(file.path, svn.NodeFile, StatusModified)
 	return nil
 }
@@ -243,7 +250,10 @@ func (editor *statusEditor) mark(name string, kind svn.NodeKind, item StatusKind
 	} else if status.Kind == svn.NodeUnknown && kind != svn.NodeUnknown {
 		status.Kind = kind
 	}
-	status.RepositoryStatus = item
+	// Matches libsvn_wc/status.c: close_file/close_directory give adds precedence.
+	if item != StatusModified || status.RepositoryStatus != StatusAdded {
+		status.RepositoryStatus = item
+	}
 }
 
 func (database *Database) versionedPaths(ctx context.Context, target string, depth svn.Depth) ([]string, error) {

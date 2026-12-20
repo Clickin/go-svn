@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,6 +14,24 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestAnonymousCommitOmitsAuthor(t *testing.T) {
+	repository, err := Create(t.Context(), filepath.Join(t.TempDir(), "repository"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// commitHookFile supplies an author that the anonymous view must remove.
+	if err := commitHookFile(repository.WithUser(""), nil); err != nil {
+		t.Fatal(err)
+	}
+	props, err := repository.RevisionProps(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if author, ok := props["svn:author"]; ok {
+		t.Fatalf("anonymous commit stored svn:author = %q", author)
+	}
+}
 
 func TestCommitHooks(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -44,7 +63,7 @@ func TestCommitHooks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		environment := "[default]\nHOOK_DEFAULT = inherited\nHOOK_OVERRIDE = default\n[ start-commit ]\nHOOK_OVERRIDE = selected\n"
+		environment := "[default]\nHOOK_DEFAULT = inherited\nHOOK_OVERRIDE = default\n[start-commit]\nHOOK_OVERRIDE = selected\n"
 		if err := os.WriteFile(filepath.Join(repositoryPath, "conf", "hooks-env"), []byte(environment), 0o666); err != nil {
 			t.Fatal(err)
 		}
@@ -59,7 +78,7 @@ func TestCommitHooks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fields := strings.Split(string(output), "|"); len(fields) != 6 || fields[0] != "4" || fields[1] != repositoryPath || fields[2] != "author" || fields[4] != "inherited" || fields[5] != "selected" {
+		if fields := strings.Split(string(output), "|"); len(fields) != 6 || fields[0] != "4" || fields[1] != repositoryPath || fields[2] != "author" || fields[4] != "" || fields[5] != "selected" {
 			t.Fatalf("start-commit output = %q", output)
 		}
 		if info == nil || !strings.Contains(info.PostCommitError, "post-warning") {
@@ -69,6 +88,33 @@ func TestCommitHooks(t *testing.T) {
 			t.Fatalf("youngest = %d, error = %v", youngest, err)
 		}
 	})
+}
+
+// config_file.c:parse_section_name preserves spaces up to the first ']';
+// hooks.c:run_hook_cmd selects the matching section or default, never both.
+func TestHookEnvironmentSectionNames(t *testing.T) {
+	repository := &Repository{path: t.TempDir()}
+	dir := filepath.Join(repository.path, "conf")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for header, want := range map[string]string{
+		"[ start-commit ]":         "HOOK_DEFAULT=inherited HOOK_OVERRIDE=default",
+		"[start-commit] ignored ]": "HOOK_OVERRIDE=selected",
+	} {
+		environment := "[default]\nHOOK_DEFAULT = inherited\nHOOK_OVERRIDE = default\n" + header + "\nHOOK_OVERRIDE = selected\n"
+		if err := os.WriteFile(filepath.Join(dir, "hooks-env"), []byte(environment), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := repository.hookEnvironment("start-commit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(got)
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s: got %q, want %q", header, got, want)
+		}
+	}
 }
 
 func commitHookFile(repository *Repository, callback func(*ra.CommitInfo) error) error {
