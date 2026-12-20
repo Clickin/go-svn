@@ -233,7 +233,7 @@ func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(temporaryName, name); err != nil {
+	if err := renameFile(temporaryName, name); err != nil {
 		return err
 	}
 	if runtime.GOOS == "windows" {
