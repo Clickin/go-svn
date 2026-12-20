@@ -18,6 +18,7 @@ import (
 type TxnRoot struct {
 	transaction *Transaction
 	node        *txnNode
+	deletions   map[string]fsapi.PathChange
 }
 
 type txnNode struct {
@@ -39,6 +40,7 @@ type txnNode struct {
 	copyFromPath  string
 	copyFromRev   svn.Revnum
 	temporaryID   string
+	inheritFrom   *txnNode
 }
 
 func newTxnNode(root *Root, nodePath string, node NodeRevision) *txnNode {
@@ -140,6 +142,7 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 	temporaryID := "_" + strconv.FormatInt(root.transaction.nextNode, 36)
 	root.transaction.nextNode++
 	child := &txnNode{kind: kind, createdPath: cleaned, basePath: cleaned, newNode: true, dirty: true, textModified: kind == svn.NodeFile, propsReady: true, properties: make(svn.Props), copyFromRev: svn.InvalidRevnum, temporaryID: temporaryID}
+	child.inheritFrom = parent.copyBranch()
 	if kind == svn.NodeDir {
 		child.childrenReady = true
 		child.children = make(map[string]*txnNode)
@@ -385,10 +388,47 @@ func (node *txnNode) loadChildren(ctx context.Context) error {
 		}
 		childNode := newTxnNode(node.base, path.Join(node.basePath, name), child)
 		childNode.createdPath = path.Join(node.createdPath, name)
+		// Ordinary descendants inherit the branch when made mutable (tree.c: get_copy_inheritance).
+		if child.ID.Copy == "0" || child.CopyRootPath != child.CreatedPath {
+			childNode.inheritFrom = node.copyBranch()
+		}
 		node.children[name] = childNode
 	}
 	node.childrenReady = true
 	return nil
+}
+
+func (node *txnNode) copyBranch() *txnNode {
+	if node.inheritFrom != nil {
+		return node.inheritFrom
+	}
+	return node
+}
+
+func (node *txnNode) copyID(rev svn.Revnum) string {
+	branch := node.copyBranch()
+	if !branch.copyFromRev.IsValid() {
+		return branch.baseNode.ID.Copy
+	}
+	if !rev.IsValid() {
+		return branch.temporaryID
+	}
+	return permanentIDPart(branch.temporaryID, rev)
+}
+
+// Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): svn_fs_fs__write_noderev.
+func (node *txnNode) writeCopyHeaders(record *bytes.Buffer, rev svn.Revnum) {
+	if node.copyFromRev.IsValid() {
+		fmt.Fprintf(record, "copyfrom: %d %s\n", node.copyFromRev, node.copyFromPath)
+	}
+	branch := node.copyBranch()
+	rootRev, rootPath := branch.baseNode.CopyRootRev, branch.baseNode.CopyRootPath
+	if branch.copyFromRev.IsValid() {
+		rootRev, rootPath = rev, branch.createdPath
+	}
+	if rootRev != rev || rootPath != node.createdPath {
+		fmt.Fprintf(record, "copyroot: %d %s\n", rootRev, rootPath)
+	}
 }
 
 func (node *txnNode) loadProperties(ctx context.Context) error {
@@ -425,16 +465,36 @@ func (root *TxnRoot) markDirty(nodes []*txnNode) {
 
 func (root *TxnRoot) recordChange(nodePath string, kind fsapi.ChangeKind, nodeKind svn.NodeKind, text, properties bool, copyPath string, copyRevision svn.Revnum) {
 	change := fsapi.PathChange{Path: nodePath, Kind: kind, NodeKind: nodeKind, TextModified: text, PropsModified: properties, CopyFromPath: copyPath, CopyFromRev: copyRevision}
-	if previous, found := root.transaction.changes[nodePath]; found {
-		if previous.Kind == fsapi.ChangeDelete && kind == fsapi.ChangeAdd {
-			change.Kind = fsapi.ChangeReplace
-		} else if previous.Kind == fsapi.ChangeAdd || previous.Kind == fsapi.ChangeReplace {
-			change.Kind = previous.Kind
-			change.TextModified = change.TextModified || previous.TextModified
-			change.PropsModified = change.PropsModified || previous.PropsModified
-			if change.CopyFromPath == "" {
-				change.CopyFromPath, change.CopyFromRev = previous.CopyFromPath, previous.CopyFromRev
+	changes := root.transaction.changes
+	if kind == fsapi.ChangeDelete && nodeKind == svn.NodeDir {
+		for p := range changes {
+			if strings.HasPrefix(p, nodePath+"/") {
+				delete(changes, p)
+				delete(root.deletions, p)
 			}
+		}
+	}
+	if previous, found := changes[nodePath]; found {
+		switch kind {
+		case fsapi.ChangeModify:
+			change = previous
+			change.TextModified = previous.TextModified || text
+			change.PropsModified = previous.PropsModified || properties
+		case fsapi.ChangeDelete:
+			if previous.Kind == fsapi.ChangeAdd {
+				delete(changes, nodePath)
+				return
+			}
+			if previous.Kind == fsapi.ChangeReplace {
+				change = root.deletions[nodePath]
+				delete(root.deletions, nodePath)
+			}
+		case fsapi.ChangeAdd:
+			if root.deletions == nil {
+				root.deletions = make(map[string]fsapi.PathChange)
+			}
+			root.deletions[nodePath] = previous
+			change.Kind = fsapi.ChangeReplace
 		}
 	}
 	root.transaction.changes[nodePath] = change

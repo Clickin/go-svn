@@ -1,0 +1,82 @@
+package fsfs
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+// Verify checks FSFS logical indexes and the data they cover in the inclusive
+// range start..end. It checks entire intersecting packs. Physical addressing
+// has no such indexes. This is not a tree, revprop or rep-cache verification.
+func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
+	youngest, err := filesystem.YoungestRevision(ctx)
+	if err != nil {
+		return err
+	}
+	if start < 0 || end < start || end > youngest {
+		return fmt.Errorf("%w: revision range %d:%d", svn.ErrFSNoSuchRevision, start, end)
+	}
+	if filesystem.format.Addressing != AddressingLogical {
+		return nil
+	}
+	// libsvn_fs_fs/verify.c:820-849. Never trust cached data during verification.
+	for rev := start; ; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		file, _, err := filesystem.openRevisionData(rev)
+		if err != nil {
+			return err
+		}
+		err = verifyIndexes(ctx, file.reader, file.size, file.first, file.count)
+		file.reader.Close()
+		if err != nil {
+			return fmt.Errorf("r%d: %w", rev, err)
+		}
+		if end-file.first < svn.Revnum(file.count) {
+			return nil
+		}
+		rev = file.first + svn.Revnum(file.count)
+	}
+}
+
+func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first svn.Revnum, count int64) error {
+	h, err := readHeader(reader, size, first, count)
+	if err != nil {
+		return err
+	}
+	f := h.footer
+	if err := checkMD5(io.NewSectionReader(reader, f.l2pOffset, f.p2lOffset-f.l2pOffset), f.l2pDigest, "L2P"); err != nil {
+		return err
+	}
+	p2l, err := io.ReadAll(io.NewSectionReader(reader, f.p2lOffset, f.endOffset-f.p2lOffset))
+	if err != nil {
+		return err
+	}
+	if err := checkMD5(bytes.NewReader(p2l), f.p2lDigest, "P2L"); err != nil {
+		return err
+	}
+	entries, err := parseP2L(p2l, f.l2pOffset, first)
+	if err != nil {
+		return err
+	}
+	locations := make(map[svn.Revnum][]int64)
+	for i, group := range h.revisions {
+		rev := first + svn.Revnum(i)
+		for _, p := range group {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			items, err := h.readPage(reader, p)
+			if err != nil {
+				return err
+			}
+			locations[rev] = append(locations[rev], items...)
+		}
+	}
+	return validateLogicalIndexesReader(ctx, reader, f.l2pOffset, locations, entries)
+}

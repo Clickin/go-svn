@@ -24,30 +24,50 @@ func buildSourceIndex(source []byte) map[uint32][]int {
 
 func buildWindow(source, target []byte, sourceOffset int64) Window {
 	window := Window{SourceOffset: sourceOffset, SourceLength: len(source), TargetLength: len(target)}
-	index := buildSourceIndex(source)
-	literalStart := 0
+	// libsvn_delta/text_delta.c:156 and xdelta.c:383-395. Imports and
+	// unchanged windows need neither a match table nor a rolling scan.
+	if len(source) == 0 {
+		appendLiteral(&window, target)
+		return window
+	}
+	if len(target) > 0 && bytes.HasPrefix(source, target) {
+		window.Ops = []Op{{Kind: OpSource, Length: len(target)}}
+		return window
+	}
+	// xdelta.c:383-401: a prefix or trailer saves space above four bytes.
 	position := 0
-	for position < len(target) {
+	for position < min(len(source), len(target)) && source[position] == target[position] {
+		position++
+	}
+	if position > 4 {
+		window.Ops = append(window.Ops, Op{Kind: OpSource, Length: position})
+	} else {
+		position = 0
+	}
+	literalStart := position
+	var index map[uint32][]int
+	if len(source) >= xdeltaBlockSize && len(target)-position >= xdeltaBlockSize {
+		index = buildSourceIndex(source)
+	}
+	for index != nil && position+xdeltaBlockSize <= len(target) {
 		matchOffset, matchLength := -1, 0
-		if position+xdeltaBlockSize <= len(target) {
-			hash := rollingHash(target[position : position+xdeltaBlockSize])
-			candidates := index[hash]
-			if len(candidates) > xdeltaMaxCandidates {
-				candidates = candidates[:xdeltaMaxCandidates]
+		hash := rollingHash(target[position : position+xdeltaBlockSize])
+		candidates := index[hash]
+		if len(candidates) > xdeltaMaxCandidates {
+			candidates = candidates[:xdeltaMaxCandidates]
+		}
+		for _, candidate := range candidates {
+			if !bytes.Equal(source[candidate:candidate+xdeltaBlockSize], target[position:position+xdeltaBlockSize]) {
+				continue
 			}
-			for _, candidate := range candidates {
-				if !bytes.Equal(source[candidate:candidate+xdeltaBlockSize], target[position:position+xdeltaBlockSize]) {
-					continue
-				}
-				length := xdeltaBlockSize
-				for candidate+length < len(source) && position+length < len(target) && source[candidate+length] == target[position+length] {
-					length++
-				}
-				if length > matchLength {
-					matchOffset, matchLength = candidate, length
-					if matchLength >= xdeltaGoodMatch {
-						break
-					}
+			length := xdeltaBlockSize
+			for candidate+length < len(source) && position+length < len(target) && source[candidate+length] == target[position+length] {
+				length++
+			}
+			if length > matchLength {
+				matchOffset, matchLength = candidate, length
+				if matchLength >= xdeltaGoodMatch {
+					break
 				}
 			}
 		}
@@ -60,7 +80,18 @@ func buildWindow(source, target []byte, sourceOffset int64) Window {
 		position += matchLength
 		literalStart = position
 	}
-	appendLiteral(&window, target[literalStart:])
+	// store_delta_trailer only examines the pending insert.
+	end := 0
+	for end < min(len(source), len(target)-literalStart) && source[len(source)-1-end] == target[len(target)-1-end] {
+		end++
+	}
+	if end <= 4 {
+		end = 0
+	}
+	appendLiteral(&window, target[literalStart:len(target)-end])
+	if end != 0 {
+		window.Ops = append(window.Ops, Op{Kind: OpSource, Offset: len(source) - end, Length: end})
+	}
 	return window
 }
 

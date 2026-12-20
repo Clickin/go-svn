@@ -42,7 +42,7 @@ type NodeRevision struct {
 func parseNodeRevision(data []byte) (NodeRevision, error) {
 	fields := make(map[string]string)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 4096), 16*1024*1024)
+	scanner.Buffer(make([]byte, min(len(data), 4096)), 16*1024*1024)
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
@@ -61,7 +61,9 @@ func parseNodeRevision(data []byte) (NodeRevision, error) {
 	if err != nil {
 		return NodeRevision{}, err
 	}
-	node := NodeRevision{ID: id, CreatedPath: fields["cpath"], CopyRootRev: svn.InvalidRevnum, CopyFromRev: svn.InvalidRevnum}
+	// Ported from subversion/libsvn_fs_fs/low_level.c (1.15.0): svn_fs_fs__read_noderev.
+	node := NodeRevision{ID: id, CreatedPath: fields["cpath"], CopyFromRev: svn.InvalidRevnum}
+	node.CopyRootRev, node.CopyRootPath = id.Revision, node.CreatedPath
 	if node.CreatedPath == "" || !canonicalAbsolutePath(node.CreatedPath) {
 		return NodeRevision{}, fmt.Errorf("%w: invalid created path %q", svn.ErrFSCorrupt, node.CreatedPath)
 	}

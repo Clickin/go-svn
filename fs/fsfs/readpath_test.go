@@ -1,0 +1,193 @@
+package fsfs
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func checkoutRepo(t testing.TB, files int) *FS {
+	t.Helper()
+	ctx := t.Context()
+	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txn, err := f.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	random := rand.New(rand.NewSource(1))
+	data := make([]byte, 64<<10)
+	for i := range files {
+		name := fmt.Sprintf("/file%d", i)
+		if err := root.MakeFile(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+		random.Read(data)
+		if err := root.ApplyText(ctx, name, bytes.NewReader(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := txn.Commit(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func checkoutTree(t testing.TB, f *FS) {
+	ctx := t.Context()
+	root, err := f.RevisionRoot(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := root.DirEntries(ctx, "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("empty checkout")
+	}
+	for _, entry := range entries {
+		if err := root.FileContents(ctx, "/"+entry.Name, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCheckout(b *testing.B) {
+	if testing.Short() {
+		b.Skip("generated repository")
+	}
+	f := checkoutRepo(b, 128)
+	b.SetBytes(128 * 64 << 10)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		checkoutTree(b, f)
+	}
+}
+
+func TestCheckoutReusesIndex(t *testing.T) {
+	f := checkoutRepo(t, 48)
+	// Go's writer emits one L2P page. Both header and decoded offsets
+	// must survive the entire walk, including independent RevisionRoots.
+	file, err := f.openRevision(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.reader.Close()
+	if _, err := file.itemOffset(1, 2); err != nil {
+		t.Fatal(err)
+	}
+	key := pageKey{file.index.generation, file.index.revisions[0][0].offset}
+	before, ok := f.pages.get(key)
+	if !ok {
+		t.Fatal("root page not cached")
+	}
+	checkoutTree(t, f)
+	t.Run("concurrent", func(t *testing.T) {
+		for range 3 {
+			t.Run("reader", func(t *testing.T) {
+				t.Parallel()
+				checkoutTree(t, f)
+			})
+		}
+	})
+	after, ok := f.pages.get(key)
+	if !ok || &before[0] != &after[0] {
+		t.Fatal("reparsed L2P during checkout")
+	}
+	h, ok := f.headers.get(file.reader.Name())
+	if !ok || h != file.index {
+		t.Fatal("reparsed header during checkout")
+	}
+}
+
+func TestReplacedRevisionInvalidatesIndex(t *testing.T) {
+	ctx := t.Context()
+	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.RevisionRoot(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	path := f.unpackedRevisionPath(0)
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Same path, size and timestamp, different file identity and broken footer.
+	data[len(data)-1] = 0
+	replacement := path + ".new"
+	if err := os.WriteFile(replacement, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := renameFile(replacement, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.RevisionRoot(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("stale index: %v", err)
+	}
+	if err := f.Verify(ctx, 0, 0); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("Verify: %v", err)
+	}
+}
+
+func TestVerifyItemAgainstSVNAdmin(t *testing.T) {
+	if _, err := exec.LookPath("svnadmin"); err != nil {
+		t.Skip(err)
+	}
+	f := checkoutRepo(t, 1)
+	ctx := t.Context()
+	verify := func(corrupt bool) {
+		t.Helper()
+		err := f.Verify(ctx, 0, 1)
+		if corrupt && (!errors.Is(err, svn.ErrFSCorrupt) || !strings.Contains(err.Error(), "item checksum")) || !corrupt && err != nil {
+			t.Fatalf("corrupt=%v: Verify: %v", corrupt, err)
+		}
+		out, err := exec.Command("svnadmin", "verify", f.path).CombinedOutput()
+		if (err != nil) != corrupt {
+			t.Fatalf("corrupt=%v: svnadmin verify: %v %s", corrupt, err, out)
+		}
+	}
+	verify(false)
+	checkoutTree(t, f)
+	name := f.unpackedRevisionPath(1)
+	data, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[100] ^= 1 // first file representation, not the root or either index
+	if err := os.Chmod(name, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.RevisionRoot(ctx, 1); err != nil {
+		t.Fatalf("root lookup verified unrelated data: %v", err)
+	}
+	verify(true)
+}

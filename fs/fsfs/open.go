@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
@@ -16,10 +18,13 @@ type FS struct {
 	path           string
 	format         Format
 	config         Config
-	minUnpackedRev svn.Revnum
+	minUnpackedRev atomic.Int64
+	uuidMu         sync.RWMutex
 	uuid           string
 	instanceID     string
-	indexCache     *logicalIndexCache
+	headers        readCache[string, *l2pHeader]
+	pages          readCache[pageKey, []int64]
+	directories    readCache[dirKey, map[string]directoryEntry]
 }
 
 func init() {
@@ -83,24 +88,37 @@ func Open(ctx context.Context, path string) (*FS, error) {
 	if len(uuidLines) == 0 {
 		return nil, fmt.Errorf("%w: repository UUID is missing", svn.ErrFSCorrupt)
 	}
-	filesystem := &FS{path: absolute, format: format, config: configuration, minUnpackedRev: svn.Revnum(minimum), uuid: uuidLines[0], indexCache: newLogicalIndexCache(8)}
+	filesystem := &FS{path: absolute, format: format, config: configuration, uuid: uuidLines[0]}
+	// libsvn_fs_fs/caching.c:442,681: separate directory and index caches.
+	filesystem.headers.budget = 4 << 20
+	filesystem.pages.budget = 8 << 20
+	filesystem.directories.budget = 16 << 20
+	filesystem.minUnpackedRev.Store(minimum)
 	if len(uuidLines) > 1 {
 		filesystem.instanceID = uuidLines[1]
 	}
 	return filesystem, nil
 }
 
-func (filesystem *FS) Path() string                    { return filesystem.path }
-func (filesystem *FS) Format() Format                  { return filesystem.format }
-func (filesystem *FS) Config() Config                  { return filesystem.config }
-func (filesystem *FS) MinUnpackedRevision() svn.Revnum { return filesystem.minUnpackedRev }
-func (filesystem *FS) InstanceID() string              { return filesystem.instanceID }
+func (filesystem *FS) Path() string   { return filesystem.path }
+func (filesystem *FS) Format() Format { return filesystem.format }
+func (filesystem *FS) Config() Config { return filesystem.config }
+func (filesystem *FS) MinUnpackedRevision() svn.Revnum {
+	return svn.Revnum(filesystem.minUnpackedRev.Load())
+}
+func (filesystem *FS) InstanceID() string { return filesystem.instanceID }
 
 func (filesystem *FS) UUID(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	return filesystem.uuid, nil
+	return filesystem.currentUUID(), nil
+}
+
+func (filesystem *FS) currentUUID() string {
+	filesystem.uuidMu.RLock()
+	defer filesystem.uuidMu.RUnlock()
+	return filesystem.uuid
 }
 
 func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
@@ -110,15 +128,19 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	if strings.TrimSpace(uuid) == "" || strings.ContainsAny(uuid, "\r\n") {
 		return fmt.Errorf("%w: invalid repository UUID", svn.ErrIncorrectParams)
 	}
-	data := uuid + "\n"
-	if filesystem.instanceID != "" {
-		data += filesystem.instanceID + "\n"
-	}
-	if err := writeFileAtomic(filepath.Join(filesystem.path, "db", "uuid"), []byte(data), 0o666); err != nil {
-		return err
-	}
-	filesystem.uuid = uuid
-	return nil
+	return filesystem.withDBLock(ctx, "write-lock", func() error {
+		data := uuid + "\n"
+		if filesystem.instanceID != "" {
+			data += filesystem.instanceID + "\n"
+		}
+		if err := writeFileAtomic(filepath.Join(filesystem.path, "db", "uuid"), []byte(data), 0o666); err != nil {
+			return err
+		}
+		filesystem.uuidMu.Lock()
+		filesystem.uuid = uuid
+		filesystem.uuidMu.Unlock()
+		return nil
+	})
 }
 
 func (filesystem *FS) YoungestRevision(ctx context.Context) (svn.Revnum, error) {
@@ -133,7 +155,7 @@ func (filesystem *FS) YoungestRevision(ctx context.Context) (svn.Revnum, error) 
 }
 
 func readNumber(path string) (int64, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return 0, err
 	}

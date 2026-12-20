@@ -6,7 +6,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"fmt"
-	"io/fs"
+
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,9 +25,7 @@ func (filesystem *FS) GetLock(ctx context.Context, nodePath string) (*svn.Lock, 
 	if err != nil {
 		return nil, err
 	}
-	digest := md5.Sum([]byte(canonical))
-	name := hex.EncodeToString(digest[:])
-	lock, err := readLockFile(filepath.Join(filesystem.path, "db", "locks", name[:3], name))
+	lock, _, err := readLockFile(filesystem.lockPath(lockDigest(canonical)))
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -52,7 +50,7 @@ func (filesystem *FS) Lock(ctx context.Context, nodePath, token, owner, comment 
 		return nil, fmt.Errorf("%w: invalid lock parameters", svn.ErrIncorrectParams)
 	}
 	var result *svn.Lock
-	err = withWriteLock(ctx, filepath.Join(filesystem.path, "db", "write-lock"), func() error {
+	err = filesystem.withDBLock(ctx, "write-lock", func() error {
 		existing, err := filesystem.GetLock(ctx, canonical)
 		if err != nil {
 			return err
@@ -89,7 +87,7 @@ func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakL
 	if err != nil {
 		return err
 	}
-	return withWriteLock(ctx, filepath.Join(filesystem.path, "db", "write-lock"), func() error {
+	return filesystem.withDBLock(ctx, "write-lock", func() error {
 		lock, err := filesystem.GetLock(ctx, canonical)
 		if err != nil {
 			return err
@@ -174,44 +172,75 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 		return nil, err
 	}
 	result := make(map[string]*svn.Lock)
-	root := filepath.Join(filesystem.path, "db", "locks")
-	err = filepath.WalkDir(root, func(name string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if os.IsNotExist(walkErr) {
-				return nil
-			}
-			return walkErr
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if entry.IsDir() || len(entry.Name()) != md5.Size*2 {
-			return nil
-		}
-		lock, err := readLockFile(name)
-		if err != nil {
-			return err
-		}
-		if lock != nil && (lock.ExpirationDate.IsZero() || time.Now().Before(lock.ExpirationDate)) && lockWithinDepth(canonical, lock.Path, depth) {
-			result[lock.Path] = lock
-		}
-		return nil
-	})
+	// lock.c:schedule_index_update puts every leaf in each ancestor's index.
+	digest := lockDigest(canonical)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lock, children, err := readLockFile(filesystem.lockPath(digest))
 	if os.IsNotExist(err) {
 		return result, nil
 	}
-	return result, err
-}
-
-func readLockFile(name string) (*svn.Lock, error) {
-	data, err := os.ReadFile(name)
 	if err != nil {
 		return nil, err
 	}
+	collect := func(digest string, lock *svn.Lock) error {
+		if lock == nil {
+			return nil
+		}
+		if lockDigest(lock.Path) != digest {
+			return fmt.Errorf("%w: lock path digest mismatch", svn.ErrFSCorrupt)
+		}
+		if (lock.ExpirationDate.IsZero() || time.Now().Before(lock.ExpirationDate)) && lockWithinDepth(canonical, lock.Path, depth) {
+			result[lock.Path] = lock
+		}
+		return nil
+	}
+	if err := collect(digest, lock); err != nil {
+		return nil, err
+	}
+	if depth == svn.DepthEmpty {
+		return result, nil
+	}
+	for _, child := range children {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if len(child) != md5.Size*2 {
+			return nil, fmt.Errorf("%w: invalid lock digest", svn.ErrFSCorrupt)
+		}
+		if _, err := hex.DecodeString(child); err != nil {
+			return nil, fmt.Errorf("%w: invalid lock digest", svn.ErrFSCorrupt)
+		}
+		lock, _, err := readLockFile(filesystem.lockPath(child))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := collect(child, lock); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func readLockFile(name string) (*svn.Lock, []string, error) {
+	data, err := os.ReadFile(name)
+	if err != nil {
+		return nil, nil, err
+	}
 	values, err := hashfile.Read(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("%w: parse lock file: %v", svn.ErrFSCorrupt, err)
+		return nil, nil, fmt.Errorf("%w: parse lock file: %v", svn.ErrFSCorrupt, err)
 	}
+	lock, err := parseLock(values)
+	return lock, strings.Fields(string(values["children"])), err
+}
+
+func parseLock(values svn.Props) (*svn.Lock, error) {
+	var err error
 	if len(values["path"]) == 0 {
 		return nil, nil
 	}

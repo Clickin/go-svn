@@ -92,9 +92,15 @@ func SendContents(contents []byte, handler WindowHandler) (svn.Checksum, error) 
 
 func readWindowChunk(reader io.Reader) ([]byte, error) {
 	buffer := make([]byte, MaxWindowSize)
-	count, err := io.ReadFull(reader, buffer)
-	if err == io.ErrUnexpectedEOF {
-		err = nil
+	// ReadFull would turn a clean short final window into ErrUnexpectedEOF,
+	// indistinguishable from a truncated input reported by the reader itself.
+	count := 0
+	for count < len(buffer) {
+		n, err := reader.Read(buffer[count:])
+		count += n
+		if err != nil {
+			return buffer[:count], err
+		}
 	}
-	return buffer[:count], err
+	return buffer, nil
 }

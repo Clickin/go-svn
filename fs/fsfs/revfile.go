@@ -2,7 +2,7 @@ package fsfs
 
 import (
 	"bytes"
-	"container/list"
+	"context"
 	"crypto/md5"
 	"encoding/binary"
 	"encoding/hex"
@@ -13,18 +13,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 type revisionFile struct {
-	path      string
-	size      int64
-	start     int64
-	end       int64
-	dataEnd   int64
-	locations map[svn.Revnum]map[int64]int64
+	reader *os.File
+	size   int64
+	start  int64
+	end    int64
+	first  svn.Revnum
+	count  int64
+	index  *l2pHeader
+	pages  *readCache[pageKey, []int64]
 }
 
 type logicalFooter struct {
@@ -44,85 +45,12 @@ type p2lEntry struct {
 	item     int64
 }
 
-type logicalIndexValue struct {
-	path      string
-	locations map[svn.Revnum]map[int64]int64
-	dataEnd   int64
-}
-
-type logicalIndexCache struct {
-	mu       sync.Mutex
-	capacity int
-	list     *list.List
-	entries  map[string]*list.Element
-}
-
-func newLogicalIndexCache(capacity int) *logicalIndexCache {
-	return &logicalIndexCache{capacity: capacity, list: list.New(), entries: make(map[string]*list.Element)}
-}
-
-func (cache *logicalIndexCache) get(path string) (map[svn.Revnum]map[int64]int64, int64, bool) {
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	element := cache.entries[path]
-	if element == nil {
-		return nil, 0, false
-	}
-	cache.list.MoveToFront(element)
-	value := element.Value.(logicalIndexValue)
-	return value.locations, value.dataEnd, true
-}
-
-func (cache *logicalIndexCache) put(path string, locations map[svn.Revnum]map[int64]int64, dataEnd int64) {
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if element := cache.entries[path]; element != nil {
-		element.Value = logicalIndexValue{path: path, locations: locations, dataEnd: dataEnd}
-		cache.list.MoveToFront(element)
-		return
-	}
-	element := cache.list.PushFront(logicalIndexValue{path: path, locations: locations, dataEnd: dataEnd})
-	cache.entries[path] = element
-	if cache.list.Len() > cache.capacity {
-		oldest := cache.list.Back()
-		cache.list.Remove(oldest)
-		delete(cache.entries, oldest.Value.(logicalIndexValue).path)
-	}
-}
-
-func (file *revisionFile) itemData(revision svn.Revnum, item int64) ([]byte, error) {
-	offset, err := file.itemOffset(revision, item)
-	if err != nil {
-		return nil, err
-	}
-	end := file.dataEnd
-	if end == 0 {
-		end = file.end
-	}
-	for _, items := range file.locations {
-		for _, candidate := range items {
-			if candidate > offset && candidate < end {
-				end = candidate
-			}
-		}
-	}
-	if offset < 0 || end < offset || end > file.size {
-		return nil, fmt.Errorf("%w: invalid item range", svn.ErrFSCorrupt)
-	}
-	return file.readRange(offset, end)
-}
-
 func (file *revisionFile) readRange(start, end int64) ([]byte, error) {
 	if start < 0 || end < start || end > file.size || end-start > int64(^uint(0)>>1) {
 		return nil, fmt.Errorf("%w: invalid revision file range", svn.ErrFSCorrupt)
 	}
-	reader, err := os.Open(file.path)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
 	data := make([]byte, int(end-start))
-	if _, err := reader.ReadAt(data, start); err != nil && err != io.EOF {
+	if _, err := file.reader.ReadAt(data, start); err != nil {
 		return nil, err
 	}
 	return data, nil
@@ -130,51 +58,81 @@ func (file *revisionFile) readRange(start, end int64) ([]byte, error) {
 
 func (file *revisionFile) recordData(offset int64) ([]byte, error) {
 	const maxRecordSize = 16 * 1024 * 1024
-	end := min(file.dataEnd, offset+maxRecordSize)
-	if end == 0 {
-		end = min(file.end, offset+maxRecordSize)
+	end := file.end
+	if file.index != nil {
+		end = file.index.footer.l2pOffset
 	}
-	data, err := file.readRange(offset, end)
-	if err != nil {
-		return nil, err
-	}
-	if recordEnd := bytes.Index(data, []byte("\n\n")); recordEnd >= 0 {
-		return data[:recordEnd+2], nil
+	// cached_data.c:487 reads a single node record, not the rest of the revision.
+	for size := int64(512); size <= maxRecordSize; size *= 2 {
+		data, err := file.readRange(offset, min(end, offset+size))
+		if err != nil {
+			return nil, err
+		}
+		if n := bytes.Index(data, []byte("\n\n")); n >= 0 {
+			return data[:n+2], nil
+		}
+		if int64(len(data)) < size {
+			break
+		}
 	}
 	return nil, fmt.Errorf("%w: node-revision record is too large or incomplete", svn.ErrFSCorrupt)
 }
 
 func (filesystem *FS) openRevision(revision svn.Revnum) (*revisionFile, error) {
-	if revision < 0 {
-		return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+	file, info, err := filesystem.openRevisionData(revision)
+	if err != nil {
+		return nil, err
 	}
+	if filesystem.format.Addressing == AddressingLogical {
+		if err := filesystem.readIndex(file, file.reader.Name(), info); err != nil {
+			file.reader.Close()
+			return nil, err
+		}
+	}
+	return file, nil
+}
+
+func (filesystem *FS) openRevisionData(revision svn.Revnum) (*revisionFile, os.FileInfo, error) {
+	if revision < 0 {
+		return nil, nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+	}
+	minimum := filesystem.MinUnpackedRevision()
 	path, start, end, err := filesystem.revisionPath(revision)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	info, err := os.Stat(path)
+	// Keep this descriptor through index and payload reads: pack may unlink path.
+	reader, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+			if revision >= minimum && filesystem.format.Layout == LayoutSharded && filesystem.format.Number >= 4 {
+				n, e := readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
+				if e != nil || n < 0 || n%filesystem.format.ShardSize != 0 {
+					return nil, nil, fmt.Errorf("%w: invalid min-unpacked-rev", svn.ErrFSCorrupt)
+				}
+				if int64(revision) < n {
+					filesystem.minUnpackedRev.CompareAndSwap(int64(minimum), n)
+					return filesystem.openRevisionData(revision)
+				}
+			}
+			return nil, nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
 		}
-		return nil, err
+		return nil, nil, err
+	}
+	info, err := reader.Stat()
+	if err != nil {
+		reader.Close()
+		return nil, nil, err
 	}
 	if end == 0 {
 		end = info.Size()
 	}
-	file := &revisionFile{path: path, size: info.Size(), start: start, end: end}
-	if filesystem.format.Addressing == AddressingLogical {
-		if locations, dataEnd, found := filesystem.indexCache.get(path); found {
-			file.locations, file.dataEnd = locations, dataEnd
-		} else {
-			file.locations, file.dataEnd, err = parseLogicalIndexesFile(path, info.Size())
-			if err != nil {
-				return nil, err
-			}
-			filesystem.indexCache.put(path, file.locations, file.dataEnd)
-		}
+	file := &revisionFile{reader: reader, size: info.Size(), start: start, end: end, first: revision, count: 1}
+	if filepath.Base(path) == "pack" {
+		file.count = filesystem.format.ShardSize
+		file.first = revision - revision%svn.Revnum(file.count)
 	}
-	return file, nil
+	return file, info, nil
 }
 
 func (filesystem *FS) revisionPath(revision svn.Revnum) (string, int64, int64, error) {
@@ -183,7 +141,7 @@ func (filesystem *FS) revisionPath(revision svn.Revnum) (string, int64, int64, e
 		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), 0, 0, nil
 	}
 	shard := int64(revision) / filesystem.format.ShardSize
-	if revision >= filesystem.minUnpackedRev {
+	if revision >= filesystem.MinUnpackedRevision() {
 		return filepath.Join(base, strconv.FormatInt(shard, 10), strconv.FormatInt(int64(revision), 10)), 0, 0, nil
 	}
 	pack := filepath.Join(base, strconv.FormatInt(shard, 10)+".pack", "pack")
@@ -213,18 +171,6 @@ func (filesystem *FS) revisionPath(revision svn.Revnum) (string, int64, int64, e
 	return pack, start, end, nil
 }
 
-func (file *revisionFile) itemOffset(revision svn.Revnum, item int64) (int64, error) {
-	if file.locations != nil {
-		items := file.locations[revision]
-		offset, ok := items[item]
-		if !ok || offset < 0 {
-			return 0, fmt.Errorf("%w: item %d in revision %d", svn.ErrFSNoSuchRevision, item, revision)
-		}
-		return offset, nil
-	}
-	return file.start + item, nil
-}
-
 func (file *revisionFile) physicalTrailer() (int64, int64, error) {
 	data, err := file.readRange(max(file.start, file.end-4096), file.end)
 	if err != nil {
@@ -247,60 +193,35 @@ func (file *revisionFile) physicalTrailer() (int64, int64, error) {
 	return file.start + root, file.start + changes, nil
 }
 
-func parseLogicalIndexesFile(path string, size int64) (map[svn.Revnum]map[int64]int64, int64, error) {
-	reader, err := os.Open(path)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer reader.Close()
+func readFooter(reader io.ReaderAt, size int64) (logicalFooter, error) {
 	if size < 2 {
-		return nil, 0, fmt.Errorf("%w: empty logical revision file", svn.ErrFSCorrupt)
+		return logicalFooter{}, fmt.Errorf("%w: empty logical revision file", svn.ErrFSCorrupt)
 	}
 	last := []byte{0}
 	if _, err := reader.ReadAt(last, size-1); err != nil {
-		return nil, 0, err
+		return logicalFooter{}, err
 	}
 	footerLength := int64(last[0])
 	if footerLength == 0 || footerLength+1 > size {
-		return nil, 0, fmt.Errorf("%w: invalid logical revision footer", svn.ErrFSCorrupt)
+		return logicalFooter{}, fmt.Errorf("%w: invalid logical revision footer", svn.ErrFSCorrupt)
 	}
 	footerData := make([]byte, footerLength+1)
 	if _, err := reader.ReadAt(footerData, size-footerLength-1); err != nil {
-		return nil, 0, err
+		return logicalFooter{}, err
 	}
-	footer, err := parseLogicalFooterAt(footerData, size-footerLength-1)
-	if err != nil {
-		return nil, 0, err
-	}
-	indexData := make([]byte, footer.endOffset-footer.l2pOffset)
-	if _, err := reader.ReadAt(indexData, footer.l2pOffset); err != nil {
-		return nil, 0, err
-	}
-	l2pEnd := footer.p2lOffset - footer.l2pOffset
-	l2pData, p2lData := indexData[:l2pEnd], indexData[l2pEnd:]
-	if err := checkMD5(l2pData, footer.l2pDigest, "L2P"); err != nil {
-		return nil, 0, err
-	}
-	if err := checkMD5(p2lData, footer.p2lDigest, "P2L"); err != nil {
-		return nil, 0, err
-	}
-	locations, err := parseL2P(l2pData)
-	if err != nil {
-		return nil, 0, err
-	}
-	entries, err := parseP2L(p2lData, footer.l2pOffset)
-	if err != nil {
-		return nil, 0, err
-	}
-	if err := validateLogicalIndexesReader(reader, footer.l2pOffset, locations, entries); err != nil {
-		return nil, 0, err
-	}
-	return locations, footer.l2pOffset, nil
+	return parseLogicalFooterAt(footerData, size-footerLength-1)
 }
 
-func validateLogicalIndexesReader(reader io.ReaderAt, dataSize int64, locations map[svn.Revnum]map[int64]int64, entries []p2lEntry) error {
+func validateLogicalIndexesReader(ctx context.Context, reader io.ReaderAt, dataSize int64, locations map[svn.Revnum][]int64, entries []p2lEntry) error {
 	var end int64
+	buffer := make([]byte, 64*1024)
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if (entry.kind == p2lChanges) != (entry.item == 1) {
+			return fmt.Errorf("%w: invalid changes item type", svn.ErrFSCorrupt)
+		}
 		if entry.offset != end {
 			return fmt.Errorf("%w: P2L entries do not cover the revision data", svn.ErrFSCorrupt)
 		}
@@ -310,9 +231,9 @@ func validateLogicalIndexesReader(reader io.ReaderAt, dataSize int64, locations 
 		end = entry.offset + entry.size
 		if entry.kind == 0 {
 			valid := entry.item == 0 && entry.checksum == 0
-			if valid && entry.offset < dataSize && end > dataSize {
+			if valid && entry.offset < dataSize {
 				var err error
-				valid, err = readerRangeAllZero(reader, entry.offset, dataSize-entry.offset)
+				valid, err = readerRangeAllZero(reader, entry.offset, min(end, dataSize)-entry.offset, buffer)
 				if err != nil {
 					return err
 				}
@@ -325,10 +246,13 @@ func validateLogicalIndexesReader(reader io.ReaderAt, dataSize int64, locations 
 		if end > dataSize {
 			return fmt.Errorf("%w: P2L item extends beyond revision data", svn.ErrFSCorrupt)
 		}
-		if locations[entry.revision][entry.item] != entry.offset {
+		items := locations[entry.revision]
+		if entry.item < 0 || entry.item >= int64(len(items)) || items[entry.item] != entry.offset {
 			return fmt.Errorf("%w: L2P and P2L indexes disagree", svn.ErrFSCorrupt)
 		}
-		checksum, err := fnv1a32x4Reader(reader, entry.offset, entry.size)
+		// Consume only verified mappings; any left over fail the reverse check.
+		items[entry.item] = -1
+		checksum, err := checksumRange(reader, entry.offset, entry.size, buffer)
 		if err != nil {
 			return err
 		}
@@ -339,14 +263,20 @@ func validateLogicalIndexesReader(reader io.ReaderAt, dataSize int64, locations 
 	if end < dataSize || len(entries) == 0 || entries[len(entries)-1].kind != 0 {
 		return fmt.Errorf("%w: P2L index does not cover the final page", svn.ErrFSCorrupt)
 	}
+	for _, items := range locations {
+		for _, offset := range items {
+			if offset >= 0 {
+				return fmt.Errorf("%w: L2P item missing from P2L", svn.ErrFSCorrupt)
+			}
+		}
+	}
 	return nil
 }
 
-func readerRangeAllZero(reader io.ReaderAt, offset, size int64) (bool, error) {
-	buffer := make([]byte, 64*1024)
+func readerRangeAllZero(reader io.ReaderAt, offset, size int64, buffer []byte) (bool, error) {
 	for size > 0 {
 		length := int(min(size, int64(len(buffer))))
-		if _, err := reader.ReadAt(buffer[:length], offset); err != nil && err != io.EOF {
+		if _, err := reader.ReadAt(buffer[:length], offset); err != nil {
 			return false, err
 		}
 		if !allZero(buffer[:length]) {
@@ -359,17 +289,20 @@ func readerRangeAllZero(reader io.ReaderAt, offset, size int64) (bool, error) {
 }
 
 func fnv1a32x4Reader(reader io.ReaderAt, offset, size int64) (uint32, error) {
+	return checksumRange(reader, offset, size, make([]byte, 64*1024))
+}
+
+func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint32, error) {
 	const (
 		basis = uint32(2166136261)
 		prime = uint32(0x01000193)
 	)
 	hashes := [4]uint32{basis, basis, basis, basis}
 	complete := size &^ 3
-	buffer := make([]byte, 64*1024)
 	for read := int64(0); read < complete; {
 		length := int(min(complete-read, int64(len(buffer))))
 		length &^= 3
-		if _, err := reader.ReadAt(buffer[:length], offset+read); err != nil && err != io.EOF {
+		if _, err := reader.ReadAt(buffer[:length], offset+read); err != nil {
 			return 0, err
 		}
 		for index := 0; index < length; index += 4 {
@@ -384,8 +317,8 @@ func fnv1a32x4Reader(reader io.ReaderAt, offset, size int64) (uint32, error) {
 		binary.BigEndian.PutUint32(combined[index*4:], hash)
 	}
 	if remainder := size - complete; remainder != 0 {
-		trailing := make([]byte, remainder)
-		if _, err := reader.ReadAt(trailing, offset+complete); err != nil && err != io.EOF {
+		trailing := buffer[:remainder]
+		if _, err := reader.ReadAt(trailing, offset+complete); err != nil {
 			return 0, err
 		}
 		combined = append(combined, trailing...)
@@ -419,33 +352,6 @@ func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
 	return logicalFooter{l2pOffset: l2pOffset, p2lOffset: p2lOffset, endOffset: base, l2pDigest: fields[1], p2lDigest: fields[3]}, nil
 }
 
-func parseLogicalIndexes(data []byte) (map[svn.Revnum]map[int64]int64, int64, error) {
-	footer, err := parseLogicalFooter(data)
-	if err != nil {
-		return nil, 0, err
-	}
-	l2pData := data[footer.l2pOffset:footer.p2lOffset]
-	p2lData := data[footer.p2lOffset:footer.endOffset]
-	if err := checkMD5(l2pData, footer.l2pDigest, "L2P"); err != nil {
-		return nil, 0, err
-	}
-	if err := checkMD5(p2lData, footer.p2lDigest, "P2L"); err != nil {
-		return nil, 0, err
-	}
-	locations, err := parseL2P(l2pData)
-	if err != nil {
-		return nil, 0, err
-	}
-	entries, err := parseP2L(p2lData, footer.l2pOffset)
-	if err != nil {
-		return nil, 0, err
-	}
-	if err := validateLogicalIndexes(data[:footer.l2pOffset], locations, entries); err != nil {
-		return nil, 0, err
-	}
-	return locations, footer.l2pOffset, nil
-}
-
 func parseLogicalFooter(data []byte) (logicalFooter, error) {
 	if len(data) == 0 {
 		return logicalFooter{}, fmt.Errorf("%w: empty logical revision file", svn.ErrFSCorrupt)
@@ -454,130 +360,27 @@ func parseLogicalFooter(data []byte) (logicalFooter, error) {
 	if footerLength == 0 || footerLength+1 > len(data) {
 		return logicalFooter{}, fmt.Errorf("%w: invalid logical revision footer", svn.ErrFSCorrupt)
 	}
-	endOffset := int64(len(data) - footerLength - 1)
-	fields := strings.Fields(string(data[endOffset : len(data)-1]))
-	if len(fields) != 4 || len(fields[1]) != md5.Size*2 || len(fields[3]) != md5.Size*2 {
-		return logicalFooter{}, fmt.Errorf("%w: invalid logical revision footer", svn.ErrFSCorrupt)
-	}
-	l2pOffset, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil || l2pOffset < 0 || l2pOffset >= endOffset {
-		return logicalFooter{}, fmt.Errorf("%w: invalid L2P offset", svn.ErrFSCorrupt)
-	}
-	p2lOffset, err := strconv.ParseInt(fields[2], 10, 64)
-	if err != nil || p2lOffset <= l2pOffset || p2lOffset >= endOffset {
-		return logicalFooter{}, fmt.Errorf("%w: invalid P2L offset", svn.ErrFSCorrupt)
-	}
-	if _, err := hex.DecodeString(fields[1]); err != nil {
-		return logicalFooter{}, fmt.Errorf("%w: invalid L2P checksum", svn.ErrFSCorrupt)
-	}
-	if _, err := hex.DecodeString(fields[3]); err != nil {
-		return logicalFooter{}, fmt.Errorf("%w: invalid P2L checksum", svn.ErrFSCorrupt)
-	}
-	return logicalFooter{l2pOffset: l2pOffset, p2lOffset: p2lOffset, endOffset: endOffset, l2pDigest: fields[1], p2lDigest: fields[3]}, nil
+	return parseLogicalFooterAt(data[len(data)-footerLength-1:], int64(len(data)-footerLength-1))
 }
 
-func checkMD5(data []byte, want, name string) error {
-	digest := md5.Sum(data)
-	if !strings.EqualFold(hex.EncodeToString(digest[:]), want) {
+func checkMD5(reader io.Reader, want, name string) error {
+	digest := md5.New()
+	if _, err := io.Copy(digest, reader); err != nil {
+		return err
+	}
+	if !strings.EqualFold(hex.EncodeToString(digest.Sum(nil)), want) {
 		return fmt.Errorf("%w: %s checksum mismatch", svn.ErrFSCorrupt, name)
 	}
 	return nil
 }
 
-func parseL2P(index []byte) (map[svn.Revnum]map[int64]int64, error) {
-	if !bytes.HasPrefix(index, []byte("L2P-INDEX\n")) {
-		return nil, fmt.Errorf("%w: missing L2P index marker", svn.ErrFSCorrupt)
-	}
-	reader := varintReader{data: index[len("L2P-INDEX\n"):]}
-	firstRevision, err := reader.unsigned()
-	if err != nil {
-		return nil, err
-	}
-	pageSize, err := reader.unsigned()
-	if err != nil || !powerOfTwoUnsigned(pageSize) {
-		return nil, fmt.Errorf("%w: invalid L2P page size", svn.ErrFSCorrupt)
-	}
-	revisionCount, err := reader.unsigned()
-	if err != nil || revisionCount == 0 || revisionCount > uint64(len(reader.data)-reader.index) {
-		return nil, fmt.Errorf("%w: invalid L2P revision count", svn.ErrFSCorrupt)
-	}
-	pageCount, err := reader.unsigned()
-	if err != nil || pageCount < revisionCount || pageCount > uint64(len(reader.data)-reader.index)/2 {
-		return nil, fmt.Errorf("%w: invalid L2P page count", svn.ErrFSCorrupt)
-	}
-	revisionPages := make([]uint64, revisionCount)
-	for index := range revisionPages {
-		revisionPages[index], err = reader.unsigned()
-		if err != nil || revisionPages[index] == 0 {
-			return nil, fmt.Errorf("%w: invalid L2P revision page count", svn.ErrFSCorrupt)
-		}
-	}
-	type pageHeader struct{ size, entries uint64 }
-	pages := make([]pageHeader, pageCount)
-	for index := range pages {
-		pages[index].size, err = reader.unsigned()
-		if err == nil {
-			pages[index].entries, err = reader.unsigned()
-		}
-		if err != nil || pages[index].size == 0 || pages[index].entries == 0 || pages[index].entries > pageSize {
-			return nil, fmt.Errorf("%w: invalid L2P page header", svn.ErrFSCorrupt)
-		}
-	}
-	pageDataStart := reader.index
-	result := make(map[svn.Revnum]map[int64]int64)
-	pageIndex := uint64(0)
-	for revisionIndex, count := range revisionPages {
-		items := make(map[int64]int64)
-		var itemIndex int64
-		for range count {
-			if pageIndex >= uint64(len(pages)) {
-				return nil, fmt.Errorf("%w: incomplete L2P page table", svn.ErrFSCorrupt)
-			}
-			page := pages[pageIndex]
-			if page.size > uint64(len(reader.data)-pageDataStart) {
-				return nil, fmt.Errorf("%w: truncated L2P page", svn.ErrFSCorrupt)
-			}
-			pageReader := varintReader{data: reader.data[pageDataStart : pageDataStart+int(page.size)]}
-			var offset int64
-			for range page.entries {
-				delta, readErr := pageReader.signed()
-				if readErr != nil {
-					return nil, readErr
-				}
-				if delta > 0 && offset > int64(^uint64(0)>>1)-delta || delta < 0 && offset < -int64(^uint64(0)>>1)-1-delta {
-					return nil, fmt.Errorf("%w: overflowing L2P offset", svn.ErrFSCorrupt)
-				}
-				offset += delta
-				if offset < 0 {
-					return nil, fmt.Errorf("%w: invalid L2P offset", svn.ErrFSCorrupt)
-				}
-				items[itemIndex] = offset - 1
-				itemIndex++
-			}
-			if pageReader.index != len(pageReader.data) {
-				return nil, fmt.Errorf("%w: L2P page size mismatch", svn.ErrFSCorrupt)
-			}
-			pageDataStart += int(page.size)
-			pageIndex++
-		}
-		if firstRevision > uint64(^uint64(0)>>1)-uint64(revisionIndex) {
-			return nil, fmt.Errorf("%w: overflowing L2P revision", svn.ErrFSCorrupt)
-		}
-		result[svn.Revnum(firstRevision+uint64(revisionIndex))] = items
-	}
-	if pageIndex != pageCount || pageDataStart != len(reader.data) {
-		return nil, fmt.Errorf("%w: incomplete L2P index", svn.ErrFSCorrupt)
-	}
-	return result, nil
-}
-
-func parseP2L(index []byte, fileSize int64) ([]p2lEntry, error) {
+func parseP2L(index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error) {
 	if !bytes.HasPrefix(index, []byte("P2L-INDEX\n")) {
 		return nil, fmt.Errorf("%w: missing P2L index marker", svn.ErrFSCorrupt)
 	}
 	reader := varintReader{data: index[len("P2L-INDEX\n"):]}
 	firstRevision, err := reader.unsigned()
-	if err != nil || firstRevision > uint64(^uint64(0)>>1) {
+	if err != nil || firstRevision != uint64(first) {
 		return nil, fmt.Errorf("%w: invalid P2L first revision", svn.ErrFSCorrupt)
 	}
 	declaredSize, err := reader.unsigned()
@@ -623,7 +426,7 @@ func parseP2L(index []byte, fileSize int64) ([]p2lEntry, error) {
 		var lastCompound int64
 		for pageReader.index < len(pageReader.data) {
 			size, readErr := pageReader.unsigned()
-			if readErr != nil || size == 0 || offset < 0 || uint64(offset) > indexedSize || size > indexedSize-uint64(offset) {
+			if readErr != nil || offset < 0 || uint64(offset) > indexedSize || size > indexedSize-uint64(offset) {
 				return nil, fmt.Errorf("%w: invalid P2L item size", svn.ErrFSCorrupt)
 			}
 			compoundDelta, readErr := pageReader.signed()
@@ -653,6 +456,10 @@ func parseP2L(index []byte, fileSize int64) ([]p2lEntry, error) {
 				return nil, fmt.Errorf("%w: overflowing P2L item range", svn.ErrFSCorrupt)
 			}
 			entry := p2lEntry{offset: offset, size: int64(size), kind: uint64(lastCompound & 7), checksum: uint32(checksum), revision: svn.Revnum(lastRevision), item: lastCompound / 8}
+			// index.c:2023-2032 emits a zero-length filler on exact page boundaries.
+			if size == 0 && (entry.kind != 0 || offset != fileSize || uint64(offset) != indexedSize) {
+				return nil, fmt.Errorf("%w: invalid zero-sized P2L item", svn.ErrFSCorrupt)
+			}
 			if previous, exists := byOffset[offset]; exists && previous != entry {
 				return nil, fmt.Errorf("%w: inconsistent duplicate P2L entry", svn.ErrFSCorrupt)
 			}
@@ -669,36 +476,10 @@ func parseP2L(index []byte, fileSize int64) ([]p2lEntry, error) {
 		result = append(result, entry)
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].offset < result[j].offset })
+	if len(result) == 0 || uint64(result[len(result)-1].offset+result[len(result)-1].size) != indexedSize {
+		return nil, fmt.Errorf("%w: incomplete P2L page coverage", svn.ErrFSCorrupt)
+	}
 	return result, nil
-}
-
-func validateLogicalIndexes(data []byte, locations map[svn.Revnum]map[int64]int64, entries []p2lEntry) error {
-	var end int64
-	for _, entry := range entries {
-		if entry.offset != end {
-			return fmt.Errorf("%w: P2L entries do not cover the revision data", svn.ErrFSCorrupt)
-		}
-		end = entry.offset + entry.size
-		if entry.kind == 0 {
-			if entry.item != 0 || entry.checksum != 0 || entry.offset < int64(len(data)) && end > int64(len(data)) && !allZero(data[entry.offset:]) {
-				return fmt.Errorf("%w: invalid unused P2L entry", svn.ErrFSCorrupt)
-			}
-			continue
-		}
-		if end > int64(len(data)) {
-			return fmt.Errorf("%w: P2L item extends beyond revision data", svn.ErrFSCorrupt)
-		}
-		if locations[entry.revision][entry.item] != entry.offset {
-			return fmt.Errorf("%w: L2P and P2L indexes disagree", svn.ErrFSCorrupt)
-		}
-		if fnv1a32x4(data[entry.offset:end]) != entry.checksum {
-			return fmt.Errorf("%w: P2L item checksum mismatch", svn.ErrFSCorrupt)
-		}
-	}
-	if end < int64(len(data)) || len(entries) == 0 || entries[len(entries)-1].kind != 0 {
-		return fmt.Errorf("%w: P2L index does not cover the final page", svn.ErrFSCorrupt)
-	}
-	return nil
 }
 
 func allZero(data []byte) bool {
@@ -749,6 +530,9 @@ func (reader *varintReader) unsigned() (uint64, error) {
 		}
 		current := reader.data[reader.index]
 		reader.index++
+		if shift == 63 && current > 1 {
+			break
+		}
 		value |= uint64(current&0x7f) << shift
 		if current&0x80 == 0 {
 			return value, nil

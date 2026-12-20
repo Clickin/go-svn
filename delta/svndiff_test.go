@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"errors"
 	"io"
+	"math/rand"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -77,6 +78,65 @@ func TestSvndiffRoundTrip(t *testing.T) {
 			want := append([]byte("base"), newData...)
 			if !bytes.Equal(got, want) {
 				t.Fatal("round-trip target differs")
+			}
+		})
+	}
+}
+
+func storedSvndiffWindow(version byte, targetLength int, data []byte) []byte {
+	instructions := encodeInstructions([]Op{{Kind: OpNew, Length: targetLength}})
+	if version != 0 {
+		instructions = append(appendVarint(nil, uint64(len(instructions))), instructions...)
+		data = append(appendVarint(nil, uint64(len(data))), data...)
+	}
+	stream := appendVarint([]byte{'S', 'V', 'N', version, 0, 0}, uint64(targetLength))
+	stream = appendVarint(stream, uint64(len(instructions)))
+	stream = appendVarint(stream, uint64(len(data)))
+	stream = append(stream, instructions...)
+	return append(stream, data...)
+}
+
+func TestSvndiffAcceptsFullWindowWithStoredSections(t *testing.T) {
+	want := make([]byte, MaxWindowSize)
+	rand.New(rand.NewSource(1)).Read(want)
+	for _, version := range []byte{1, 2} {
+		t.Run(string('0'+version), func(t *testing.T) {
+			stream := storedSvndiffWindow(version, len(want), want)
+			decoder, err := NewDecoder(bytes.NewReader(stream))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got bytes.Buffer
+			if _, err := Apply(nil, &got, decoder, nil); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got.Bytes(), want) {
+				t.Fatal("decoded target differs")
+			}
+		})
+	}
+}
+
+func TestSvndiffRejectsOversizedEncodedNewData(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"encoded", appendVarint([]byte{'S', 'V', 'N', 1, 0, 0, 0, 0}, MaxWindowSize+11)},
+		{"raw v0", storedSvndiffWindow(0, MaxWindowSize, make([]byte, MaxWindowSize+5))},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			decoder, err := NewDecoder(bytes.NewReader(test.data))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = decoder.NextWindow()
+			if decoder.Version() == 0 && errors.Is(err, svn.ErrSvndiffInvalidOps) {
+				return
+			}
+			if !errors.Is(err, svn.ErrSvndiffCorruptWindow) {
+				t.Fatalf("unexpected error: %v", err)
 			}
 		})
 	}
@@ -166,6 +226,7 @@ func TestSvndiffRejectsMalformedCompressedSections(t *testing.T) {
 }
 
 func FuzzDecoder(f *testing.F) {
+	f.Add(storedSvndiffWindow(2, 3, []byte("abc")))
 	f.Add([]byte("SVN\x00"))
 	f.Add([]byte("SVN\x01\x00\x00\x00\x01\x00\x81"))
 	f.Add(append([]byte("SVN\x00"), make([]byte, 5*1001)...))

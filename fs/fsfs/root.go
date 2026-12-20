@@ -3,18 +3,15 @@ package fsfs
 import (
 	"context"
 	"fmt"
-	"sync"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 type Root struct {
-	filesystem       *FS
-	revision         svn.Revnum
-	root             NodeRevision
-	directoryCacheMu sync.RWMutex
-	directoryCache   map[ID]map[string]directoryEntry
+	filesystem *FS
+	revision   svn.Revnum
+	root       NodeRevision
 }
 
 func (filesystem *FS) RevisionRoot(ctx context.Context, revision svn.Revnum) (fsapi.Root, error) {
@@ -32,6 +29,7 @@ func (filesystem *FS) RevisionRoot(ctx context.Context, revision svn.Revnum) (fs
 	if err != nil {
 		return nil, err
 	}
+	defer file.reader.Close()
 	var offset int64
 	if filesystem.format.Addressing == AddressingLogical {
 		offset, err = file.itemOffset(revision, 2)

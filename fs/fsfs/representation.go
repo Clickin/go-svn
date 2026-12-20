@@ -55,20 +55,19 @@ func (filesystem *FS) writeRepresentationDepth(ctx context.Context, representati
 			return err
 		}
 	} else {
-		base, err := os.CreateTemp("", "go-svn-fsfs-base-*")
-		if err != nil {
-			return err
-		}
-		baseName := base.Name()
-		defer os.Remove(baseName)
-		defer base.Close()
+		// low_level.c:1269-1273: a self-delta uses the empty stream.
+		var base io.ReadSeeker
 		if header.base != nil {
-			if err := filesystem.writeRepresentationDepth(ctx, header.base, base, depth+1); err != nil {
+			f, err := os.CreateTemp("", "go-svn-fsfs-base-*")
+			if err != nil {
 				return err
 			}
-		}
-		if _, err := base.Seek(0, io.SeekStart); err != nil {
-			return err
+			defer os.Remove(f.Name())
+			defer f.Close()
+			if err := filesystem.writeRepresentationDepth(ctx, header.base, f, depth+1); err != nil {
+				return err
+			}
+			base = f
 		}
 		decoder, err := delta.NewDecoder(header.data)
 		if err != nil {
@@ -98,28 +97,42 @@ func (filesystem *FS) readRepresentation(representation *Representation) (repres
 	if err != nil {
 		return representationHeader{}, err
 	}
+	reader := file.reader
 	offset, err := file.itemOffset(representation.Revision, representation.Item)
 	if err != nil {
+		reader.Close()
 		return representationHeader{}, err
 	}
-	if offset < 0 || offset >= file.size {
+	end := file.end
+	if file.index != nil {
+		end = file.index.footer.l2pOffset
+	}
+	return headerAt(reader, offset, end, representation)
+}
+
+func headerAt(reader *os.File, offset, size int64, representation *Representation) (representationHeader, error) {
+	if offset < 0 || offset >= size {
+		reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation offset is outside revision file", svn.ErrFSCorrupt)
-	}
-	reader, err := os.Open(file.path)
-	if err != nil {
-		return representationHeader{}, err
 	}
 	if _, err := reader.Seek(offset, io.SeekStart); err != nil {
 		reader.Close()
 		return representationHeader{}, err
 	}
-	buffered := bufio.NewReaderSize(reader, 64*1024)
+	buffered := bufio.NewReader(reader)
 	line, err := buffered.ReadSlice('\n')
+	if err == bufio.ErrBufferFull {
+		// Preserve the old header limit without paying for 64 KiB per small file.
+		if _, err = reader.Seek(offset, io.SeekStart); err == nil {
+			buffered = bufio.NewReaderSize(reader, 64*1024)
+			line, err = buffered.ReadSlice('\n')
+		}
+	}
 	if err != nil {
 		reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation header is incomplete", svn.ErrFSCorrupt)
 	}
-	if representation.Length < 0 || offset+int64(len(line)) > file.size || representation.Length > file.size-offset-int64(len(line)) {
+	if representation.Length < 0 || offset+int64(len(line)) > size || representation.Length > size-offset-int64(len(line)) {
 		reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation data is truncated", svn.ErrFSCorrupt)
 	}

@@ -90,7 +90,13 @@ func TestLogicalIndexCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	data[int(footer.p2lOffset)+len("P2L-INDEX\n")] ^= 1
-	if _, _, err := parseLogicalIndexes(data); !errors.Is(err, svn.ErrFSCorrupt) {
+	if err := os.Chmod(name, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(name, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := filesystem.Verify(t.Context(), 4, 4); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("error = %v", err)
 	}
 }
@@ -106,12 +112,16 @@ func TestLogicalIndexesForEveryFixtureRevision(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err := filesystem.Verify(t.Context(), 0, youngest); err != nil {
+				t.Fatal(err)
+			}
 			for revision := svn.Revnum(0); revision <= youngest; revision++ {
 				file, err := filesystem.openRevision(revision)
 				if err != nil {
 					t.Fatalf("r%d: %v", revision, err)
 				}
-				if len(file.locations[revision]) == 0 {
+				file.reader.Close()
+				if len(file.index.revisions[revision-file.first]) == 0 {
 					t.Fatalf("r%d has no logical items", revision)
 				}
 			}
@@ -165,7 +175,7 @@ func TestReadLocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeTestLock(t, repository, svn.Lock{Path: "/trunk/README.txt", Token: "opaquelocktoken:test", Owner: "alice", Comment: "editing", IsDAVComment: true, CreationDate: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)})
+	writeTestLock(t, filesystem, svn.Lock{Path: "/trunk/README.txt", Token: "opaquelocktoken:test", Owner: "alice", Comment: "editing", IsDAVComment: true, CreationDate: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)})
 	lock, err := filesystem.GetLock(context.Background(), "trunk/README.txt")
 	if err != nil || lock == nil || lock.Owner != "alice" || !lock.IsDAVComment {
 		t.Fatalf("lock = %+v, error = %v", lock, err)
@@ -176,11 +186,11 @@ func TestReadLocks(t *testing.T) {
 	}
 }
 
-func writeTestLock(t *testing.T, repository string, lock svn.Lock) {
+func writeTestLock(t *testing.T, filesystem *FS, lock svn.Lock) {
 	t.Helper()
 	digest := md5.Sum([]byte(lock.Path))
 	name := hex.EncodeToString(digest[:])
-	directory := filepath.Join(repository, "db", "locks", name[:3])
+	directory := filepath.Join(filesystem.path, "db", "locks", name[:3])
 	if err := os.MkdirAll(directory, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -194,6 +204,9 @@ func writeTestLock(t *testing.T, repository string, lock svn.Lock) {
 	}
 	var data bytes.Buffer
 	if err := hashfile.Write(&data, properties); err != nil {
+		t.Fatal(err)
+	}
+	if err := filesystem.updateLockParents(lock.Path, name, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(directory, name), data.Bytes(), 0o644); err != nil {
@@ -228,18 +241,18 @@ func TestFNV1a32x4Reader(t *testing.T) {
 }
 
 func TestLogicalIndexCacheIsBounded(t *testing.T) {
-	cache := newLogicalIndexCache(2)
-	cache.put("one", nil, 1)
-	cache.put("two", nil, 2)
-	if _, _, found := cache.get("one"); !found {
+	cache := readCache[string, int]{budget: 2}
+	cache.put("one", 0, 1)
+	cache.put("two", 0, 1)
+	if _, found := cache.get("one"); !found {
 		t.Fatal("first cache entry is missing")
 	}
-	cache.put("three", nil, 3)
-	if _, _, found := cache.get("two"); found {
+	cache.put("three", 0, 1)
+	if _, found := cache.get("two"); found {
 		t.Fatal("least recently used entry was retained")
 	}
-	if cache.list.Len() != 2 {
-		t.Fatalf("cache size = %d", cache.list.Len())
+	if cache.order.Len() != 2 {
+		t.Fatalf("cache size = %d", cache.order.Len())
 	}
 }
 
@@ -256,6 +269,6 @@ func FuzzLowLevelParsers(f *testing.F) {
 		_, _ = parseChanges(data)
 		_, _ = parseDirectoryEntries(data)
 		_, _ = parseLogicalFooter(data)
-		_, _, _ = parseLogicalIndexes(data)
+		_ = verifyIndexes(t.Context(), bytes.NewReader(data), int64(len(data)), 0, 1)
 	})
 }

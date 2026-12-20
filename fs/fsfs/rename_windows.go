@@ -1,0 +1,57 @@
+package fsfs
+
+import (
+	"errors"
+	"os"
+	"time"
+
+	"golang.org/x/sys/windows"
+)
+
+// libsvn_subr/io.c:92-138,4533-4614. Never unlink the destination first.
+func renameFile(from, to string) error {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		err := renameOnce(from, to)
+		if retries == 100 || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+			errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+			errors.Is(err, windows.ERROR_DIR_NOT_EMPTY)) {
+			return err
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, 128*time.Millisecond)
+	}
+}
+
+// libsvn_subr/io.c:92-138: retry transient sharing/access errors while another
+// writer replaces a small metadata file (such as db/current).
+func readFile(path string) ([]byte, error) {
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		data, err := os.ReadFile(path)
+		if retries == 100 || !(errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+			errors.Is(err, windows.ERROR_SHARING_VIOLATION)) {
+			return data, err
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, 128*time.Millisecond)
+	}
+}
+
+func renameOnce(from, to string) error {
+	err := os.Rename(from, to)
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) &&
+		!errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, windows.ERROR_FILE_EXISTS) {
+		return err
+	}
+	info, statErr := os.Lstat(to)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return err
+	}
+	if info != nil && info.Mode().IsRegular() && info.Mode().Perm()&0200 == 0 {
+		if err := os.Chmod(to, 0666); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return os.Rename(from, to)
+}

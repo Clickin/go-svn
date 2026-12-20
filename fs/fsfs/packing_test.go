@@ -1,0 +1,107 @@
+package fsfs
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/otuschhoff/go-svn/svn"
+)
+
+func TestExternalPack(t *testing.T) {
+	if _, e := exec.LookPath("svnadmin"); e != nil {
+		t.Skip(e)
+	}
+	ctx := t.Context()
+	f, e := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{ShardSize: 4})
+	if e != nil {
+		t.Fatal(e)
+	}
+	for i := svn.Revnum(0); i < 3; i++ {
+		txn, e := f.BeginTxn(ctx, i)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r, e := txn.Root(ctx)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = r.MakeFile(ctx, "/x"+string(rune('a'+i))); e != nil {
+			t.Fatal(e)
+		}
+		if _, e = txn.Commit(ctx, nil, false); e != nil {
+			t.Fatal(e)
+		}
+	}
+	before, err := f.openRevision(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer before.reader.Close()
+	if out, e := exec.Command("svnadmin", "pack", f.path).CombinedOutput(); e != nil {
+		t.Fatalf("%v: %s", e, out)
+	}
+	if _, err := before.readRange(0, 1); err != nil {
+		t.Errorf("in-flight read: %v", err)
+	}
+	if _, e = f.RevisionRoot(ctx, 1); e != nil {
+		t.Error(e)
+	}
+	if err := f.Verify(ctx, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(f.path, "db", "revprops", "0.pack", "manifest")
+	// Apache 1.15 invalidates its local cache, not a revprop-generation file.
+	if out, err := exec.Command("svnadmin", "setrevprop", f.path, "-r2", "oracle", os.DevNull).CombinedOutput(); err != nil {
+		t.Fatalf("setrevprop: %v: %s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(f.path, "db", "revprop-generation")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected generation file: %v", err)
+	}
+	for _, size := range []int{1, 20000} {
+		value := bytes.Repeat([]byte("v"), size)
+		if e = f.ChangeRevisionProp(ctx, 2, "test", value, nil, true); e != nil {
+			t.Fatal(e)
+		}
+		data, e := os.ReadFile(manifest)
+		if e != nil {
+			t.Fatal(e)
+		}
+		want := "1.0\n1.0\n1.0\n"
+		if size > 1 {
+			want = "1.1\n2.1\n3.1\n"
+		}
+		if string(data) != want {
+			t.Errorf("manifest %q, want %q", data, want)
+		}
+		if out, e := exec.Command("svnlook", "propget", "--revprop", "-r2", f.path, "test").Output(); e != nil || !bytes.Equal(out, value) {
+			t.Errorf("svnlook: %v, %d bytes", e, len(out))
+		}
+	}
+	for i := svn.Revnum(1); i <= 3; i++ {
+		props, err := f.RevisionProps(ctx, i)
+		if err != nil || len(props["svn:date"]) == 0 {
+			t.Fatalf("r%d: %v %v", i, props, err)
+		}
+	}
+	if out, e := exec.Command("svnadmin", "verify", "-q", f.path).CombinedOutput(); e != nil {
+		t.Fatalf("%v: %s", e, out)
+	}
+}
+
+func TestUUIDWriteLock(t *testing.T) {
+	f := concurrentRepo(t)
+	err := f.withDBLock(t.Context(), "write-lock", func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		return f.SetUUID(ctx, randomUUID())
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SetUUID bypassed write lock: %v", err)
+	}
+}
