@@ -3,6 +3,7 @@ package repos
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 )
@@ -12,8 +13,9 @@ func TestHookEnvironmentSelection(t *testing.T) {
 	check := func(name string, want ...string) {
 		t.Helper()
 		got, err := repo.hookEnvironment(name)
-		if err != nil || got == nil || !slices.Equal(got, want) {
-			t.Fatalf("%s env %#v: %v, want %v (non-nil)", name, got, err, want)
+		inherit := runtime.GOOS == "windows" && len(want) == 0
+		if err != nil || (got == nil) != inherit || !slices.Equal(got, want) {
+			t.Fatalf("%s env %#v: %v, want %v (inherit=%t)", name, got, err, want, inherit)
 		}
 	}
 	check("pre-commit")

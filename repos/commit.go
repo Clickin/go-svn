@@ -3,11 +3,13 @@ package repos
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
@@ -67,7 +69,38 @@ func (options *CommitOptions) checkAuthz(ctx context.Context, name string, write
 	return svn.ErrAuthzUnreadable
 }
 
-func (repository *Repository) GetCommitEditor(ctx context.Context, options CommitOptions) (delta.Editor, error) {
+// ValidateWriteProp checks client properties (libsvn_repos/fs-wrap.c:206-263).
+func ValidateWriteProp(name string, value []byte) error {
+	if name == "" || strings.ContainsRune(name, 0) {
+		return svn.ErrIncorrectParams
+	}
+	if value == nil || !strings.HasPrefix(name, "svn:") {
+		return nil
+	}
+	if strings.HasPrefix(name, "svn:wc:") || strings.HasPrefix(name, "svn:entry:") {
+		return svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("Storage of non-regular property '%s' is disallowed through the repository interface, and could indicate a bug in your client", name))
+	}
+	if !utf8.Valid(value) {
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("Cannot accept '%s' property because it is not encoded in UTF-8", name))
+	}
+	if bytes.IndexByte(value, '\r') >= 0 {
+		return svn.Wrap(svn.ErrBadPropertyValue, "Invalid property value", svn.NewError(svn.ErrBadPropertyValueEol, fmt.Sprintf("Cannot accept non-LF line endings in '%s' property", name)))
+	}
+	if name == "svn:date" {
+		// libsvn_subr/time.c:145-169 stops at Z; dumps can include a trailing LF.
+		if z := bytes.IndexByte(value, 'Z'); z >= 0 {
+			value = value[:z+1]
+		}
+		if _, err := svn.ParseDate(string(value)); err != nil {
+			return svn.Wrap(svn.ErrBadPropertyValue, "", err)
+		}
+	}
+	return nil
+}
+
+// BeginTxnForCommit starts a HEAD transaction and runs start-commit.
+// libsvn_repos/fs-wrap.c:132-175. The caller owns the returned transaction.
+func (repository *Repository) BeginTxnForCommit(ctx context.Context, options CommitOptions) (fs.Txn, error) {
 	if err := options.checkAuthz(ctx, "", true, false); err != nil {
 		return nil, err
 	}
@@ -83,7 +116,6 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 		options.Properties = maps.Clone(options.Properties)
 		if *repository.user == "" {
 			delete(options.Properties, "svn:author")
-			options.LockTokens = nil
 		} else {
 			if options.Properties == nil {
 				options.Properties = make(svn.Props)
@@ -97,6 +129,32 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 			return nil, err
 		}
 	}
+	author := string(options.Properties["svn:author"])
+	if _, err := repository.RunHook(ctx, "start-commit", []string{repository.path, author, repository.capabilities, transaction.Name()}, nil); err != nil {
+		_ = transaction.Abort(ctx)
+		return nil, err
+	}
+	return transaction, nil
+}
+
+// OpenTxn resumes a named transaction for editing, committing or Abort.
+func (repository *Repository) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
+	opener, ok := repository.fs.(fs.TxnOpener)
+	if !ok {
+		return nil, svn.ErrUnsupportedFeature
+	}
+	return opener.OpenTxn(ctx, name)
+}
+
+func (repository *Repository) GetCommitEditor(ctx context.Context, options CommitOptions) (delta.Editor, error) {
+	if invalidEditPath(options.BasePath) {
+		return nil, svn.ErrFSPathSyntax
+	}
+	transaction, err := repository.BeginTxnForCommit(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	base := transaction.BaseRevision()
 	root, err := transaction.Root(ctx)
 	if err != nil {
 		_ = transaction.Abort(ctx)
@@ -107,28 +165,21 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 		_ = transaction.Abort(ctx)
 		return nil, err
 	}
-	author := string(options.Properties["svn:author"])
-	if _, err := repository.RunHook(ctx, "start-commit", []string{repository.path, author, repository.capabilities, transaction.Name()}, nil); err != nil {
-		_ = transaction.Abort(ctx)
-		return nil, err
-	}
 	return &commitEditor{repository: repository, transaction: transaction, root: root, baseRoot: baseRoot, options: options, base: base, added: make(map[string]bool)}, nil
 }
 
 func (*commitEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
 
 func (editor *commitEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (delta.DirEditor, error) {
+	// An omitted open-root revision means this transaction's HEAD, not a later commit.
+	if revision == svn.InvalidRevnum {
+		revision = editor.base
+	}
 	if editor.done || !revision.IsValid() || revision > editor.base {
 		return nil, fmt.Errorf("%w: invalid commit root revision", svn.ErrIncorrectParams)
 	}
+	// libsvn_repos/commit.c: open_root leaves existence checks to the edit.
 	basePath := cleanCommitPath(editor.options.BasePath)
-	kind, err := editor.root.CheckPath(ctx, basePath)
-	if err != nil {
-		return nil, err
-	}
-	if kind != svn.NodeDir {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, basePath)
-	}
 	return &commitDir{editor: editor, nodePath: basePath, base: revision}, nil
 }
 
@@ -160,29 +211,73 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 		return fmt.Errorf("%w: commit editor complete", svn.ErrIncorrectParams)
 	}
 	editor.done = true
-	if _, err := editor.repository.RunHook(ctx, "pre-commit", []string{editor.repository.path, editor.transaction.Name()}, lockTokenContent(editor.options.LockTokens)); err != nil {
-		_ = editor.transaction.Abort(ctx)
+	info, err := editor.repository.CommitTxn(ctx, editor.transaction, editor.options)
+	if err != nil || editor.options.Callback == nil {
 		return err
+	}
+	return editor.options.Callback(info)
+}
+
+// CommitTxn runs commit hooks and consumes txn. Reopen stale or busy
+// transactions rejected at entry or publication. After publication, failures
+// are warnings on the returned info, never a reason to retry the commit.
+// libsvn_repos/fs-wrap.c:48-126, mod_dav_svn/version.c:1512-1546.
+func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options CommitOptions) (*ra.CommitInfo, error) {
+	// A stale MERGE must not run hooks or abort the newer writer's transaction.
+	if _, err := txn.Root(ctx); err != nil {
+		return nil, err
+	}
+	if repository.user != nil && *repository.user == "" {
+		options.LockTokens = nil
+	}
+	if _, err := repository.RunHook(ctx, "pre-commit", []string{repository.path, txn.Name()}, lockTokenContent(options.LockTokens)); err != nil {
+		// libsvn_fs_fs/transaction.c:1453-1495: abort purges by ID, including edits made while the hook ran.
+		_ = txn.Abort(ctx)
+		return nil, err
+	}
+	props, err := txn.Properties(ctx)
+	if err == nil {
+		for k := range props {
+			if strings.HasPrefix(k, "svn:txn-") {
+				if err = txn.ChangeProperty(ctx, k, nil); err != nil {
+					break
+				}
+			}
+		}
+	}
+	if err != nil {
+		_ = txn.Abort(ctx)
+		return nil, err
 	}
 	commitCtx := ctx
-	if user := editor.repository.user; user != nil {
+	if user := repository.user; user != nil {
 		commitCtx = fsaccess.WithUser(ctx, *user)
 	}
-	revision, fsErr := editor.transaction.Commit(commitCtx, editor.options.LockTokens, editor.options.KeepLocks)
+	revision, fsErr := txn.Commit(commitCtx, options.LockTokens, options.KeepLocks)
 	if !revision.IsValid() {
-		_ = editor.transaction.Abort(ctx)
-		return fsErr
+		if errors.Is(fsErr, svn.ErrFSTxnOutOfDate) || errors.Is(fsErr, svn.ErrFSRepBeingWritten) {
+			// libsvn_repos/fs-wrap.c:96-113: best-effort restoration on failed publication.
+			for k, v := range props {
+				if strings.HasPrefix(k, "svn:txn-") {
+					_ = txn.ChangeProperty(context.WithoutCancel(ctx), k, v)
+				}
+			}
+		} else {
+			_ = txn.Abort(ctx)
+		}
+		return nil, fsErr
 	}
-	_, postCommitErr := editor.repository.RunHook(ctx, "post-commit", []string{editor.repository.path, fmt.Sprint(revision), editor.transaction.Name()}, nil)
-	if editor.options.Callback == nil {
-		return nil
-	}
-	properties, err := editor.repository.RevisionProps(ctx, revision)
+	_, postCommitErr := repository.RunHook(ctx, "post-commit", []string{repository.path, fmt.Sprint(revision), txn.Name()}, nil)
+
+	properties, err := repository.RevisionProps(context.WithoutCancel(ctx), revision)
 	if err != nil {
-		return err
+		properties = props
+		if fsErr == nil {
+			fsErr = err
+		}
 	}
 	date, _ := revisionDate(properties)
-	info := &ra.CommitInfo{Revision: revision, Date: date, Author: string(properties["svn:author"]), ReposRoot: editor.options.RepositoryURL}
+	info := &ra.CommitInfo{Revision: revision, Date: date, Author: string(properties["svn:author"]), ReposRoot: options.RepositoryURL}
 	// libsvn_repos/commit.c:735-795 reports the FS error first, then the hook's own message.
 	if fsErr != nil {
 		info.PostCommitError = "post commit FS processing had error:\n" + fsErr.Error()
@@ -193,7 +288,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 		}
 		info.PostCommitError += postCommitErr.Error()
 	}
-	return editor.options.Callback(info)
+	return info, nil
 }
 
 func (editor *commitEditor) AbortEdit(ctx context.Context) error {
@@ -205,15 +300,20 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 }
 
 func (directory *commitDir) DeleteEntry(ctx context.Context, name string, revision svn.Revnum) error {
-	nodePath := directory.editor.fullPath(name)
-	if directory.editor.options.Authz != nil {
-		kind, err := directory.editor.root.CheckPath(ctx, nodePath)
-		if err != nil {
-			return err
-		}
-		if err := directory.checkEntry(ctx, nodePath, kind == svn.NodeDir); err != nil {
-			return err
-		}
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return err
+	}
+	// libsvn_repos/commit.c: delete_entry treats a missing target as stale.
+	kind, err := directory.editor.root.CheckPath(ctx, nodePath)
+	if err != nil {
+		return err
+	}
+	if err := directory.checkEntry(ctx, nodePath, kind == svn.NodeDir); err != nil {
+		return err
+	}
+	if kind == svn.NodeNone {
+		return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, nodePath)
 	}
 	if err := directory.editor.checkOutOfDate(ctx, nodePath, revision); err != nil {
 		return err
@@ -266,7 +366,10 @@ func (directory *commitDir) add(ctx context.Context, nodePath string, source *de
 }
 
 func (directory *commitDir) AddDirectory(ctx context.Context, name string, source *delta.CopySource) (delta.DirEditor, error) {
-	nodePath := directory.editor.fullPath(name)
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return nil, err
+	}
 	if err := directory.add(ctx, nodePath, source, true); err != nil {
 		return nil, err
 	}
@@ -275,7 +378,10 @@ func (directory *commitDir) AddDirectory(ctx context.Context, name string, sourc
 }
 
 func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revision svn.Revnum) (delta.DirEditor, error) {
-	nodePath := directory.editor.fullPath(name)
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return nil, err
+	}
 	kind, err := directory.editor.root.CheckPath(ctx, nodePath)
 	if err != nil {
 		return nil, err
@@ -304,7 +410,10 @@ func (directory *commitDir) ChangeProp(ctx context.Context, name string, value [
 func (*commitDir) AbsentDirectory(context.Context, string) error { return nil }
 
 func (directory *commitDir) AddFile(ctx context.Context, name string, source *delta.CopySource) (delta.FileEditor, error) {
-	nodePath := directory.editor.fullPath(name)
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return nil, err
+	}
 	if err := directory.add(ctx, nodePath, source, false); err != nil {
 		return nil, err
 	}
@@ -313,7 +422,10 @@ func (directory *commitDir) AddFile(ctx context.Context, name string, source *de
 }
 
 func (directory *commitDir) OpenFile(ctx context.Context, name string, revision svn.Revnum) (delta.FileEditor, error) {
-	nodePath := directory.editor.fullPath(name)
+	nodePath, err := directory.editor.fullPath(name)
+	if err != nil {
+		return nil, err
+	}
 	if err := directory.editor.options.checkAuthz(ctx, nodePath, false, false); err != nil {
 		return nil, err
 	}
@@ -371,17 +483,37 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 	return nil
 }
 
-func (editor *commitEditor) fullPath(name string) string {
-	return cleanCommitPath(path.Join(editor.options.BasePath, name))
+// Never let path.Join resolve a backpath against the session base.
+func invalidEditPath(name string) bool {
+	return strings.ContainsRune(name, 0) || strings.Contains("/"+name+"/", "/../")
 }
+
+func (editor *commitEditor) fullPath(name string) (string, error) {
+	if invalidEditPath(name) {
+		return "", svn.ErrFSPathSyntax
+	}
+	return cleanCommitPath(path.Join(editor.options.BasePath, name)), nil
+}
+
+// StaleNodeError identifies the node that changed since the editor's base revision.
+type StaleNodeError struct {
+	Path string
+	Kind svn.NodeKind
+}
+
+func (e *StaleNodeError) Error() string { return svn.ErrFSOutOfDate.Error() + ": " + e.Path }
+func (e *StaleNodeError) Unwrap() error { return svn.ErrFSOutOfDate }
 
 func (editor *commitEditor) checkOutOfDate(ctx context.Context, nodePath string, revision svn.Revnum) error {
 	if !revision.IsValid() {
 		return nil
 	}
-	for addedPath := range editor.added {
-		if nodePath == addedPath || strings.HasPrefix(nodePath, strings.TrimSuffix(addedPath, "/")+"/") {
+	for p := nodePath; ; p = path.Dir(p) {
+		if editor.added[p] {
 			return nil
+		}
+		if p == "/" {
+			break
 		}
 	}
 	kind, err := editor.baseRoot.CheckPath(ctx, nodePath)
@@ -396,7 +528,7 @@ func (editor *commitEditor) checkOutOfDate(ctx context.Context, nodePath string,
 		return err
 	}
 	if createdRevision > revision {
-		return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, nodePath)
+		return &StaleNodeError{Path: nodePath, Kind: kind}
 	}
 	return nil
 }

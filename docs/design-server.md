@@ -549,7 +549,10 @@ library. No new dependency for P0–P5 beyond bcrypt.
   `authz-db` with `anon-access = none` → auth required; never fall back to open.
 * **Path canonicalisation** before any authz check (`svn/path` canonicalisers,
   reject `..`, control characters, non-UTF-8, `.svn` names not special).
-* **Hooks** run with the `hooks-env` environment only, bounded by a timeout
+* **Hooks** use the hook-specific `hooks-env` section or, failing that,
+  `[default]`. A configured environment replaces the server environment.
+  With neither section populated, hooks inherit the server environment on
+  Windows and start with an empty environment on Unix. Hooks run with a timeout
   (`hook-timeout`, default unlimited to match reference, recommended set) and
   with stdin closed unless the hook consumes it; stderr is relayed to the client
   as the reference does.

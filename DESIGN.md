@@ -590,7 +590,7 @@ documents in §2 are authoritative where they differ.
 | Logging | `log/slog` via `Callbacks.Logger`; protocol tracing at `Debug` level including full ra_svn items and HTTP method/URL/status (never credentials). |
 | Config | Honour `~/.subversion/config` & `servers` (or `--config-dir`), `SVN_SSH`, `SVN_EDITOR` (CLI only), `[miscellany] global-ignores`, `[auto-props]`, `[helpers]` ignored. |
 | Portability | Symlink handling via `os.Readlink/Symlink`; executable bit via `os.Chmod` (no-op on Windows). File locking via `syscall.FcntlFlock` (unix) / `x/sys/windows.LockFileEx` (windows). |
-| Security | Percent-decode and canonicalise URLs before use; reject `..` escapes from relpaths; verify TLS by default; never log secrets; hooks run without inheriting the environment unless `hooks-env` says so; XML decoder configured with `Strict = true`, entity expansion disabled by not setting `Entity`; limit list nesting depth in ra_svn marshaller (e.g. 64) and string lengths against a sane maximum (`64 MiB`) to prevent memory DoS from a hostile server. |
+| Security | Percent-decode and canonicalise URLs before use; reject `..` escapes from relpaths; verify TLS by default; never log secrets; hooks inherit the server environment only on Windows when no `hooks-env` section applies; XML decoder configured with `Strict = true`, entity expansion disabled by not setting `Entity`; limit list nesting depth in ra_svn marshaller (e.g. 64) and string lengths against a sane maximum (`64 MiB`) to prevent memory DoS from a hostile server. |
 | Performance targets | Checkout throughput within 2× of reference `svn` over `svn://` on a 10k-file repo; FSFS read of a 100k-rev repo `log -l 1000` within 2×; svndiff apply ≥ 200 MiB/s. |
 
 ---
