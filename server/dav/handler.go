@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -40,6 +41,7 @@ type Handler struct {
 	DenyRecursiveRoot bool                       // DontDoThat [recursive-actions] / = deny.
 	IndexXSLT         string                     // SVNIndexXSLT stylesheet URI; empty serves HTML directory listings.
 	DisableV2         bool                       // Advertise only HTTPv1 discovery resources.
+	MaxRequestSize    int64                      // Maximum HTTP request body bytes; zero disables the limit.
 	Logger            *slog.Logger               // Optional diagnostics; requests and credentials are not logged.
 }
 
@@ -188,6 +190,9 @@ func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, e
 
 // ServeHTTP opens a separate authenticated RA session for each request.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.MaxRequestSize > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, h.MaxRequestSize)
+	}
 	// httpd.h:197-198 LimitRequestFieldSize; ra_serf/commit.c:1450-1468
 	// retries a DELETE with a lock-token-list body after a 400.
 	for _, v := range r.Header.Values("If") {
@@ -318,6 +323,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if q.started {
 			panic(http.ErrAbortHandler)
 		}
+		var maxBytes *http.MaxBytesError
+		if errors.As(e, &maxBytes) {
+			h.sendHTML(w, r, http.StatusRequestEntityTooLarge, "")
+			return
+		}
 		code, _ := svn.ErrorCode(e)
 		status := 500
 		switch code {
@@ -433,7 +443,8 @@ func (q *request) decode(v any) error {
 
 func decodeXML(d *xml.Decoder, v any) error {
 	if e := d.Decode(v); e != nil {
-		if e == io.EOF {
+		var maxBytes *http.MaxBytesError
+		if e == io.EOF || errors.As(e, &maxBytes) {
 			return e
 		}
 		return svn.ErrIncorrectParams

@@ -2,13 +2,17 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/otuschhoff/go-svn/server/dav"
@@ -26,9 +30,14 @@ func main() {
 	file := flag.String("password-file", "", "htpasswd {SHA} file for Basic authentication")
 	require := flag.Bool("require-user", false, "require Basic authentication for reads as well as writes")
 	config := flag.String("locations", "", "JSON location and redirect configuration (see cmd/gosvn-httpd/README.md)")
+	maxReq := flag.Uint64("max-request-size", 0, "maximum HTTP request body in MiB (0 disables)")
 	var locations []string
 	flag.Func("location", "repeatable /mount=parent:DIR or /mount=repo:DIR", func(s string) error { locations = append(locations, s); return nil })
 	flag.Parse()
+	if *maxReq >= 1<<43 {
+		log.Fatal("--max-request-size out of range")
+	}
+	h.MaxRequestSize = int64(*maxReq << 20)
 	if *require && *file == "" {
 		log.Fatal("--require-user needs --password-file")
 	}
@@ -88,8 +97,23 @@ func main() {
 			handler = configure(*config, h, passwords, mount, mux)
 		}
 	}
-	s := http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 10 * time.Second}
-	log.Fatal(s.ListenAndServe())
+	s := &http.Server{
+		Addr:              *addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s.Shutdown(shutdownCtx)
+	}()
+	if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
 }
 
 const realm = `Basic realm="Subversion Repository"`
@@ -112,7 +136,7 @@ func basic(h dav.Handler, data string, require bool) http.Handler {
 		// a password file is configured (davautocheck.sh:605-609).
 		if !require && r.Header.Get("Authorization") == "" {
 			switch r.Method {
-			case "POST", "PUT", "MKCOL", "DELETE", "COPY", "PROPPATCH", "MERGE", "LOCK", "UNLOCK":
+			case "MKACTIVITY", "CHECKOUT", "POST", "PUT", "MKCOL", "DELETE", "COPY", "PROPPATCH", "MERGE", "LOCK", "UNLOCK":
 			default:
 				h.ServeHTTP(challenge{w}, r)
 				return

@@ -4,6 +4,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/repos"
@@ -28,9 +29,9 @@ func TestBasic(t *testing.T) {
 	}
 	for _, method := range []string{"MKACTIVITY", "CHECKOUT"} {
 		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, httptest.NewRequest(method, "/", nil))
-		if w.Code != 405 {
-			t.Fatalf("%s: %d", method, w.Code)
+		handler.ServeHTTP(w, httptest.NewRequest(method, "/!svn/act/test", nil))
+		if w.Code != 401 || w.Header().Get("WWW-Authenticate") != realm {
+			t.Fatalf("anonymous %s: %d %v", method, w.Code, w.Header())
 		}
 	}
 	for _, tc := range []struct {
@@ -51,5 +52,18 @@ func TestBasic(t *testing.T) {
 		if w.Code != tc.status || (w.Header().Get("WWW-Authenticate") == realm) != (tc.status == 401) {
 			t.Errorf("%q %q: status %d, headers %v", tc.rules, tc.user, w.Code, w.Header())
 		}
+	}
+}
+
+func TestMaxRequestSize(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "repo")
+	if _, e := repos.Create(t.Context(), root, repos.CreateOptions{}); e != nil {
+		t.Fatal(e)
+	}
+	h := &dav.Handler{RootPath: root, MaxRequestSize: 16}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("OPTIONS", "/", strings.NewReader(strings.Repeat("x", 64))))
+	if w.Code != 413 {
+		t.Fatalf("oversized request: got %d, want 413", w.Code)
 	}
 }
