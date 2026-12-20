@@ -22,8 +22,7 @@ type pathInfo struct {
 }
 
 // Report collects an ordered working-copy description, then drives an editor.
-// The stream is a slice: records contain only the reported exceptions, not
-// file data. Keeping typed records avoids spill-file encoding and cleanup.
+// Call FinishReport or AbortReport to release any temporary storage.
 //
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): report_baton_t
 type Report struct {
@@ -34,7 +33,7 @@ type Report struct {
 	text, ignore, copyfrom, switching bool
 	depth                             svn.Depth
 	authz                             func(context.Context, string) (bool, error)
-	paths                             []pathInfo
+	paths                             reportStream
 	done                              bool
 	root                              fs.Root
 	sources                           [4]fs.Root
@@ -106,43 +105,33 @@ func (b *Report) writePathInfo(ctx context.Context, p pathInfo) error {
 		return svn.ErrFSPathSyntax
 	}
 	p.name = path.Join(b.target, p.name)
-	b.paths = append(b.paths, p)
-	return nil
-}
-
-// Ported from subversion/libsvn_repos/reporter.c (1.15.0): read_path_info
-func (b *Report) readPathInfo() *pathInfo {
-	if len(b.paths) == 0 {
-		return nil
-	}
-	p := &b.paths[0]
-	b.paths = b.paths[1:]
-	return p
+	return b.paths.append(p)
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): relevant, any_path_info
 func (b *Report) relevant(prefix string) bool {
-	return len(b.paths) > 0 && (prefix == "" || strings.HasPrefix(b.paths[0].name, prefix+"/"))
+	return b.paths.lookahead != nil && (prefix == "" || strings.HasPrefix(b.paths.lookahead.name, prefix+"/"))
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): fetch_path_info
-func (b *Report) fetchPathInfo(prefix string) (string, *pathInfo) {
-	if !b.relevant(prefix) {
-		return "", nil
-	}
-	rel := strings.TrimPrefix(b.paths[0].name, prefix+"/")
+func (b *Report) fetchPathInfo(prefix string) (string, *pathInfo, error) {
+	info := b.paths.lookahead
+	rel := strings.TrimPrefix(info.name, prefix+"/")
 	name, _, child := strings.Cut(rel, "/")
 	if child {
-		return name, nil
+		return name, nil, nil
 	}
-	return name, b.readPathInfo()
+	return name, info, b.paths.advance()
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): skip_path_info
-func (b *Report) skipPathInfo(prefix string) {
+func (b *Report) skipPathInfo(prefix string) error {
 	for b.relevant(prefix) {
-		b.readPathInfo()
+		if err := b.paths.advance(); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): get_source_root
@@ -174,33 +163,43 @@ func (b *Report) checkAuth(ctx context.Context, name string) (bool, error) {
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_abort_report
 func (b *Report) AbortReport(context.Context) error {
 	b.done = true
-	b.paths = nil
-	return nil
+	return b.paths.close()
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_finish_report, finish_report
-func (b *Report) FinishReport(ctx context.Context) error {
+func (b *Report) FinishReport(ctx context.Context) (err error) {
 	if b.done {
 		return svn.ErrIncorrectParams
 	}
 	b.done = true
-	defer func() { b.paths = nil }()
-	info := b.readPathInfo()
+	defer func() {
+		if closeErr := b.paths.close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	if err = b.paths.rewind(); err != nil {
+		return err
+	}
+	info := b.paths.lookahead
 	if info == nil || info.name != b.target || info.link != "" || !info.rev.IsValid() {
 		return fmt.Errorf("%w: invalid top-level report", svn.ErrReposBadRevisionReport)
 	}
 	rev := info.rev
-	if len(b.paths) > 0 && b.paths[0].name == b.target {
+	if err = b.paths.advance(); err != nil {
+		return err
+	}
+	if next := b.paths.lookahead; next != nil && next.name == b.target {
 		if b.target == "" {
 			return fmt.Errorf("%w: two top-level reports with no target", svn.ErrReposBadRevisionReport)
 		}
-		next := b.readPathInfo()
+		if err = b.paths.advance(); err != nil {
+			return err
+		}
 		if !next.rev.IsValid() {
 			next.depth = info.depth
 		}
 		info = next
 	}
-	var err error
 	b.root, err = b.repo.fs.RevisionRoot(ctx, b.revision)
 	if err != nil {
 		return err
