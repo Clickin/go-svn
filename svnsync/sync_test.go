@@ -72,12 +72,12 @@ func TestMirror(t *testing.T) {
 	dst := m.Destination
 	var log strings.Builder
 	m.Notify = func(s string) { log.WriteString(s) }
-	if _, err := Info(ctx, dst); err == nil {
-		t.Fatal("uninitialized")
+	if _, err := Info(ctx, dst); !errors.Is(err, svn.ErrBadURL) {
+		t.Fatal("uninitialized:", err)
 	}
 	check(t, m.Init(ctx, false))
-	if err := m.Init(ctx, false); err == nil {
-		t.Fatal("double init")
+	if err := m.Init(ctx, false); !errors.Is(err, svn.Code(22)) {
+		t.Fatal("double init:", err)
 	}
 	check(t, m.Sync(ctx))
 	info, err := Info(ctx, dst)
@@ -160,8 +160,8 @@ func TestCapabilitiesAndLocks(t *testing.T) {
 	m := mirror(t)
 	dst := m.Destination
 	m.Destination = noCapabilities{dst}
-	if m.Init(ctx, false) == nil {
-		t.Fatal("unprotected write")
+	if err := m.Init(ctx, false); !errors.Is(err, svn.ErrUnsupportedFeature) {
+		t.Fatal("unprotected write:", err)
 	}
 	m.Destination = dst
 	check(t, m.Source.Reparent(ctx, "mem://source/trunk"))
