@@ -206,6 +206,25 @@ func TestRepCachePublication(t *testing.T) {
 	checkEmpty()
 }
 
+func TestRepCacheFailedRollback(t *testing.T) {
+	f := concurrentRepo(t)
+	defer f.Close()
+	ctx := t.Context()
+	tx := &Transaction{filesystem: f}
+	txnOK(t, tx.cacheReps(ctx, nil))
+	old := f.cache
+	// SQLite aborts the transaction itself, so the explicit rollback fails.
+	_, err := old.Exec("CREATE TRIGGER reject BEFORE INSERT ON rep_cache BEGIN SELECT RAISE(ROLLBACK, 'rejected'); END")
+	txnOK(t, err)
+	if err = tx.cacheReps(ctx, []*Representation{{Revision: 1}}); err == nil || f.cache != nil || old.Ping() == nil {
+		t.Fatal("failed rollback did not invalidate connection", err)
+	}
+	txnOK(t, tx.cacheReps(ctx, nil))
+	if f.cache == nil || f.cache == old {
+		t.Fatal("cache not reopened")
+	}
+}
+
 func TestRepCacheConcurrentApache(t *testing.T) {
 	if _, err := exec.LookPath("svnmucc"); err != nil {
 		t.Skip(err)

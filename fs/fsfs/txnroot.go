@@ -34,6 +34,7 @@ type txnNode struct {
 	createdPath     string
 	children        map[string]*txnNode
 	childrenReady   bool
+	lazy            bool
 	properties      svn.Props
 	propsReady      bool
 	text            *Representation
@@ -296,7 +297,7 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 
 // Keep seekable source views and unfinished deltas in the txn directory.
 // Handlers may be abandoned without Close, so keep no open descriptors.
-func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (delta.WindowHandler, error) {
+func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (handler delta.WindowHandler, err error) {
 	t := root.transaction
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -312,7 +313,12 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	if err != nil {
 		return nil, err
 	}
-	h.base = base.Name()
+	h.base = base
+	defer func() {
+		if handler == nil {
+			h.cleanup()
+		}
+	}()
 	var out io.Writer = base
 	var digest hash.Hash
 	if checksum != nil {
@@ -324,16 +330,12 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 		case svn.ChecksumFNV1a32:
 			digest = fnv.New32a()
 		default:
-			base.Close()
 			return nil, svn.ErrChecksumMismatch
 		}
 		out = io.MultiWriter(base, digest)
 	}
 	counted := &countingWriter{writer: out}
 	err = t.fileContents(ctx, node, counted)
-	if closeErr := base.Close(); err == nil {
-		err = closeErr
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -348,20 +350,33 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 }
 
 type txnWindowHandler struct {
-	root               *TxnRoot
-	ctx                context.Context
-	base, target, path string
-	size               int64
-	closed             bool
+	root         *TxnRoot
+	ctx          context.Context
+	base         *os.File
+	target, path string
+	size         int64
+	closed       bool
 }
 
-func (h *txnWindowHandler) Window(w *delta.Window) error {
+func (h *txnWindowHandler) cleanup() {
+	h.closed = true
+	h.base.Close()
+	os.Remove(h.base.Name())
+	os.Remove(h.target)
+}
+
+func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 	if w == nil {
 		return h.Close()
 	}
 	if h.closed {
 		return fmt.Errorf("text delta is closed")
 	}
+	defer func() {
+		if err != nil {
+			h.cleanup()
+		}
+	}()
 	if err := h.ctx.Err(); err != nil {
 		return err
 	}
@@ -370,13 +385,7 @@ func (h *txnWindowHandler) Window(w *delta.Window) error {
 	}
 	source := make([]byte, w.SourceLength)
 	if len(source) > 0 {
-		f, err := os.Open(h.base)
-		if err != nil {
-			return err
-		}
-		_, err = f.ReadAt(source, w.SourceOffset)
-		f.Close()
-		if err != nil {
+		if _, err = h.base.ReadAt(source, w.SourceOffset); err != nil {
 			return err
 		}
 	}
@@ -391,9 +400,7 @@ func (h *txnWindowHandler) Close() error {
 	if h.closed {
 		return fmt.Errorf("text delta is already closed")
 	}
-	h.closed = true
-	defer os.Remove(h.base)
-	defer os.Remove(h.target)
+	defer h.cleanup()
 	f, err := os.Open(h.target)
 	if err != nil {
 		return err
@@ -427,6 +434,16 @@ func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*
 		if current == nil {
 			return nil, ancestors, nil
 		}
+		if current.lazy {
+			child, err := current.base.filesystem.readNode(current.baseNode.ID)
+			if err != nil {
+				return nil, nil, err
+			}
+			if child.Kind != current.kind {
+				return nil, nil, svn.ErrFSCorrupt
+			}
+			current.baseNode, current.lazy = child, false
+		}
 	}
 	return current, ancestors, nil
 }
@@ -452,18 +469,15 @@ func (node *txnNode) loadChildren(ctx context.Context) error {
 	}
 	node.children = make(map[string]*txnNode, len(entries))
 	for name, entry := range entries {
-		child, err := node.base.filesystem.readNode(entry.id)
-		if err != nil {
-			return err
-		}
-		node.children[name] = node.immutableChild(name, child)
+		node.children[name] = node.immutableChild(name, entry)
 	}
 	node.childrenReady = true
 	return nil
 }
 
-func (node *txnNode) immutableChild(name string, child NodeRevision) *txnNode {
-	n := newTxnNode(node.base, path.Join(node.basePath, name), child)
+func (node *txnNode) immutableChild(name string, entry directoryEntry) *txnNode {
+	n := newTxnNode(node.base, path.Join(node.basePath, name), NodeRevision{ID: entry.id, Kind: entry.kind})
+	n.lazy = true
 	n.createdPath = path.Join(node.createdPath, name)
 	return n
 }

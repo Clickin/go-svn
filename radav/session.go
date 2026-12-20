@@ -98,7 +98,8 @@ func (session *Session) RepositoryRoot(context.Context) (string, error) {
 }
 func (session *Session) UUID(context.Context) (string, error) { return session.info.UUID, nil }
 func (session *Session) HasCapability(_ context.Context, capability ra.Capability) (bool, error) {
-	return session.info.Capabilities[capability], nil
+	// libsvn_ra_serf/options.c:701: both commit protocols accept revprops.
+	return capability == ra.CapabilityCommitRevprops || session.info.Capabilities[capability], nil
 }
 func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) {
 	if !session.info.Youngest.IsValid() {

@@ -247,11 +247,7 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 			src, dst := path.Join(source, name), path.Join(dest, name)
 			var child *txnNode
 			if entry.id.Revision.IsValid() {
-				rev, err := t.filesystem.readNode(entry.id)
-				if err != nil {
-					return nil, err
-				}
-				child = n.immutableChild(name, rev)
+				child = n.immutableChild(name, entry)
 			} else {
 				rev, err := t.readMutable(entry.id)
 				if err != nil {

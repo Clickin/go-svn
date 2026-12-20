@@ -83,7 +83,7 @@ func BenchmarkCheckout(b *testing.B) {
 
 func TestCheckoutReusesIndex(t *testing.T) {
 	f := checkoutRepo(t, 48)
-	// Go's writer emits one L2P page. Both header and decoded offsets
+	// This revision fits in one L2P page. Both header and decoded offsets
 	// must survive the entire walk, including independent RevisionRoots.
 	file, err := f.openRevision(1)
 	if err != nil {

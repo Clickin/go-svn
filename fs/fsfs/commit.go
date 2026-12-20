@@ -432,8 +432,12 @@ func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
 		return data.Bytes(), nil
 	}
 	l2pOffset := start + int64(data.Len())
-	l2p := encodeL2P(builder.revision, locations)
-	p2l := encodeP2L(builder.revision, l2pOffset, entries)
+	config := defaultConfig(8)
+	if builder.transaction != nil {
+		config = builder.transaction.filesystem.config
+	}
+	l2p := encodeL2P(builder.revision, locations, config.L2PPageSize)
+	p2l := encodeP2L(builder.revision, l2pOffset, entries, config.P2LPageSize)
 	data.Write(l2p)
 	p2lOffset := start + int64(data.Len())
 	data.Write(p2l)
@@ -447,47 +451,63 @@ func (builder *commitBuilder) revisionSuffix() ([]byte, error) {
 	return data.Bytes(), nil
 }
 
-func encodeL2P(revision svn.Revnum, locations map[int64]int64) []byte {
+func encodeL2P(revision svn.Revnum, locations map[int64]int64, pageSize int64) []byte {
 	maximum := int64(0)
 	for item := range locations {
 		if item > maximum {
 			maximum = item
 		}
 	}
-	var page bytes.Buffer
-	var previous int64
-	for item := int64(0); item <= maximum; item++ {
-		offset := int64(-1)
-		if value, found := locations[item]; found {
-			offset = value
-		}
-		current := offset + 1
-		writeSigned(&page, current-previous)
-		previous = current
-	}
-	var index bytes.Buffer
+	// index.c:845-860: offsets are delta-coded independently per page.
+	pages := maximum/pageSize + 1
+	var index, page bytes.Buffer
 	index.WriteString("L2P-INDEX\n")
 	writeUnsigned(&index, uint64(revision))
-	writeUnsigned(&index, nextPowerOfTwo(uint64(maximum+1)))
+	writeUnsigned(&index, uint64(pageSize))
 	writeUnsigned(&index, 1)
-	writeUnsigned(&index, 1)
-	writeUnsigned(&index, 1)
-	writeUnsigned(&index, uint64(page.Len()))
-	writeUnsigned(&index, uint64(maximum+1))
+	writeUnsigned(&index, uint64(pages))
+	writeUnsigned(&index, uint64(pages))
+	for first := int64(0); first <= maximum; first += pageSize {
+		size := min(pageSize, maximum+1-first)
+		start := page.Len()
+		var previous int64
+		for item := first; item < first+size; item++ {
+			var current int64
+			if offset, ok := locations[item]; ok {
+				current = offset + 1
+			}
+			writeSigned(&page, current-previous)
+			previous = current
+		}
+		writeUnsigned(&index, uint64(page.Len()-start))
+		writeUnsigned(&index, uint64(size))
+	}
 	index.Write(page.Bytes())
 	return index.Bytes()
 }
 
-func encodeP2L(revision svn.Revnum, dataSize int64, entries []p2lEntry) []byte {
-	pageSize := nextPowerOfTwo(uint64(max(dataSize, 1)))
-	if pageSize < 1<<20 {
-		pageSize = 1 << 20
-	}
-	entries = append(entries, p2lEntry{offset: dataSize, size: int64(pageSize) - dataSize, revision: revision})
-	var page bytes.Buffer
-	writeUnsigned(&page, 0)
+func encodeP2L(revision svn.Revnum, dataSize int64, entries []p2lEntry, pageSize int64) []byte {
+	pages := (dataSize-1)/pageSize + 1
+	entries = append(entries, p2lEntry{offset: dataSize, size: pages*pageSize - dataSize, revision: revision})
+	var index, page bytes.Buffer
+	index.WriteString("P2L-INDEX\n")
+	writeUnsigned(&index, uint64(revision))
+	writeUnsigned(&index, uint64(dataSize))
+	writeUnsigned(&index, uint64(pageSize))
+	writeUnsigned(&index, uint64(pages))
+	start, end := 0, pageSize
 	lastCompound, lastRevision := int64(0), int64(revision)
 	for _, entry := range entries {
+		// index.c:2043-2063: an item belongs to the page where it ends.
+		for entry.offset+entry.size > end {
+			writeUnsigned(&index, uint64(page.Len()-start))
+			start = page.Len()
+			end += pageSize
+		}
+		if page.Len() == start {
+			writeUnsigned(&page, uint64(entry.offset))
+			lastCompound, lastRevision = 0, int64(revision)
+		}
 		writeUnsigned(&page, uint64(entry.size))
 		compound := entry.item*8 + int64(entry.kind)
 		writeSigned(&page, compound-lastCompound)
@@ -495,13 +515,7 @@ func encodeP2L(revision svn.Revnum, dataSize int64, entries []p2lEntry) []byte {
 		writeUnsigned(&page, uint64(entry.checksum))
 		lastCompound, lastRevision = compound, int64(entry.revision)
 	}
-	var index bytes.Buffer
-	index.WriteString("P2L-INDEX\n")
-	writeUnsigned(&index, uint64(revision))
-	writeUnsigned(&index, uint64(dataSize))
-	writeUnsigned(&index, pageSize)
-	writeUnsigned(&index, 1)
-	writeUnsigned(&index, uint64(page.Len()))
+	writeUnsigned(&index, uint64(page.Len()-start))
 	index.Write(page.Bytes())
 	return index.Bytes()
 }
@@ -520,14 +534,6 @@ func writeSigned(writer *bytes.Buffer, value int64) {
 		encoded = uint64(-value<<1 - 1)
 	}
 	writeUnsigned(writer, encoded)
-}
-
-func nextPowerOfTwo(value uint64) uint64 {
-	result := uint64(1)
-	for result < value {
-		result <<= 1
-	}
-	return result
 }
 
 func sortedTxnChildren(children map[string]*txnNode) []string {

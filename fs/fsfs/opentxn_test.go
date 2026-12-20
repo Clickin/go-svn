@@ -258,8 +258,8 @@ func TestOpenTxnInterruptedProto(t *testing.T) {
 	txnOK(t, err)
 	txnOK(t, r.MakeFile(ctx, "/a"))
 	txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("first")))
-	if tx.(*Transaction).cache != nil {
-		t.Fatal("rep-cache still open before transaction handoff")
+	if f.cache == nil {
+		t.Fatal("expected filesystem to retain rep-cache across transaction handoff")
 	}
 	file := tx.(*Transaction).protorevPath()
 	txnOK(t, appendFile(file, []byte("partial delta")))

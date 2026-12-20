@@ -84,6 +84,14 @@ func Open(ctx context.Context, repositoryPath string) (*Repository, error) {
 	return &Repository{path: filesystem.Path(), fs: filesystem}, nil
 }
 
+// Close releases storage resources shared with views of this repository.
+func (repository *Repository) Close() error {
+	if closer, ok := repository.fs.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
 func (repository *Repository) Path() string { return repository.path }
 
 func (repository *Repository) URL() string {

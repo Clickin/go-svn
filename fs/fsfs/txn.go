@@ -3,7 +3,6 @@ package fsfs
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -28,7 +27,6 @@ type Transaction struct {
 	nextNode   int64
 	protoSize  int64
 	entries    []p2lEntry
-	cache      *sql.DB
 	textReps   map[string]repCandidate
 	nextCopy   int64
 	changeSize int64
@@ -214,7 +212,6 @@ func (transaction *Transaction) create(ctx context.Context) error {
 func (transaction *Transaction) withLock(ctx context.Context, action func() error) error {
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
-	defer transaction.closeRepCache()
 	// transaction.c:303-353: fail rather than wait for another writer.
 	return transaction.filesystem.withRepoLock(ctx, transaction.protoRelative()+"-lock", true, func() error {
 		if transaction.legacyChanges != nil {
@@ -299,6 +296,10 @@ func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
 }
 
 func replaceFile(name string, data []byte, mode os.FileMode) error {
+	return replaceFileAtomic(name, data, mode, true)
+}
+
+func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) error {
 	dir := filepath.Dir(name)
 	info, err := os.Stat(name)
 	if err != nil && !os.IsNotExist(err) {
@@ -317,7 +318,7 @@ func replaceFile(name string, data []byte, mode os.FileMode) error {
 	if err == nil && info != nil {
 		err = temporary.Chmod(info.Mode().Perm())
 	}
-	if err == nil {
+	if err == nil && flush {
 		err = syncFile(temporary)
 	}
 	if closeErr := temporary.Close(); err == nil {
