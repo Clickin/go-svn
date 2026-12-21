@@ -1,0 +1,297 @@
+version: "2"
+
+run:
+  timeout: 5m
+  modules-download-mode: readonly
+
+formatters:
+  enable:
+    - gofumpt # Stricter formatting than gofmt
+    - gci     # Deterministic import grouping (stdlib, 3rd-party, otuschhoff, local go-svn)
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/otuschhoff)
+        - prefix(github.com/otuschhoff/go-svn)
+  exclusions:
+    generated: lax
+    paths:
+      - vendor$
+      - testdata$
+
+linters:
+  default: none # Explicit allowlist prevents surprise breakage on upgrades
+  enable:
+    # Correctness, Errors & Type Safety
+    - govet
+    - staticcheck
+    - errcheck
+    - errorlint
+    - wrapcheck
+    - exhaustive
+    - gochecksumtype
+    - exhaustruct_v5
+    - nilerr
+    - nilnesserr
+    - forcetypeassert
+    - copyloopvar
+    - durationcheck
+
+    # Readability, Simplicity & Local Reasoning
+    - gocognit
+    - nestif
+    - gochecknoglobals
+    - gochecknoinits
+    - nonamedreturns
+    - nakedret
+    - interfacebloat
+    - ireturn
+    - revive
+    - gocritic
+
+    # Architecture, Security, Resources & Hygiene
+    - depguard
+    - gomodguard_v2
+    - gomoddirectives
+    - forbidigo
+    - gosec
+    - bodyclose
+    - sqlclosecheck
+    - rowserrcheck
+    - sloglint
+    - unused
+    - ineffassign
+    - unparam
+    - unconvert
+    - nolintlint
+
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment # Avoid premature struct-layout micro-optimization
+
+    errcheck:
+      exclude-functions:
+        # Formatted output to caller-supplied writers in CLI usage/diagnostic text.
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        # Read-only handles: a failed Close after successful reads carries no data.
+        - (*os.File).Close
+        - (*os.Root).Close
+        - (io.ReadCloser).Close
+        - (io/fs.File).Close
+
+    gocognit:
+      min-complexity: 15 # Keeps functions easy to read in a single screen
+
+    nestif:
+      min-complexity: 4  # Encourages early-return guard clauses
+
+    interfacebloat:
+      max: 5 # Enforces small, focused interfaces
+
+    ireturn:
+      allow:
+        - anon
+        - error
+        - empty
+        - stdlib
+        - generic
+        - github.com/otuschhoff/go-svn/auth.Provider
+        - github.com/otuschhoff/go-svn/delta.Editor
+        - github.com/otuschhoff/go-svn/delta.DirEditor
+        - github.com/otuschhoff/go-svn/delta.FileEditor
+        - github.com/otuschhoff/go-svn/delta.WindowReader
+        - github.com/otuschhoff/go-svn/delta.WindowHandler
+        - github.com/otuschhoff/go-svn/fs.FS
+        - github.com/otuschhoff/go-svn/fs.TxnOpener
+        - github.com/otuschhoff/go-svn/fs.Txn
+        - github.com/otuschhoff/go-svn/fs.TxnRoot
+        - github.com/otuschhoff/go-svn/fs.Root
+        - github.com/otuschhoff/go-svn/ra.Session
+        - github.com/otuschhoff/go-svn/ra.Reporter
+
+    exhaustive:
+      default-signifies-exhaustive: false # Forces every enum case to be listed
+
+    gochecksumtype:
+      default-signifies-exhaustive: false
+
+    exhaustruct_v5:
+      explicit-mode: true # Only enforces structs annotated with //exhaustruct:enforce
+
+    nolintlint:
+      require-explanation: true # Forces a reason on every //nolint comment
+      require-specific: true    # Bans blanket //nolint without a linter name
+
+    forbidigo:
+      forbid:
+        - pattern: '^fmt\.Print.*$'
+          msg: "Write to an explicit io.Writer (e.g. fmt.Fprint*) instead of stdout"
+
+    gomoddirectives:
+      replace-local: false
+      exclude-forbidden: false
+
+    gosec:
+      excludes:
+        # Subversion wire protocols and on-disk formats mandate MD5 and SHA-1
+        # for content checksums, auth realm hashes, CRAM-MD5, and HTTP Digest.
+        - G401
+        - G501
+        - G505
+
+    depguard:
+      rules:
+        main:
+          deny:
+            - pkg: "io/ioutil"
+              desc: "Deprecated; use io and os packages"
+            - pkg: "math/rand$"
+              desc: "Use math/rand/v2 or crypto/rand"
+        svn_isolation:
+          files:
+            - "**/svn/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/otuschhoff/go-svn/delta"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/mergeinfo"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/props"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/config"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/auth"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/fs"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/repos"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/ra"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/radav"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/rasvn"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/wc"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/client"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/server"
+              desc: "L0 svn packages must not depend on upper layers"
+            - pkg: "github.com/otuschhoff/go-svn/svnsync"
+              desc: "L0 svn packages must not depend on upper layers"
+        delta_isolation:
+          files:
+            - "**/delta/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/otuschhoff/go-svn/fs"
+              desc: "delta must stay below fs/repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/repos"
+              desc: "delta must stay below fs/repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/ra"
+              desc: "delta must stay below fs/repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/radav"
+              desc: "delta must stay below fs/repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/rasvn"
+              desc: "delta must stay below fs/repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/wc"
+              desc: "delta must stay below fs/repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/client"
+              desc: "delta must stay below fs/repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/server"
+              desc: "delta must stay below fs/repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/svnsync"
+              desc: "delta must stay below fs/repos/ra/wc/client/server"
+        fs_isolation:
+          files:
+            - "**/fs/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/otuschhoff/go-svn/repos"
+              desc: "fs must remain independent of repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/ra"
+              desc: "fs must remain independent of repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/radav"
+              desc: "fs must remain independent of repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/rasvn"
+              desc: "fs must remain independent of repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/wc"
+              desc: "fs must remain independent of repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/client"
+              desc: "fs must remain independent of repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/server"
+              desc: "fs must remain independent of repos/ra/wc/client/server"
+            - pkg: "github.com/otuschhoff/go-svn/svnsync"
+              desc: "fs must remain independent of repos/ra/wc/client/server"
+        ra_isolation:
+          files:
+            - "**/ra/**"
+            - "**/radav/**"
+            - "**/rasvn/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/otuschhoff/go-svn/wc"
+              desc: "RA layers must not depend on wc, client, server, or svnsync"
+            - pkg: "github.com/otuschhoff/go-svn/client"
+              desc: "RA layers must not depend on wc, client, server, or svnsync"
+            - pkg: "github.com/otuschhoff/go-svn/server"
+              desc: "RA layers must not depend on wc, client, server, or svnsync"
+            - pkg: "github.com/otuschhoff/go-svn/svnsync"
+              desc: "RA layers must not depend on wc, client, server, or svnsync"
+        wc_isolation:
+          files:
+            - "**/wc/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/otuschhoff/go-svn/client"
+              desc: "wc must not depend on client, fs, repos, server, or svnsync"
+            - pkg: "github.com/otuschhoff/go-svn/fs"
+              desc: "wc must not depend on client, fs, repos, server, or svnsync"
+            - pkg: "github.com/otuschhoff/go-svn/repos"
+              desc: "wc must not depend on client, fs, repos, server, or svnsync"
+            - pkg: "github.com/otuschhoff/go-svn/server"
+              desc: "wc must not depend on client, fs, repos, server, or svnsync"
+            - pkg: "github.com/otuschhoff/go-svn/svnsync"
+              desc: "wc must not depend on client, fs, repos, server, or svnsync"
+        server_isolation:
+          files:
+            - "**/server/**"
+            - "!**/*_test.go"
+          deny:
+            - pkg: "github.com/otuschhoff/go-svn/wc"
+              desc: "server packages must not depend on wc or client"
+            - pkg: "github.com/otuschhoff/go-svn/client"
+              desc: "server packages must not depend on wc or client"
+
+  exclusions:
+    generated: lax
+    paths:
+      - vendor$
+      - testdata$
+    rules:
+      # Backend and RA scheme packages register themselves via init() (database/sql pattern).
+      - path: '^(fs/fsfs/open|ra/ralocal/session|radav/session|rasvn/session)\.go$'
+        linters:
+          - gochecknoinits
+      # Internal packages do not require godoc comments on every exported symbol.
+      - path: '^internal/'
+        linters:
+          - revive
+        text: '^exported:'
+      # Relax complexity, global-table, error-wrapping, and test-assertion rules in test files
+      - path: _test\.go
+        linters:
+          - gocognit
+          - gochecknoglobals
+          - wrapcheck
+          - exhaustruct_v5
+          - forbidigo
+          - forcetypeassert
+          - unparam
