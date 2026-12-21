@@ -19,6 +19,7 @@ import (
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -360,7 +361,7 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 			return err
 		}
 		name := "/" + fullPath
-		match := matches(patterns, name[strings.LastIndexByte(name, '/')+1:])
+		match := svnutf.Matches(patterns, name)
 		if !match && kind == svn.NodeFile {
 			return nil
 		}
@@ -726,18 +727,6 @@ func relativeURL(root, raw string) (string, bool) {
 		return "", false
 	}
 	return rel, true
-}
-
-func matches(patterns []string, name string) bool {
-	if len(patterns) == 0 {
-		return true
-	}
-	for _, pattern := range patterns {
-		if matched, _ := path.Match(pattern, name); matched {
-			return true
-		}
-	}
-	return false
 }
 
 var _ ra.Session = (*Session)(nil)

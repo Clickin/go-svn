@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -220,7 +221,7 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if relative != "" && matches(patterns, relative) {
+		if relative != "" && svnutf.Matches(patterns, relative) {
 			dirent := maskDirent(nodeDirent(relative, current), fields)
 			if err := handler(relative, &dirent); err != nil {
 				return err
@@ -964,20 +965,6 @@ func maskDirent(value svn.Dirent, fields svn.DirentFields) svn.Dirent {
 		value.LastAuthor = ""
 	}
 	return value
-}
-func matches(patterns []string, name string) bool {
-	if len(patterns) == 0 {
-		return true
-	}
-	for _, pattern := range patterns {
-		if ok, _ := path.Match(pattern, name); ok {
-			return true
-		}
-		if ok, _ := path.Match(pattern, path.Base(name)); ok {
-			return true
-		}
-	}
-	return false
 }
 func resolveRevision(value, fallback svn.Revnum) svn.Revnum {
 	if value.IsValid() {
