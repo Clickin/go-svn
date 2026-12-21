@@ -157,6 +157,8 @@ func TestDefaultTemplatesParse(t *testing.T) {
 }
 
 func TestParseReferenceTemplates(t *testing.T) {
+	t.Setenv("LC_ALL", "C")
+	t.Setenv("LANG", "C")
 	svnPath, err := exec.LookPath("svn")
 	if err != nil {
 		t.Skip("svn executable is unavailable")

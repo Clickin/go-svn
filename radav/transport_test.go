@@ -3,6 +3,9 @@ package radav
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +18,17 @@ import (
 	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/ra"
 )
+
+func TestTrustRequiresEveryFailure(t *testing.T) {
+	server := httptest.NewTLSServer(http.NotFoundHandler())
+	defer server.Close()
+	v := certificateVerifier{host: "192.0.2.1", roots: x509.NewCertPool()}
+	err := v.verifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{server.Certificate()}})
+	var trust *certificateTrustError
+	if !errors.As(err, &trust) || trust.failures != sslCNMismatch|sslUnknownCA {
+		t.Fatal(err)
+	}
+}
 
 func TestTLSTrustPromptIsCachedForSession(t *testing.T) {
 	var prompts atomic.Int32
@@ -30,7 +44,7 @@ func TestTLSTrustPromptIsCachedForSession(t *testing.T) {
 		_, _ = writer.Write([]byte("trusted"))
 	}))
 	defer server.Close()
-	callbacks := &ra.Callbacks{Config: config.New()}
+	callbacks := &ra.Callbacks{}
 	callbacks.Auth.Prompt.SSLServerTrust = func(_ context.Context, _ string, failures uint32, certificate string, _ bool) (*auth.Credentials, error) {
 		prompts.Add(1)
 		if failures&sslUnknownCA == 0 || certificate == "" {

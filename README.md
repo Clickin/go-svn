@@ -34,7 +34,16 @@ gosvn log --xml https://svn.example.com/repos/project/trunk
 Run `gosvn help` or `gosvn help COMMAND` for the supported command surface.
 Authentication can come from `--username` and `--password`, the Subversion auth
 cache, or a terminal prompt. Use `--non-interactive` in automation and pass
-`--no-auth-cache` when credentials must not be persisted.
+`--no-auth-cache` when credentials must not be persisted (like Apache `svn`,
+this still reads existing cached credentials).
+
+**Change for embedders:** Library sessions no longer load user configuration
+or register a disk auth provider automatically. To opt into the same defaults
+as `gosvn` and `gosvnsync`, call `cfg, err := config.Load("")` (or pass a
+config directory), check the error, then pass
+`&ra.Callbacks{Config: cfg, Auth: auth.NewCommandLineBaton(cfg, false)}` to
+`ra.Open`. Pass `true` for `--no-auth-cache` semantics (read but do not save).
+`DisableDiskCache` is deprecated and ignored.
 
 ## Libraries
 

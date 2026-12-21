@@ -14,8 +14,53 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/auth"
+	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestDAVDiskAuthentication(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pw, ok := r.BasicAuth()
+		if !ok || user != "alice" || pw != "correct" {
+			w.Header().Set("WWW-Authenticate", `Basic realm="repo"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	cfg, err := config.Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ApplyOverride("servers:global:store-plaintext-passwords=yes"); err != nil {
+		t.Fatal(err)
+	}
+	for _, pw := range []string{"wrong", "correct", ""} {
+		b, err := auth.NewCommandLineBaton(cfg, false).ForSession(cfg, "localhost")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pw != "" {
+			b.DefaultUsername = "alice"
+			b.DefaultPassword = &pw
+		}
+		c := http.Client{Transport: newAuthRoundTripper(http.DefaultTransport, &b)}
+		res, err := c.Get(server.URL)
+		if res != nil {
+			drainAndClose(res.Body)
+		}
+		disk := b.Providers[0].(*auth.DiskProvider)
+		_, readErr := disk.Get(t.Context(), auth.Simple, "<"+server.URL+"> repo", "alice")
+		if pw == "wrong" {
+			if err == nil || readErr == nil {
+				t.Fatal("rejected credentials persisted")
+			}
+		} else if err != nil || readErr != nil {
+			t.Fatal(err, readErr)
+		}
+	}
+}
 
 func TestAuthRoundTripperBasicCachesByOrigin(t *testing.T) {
 	var challenged atomic.Int32
@@ -31,7 +76,10 @@ func TestAuthRoundTripperBasicCachesByOrigin(t *testing.T) {
 	defer server.Close()
 
 	var prompted atomic.Int32
-	baton := &auth.Baton{Prompt: auth.Prompt{Simple: func(context.Context, string, string, bool) (*auth.Credentials, error) {
+	baton := &auth.Baton{Prompt: auth.Prompt{Simple: func(_ context.Context, realm, _ string, _ bool) (*auth.Credentials, error) {
+		if realm != "<"+server.URL+"> repository" {
+			t.Errorf("DAV realm = %q", realm)
+		}
 		prompted.Add(1)
 		return &auth.Credentials{Username: "user", Password: "pass"}, nil
 	}}}

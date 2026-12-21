@@ -10,7 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -86,6 +89,12 @@ func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.R
 		if response.StatusCode != http.StatusUnauthorized && !proxy {
 			if originState != nil {
 				roundTripper.applyNextNonce(response, originState, false)
+				if response.StatusCode < 400 && originState.credentials.MaySave {
+					roundTripper.auth.Accepted(request.Context(), originState.credentials)
+					saved := *originState.credentials
+					saved.MaySave = false
+					originState.credentials = &saved
+				}
 				roundTripper.remember(originKey, originState)
 			}
 			if proxyState != nil {
@@ -110,7 +119,7 @@ func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.R
 			if state != nil && state.credentials != nil {
 				rejected[proxy] = append(rejected[proxy], state.credentials)
 			}
-			credentials, credentialErr := roundTripper.credentials(request.Context(), request, challenge, rejected[proxy])
+			credentials, credentialErr := roundTripper.credentials(request.Context(), request, challenge, proxy, rejected[proxy])
 			if credentialErr != nil {
 				if errors.Is(credentialErr, svn.ErrAuthnProvidersExhausted) || errors.Is(credentialErr, svn.ErrAuthnNoProvider) || errors.Is(credentialErr, svn.ErrAuthnCredsUnavailable) {
 					drainAndClose(response.Body)
@@ -159,12 +168,28 @@ func (roundTripper *authRoundTripper) originLock(key string) *sync.Mutex {
 	return lock
 }
 
-func (roundTripper *authRoundTripper) credentials(ctx context.Context, request *http.Request, challenge authChallenge, rejected []*auth.Credentials) (*auth.Credentials, error) {
+func (roundTripper *authRoundTripper) credentials(ctx context.Context, request *http.Request, challenge authChallenge, proxy bool, rejected []*auth.Credentials) (*auth.Credentials, error) {
 	if roundTripper.auth == nil {
 		return nil, svn.ErrAuthnNoProvider
 	}
-	realm := "<" + request.URL.Scheme + "://" + request.URL.Host + "> " + challenge.parameters["realm"]
-	return roundTripper.auth.GetCredentialsAfter(ctx, auth.Simple, realm, "", rejected...)
+	realm := "<" + serverRealm(request.URL) + "> " + challenge.parameters["realm"]
+	baton := *roundTripper.auth
+	for redirect := request.Response; redirect != nil && redirect.Request != nil; redirect = redirect.Request.Response {
+		u := redirect.Request.URL
+		if authOriginKey(u.Scheme, u.Host) != authOriginKey(request.URL.Scheme, request.URL.Host) {
+			baton.DefaultPassword = nil
+			baton.DefaultUsername = ""
+			break
+		}
+	}
+	if proxy {
+		// A proxy must not be able to select the origin's on-disk realm.
+		baton.DefaultPassword = nil
+		baton.DefaultUsername = ""
+		baton.Providers = slices.DeleteFunc(slices.Clone(baton.Providers), func(p auth.Provider) bool { _, ok := p.(*auth.DiskProvider); return ok })
+		baton.NoAuthCache = true
+	}
+	return baton.GetCredentialsAfter(ctx, auth.Simple, realm, "", rejected...)
 }
 
 func (roundTripper *authRoundTripper) authorize(request *http.Request, state *authState, proxy bool) error {
@@ -247,6 +272,18 @@ func cloneAuthRequest(request *http.Request) (*http.Request, error) {
 		clone.Body = body
 	}
 	return clone, nil
+}
+
+func serverRealm(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return u.Scheme + "://" + net.JoinHostPort(u.Hostname(), port)
 }
 
 func authOriginKey(scheme, host string) string {

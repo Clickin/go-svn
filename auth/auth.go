@@ -61,6 +61,16 @@ type Baton struct {
 	Prompt         Prompt
 	StorePasswords bool
 	StorePlaintext PlaintextPolicy
+	// NoAuthCache prevents saving; as in svn, existing credentials remain readable.
+	NoAuthCache bool
+	// Deprecated: ignored. Disk providers must now be registered explicitly.
+	DisableDiskCache bool
+	// ScopedPrompts includes the svn:// endpoint in SASL prompt realms.
+	ScopedPrompts    bool
+	DefaultUsername  string
+	DefaultPassword  *string
+	serverUsername   string
+	passphrasePolicy PlaintextPolicy
 }
 
 func (baton *Baton) GetCredentials(ctx context.Context, kind Kind, realm, username string) (*Credentials, error) {
@@ -73,8 +83,22 @@ func (baton *Baton) GetCredentialsAfter(ctx context.Context, kind Kind, realm, u
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if baton.DefaultUsername != "" && (kind == Username || kind == Simple) {
+		username = baton.DefaultUsername
+	}
+	if len(baton.Providers) == 0 && (kind == Simple || kind == Username) && (baton.DefaultUsername != "" || baton.DefaultPassword != nil) {
+		if c, _ := baton.defaults(nil, kind, realm, username); c != nil && !containsCredentials(rejected, c) {
+			return c, nil
+		}
+	}
 	for _, provider := range baton.Providers {
-		credentials, err := provider.Get(ctx, kind, realm, username)
+		var credentials *Credentials
+		var err error
+		if disk, ok := provider.(*DiskProvider); ok && (kind == Simple || kind == Username) {
+			credentials, username = baton.defaults(disk, kind, realm, username)
+		} else {
+			credentials, err = provider.Get(ctx, kind, realm, username)
+		}
 		if err == nil && credentials != nil && !containsCredentials(rejected, credentials) {
 			return credentials, nil
 		}
@@ -93,11 +117,6 @@ func (baton *Baton) GetCredentialsAfter(ctx context.Context, kind Kind, realm, u
 	if containsCredentials(rejected, credentials) {
 		return nil, fmt.Errorf("%w: %s for %q", svn.ErrAuthnProvidersExhausted, kind, realm)
 	}
-	if credentials.MaySave && baton.StorePasswords {
-		if saveErr := baton.save(ctx, credentials); saveErr != nil && !errors.Is(saveErr, svn.ErrAuthnCredsNotSaved) {
-			return nil, saveErr
-		}
-	}
 	return credentials, nil
 }
 
@@ -115,49 +134,57 @@ func containsCredentials(credentials []*Credentials, candidate *Credentials) boo
 }
 
 func (baton *Baton) SaveCredentials(ctx context.Context, credentials *Credentials) error {
-	if credentials == nil {
-		return fmt.Errorf("%w: nil credentials", svn.ErrAuthnCredsNotSaved)
+	if credentials == nil || baton.NoAuthCache {
+		return svn.ErrAuthnCredsNotSaved
 	}
 	return baton.save(ctx, credentials)
 }
 
 func (baton *Baton) save(ctx context.Context, credentials *Credentials) error {
-	if credentials.Kind == Simple {
-		switch baton.StorePlaintext {
-		case PlaintextNever:
-			return fmt.Errorf("%w: plaintext passwords disabled", svn.ErrAuthnCredsNotSaved)
-		case PlaintextAsk:
-			if baton.Prompt.AllowPlaintext == nil {
-				return fmt.Errorf("%w: plaintext approval unavailable", svn.ErrAuthnCredsNotSaved)
-			}
-			allowed, err := baton.Prompt.AllowPlaintext(ctx, credentials.Realm)
+	password := true
+	if credentials.Kind == Simple || credentials.Kind == SSLClientCertPassword {
+		policy := baton.StorePlaintext
+		if credentials.Kind == SSLClientCertPassword {
+			policy = baton.passphrasePolicy
+		} else if !baton.StorePasswords {
+			policy = PlaintextNever
+		}
+		password = policy == PlaintextAlways
+		if policy == PlaintextAsk && baton.Prompt.AllowPlaintext != nil {
+			var err error
+			password, err = baton.Prompt.AllowPlaintext(ctx, credentials.Realm)
 			if err != nil {
 				return err
 			}
-			if !allowed {
-				return fmt.Errorf("%w: plaintext password declined", svn.ErrAuthnCredsNotSaved)
-			}
+		}
+		if !password && credentials.Kind == SSLClientCertPassword {
+			return svn.ErrAuthnCredsNotSaved
 		}
 	}
-	var saved bool
 	for _, provider := range baton.Providers {
-		err := provider.Save(ctx, credentials)
-		if err == nil {
-			saved = true
+		var err error
+		if disk, ok := provider.(*DiskProvider); ok {
+			err = disk.save(ctx, credentials, password)
+			if err == nil && !password {
+				return svn.ErrAuthnCredsNotSaved
+			}
+		} else if password {
+			err = provider.Save(ctx, credentials)
+		} else {
 			continue
+		}
+		if err == nil {
+			return nil
 		}
 		if !errors.Is(err, svn.ErrAuthnCredsNotSaved) && !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
 			return err
 		}
 	}
-	if !saved {
-		return fmt.Errorf("%w: no provider accepted %s", svn.ErrAuthnCredsNotSaved, credentials.Kind)
-	}
-	return nil
+	return svn.ErrAuthnCredsNotSaved
 }
 
 func (baton *Baton) prompt(ctx context.Context, kind Kind, realm, username string) (*Credentials, error) {
-	maySave := baton.StorePasswords
+	maySave := !baton.NoAuthCache
 	switch kind {
 	case Simple:
 		if baton.Prompt.Simple != nil {
@@ -191,32 +218,14 @@ func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path, err := provider.cachePath(kind, realm)
+	properties, err := provider.read(kind, realm)
 	if err != nil {
 		return nil, err
 	}
-	file, err := os.Open(path)
-	if os.IsNotExist(err) {
-		return nil, unavailable(kind, realm)
-	}
-	if err != nil {
-		return nil, err
-	}
-	properties, readErr := hashfile.Read(file)
-	closeErr := file.Close()
-	if readErr != nil {
-		return nil, readErr
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	if string(properties["svn:realmstring"]) != realm {
-		return nil, unavailable(kind, realm)
-	}
-	credentials := &Credentials{Kind: kind, Realm: realm, Username: string(properties["username"]), MaySave: true}
+	credentials := &Credentials{Kind: kind, Realm: realm, Username: string(properties["username"])}
 	switch kind {
 	case Simple:
-		if string(properties["passtype"]) != "simple" {
+		if string(properties["passtype"]) != "simple" || properties["username"] == nil || properties["password"] == nil {
 			return nil, unavailable(kind, realm)
 		}
 		credentials.Password = string(properties["password"])
@@ -231,7 +240,7 @@ func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferr
 		credentials.Certificate = string(properties["ascii_cert"])
 		failures, parseErr := strconv.ParseUint(string(properties["failures"]), 10, 32)
 		if parseErr != nil {
-			return nil, fmt.Errorf("invalid SSL failure mask: %w", parseErr)
+			return nil, unavailable(kind, realm)
 		}
 		credentials.Failures = uint32(failures)
 	case SSLClientCert:
@@ -248,6 +257,10 @@ func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferr
 }
 
 func (provider *DiskProvider) Save(ctx context.Context, credentials *Credentials) error {
+	return provider.save(ctx, credentials, true)
+}
+
+func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials, password bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -262,6 +275,9 @@ func (provider *DiskProvider) Save(ctx context.Context, credentials *Credentials
 	switch credentials.Kind {
 	case Simple:
 		properties["username"] = []byte(credentials.Username)
+		if !password {
+			break
+		}
 		properties["password"] = []byte(credentials.Password)
 		properties["passtype"] = []byte("simple")
 	case Username:

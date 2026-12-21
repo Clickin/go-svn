@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"golang.org/x/term"
@@ -103,20 +102,11 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 			return nil, err
 		}
 	}
-	baton := auth.Baton{StorePasswords: !options.noAuthCache, StorePlaintext: auth.PlaintextAsk}
-	if options.username != "" || options.password != "" {
-		baton.Providers = append(baton.Providers, staticProvider{username: options.username, password: options.password})
-	}
-	if !options.noAuthCache {
-		configDir := options.configDir
-		if configDir == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return nil, err
-			}
-			configDir = filepath.Join(home, ".subversion")
-		}
-		baton.Providers = append(baton.Providers, auth.NewDiskProvider(filepath.Join(configDir, "auth")))
+	baton := auth.NewCommandLineBaton(configuration, options.noAuthCache)
+	baton.ScopedPrompts = true
+	baton.DefaultUsername = options.username
+	if options.password != "" {
+		baton.DefaultPassword = &options.password
 	}
 	if !options.nonInteractive {
 		baton.Prompt.Simple = simplePrompt(stdin, stderr)
