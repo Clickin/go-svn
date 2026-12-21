@@ -3,11 +3,16 @@ package wc
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
+	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
 type reportNode struct {
@@ -15,7 +20,11 @@ type reportNode struct {
 	lock string
 }
 
-func (database *Database) Crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter) (resultErr error) {
+func (database *Database) Crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter) error {
+	return database.crawl(ctx, targetPath, depth, reporter, nil)
+}
+
+func (database *Database) crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter, update *UpdateOptions) (resultErr error) {
 	target, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
@@ -25,7 +34,8 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 			_ = reporter.AbortReport(ctx)
 		}
 	}()
-	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE WHERE wc_id = ? ORDER BY local_relpath`, database.wcID)
+	// Reports are depth first: A/child must precede siblings such as A-copy.
+	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE WHERE wc_id = ? ORDER BY replace(local_relpath,'/',char(0))`, database.wcID)
 	if err != nil {
 		return err
 	}
@@ -34,6 +44,9 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 		row := &nodeRow{}
 		if err := rows.Scan(&row.relpath, &row.opDepth, &row.reposID, &row.reposPath, &row.revision, &row.presence, &row.movedHere, &row.movedTo, &row.kind, &row.properties, &row.depth, &row.checksum, &row.symlinkTarget, &row.changedRevision, &row.changedDate, &row.changedAuthor, &row.translatedSize, &row.lastModified, &row.fileExternal); err != nil {
 			return err
+		}
+		if row.fileExternal && row.relpath != target {
+			continue
 		}
 		if !withinDepth(target, row.relpath, depth, row.kind != svn.NodeDir.String()) {
 			continue
@@ -48,6 +61,11 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 		return err
 	}
 	for index := range nodes {
+		if update != nil {
+			if err := database.restoreMissing(ctx, nodes[index].row, update); err != nil {
+				return err
+			}
+		}
 		err := database.sql.QueryRowContext(ctx, `SELECT lock_token FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`, nodes[index].row.reposID, nodes[index].row.reposPath).Scan(&nodes[index].lock)
 		if err != nil && err != sql.ErrNoRows {
 			return err
@@ -68,6 +86,7 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 		}
 		return reporter.FinishReport(ctx)
 	}
+	depths := make(map[string]svn.Depth, len(nodes))
 	revisions := make(map[string]svn.Revnum, len(nodes))
 	for index, item := range nodes {
 		row := item.row
@@ -79,8 +98,14 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 				return err
 			}
 		}
-		if row.presence == string(PresenceExcluded) || row.presence == string(PresenceServerExcluded) || row.presence == string(PresenceNotPresent) {
-			if err := reporter.SetPath(ctx, reportPath, svn.InvalidRevnum, svn.DepthExclude, false, ""); err != nil {
+		if row.presence == string(PresenceNotPresent) || row.presence == string(PresenceServerExcluded) || row.presence == string(PresenceExcluded) && update != nil && update.SetDepth != nil {
+			if err := reporter.DeletePath(ctx, reportPath); err != nil {
+				return err
+			}
+			continue
+		}
+		if row.presence == string(PresenceExcluded) {
+			if err := reporter.SetPath(ctx, reportPath, nodes[0].row.revision, svn.DepthExclude, false, ""); err != nil {
 				return err
 			}
 			continue
@@ -88,6 +113,11 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 		parent := path.Dir(row.relpath)
 		if parent == "." {
 			parent = ""
+		}
+		depths[row.relpath] = nodeDepth
+		// A start-empty report must explicitly describe already populated children.
+		if row.presence == string(PresenceIncomplete) {
+			depths[row.relpath] = svn.DepthEmpty
 		}
 		parentReposPath := parentRepositoryPath(nodes, parent)
 		if row.relpath != "" && parentReposPath == "" {
@@ -107,7 +137,9 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 			}
 		}
 		parentRevision, parentKnown := revisions[parent]
-		mustReport := index == 0 || switched || !parentKnown || row.revision != parentRevision || item.lock != "" || row.presence == string(PresenceIncomplete) || (row.kind == svn.NodeDir.String() && nodeDepth != svn.DepthInfinity)
+		// adm_crawler.c: explicitly report children beyond their parent's ambient depth.
+		sparse := depths[parent] == svn.DepthEmpty || row.kind == "dir" && (depths[parent] == svn.DepthFiles || depths[parent] == svn.DepthImmediates)
+		mustReport := index == 0 || sparse || switched || !parentKnown || row.revision != parentRevision || item.lock != "" || row.presence == string(PresenceIncomplete) || (row.kind == svn.NodeDir.String() && nodeDepth != svn.DepthInfinity)
 		if mustReport {
 			startEmpty := row.presence == string(PresenceIncomplete)
 			if switched {
@@ -123,6 +155,69 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 		revisions[row.relpath] = row.revision
 	}
 	return reporter.FinishReport(ctx)
+}
+
+// libsvn_wc/adm_crawler.c: restore missing BASE nodes before reporting them.
+func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *UpdateOptions) error {
+	if row.presence != string(PresenceNormal) && row.presence != string(PresenceIncomplete) || row.relpath == "" {
+		return nil
+	}
+	name := filepath.Join(db.wcRoot, filepath.FromSlash(row.relpath))
+	if _, err := os.Lstat(name); !os.IsNotExist(err) {
+		return nil
+	}
+	info, err := db.Info(ctx, name)
+	if err != nil {
+		return err
+	}
+	if info.OperationDepth != 0 && info.Presence != PresenceIncomplete || info.Conflict != nil && (info.Conflict.Tree || info.Kind != svn.NodeFile || !info.Conflict.Text) {
+		return nil
+	}
+	for p := filepath.Dir(name); p != db.wcRoot; p = filepath.Dir(p) {
+		stat, err := os.Lstat(p)
+		if err != nil || !stat.IsDir() {
+			return nil
+		}
+	}
+	if info.Kind == svn.NodeDir {
+		err = os.Mkdir(name, 0755)
+	} else if info.Checksum != nil {
+		err = db.installFile(ctx, row.relpath, "", opts.UseCommitTimes, true)
+	} else {
+		return nil
+	}
+	if c := info.Conflict; err == nil && c != nil {
+		if !c.Property {
+			err = db.Resolve(ctx, name)
+		} else {
+			// Removing the victim resolves text, but not a simultaneous property conflict.
+			if c.Data == nil || len(c.Data.Children) != 2 {
+				return svn.ErrWCCorrupt
+			}
+			records := c.Data.Children[1]
+			records.Children = slices.DeleteFunc(records.Children, func(n *skel.Node) bool { return len(n.Children) > 0 && string(n.Children[0].Atom) == "text" })
+			data, e := c.Data.MarshalBinary()
+			if e != nil {
+				return e
+			}
+			for _, marker := range []string{c.WorkingPath, c.OldPath, c.NewPath} {
+				if marker == "" {
+					continue
+				}
+				if filepath.Dir(marker) != filepath.Dir(name) || !strings.HasPrefix(marker, name+".") {
+					return svn.ErrWCCorrupt
+				}
+				if e := os.Remove(marker); e != nil && !os.IsNotExist(e) {
+					return e
+				}
+			}
+			_, err = db.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET conflict_data=? WHERE wc_id=? AND local_relpath=?", data, db.wcID, row.relpath)
+		}
+	}
+	if err == nil && opts.Notify != nil {
+		opts.Notify(notify.Notify{Action: notify.ActionRestore, Path: name, Kind: info.Kind})
+	}
+	return err
 }
 
 func parentRepositoryPath(nodes []reportNode, relpath string) string {

@@ -109,6 +109,7 @@ func runProtocolClientOperations(t *testing.T, rootURL string, callbacks *ra.Cal
 	if content, err := os.ReadFile(filepath.Join(destination, "file")); err != nil || string(content) != "one\nchanged\n" {
 		t.Fatalf("export=%q error=%v", content, err)
 	}
+	commitRepositoryRoot(t, instance, rootURL)
 }
 
 func protocolClientCallbacks(username, password string) *ra.Callbacks {

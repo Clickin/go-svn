@@ -80,6 +80,14 @@ func TestBinaryPatch(t *testing.T) {
 	}
 }
 
+func TestMergeinfoHunk(t *testing.T) {
+	var out bytes.Buffer
+	err := emitPropertyDiff(t.Context(), &out, ".", svn.Props{"svn:mergeinfo": []byte("/a:1")}, svn.Props{"svn:mergeinfo": []byte("/b:2\n/c:3")})
+	if err != nil || !strings.Contains(out.String(), "## -0,1 +0,2 ##\n") {
+		t.Fatalf("%v: %s", err, out.String())
+	}
+}
+
 func TestEmptyPropertyMembership(t *testing.T) {
 	if equalProps(svn.Props{"a": {}}, svn.Props{"b": {}}) {
 		t.Fatal("different empty properties considered equal")
@@ -129,6 +137,31 @@ func TestEmitDiffLabelsAbsentSidesAsNonexistent(t *testing.T) {
 		if !strings.Contains(output.String(), expected) {
 			t.Fatalf("diff does not contain %q:\n%s", expected, output.String())
 		}
+	}
+}
+
+func TestGitLinkModeChange(t *testing.T) {
+	file := diffNode{kind: svn.NodeFile, content: []byte("ordinary\n")}
+	link := diffNode{kind: svn.NodeFile, content: []byte("link target"), properties: svn.Props{"svn:special": []byte("*")}}
+	var buf bytes.Buffer
+	if err := emitDiffNode(t.Context(), &buf, "iota", file, link, 1, 2, DiffOptions{Git: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "old mode 100644\nnew mode 120644\n") || !strings.Contains(buf.String(), "+target\n") {
+		t.Fatal(buf.String())
+	}
+}
+
+func TestGitLinkIndex(t *testing.T) {
+	link := func(name string) diffNode {
+		return diffNode{kind: svn.NodeFile, content: []byte("link " + name), properties: svn.Props{"svn:special": []byte("*")}}
+	}
+	var buf bytes.Buffer
+	if err := emitDiffNode(t.Context(), &buf, "link", link("iota"), link("A/mu"), 1, 2, DiffOptions{Git: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "index 3ef26e44..33e5b38c 120644\n") || !strings.Contains(buf.String(), "-iota\n") {
+		t.Fatal(buf.String())
 	}
 }
 

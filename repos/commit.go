@@ -3,8 +3,12 @@ package repos
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"errors"
 	"fmt"
+	"hash"
+	"hash/fnv"
 	"maps"
 	"path"
 	"slices"
@@ -16,6 +20,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type CommitOptions struct {
@@ -349,7 +354,7 @@ func (directory *commitDir) add(ctx context.Context, nodePath string, source *de
 		return err
 	}
 	// TxnRoot.Copy accepts either kind; don't let AddFile bypass recursive checks.
-	if editor.options.Authz != nil && !isDir {
+	if editor.options.Authz != nil && (!isDir || sourcePath == "/") {
 		root, _, err := editor.repository.Root(ctx, source.Rev)
 		if err != nil {
 			return err
@@ -359,7 +364,20 @@ func (directory *commitDir) add(ctx context.Context, nodePath string, source *de
 			return err
 		}
 		if kind == svn.NodeDir {
-			return svn.ErrFSNotFile
+			if !isDir {
+				return svn.ErrFSNotFile
+			}
+			// authz.c: lookup consumes an empty segment at "/". Check each
+			// actual subtree too, so a root copy cannot bypass a child denial.
+			entries, err := root.DirEntries(ctx, sourcePath)
+			if err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if err := editor.options.checkAuthz(ctx, "/"+entry.Name, false, entry.Kind == svn.NodeDir); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return editor.root.Copy(ctx, source.Rev, sourcePath, nodePath)
@@ -385,6 +403,9 @@ func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revi
 	kind, err := directory.editor.root.CheckPath(ctx, nodePath)
 	if err != nil {
 		return nil, err
+	}
+	if kind == svn.NodeNone {
+		return nil, svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("Path '%s' not present", name))
 	}
 	if kind != svn.NodeDir {
 		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, nodePath)
@@ -473,11 +494,21 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 	if checksum == nil {
 		return nil
 	}
-	var content bytes.Buffer
-	if err := file.editor.root.FileContents(ctx, file.nodePath, &content); err != nil {
+	var digest hash.Hash
+	switch checksum.Kind {
+	case svn.ChecksumMD5:
+		digest = md5.New()
+	case svn.ChecksumSHA1:
+		digest = sha1.New()
+	case svn.ChecksumFNV1a32:
+		digest = fnv.New32a()
+	default:
+		return svn.ErrBadChecksumKind
+	}
+	if err := file.editor.root.FileContents(ctx, file.nodePath, digest); err != nil {
 		return err
 	}
-	if !svn.Sum(checksum.Kind, content.Bytes()).Equal(*checksum) {
+	if !bytes.Equal(digest.Sum(nil), checksum.Digest) {
 		return fmt.Errorf("%w: result checksum", svn.ErrChecksumMismatch)
 	}
 	return nil
@@ -521,7 +552,7 @@ func (editor *commitEditor) checkOutOfDate(ctx context.Context, nodePath string,
 		return err
 	}
 	if kind == svn.NodeNone {
-		return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, nodePath)
+		return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: transaction '%s', path '%s'", editor.transaction.Name(), nodePath))
 	}
 	createdRevision, err := editor.baseRoot.NodeCreatedRevision(ctx, nodePath)
 	if err != nil {
@@ -541,7 +572,12 @@ func (editor *commitEditor) copySourcePath(value string) (string, error) {
 	if !strings.HasPrefix(value, root+"/") {
 		return "", fmt.Errorf("%w: copy source is outside repository", svn.ErrRAIllegalURL)
 	}
-	return cleanCommitPath(strings.TrimPrefix(value, root)), nil
+	// libsvn_repos/commit.c: add_file_or_directory decodes the URL once.
+	rel, err := svnpath.URIDecode(strings.TrimPrefix(value, root))
+	if err != nil || strings.ContainsRune(rel, 0) || cleanCommitPath(rel) != rel {
+		return "", svn.ErrRAIllegalURL
+	}
+	return rel, nil
 }
 
 func cleanCommitPath(value string) string {

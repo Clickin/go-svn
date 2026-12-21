@@ -3,10 +3,12 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -54,10 +57,14 @@ type muccNode struct {
 }
 
 func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []Action, options MuccOptions) (*ra.CommitInfo, error) {
+	return client.mucc(ctx, repositoryURL, actions, options, nil)
+}
+
+func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []Action, options MuccOptions, localPaths map[string]string) (*ra.CommitInfo, error) {
 	if len(actions) == 0 {
 		return nil, fmt.Errorf("%w: no repository actions", svn.ErrIncorrectParams)
 	}
-	session, _, err := ra.Open(ctx, repositoryURL, client.Callbacks)
+	session, err := client.openEditorSession(ctx, repositoryURL, actions[0].Path)
 	if err != nil {
 		return nil, err
 	}
@@ -98,9 +105,10 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 		if err != nil {
 			return nil, err
 		}
-		if node.kind == svn.NodeNone {
+		// A child of a copied directory may exist only in the editor's transaction.
+		if node.kind == svn.NodeNone && node.actions[0].Kind != ActionMkdir && !node.actions[0].RequireNew {
 			for _, action := range node.actions {
-				if action.Kind == ActionSetProperty && action.NodeKind != svn.NodeNone {
+				if (action.Kind == ActionSetProperty || action.Kind == ActionPut) && action.NodeKind != svn.NodeNone {
 					node.kind = action.NodeKind
 					break
 				}
@@ -150,7 +158,31 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 	if committed == nil {
 		return nil, fmt.Errorf("commit completed without revision information")
 	}
-	for _, action := range actions {
+	for i, action := range actions {
+		if local, ok := localPaths[action.Path]; ok {
+			// A WC copy reports one source path even for delete/add replacements.
+			if action.Kind == ActionPut {
+				client.notify(notify.Notify{Action: notify.ActionCommitPostfixTxdelta, Path: local, Revision: svn.InvalidRevnum})
+			}
+			if i > 0 && actions[i-1].Path == action.Path {
+				continue
+			}
+			kind := notify.ActionCommitCopied
+			if action.Kind == ActionDelete {
+				kind = notify.ActionCommitDeleted
+				if i+1 < len(actions) && actions[i+1].Path == action.Path {
+					kind = notify.ActionCommitReplaced
+				}
+			} else if action.Kind == ActionSetProperty || action.Kind == ActionPut && !action.RequireNew {
+				kind = notify.ActionCommitModified
+			}
+			client.notify(notify.Notify{Action: kind, Path: local, Copied: true, Revision: committed.Revision})
+			continue
+		}
+		// A copied node's inherited mergeinfo is part of the add.
+		if i > 0 && action.Kind == ActionSetProperty && action.PropertyName == props.Mergeinfo && actions[i-1].Kind == ActionCopy && actions[i-1].Path == action.Path {
+			continue
+		}
 		notifyAction := notify.ActionCommitModified
 		switch action.Kind {
 		case ActionMkdir, ActionCopy:
@@ -165,16 +197,16 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 }
 
 func repositoryActionPath(root, value string) (string, error) {
-	parsed, err := url.Parse(value)
-	if err != nil {
-		return "", err
-	}
-	if parsed.Scheme == "" {
+	if !svnpath.IsURL(value) {
 		name := strings.TrimPrefix(path.Clean("/"+value), "/")
 		if name == "." {
 			return "", nil
 		}
 		return name, nil
+	}
+	parsed, err := url.Parse(value)
+	if err != nil {
+		return "", err
 	}
 	repository, err := url.Parse(root)
 	if err != nil || parsed.Scheme != repository.Scheme || parsed.Host != repository.Host {
@@ -212,7 +244,7 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 			if node.kind == svn.NodeDir && action.AllowExisting {
 				directory, err = parent.OpenDirectory(ctx, name, base)
 			} else if node.kind != svn.NodeNone {
-				return nil, fmt.Errorf("%w: %s already exists", svn.ErrFSAlreadyExists, name)
+				return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("File already exists: path '/%s'", name))
 			} else {
 				directory, err = parent.AddDirectory(ctx, name, nil)
 			}
@@ -337,6 +369,81 @@ func (client *Client) MkdirURL(ctx context.Context, repositoryURL string, paths 
 	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: revprops, BaseRevision: svn.InvalidRevnum})
 }
 
+// ResolveCommitURL returns an editor root, repository-relative path and HEAD.
+// Unlike read operations, mutations must not silently follow a moved repository.
+func (client *Client) ResolveCommitURL(ctx context.Context, value string) (string, string, svn.Revnum, error) {
+	value = svnpath.URICanonicalize(value)
+	session, err := client.openEditorSession(ctx, value, "")
+	if err != nil {
+		return "", "", svn.InvalidRevnum, err
+	}
+	defer session.Close()
+	root, err := session.RepositoryRoot(ctx)
+	if err != nil {
+		return "", "", svn.InvalidRevnum, err
+	}
+	rel, err := repositoryActionPath(root, value)
+	if err != nil {
+		return "", "", svn.InvalidRevnum, err
+	}
+	rev, err := session.LatestRevision(ctx)
+	return root, rel, rev, err
+}
+
+func (client *Client) openEditorSession(ctx context.Context, anchor, change string) (ra.Session, error) {
+	session, _, err := ra.Open(ctx, anchor, client.Callbacks)
+	if errors.Is(err, svn.ErrRADAVForbidden) && change != "" {
+		name, pathErr := repositoryActionPath(anchor, change)
+		if pathErr == nil && svnpath.RelpathDirname(name) != "" {
+			session, err = client.openBelow(ctx, anchor, svnpath.URIJoin(anchor, svnpath.RelpathDirname(name)))
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if u := redirectedURL(session); u != "" {
+		session.Close()
+		return nil, svn.NewError(svn.ErrRASessionURLMismatch, fmt.Sprintf("Repository moved permanently to '%s'", u))
+	}
+	return session, nil
+}
+
+// DeleteURLs preflights all targets, then commits once per repository.
+// A failure in a later repository cannot roll back earlier commits.
+func (client *Client) DeleteURLs(ctx context.Context, targets []string, revprops svn.Props, committed func(*ra.CommitInfo)) error {
+	type group struct {
+		paths    []string
+		revision svn.Revnum
+	}
+	groups := map[string]*group{}
+	var roots []string
+	for _, target := range targets {
+		root, name, rev, err := client.ResolveCommitURL(ctx, target)
+		if err != nil {
+			return err
+		}
+		if name == "" {
+			return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("URL '%s' not within a repository", target))
+		}
+		if groups[root] == nil {
+			groups[root] = &group{revision: rev}
+			roots = append(roots, root)
+		}
+		groups[root].paths = append(groups[root].paths, name)
+	}
+	for _, root := range roots {
+		g := groups[root]
+		info, err := client.DeleteURL(ctx, root, g.paths, g.revision, revprops)
+		if err != nil {
+			return err
+		}
+		if committed != nil {
+			committed(info)
+		}
+	}
+	return nil
+}
+
 func (client *Client) DeleteURL(ctx context.Context, repositoryURL string, paths []string, revision svn.Revnum, revprops svn.Props) (*ra.CommitInfo, error) {
 	actions := make([]Action, len(paths))
 	for index, name := range paths {
@@ -350,8 +457,10 @@ func (client *Client) CopyURL(ctx context.Context, repositoryURL, source, destin
 }
 
 type CopyURLOptions struct {
-	RevisionProperties svn.Props
-	PinExternals       bool
+	AllowMixedRevisions bool // Local moves only; mixed trees become copy plus delete.
+	RevisionProperties  svn.Props
+	PinExternals        bool
+	IgnoreExternals     bool
 }
 
 func (client *Client) CopyURLWithOptions(ctx context.Context, repositoryURL, source, destination string, revision svn.Revnum, kind svn.NodeKind, options CopyURLOptions) (*ra.CommitInfo, error) {
@@ -363,7 +472,7 @@ func (client *Client) CopyURLWithOptions(ctx context.Context, repositoryURL, sou
 		}
 		actions = append(actions, pinned...)
 	}
-	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: options.RevisionProperties, BaseRevision: revision})
+	return client.Mucc(ctx, repositoryURL, actions, MuccOptions{RevisionProperties: options.RevisionProperties, BaseRevision: svn.InvalidRevnum})
 }
 
 func (client *Client) pinnedExternalActions(ctx context.Context, source, destination string, revision svn.Revnum) ([]Action, error) {
@@ -378,37 +487,141 @@ func (client *Client) pinnedExternalActions(ctx context.Context, source, destina
 		if node.kind != svn.NodeDir || len(value) == 0 {
 			return nil
 		}
-		definitions, err := wc.ParseExternals(string(value))
-		if err != nil {
-			return err
-		}
 		definingURL := target.url
 		if name != "." {
 			definingURL = joinRepositoryURL(definingURL, name)
 		}
-		lines := make([]string, 0, len(definitions))
-		for _, definition := range definitions {
-			externalURL, err := resolveExportExternalURL(target.repositoryRoot, definingURL, definition.URL)
-			if err != nil {
-				return err
-			}
-			operative := definition.OperativeRevision
-			if operative.Kind == svn.RevisionUnspecified {
-				operative = svn.Revision{Kind: svn.RevisionHead}
-			}
-			resolved, err := client.resolveTarget(ctx, externalURL, InfoOptions{Revision: operative, PegRevision: definition.PegRevision})
-			if err != nil {
-				return err
-			}
-			pinnedRevision := resolved.revision
-			resolved.close()
-			lines = append(lines, fmt.Sprintf("-r%d %s@%d %s", pinnedRevision, quoteExternalField(definition.URL), pinnedRevision, quoteExternalField(definition.LocalPath)))
+		pinned, err := client.pinDefinitions(ctx, value, target.repositoryRoot, definingURL)
+		if err != nil || pinned == nil {
+			return err
 		}
 		propertyPath := destination
 		if name != "." {
 			propertyPath = path.Join(destination, name)
 		}
-		actions = append(actions, Action{Kind: ActionSetProperty, Path: propertyPath, PropertyName: props.Externals, PropertyValue: []byte(strings.Join(lines, "\n") + "\n"), NodeKind: svn.NodeDir})
+		actions = append(actions, Action{Kind: ActionSetProperty, Path: propertyPath, PropertyName: props.Externals, PropertyValue: pinned, NodeKind: svn.NodeDir})
+		return nil
+	})
+	return actions, err
+}
+
+// libsvn_client/copy.c:pin_externals_prop. A peg pins identity, not the operative revision.
+func (client *Client) pinDefinitions(ctx context.Context, value []byte, root, defining string) ([]byte, error) {
+	var out strings.Builder
+	changed := false
+	for _, line := range strings.Split(string(value), "\n") {
+		defs, err := wc.ParseExternals(line)
+		if err != nil {
+			return nil, err
+		}
+		if len(defs) == 0 {
+			continue
+		}
+		d := defs[0]
+		if d.PegRevision.Kind != svn.RevisionUnspecified && d.PegRevision.Kind != svn.RevisionHead {
+			if d.Legacy && d.OperativeRevision.Kind == svn.RevisionNumber {
+				fmt.Fprintf(&out, "%s -r%d %s\n", quoteExternalField(d.LocalPath), d.OperativeRevision.Number, quoteExternalField(d.URL))
+			} else {
+				out.WriteString(strings.TrimSpace(line) + "\n")
+			}
+			continue
+		}
+		var rev svn.Revnum
+		if root != "" {
+			u, err := resolveExportExternalURL(root, defining, d.URL)
+			if err != nil {
+				return nil, err
+			}
+			session, _, err := ra.Open(ctx, u, client.Callbacks)
+			if err != nil {
+				return nil, err
+			}
+			rev, err = session.LatestRevision(ctx)
+			session.Close()
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			rev, err = checkedOutExternal(ctx, filepath.Join(defining, filepath.FromSlash(d.LocalPath)))
+			if err != nil {
+				return nil, err
+			}
+		}
+		changed = true
+		if d.Legacy {
+			fmt.Fprintf(&out, "%s -r%d %s\n", quoteExternalField(d.LocalPath), rev, quoteExternalField(d.URL))
+			continue
+		}
+		if d.OperativeRevision.Kind != svn.RevisionUnspecified && d.OperativeRevision.Kind != svn.RevisionHead {
+			fmt.Fprintf(&out, "-r%s ", d.OperativeRevision.String())
+		}
+		fmt.Fprintf(&out, "%s %s\n", quoteExternalField(fmt.Sprintf("%s@%d", d.URL, rev)), quoteExternalField(d.LocalPath))
+	}
+	if !changed {
+		return nil, nil
+	}
+	return []byte(out.String()), nil
+}
+
+func checkedOutExternal(ctx context.Context, p string) (svn.Revnum, error) {
+	fail := func(reason string) error {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot pin external '%s': %s", p, reason))
+	}
+	db, err := wc.Open(ctx, p, wc.Options{})
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	info, err := db.Info(ctx, p)
+	if err != nil || !info.FileExternal && info.Path != db.RootPath() {
+		return 0, fail("not checked out")
+	}
+	if info.FileExternal {
+		return info.Revision, nil
+	}
+	err = db.Status(ctx, p, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *wc.Status) error {
+		if s.FileExternal || s.NodeStatus == wc.StatusExternal || s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored {
+			return nil
+		}
+		if s.Switched {
+			return fail("switched subtree")
+		}
+		if s.NodeStatus != wc.StatusNormal || s.PropertyStatus != wc.StatusNormal || s.Conflicted {
+			return fail("local modifications")
+		}
+		if s.Revision != info.Revision {
+			return fail("mixed-revision working copy")
+		}
+		return nil
+	})
+	return info.Revision, err
+}
+
+func (client *Client) workingPins(ctx context.Context, src, dst string) ([]Action, error) {
+	db, err := wc.Open(ctx, src, wc.Options{})
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	base, err := filepath.Abs(src)
+	if err != nil {
+		return nil, err
+	}
+	var actions []Action
+	err = db.WalkInfo(ctx, src, svn.DepthInfinity, func(info *wc.Info) error {
+		value := info.WorkingProperties[props.Externals]
+		if info.Kind != svn.NodeDir || info.Schedule == wc.ScheduleDelete || len(value) == 0 {
+			return nil
+		}
+		pinned, err := client.pinDefinitions(ctx, value, "", info.Path)
+		if err != nil || pinned == nil {
+			return err
+		}
+		rel, err := filepath.Rel(base, info.Path)
+		if err != nil {
+			return err
+		}
+		actions = append(actions, Action{Kind: ActionSetProperty, Path: path.Join(dst, filepath.ToSlash(rel)), PropertyName: props.Externals, PropertyValue: pinned, NodeKind: svn.NodeDir})
 		return nil
 	})
 	return actions, err

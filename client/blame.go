@@ -24,61 +24,98 @@ type BlameOptions struct {
 }
 
 type BlameLine struct {
-	LineNumber int
-	Revision   svn.Revnum
-	Author     string
-	Date       time.Time
-	Line       string
-	Merged     bool
+	LineNumber               int
+	Revision                 svn.Revnum
+	Author                   string
+	Date                     time.Time
+	Line                     string
+	Merged                   bool
+	MergedRevision           svn.Revnum
+	MergedAuthor, MergedPath string
+	MergedDate               time.Time
 }
 
 type blameRevision struct {
 	revision svn.Revnum
 	author   string
 	date     time.Time
-	merged   bool
+	path     string
 }
 
 func (client *Client) Blame(ctx context.Context, targetValue string, options BlameOptions, callback func(BlameLine) error) error {
 	if callback == nil {
 		return fmt.Errorf("%w: nil blame callback", svn.ErrIncorrectParams)
 	}
+	_, peg, err := splitPegTarget(targetValue)
+	if err != nil {
+		return err
+	}
+	if options.PegRevision.Kind != svn.RevisionUnspecified {
+		peg = options.PegRevision
+	}
+	if options.End.Kind == svn.RevisionUnspecified {
+		options.End = options.Revision
+		if options.End.Kind == svn.RevisionUnspecified {
+			options.End = peg
+		}
+	}
+	if options.Revision.Kind == svn.RevisionUnspecified {
+		options.Revision = peg
+	}
 	target, err := client.resolveTarget(ctx, targetValue, options.InfoOptions)
 	if err != nil {
 		return err
 	}
-	defer target.close()
+	defer func() {
+		if target != nil {
+			target.close()
+		}
+	}()
+	resolve := func(r svn.Revision) (svn.Revnum, error) {
+		if target.workingInfo != nil {
+			return resolveWCRevision(ctx, target.session, target.workingInfo, r)
+		}
+		return resolveRARevision(ctx, target.session, r)
+	}
 	start := svn.Revnum(1)
 	if options.Start.Kind != svn.RevisionUnspecified {
-		start, err = resolveRARevision(ctx, target.session, options.Start)
+		start, err = resolve(options.Start)
 		if err != nil {
 			return err
 		}
 	}
-	end := target.revision
-	if options.End.Kind != svn.RevisionUnspecified {
-		end, err = resolveRARevision(ctx, target.session, options.End)
+	end, err := resolve(options.End)
+	if err != nil {
+		return err
+	}
+	working := target.workingInfo != nil && (options.End.Kind == svn.RevisionUnspecified || options.End.Kind == svn.RevisionWorking)
+	if youngest := max(start, end); youngest != target.revision {
+		target.close()
+		opts := options.InfoOptions
+		opts.Revision = numericRevision(youngest)
+		target, err = client.resolveTarget(ctx, targetValue, opts)
 		if err != nil {
 			return err
 		}
 	}
-	if start > end {
-		return fmt.Errorf("%w: blame start %d exceeds end %d", svn.ErrClientRevisionRange, start, end)
-	}
-	current := []byte(nil)
-	origins := []int(nil)
-	metadata := make(map[int]blameRevision)
+	var current, mainText []byte
+	var origins, mainOrigins []int
+	metadata := []blameRevision{{revision: svn.InvalidRevnum}}
 	properties := make(svn.Props)
-	err = target.session.GetFileRevs(ctx, target.path, start, end, options.IncludeMerged, func(_ context.Context, revision ra.FileRevision) error {
+	// libsvn_client/blame.c: seed forward attribution with the preceding text.
+	first := max(0, start-1)
+	backward := start > end
+	if backward {
+		first = start
+	}
+	previous := 0
+	err = target.session.GetFileRevs(ctx, target.path, first, end, options.IncludeMerged, func(_ context.Context, revision ra.FileRevision) error {
 		for name, value := range revision.PropDiffs {
 			if value == nil {
 				delete(properties, name)
 			} else {
 				properties[name] = append([]byte(nil), value...)
 			}
-		}
-		if !options.Force && props.IsBinaryMIMEType(string(properties[props.MIMEType])) {
-			return fmt.Errorf("%w: %s", svn.ErrClientIsBinaryFile, targetValue)
 		}
 		next := current
 		if revision.Delta != nil {
@@ -88,32 +125,70 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 			}
 			next = output.Bytes()
 		}
-		origin := int(revision.Revision)
+		entry := blameRevision{revision: revision.Revision, author: string(revision.RevProps["svn:author"]), path: revision.Path}
+		entry.date, _ = time.Parse(time.RFC3339Nano, string(revision.RevProps["svn:date"]))
+		origin := len(metadata)
+		metadata = append(metadata, entry)
+		if backward {
+			origin, previous = previous, origin
+		} else if revision.Revision < start && !options.IncludeMerged {
+			origin = 0
+		}
 		var matchErr error
 		origins, matchErr = internaldiff.CarryOriginsContext(ctx, current, next, origins, origin, options.DiffOptions)
 		if matchErr != nil {
 			return matchErr
 		}
-		current = append(current[:0], next...)
-		entry := blameRevision{revision: revision.Revision, author: string(revision.RevProps["svn:author"]), merged: revision.Merged}
-		if value := string(revision.RevProps["svn:date"]); value != "" {
-			entry.date, _ = time.Parse(time.RFC3339Nano, value)
+		if options.IncludeMerged && !revision.Merged {
+			if revision.Revision < start && !backward {
+				origin = 0
+			}
+			mainOrigins, matchErr = internaldiff.CarryOriginsContext(ctx, mainText, next, mainOrigins, origin, options.DiffOptions)
+			if matchErr != nil {
+				return matchErr
+			}
+			mainText = next
 		}
-		metadata[origin] = entry
+		current = next
 		client.notify(notify.Notify{Action: notify.ActionBlameRevision, Path: targetValue, Revision: revision.Revision})
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	lines := internaldiff.Lines(current)
-	for index, line := range lines {
-		origin := 0
-		if index < len(origins) {
-			origin = origins[index]
+	if working {
+		properties = target.workingInfo.WorkingProperties
+	}
+	if !options.Force && props.IsBinaryMIMEType(string(properties[props.MIMEType])) {
+		return fmt.Errorf("%w: %s", svn.ErrClientIsBinaryFile, targetValue)
+	}
+	if working {
+		next, err := canonicalDiffWorking(target.workingInfo)
+		if err != nil {
+			return err
 		}
-		entry := metadata[origin]
-		if err := callback(BlameLine{LineNumber: index + 1, Revision: entry.revision, Author: entry.author, Date: entry.date, Line: line, Merged: entry.merged}); err != nil {
+		origins, err = internaldiff.CarryOriginsContext(ctx, current, next, origins, 0, options.DiffOptions)
+		if err != nil {
+			return err
+		}
+		if options.IncludeMerged {
+			mainOrigins, err = internaldiff.CarryOriginsContext(ctx, mainText, next, mainOrigins, 0, options.DiffOptions)
+			if err != nil {
+				return err
+			}
+		}
+		current = next
+	}
+	for i, line := range internaldiff.Lines(current) {
+		entry := metadata[origins[i]]
+		result := BlameLine{LineNumber: i + 1, Line: line, MergedRevision: svn.InvalidRevnum}
+		if options.IncludeMerged && i < len(mainOrigins) {
+			result.MergedRevision, result.MergedAuthor, result.MergedDate, result.MergedPath = entry.revision, entry.author, entry.date, entry.path
+			entry = metadata[mainOrigins[i]]
+			result.Merged = result.MergedRevision.IsValid() && result.MergedRevision < entry.revision
+		}
+		result.Revision, result.Author, result.Date = entry.revision, entry.author, entry.date
+		if err := callback(result); err != nil {
 			return err
 		}
 	}

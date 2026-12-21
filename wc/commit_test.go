@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -17,6 +19,43 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestCommitEmptyPropertyChanges(t *testing.T) {
+	base, working := svn.Props{"old": nil}, svn.Props{"new": nil}
+	if propertyStatus(base, working) != StatusModified {
+		t.Error("empty property rename was not detected")
+	}
+	got := svn.Props{}
+	err := sendPropertyChanges(t.Context(), func(_ context.Context, name string, value []byte) error {
+		got[name] = value
+		return nil
+	}, base, working)
+	if err != nil || len(got) != 2 || got["new"] == nil || got["old"] != nil {
+		t.Fatalf("changes %#v: %v", got, err)
+	}
+}
+
+func TestCommitErrorChain(t *testing.T) {
+	item := &Info{Path: "f", Kind: svn.NodeFile}
+	for _, code := range []svn.Code{svn.ErrFSConflict, svn.ErrRAOutOfDate, svn.ErrFSTxnOutOfDate} {
+		err := commitError(item, svn.NewError(code, "server error"))
+		if !errors.Is(err, svn.ErrWCNotUpToDate) || !errors.Is(err, code) {
+			t.Fatal(err)
+		}
+	}
+	lock := svn.NewError(svn.ErrFSBadLockToken, "Cannot verify lock")
+	if err := commitError(item, fmt.Errorf("write svndiff window: %w", lock)); err.Error() != lock.Error() || !errors.Is(err, lock) {
+		t.Fatal(err)
+	}
+}
+
+func TestCommitCopySourceURL(t *testing.T) {
+	db := &Database{repository: Repository{Root: "svn://h/r"}}
+	src := commitCopySource(db, &Info{Copied: true, CopyFromPath: "trunk/a b%20c", CopyFromRevision: 1})
+	if src == nil || src.Path != "svn://h/r/trunk/a%20b%2520c" {
+		t.Fatal(src)
+	}
+}
+
 func TestCommitInMemoryRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	repository := inmem.NewRepository("memory://wc-commit", "wc-commit-uuid")
@@ -24,6 +63,7 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 		Root: inmem.Directory(map[string]*inmem.Node{
 			"trunk": inmem.Directory(map[string]*inmem.Node{
 				"modified": inmem.File([]byte("old\n")),
+				"a b%20c":  inmem.File([]byte("literal\n")),
 				"deleted":  inmem.File([]byte("deleted\n")),
 				"directory": inmem.Directory(map[string]*inmem.Node{
 					"child": inmem.File([]byte("child\n")),
@@ -58,14 +98,27 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 	if err := database.SetProperty(ctx, working, "root-property", []byte("root-value"), false); err != nil {
 		t.Fatal(err)
 	}
-	info, err := database.Commit(ctx, session, working, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("mixed")}, Depth: svn.DepthInfinity})
+	second := filepath.Join(t.TempDir(), "second")
+	other, err := Checkout(ctx, session, second, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	child := filepath.Join(second, "directory", "child")
+	if err := os.WriteFile(child, []byte("other\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := database.CommitTargets(ctx, session, []string{working, second}, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("mixed")}, Depth: svn.DepthInfinity})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Revision != 2 {
 		t.Fatalf("commit revision = %d", info.Revision)
 	}
-	for name, want := range map[string]string{"modified": "new\n", "added": "added\n"} {
+	if i, err := other.Info(ctx, child); err != nil || i.Revision != info.Revision {
+		t.Fatalf("second WC: %+v %v", i, err)
+	}
+	for name, want := range map[string]string{"modified": "new\n", "added": "added\n", "directory/child": "other\n"} {
 		var contents bytes.Buffer
 		if _, _, err := session.GetFile(ctx, name, 2, &contents, false); err != nil || contents.String() != want {
 			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)
@@ -91,6 +144,9 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	copied := filepath.Join(working, "copied")
+	if err := database.Copy(ctx, filepath.Join(working, "a b%20c"), filepath.Join(working, "literal")); err != nil {
+		t.Fatal(err)
+	}
 	if err := database.Copy(ctx, filepath.Join(working, "modified"), copied); err != nil {
 		t.Fatal(err)
 	}
@@ -111,6 +167,11 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 			t.Fatalf("repository %s = %q, error = %v", name, contents.String(), err)
 		}
 	}
+	var maxRevision svn.Revnum
+	if err := database.sql.QueryRowContext(ctx, `SELECT MAX(revision) FROM NODES_BASE WHERE file_external IS NULL AND presence='normal'`).Scan(&maxRevision); err != nil || maxRevision != 3 {
+		t.Errorf("svnversion max revision = %d, %v", maxRevision, err)
+	}
+	assertRepositoryFile(t, ctx, session, "literal", 3, "literal\n")
 	if kind, err := session.CheckPath(ctx, "directory", 3); err != nil || kind != svn.NodeNone {
 		t.Fatalf("moved source kind = %v, error = %v", kind, err)
 	}
@@ -136,6 +197,9 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 	}
 	special := filepath.Join(working, "special")
 	if err := os.Symlink("modified", special); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
 		t.Fatal(err)
 	}
 	if err := database.Add(ctx, special, AddOptions{}); err != nil {
@@ -271,6 +335,12 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 	t.Run("infinity-nested-file", func(t *testing.T) {
 		commit(t, svn.DepthInfinity)
 		assertRepositoryFile(t, ctx, session, "dir/child", revision, "child changed\n")
+		for name, want := range map[string]svn.Revnum{"": revision - 3, "root-file": revision - 2, "dir": revision - 1, "dir/child": revision} {
+			info, err := database.Info(ctx, filepath.Join(working, name))
+			if err != nil || info.Revision != want {
+				t.Errorf("%q after commit: want r%d, got %+v, %v", name, want, info, err)
+			}
+		}
 		if err := database.Status(ctx, working, StatusOptions{Depth: svn.DepthInfinity}, func(status *Status) error {
 			if status.NodeStatus != StatusNormal || status.PropertyStatus != StatusNormal {
 				t.Fatalf("post-commit status = %#v", status)
@@ -375,6 +445,10 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 	})
 	moved := filepath.Join(working, "moved")
 	t.Run("move-directory", func(t *testing.T) {
+		// A child commit leaves its directory out of date for deletion.
+		if _, err := database.Update(ctx, session, working, revision, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+			t.Fatal(err)
+		}
 		if err := database.Move(ctx, filepath.Join(working, "dir"), moved, false); err != nil {
 			t.Fatal(err)
 		}
@@ -445,9 +519,14 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 			t.Fatalf("added properties = %#v, error = %v", properties, err)
 		}
 	})
+	var symlinkErr error
 	t.Run("add-special-file", func(t *testing.T) {
 		special := filepath.Join(working, "special")
 		if err := os.Symlink("root-file", special); err != nil {
+			if runtime.GOOS == "windows" {
+				symlinkErr = err
+				t.Skipf("symlinks unavailable: %v", err)
+			}
 			t.Fatal(err)
 		}
 		if err := database.Add(ctx, special, AddOptions{}); err != nil {
@@ -506,7 +585,7 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 		if err := database.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM ACTUAL_NODE WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ?)`, database.wcID, "copied-directory", "copied-directory/%").Scan(&actual); err != nil {
 			t.Fatal(err)
 		}
-		if nodes != 0 || actual != 0 {
+		if nodes != 1 || nodeDetails != "copied-directory@0:not-present" || actual != 0 {
 			t.Fatalf("deleted directory metadata: nodes=%d (%s) actual=%d", nodes, nodeDetails, actual)
 		}
 	})
@@ -553,6 +632,9 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 	})
 	special := filepath.Join(working, "special")
 	t.Run("modify-special-file", func(t *testing.T) {
+		if symlinkErr != nil {
+			t.Skip(symlinkErr)
+		}
 		if err := os.Remove(special); err != nil {
 			t.Fatal(err)
 		}
@@ -563,6 +645,9 @@ func runCommitDepthMatrix(t *testing.T, session ra.Session, revision svn.Revnum)
 		assertRepositoryFile(t, ctx, session, "special", revision, "link selected")
 	})
 	t.Run("replace-special-with-file", func(t *testing.T) {
+		if symlinkErr != nil {
+			t.Skip(symlinkErr)
+		}
 		if err := database.Delete(ctx, special, DeleteOptions{}); err != nil {
 			t.Fatal(err)
 		}
@@ -842,11 +927,13 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	special := filepath.Join(working, "special")
-	if err := os.Symlink("modified", special); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.Add(context.Background(), special, AddOptions{}); err != nil {
-		t.Fatal(err)
+	symlinkErr := os.Symlink("modified", special)
+	if symlinkErr == nil {
+		if err := database.Add(context.Background(), special, AddOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	} else if runtime.GOOS != "windows" {
+		t.Fatal(symlinkErr)
 	}
 	if err := database.Delete(context.Background(), filepath.Join(working, "deleted"), DeleteOptions{}); err != nil {
 		t.Fatal(err)
@@ -874,11 +961,16 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 	if err != nil || string(rootProperties["root-custom"]) != "root-value" {
 		t.Fatalf("root properties = %#v, error = %v", rootProperties, err)
 	}
-	var specialContents bytes.Buffer
-	_, specialProperties, err := session.GetFile(context.Background(), "special", 2, &specialContents, true)
-	if err != nil || specialContents.String() != "link modified" || string(specialProperties["svn:special"]) != "*" {
-		t.Fatalf("repository special = %q, properties = %#v, error = %v", specialContents.String(), specialProperties, err)
-	}
+	t.Run("special", func(t *testing.T) {
+		if symlinkErr != nil {
+			t.Skipf("symlinks unavailable: %v", symlinkErr)
+		}
+		var specialContents bytes.Buffer
+		_, specialProperties, err := session.GetFile(context.Background(), "special", 2, &specialContents, true)
+		if err != nil || specialContents.String() != "link modified" || string(specialProperties["svn:special"]) != "*" {
+			t.Fatalf("repository special = %q, properties = %#v, error = %v", specialContents.String(), specialProperties, err)
+		}
+	})
 	translatedInfo, err := database.Info(context.Background(), translated)
 	if err != nil {
 		t.Fatal(err)
@@ -1179,7 +1271,8 @@ func TestCommitChangelistFiltering(t *testing.T) {
 		RevisionProperties: svn.Props{"svn:log": []byte("stale after delete")}, Depth: svn.DepthInfinity,
 		Changelists: []string{"delete-case"},
 	})
-	if !errors.Is(err, svn.ErrFSOutOfDate) {
+	// libsvn_repos/commit.c: open_file queries the node before checking its age.
+	if !errors.Is(err, svn.ErrFSNotFound) {
 		t.Fatalf("concurrently deleted commit error = %v", err)
 	}
 	contents, readErr = os.ReadFile(selected)

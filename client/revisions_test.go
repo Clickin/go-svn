@@ -55,6 +55,10 @@ func TestInfoResolvesURLAndWorkingCopyRevisions(t *testing.T) {
 	if _, err := instance.Checkout(ctx, rootURL, working, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
+	var layout []client.LayoutItem
+	if err := instance.Layout(ctx, working, func(i client.LayoutItem) error { layout = append(layout, i); return nil }); err != nil || len(layout) != 1 || layout[0].URL != rootURL || layout[0].Revision != 1 || layout[0].Depth != svn.DepthInfinity {
+		t.Fatal(layout, err)
+	}
 	wcInfo, err := instance.Info(ctx, working, client.InfoOptions{Revision: svn.Revision{Kind: svn.RevisionBase}})
 	if err != nil {
 		t.Fatal(err)
