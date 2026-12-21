@@ -1,19 +1,32 @@
 package rasvn
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
 	"net"
+	"net/url"
 	"runtime"
 	"testing"
 	"time"
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestSVNEndpoint(t *testing.T) {
+	for _, host := range []string{"host", "host:3690", "host:03690"} {
+		u := &url.URL{Host: host, User: url.UserPassword("alice", "secret"), Path: "/repo"}
+		address, prefix := svnEndpoint(u)
+		if address != "host:3690" || prefix != "<svn://host:3690> " {
+			t.Error("wrong default endpoint or realm")
+		}
+	}
+}
 
 func TestAnonymousHandshake(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
@@ -68,6 +81,87 @@ func TestAnonymousHandshake(t *testing.T) {
 	}
 }
 
+func TestSASLInitialResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tunneled bool
+		offer    []string
+		want     string
+	}{
+		{"tunnel priority", true, []string{"ANONYMOUS", "EXTERNAL", "CRAM-MD5"}, "( EXTERNAL ( 0: ) ) "},
+		{"tunnel identity", true, []string{"EXTERNAL"}, "( EXTERNAL ( 0: ) ) "},
+		{"anonymous", false, []string{"EXTERNAL", "CRAM-MD5", "ANONYMOUS"}, "( ANONYMOUS ( 0: ) ) "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := &bufferStream{new(bytes.Buffer)}
+			conn := newConnection(wire, nil, "url-user", "", tc.tunneled)
+			conn.reader = NewReader(bytes.NewBufferString("( success ( ) ) "))
+			if err := conn.runSASL(t.Context(), tc.offer, "realm"); err != nil {
+				t.Fatal(err)
+			}
+			if wire.String() != tc.want {
+				t.Fatalf("sent %q, want %q", wire.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestSASLNoMechanisms(t *testing.T) {
+	for _, mech := range []string{"UNKNOWN", "EXTERNAL", "PLAIN"} {
+		t.Run(mech, func(t *testing.T) {
+			wire := &bufferStream{new(bytes.Buffer)}
+			conn := newConnection(wire, nil, "", "", mech == "PLAIN")
+			conn.reader = NewReader(bytes.NewBufferString("( success ( ) ) "))
+			conn.callbacks.Auth.Prompt.Simple = func(context.Context, string, string, bool) (*auth.Credentials, error) {
+				t.Error("prompted for unusable mechanism")
+				return &auth.Credentials{Username: "user", Password: "secret"}, nil
+			}
+			err := conn.runSASL(t.Context(), []string{mech}, "realm")
+			if !errors.Is(err, svn.ErrRASvnNoMechanisms) || wire.Len() != 0 {
+				t.Fatalf("error = %v, wrote %d bytes", err, wire.Len())
+			}
+		})
+	}
+}
+
+func TestSASLConfidentialPlain(t *testing.T) {
+	wire := &bufferStream{new(bytes.Buffer)}
+	conn := newConnection(wire, nil, "u", "p", false)
+	conn.confidential = true
+	conn.reader = NewReader(bytes.NewBufferString("( success ( ) ) "))
+	if err := conn.runSASL(t.Context(), []string{"PLAIN"}, "realm"); err != nil {
+		t.Fatal(err)
+	}
+	if wire.String() != "( PLAIN ( 8:AHUAcA== ) ) " {
+		t.Fatalf("sent %q", wire.String())
+	}
+}
+
+func TestSASLAuthorizationErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, mechanism, password, reply, want string
+	}{
+		{"no password", "CRAM-MD5", "", "", "Can't get password"},
+		{"last rejection", "CRAM-MD5", "bad", "( failure ( 5:first ) ) ( step ( 1:x ) ) ( failure ( 4:last ) ) ", "Authentication error from server: last"},
+		{"anonymous rejected", "ANONYMOUS", "", "( failure ( 6:denied ) ) ", "Authentication error from server: denied"},
+		{"unexpected argument", "EXTERNAL", "", "( success ( 0: ) ) ", "Unexpected server response to authentication"},
+		{"missing challenge", "CRAM-MD5", "bad", "( success ( ) ) ", "Unexpected server response to authentication"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newConnection(&bufferStream{new(bytes.Buffer)}, nil, "user", tc.password, true)
+			conn.reader = NewReader(bytes.NewBufferString(tc.reply))
+			if tc.password != "" {
+				second := "also bad"
+				conn.callbacks.Auth.DefaultPassword = &second
+			}
+			err := conn.runSASL(t.Context(), []string{tc.mechanism}, "realm")
+			if !errors.Is(err, svn.ErrRANotAuthorized) || err.Error() != tc.want {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestCRAMMD5RFC2195Vector(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
 	defer clientStream.Close()
@@ -81,7 +175,8 @@ func TestCRAMMD5RFC2195Vector(t *testing.T) {
 			serverDone <- err
 			return
 		}
-		if response.List[0].Word != "CRAM-MD5" {
+		if response.List[0].Word != "CRAM-MD5" || len(response.List[1].List) != 0 {
+			defer serverStream.Close()
 			serverDone <- malformed("unexpected mechanism")
 			return
 		}

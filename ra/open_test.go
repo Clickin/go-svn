@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/auth"
+	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -35,6 +39,56 @@ func TestOpenUsesRegisteredScheme(t *testing.T) {
 	}
 	if corrected != "ra-test://example.com/corrected" {
 		t.Fatalf("corrected URL = %q", corrected)
+	}
+}
+
+func TestOpenUserDefaults(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AppData", home)
+	dir, err := config.DefaultDirectory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := auth.NewDiskProvider(filepath.Join(dir, "auth"))
+	if err := disk.Save(t.Context(), &auth.Credentials{Kind: auth.Simple, Realm: "realm", Username: "alice", Password: "secret", MaySave: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config"), []byte("[auth]\nstore-auth-creds=no\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var got *Callbacks
+	Register("ra-defaults", func(_ context.Context, _ *url.URL, cb *Callbacks) (Session, string, error) {
+		got = cb
+		return &stubSession{}, "", nil
+	})
+	open := func(cb *Callbacks) {
+		t.Helper()
+		s, _, err := Open(t.Context(), "ra-defaults://host", cb)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+	}
+	open(nil)
+	if got.Auth.NoAuthCache || got.Config != nil {
+		t.Error("loaded user config implicitly")
+	}
+	if _, err := got.Auth.GetCredentials(t.Context(), auth.Simple, "realm", ""); !errors.Is(err, svn.ErrAuthnNoProvider) {
+		t.Errorf("implicit cache lookup: %v", err)
+	}
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open(&Callbacks{Config: cfg})
+	if !got.Auth.NoAuthCache || len(got.Auth.Providers) != 0 {
+		t.Fatal("config alone should apply policy without adding providers")
+	}
+	open(&Callbacks{Config: cfg, Auth: auth.NewCommandLineBaton(cfg, false)})
+	c, err := got.Auth.GetCredentials(t.Context(), auth.Simple, "realm", "")
+	if err != nil || c.Username != "alice" || c.Password != "secret" || !got.Auth.NoAuthCache {
+		t.Fatalf("expected read-only cached credentials: %v", err)
 	}
 }
 

@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -54,20 +53,16 @@ func revisions(value string) (svn.Revnum, svn.Revnum, error) {
 	return rr.Start.Number, rr.End.Number, nil
 }
 
-type credentials struct{ user, pass string }
+type credentials struct {
+	user string
+	pass *string
+}
 
-func (c credentials) open(ctx context.Context, url string, cfg *config.Config, cache string) (ra.Session, error) {
-	cb := &ra.Callbacks{Config: cfg}
-	if c.user != "" || c.pass != "" {
-		prompt := func(context.Context, string, string, bool) (*auth.Credentials, error) {
-			return &auth.Credentials{Username: c.user, Password: c.pass}, nil
-		}
-		cb.Auth.Prompt.Simple = prompt
-		cb.Auth.Prompt.Username = prompt
-	} else if cache != "" {
-		cb.Auth.Providers = []auth.Provider{auth.NewDiskProvider(cache)}
-	}
-	session, _, err := ra.Open(ctx, url, cb)
+func (c credentials) open(ctx context.Context, url string, cfg *config.Config, noCache bool) (ra.Session, error) {
+	baton := auth.NewCommandLineBaton(cfg, noCache)
+	baton.DefaultUsername = c.user
+	baton.DefaultPassword = c.pass
+	session, _, err := ra.Open(ctx, url, &ra.Callbacks{Config: cfg, Auth: baton})
 	return session, err
 }
 
@@ -87,10 +82,13 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	f.SetOutput(io.Discard)
 	for prefix, c := range map[string]*credentials{"source-": &source, "sync-": &dest, "": &both} {
 		f.StringVar(&c.user, prefix+"username", "", "authentication username")
-		f.StringVar(&c.pass, prefix+"password", "", "authentication password")
+		f.Func(prefix+"password", "authentication password", func(value string) error {
+			c.pass = &value
+			return nil
+		})
 	}
 	f.StringVar(&dir, "config-dir", "", "configuration directory")
-	f.BoolVar(&noCache, "no-auth-cache", false, "disable credential cache")
+	f.BoolVar(&noCache, "no-auth-cache", false, "do not save credentials")
 	f.Bool("non-interactive", false, "never prompt (default)")
 	f.BoolVar(&allow, "allow-non-empty", false, "accept existing matching history")
 	f.BoolVar(&m.DisableLocking, "disable-locking", false, "use external locking")
@@ -170,22 +168,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if !quiet {
 		m.Notify = func(s string) { fmt.Fprint(out, s) }
 	}
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		dir = filepath.Join(home, ".subversion")
-	}
 	cfg, err := config.Load(dir)
 	if err != nil {
 		return err
 	}
-	var cache string
-	if !noCache {
-		cache = filepath.Join(dir, "auth")
-	}
-	m.Destination, err = dest.open(ctx, url, cfg, cache)
+	m.Destination, err = dest.open(ctx, url, cfg, noCache)
 	if err != nil {
 		return err
 	}
@@ -201,7 +188,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		}
 		src = info.URL
 	}
-	m.Source, err = source.open(ctx, src, cfg, cache)
+	m.Source, err = source.open(ctx, src, cfg, noCache)
 	if err != nil {
 		return err
 	}
