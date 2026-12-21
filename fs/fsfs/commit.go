@@ -60,6 +60,11 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 	if err := ctx.Err(); err != nil {
 		return svn.InvalidRevnum, err
 	}
+	if fs := transaction.filesystem; fs.config.EnableRepSharing {
+		if _, err := resolveRepCacheDriver(fs.repCacheDriver); err != nil {
+			return svn.InvalidRevnum, err
+		}
+	}
 	committed := svn.InvalidRevnum
 	err := transaction.withLock(ctx, func() error {
 		if err := transaction.checkFresh(); err != nil {

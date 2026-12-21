@@ -41,9 +41,14 @@ type OpenOptions struct {
 	// RepCacheDriver selects the database/sql driver name used to open
 	// db/rep-cache.db. Empty defaults to "sqlite".
 	//
-	// By default, fs/fsfs registers modernc.org/sqlite under "sqlite". Build
-	// with -tags gosvn_no_modernc to omit that import when supplying your own
-	// SQLite driver.
+	// Open (and so every caller that opens a repository without options)
+	// uses the driver registered under "sqlite". By default, fs/fsfs
+	// registers modernc.org/sqlite under that name. With -tags gosvn_no_modernc,
+	// register a driver with sql.Register("sqlite", d) or pass a name here.
+	//
+	// BeginTxn and Commit return svn.ErrSQLiteError before writing when
+	// representation sharing is enabled and the driver is not registered.
+	// Reads still work.
 	//
 	// Driver contract: the driver must accept a file: URI DSN without
 	// driver-specific query parameters, support standard SQLite PRAGMAs

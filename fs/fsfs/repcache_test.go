@@ -393,15 +393,81 @@ func TestRepCacheCustomDriver(t *testing.T) {
 		t.Fatalf("representations not shared via custom driver: %+v vs %+v", a, b)
 	}
 
-	bad, err := OpenWithOptions(ctx, created.path, OpenOptions{RepCacheDriver: "nonexistent-sqlite-driver"})
+	const missing = "nonexistent-sqlite-driver"
+	reader, err := OpenWithOptions(ctx, created.path, OpenOptions{RepCacheDriver: missing})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = bad.Close() }()
-	bad.cacheMu.Lock()
-	openErr := bad.openRepCache(ctx)
-	bad.cacheMu.Unlock()
-	if openErr == nil {
-		t.Fatal("expected error for unregistered rep-cache driver")
+	defer func() { _ = reader.Close() }()
+	if _, err = reader.BeginTxn(ctx, 2); !errors.Is(err, svn.ErrSQLiteError) {
+		t.Errorf("BeginTxn: got %v, want ErrSQLiteError", err)
 	}
+	rev, err := reader.YoungestRevision(ctx)
+	if err != nil || rev != 2 {
+		t.Fatalf("youngest revision: %d, %v", rev, err)
+	}
+	entries, err := os.ReadDir(filepath.Join(created.path, "db", "transactions"))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("expected empty transactions directory: %v, %v", entries, err)
+	}
+	root, err := reader.RevisionRoot(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err = root.FileContents(ctx, "/a", &got); err != nil || got.String() != "shared-via-custom-driver" {
+		t.Fatalf("read /a: %q, %v", got.String(), err)
+	}
+
+	writer, err := Open(ctx, created.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writer.Close() }()
+	tx, err := writer.BeginTxn(ctx, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txnRoot, err := tx.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = txnRoot.MakeFile(ctx, "/pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err = txnRoot.ApplyText(ctx, "/pending", bytes.NewBufferString("uncommitted")); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := reader.OpenTxn(ctx, tx.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	txnRoot, err = resumed.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.Reset()
+	if err = txnRoot.FileContents(ctx, "/pending", &got); err != nil || got.String() != "uncommitted" {
+		t.Fatalf("read /pending: %q, %v", got.String(), err)
+	}
+	if rev, err = resumed.Commit(ctx, nil, false); rev.IsValid() || !errors.Is(err, svn.ErrSQLiteError) {
+		t.Fatalf("Commit: got %d, %v, want invalid revision and ErrSQLiteError", rev, err)
+	}
+	if rev, err = reader.YoungestRevision(ctx); err != nil || rev != 2 {
+		t.Fatalf("youngest revision after failed commit: %d, %v", rev, err)
+	}
+	if err = resumed.Abort(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err = os.WriteFile(filepath.Join(created.path, "db", "fsfs.conf"), []byte("[rep-sharing]\nenable-rep-sharing = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	disabled, err := Open(ctx, created.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = disabled.Close() }()
+	disabled.repCacheDriver = missing
+	cacheCommit(t, disabled, []byte("without sharing"), "/c")
 }

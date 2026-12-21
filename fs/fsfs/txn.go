@@ -44,6 +44,11 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if filesystem.config.EnableRepSharing {
+		if _, err := resolveRepCacheDriver(filesystem.repCacheDriver); err != nil {
+			return nil, err
+		}
+	}
 	youngest, err := filesystem.YoungestRevision(ctx)
 	if err != nil {
 		return nil, err
