@@ -3,6 +3,7 @@ package fsfs
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -141,7 +142,7 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 		return 0, nil
 	}
 	minimum, err := readNumber(filepath.Join(absolute, "db", "min-unpacked-rev"))
-	if os.IsNotExist(err) && format.Number < 4 {
+	if errors.Is(err, os.ErrNotExist) && format.Number < 4 {
 		return 0, nil
 	}
 	if err != nil || minimum < 0 || minimum%format.ShardSize != 0 {
