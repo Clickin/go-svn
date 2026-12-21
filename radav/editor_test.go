@@ -2,6 +2,7 @@ package radav
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
@@ -310,5 +311,135 @@ func TestUpdateEditorSecurityAndCancellation(t *testing.T) {
 	want := "root:1,add-file:f1,add-file:f2,add-file:f3,delete,delta:9,delta-close,close-file,delta:10,delta-close,close-file,delta:12,delta-close,close-file,close-dir,close-edit"
 	if got := strings.Join(ed.calls, ","); got != want {
 		t.Fatalf("batched diff calls = %s, want %s", got, want)
+	}
+}
+
+type abortCtxEditor struct {
+	recordingDAVEditor
+	abortCtxErr error
+}
+
+func (e *abortCtxEditor) AbortEdit(ctx context.Context) error {
+	e.abortCtxErr = ctx.Err()
+	return e.recordingDAVEditor.AbortEdit(ctx)
+}
+
+func TestCheckedInHrefScopingSpillAndAbortCleanup(t *testing.T) {
+	if got := revisionAttribute(xml.StartElement{Attr: []xml.Attr{{Name: xml.Name{Local: "rev"}, Value: "-5"}}}, "rev"); got != svn.InvalidRevnum {
+		t.Fatalf("negative rev attribute = %d, want InvalidRevnum", got)
+	}
+
+	largePayload := strings.Repeat("x", maxPrefetchMemBytes+4096)
+	cancelDuringReport := false
+	reqCtx, cancelReq := context.WithCancel(t.Context())
+	defer cancelReq()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			w.Header().Set("SVN-Repository-Root", "/repo")
+			w.Header().Set("SVN-Repository-UUID", "uuid")
+			w.Header().Set("SVN-Youngest-Rev", "2")
+			w.Header().Set("SVN-Me-Resource", "/repo/!svn/me")
+			w.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
+			w.Header().Set("SVN-Allow-Bulk-Updates", "Off")
+			return
+		}
+		if r.Method == http.MethodGet {
+			switch r.URL.Path {
+			case "/repo/good":
+				_, _ = io.WriteString(w, "ok")
+			case "/repo/large":
+				_, _ = io.WriteString(w, largePayload)
+			default:
+				t.Errorf("unexpected GET %s", r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+			}
+			return
+		}
+		if cancelDuringReport {
+			cancelReq()
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		// Stray <D:href> outside <D:checked-in> must be ignored; large file exercises temp spill.
+		_, _ = io.WriteString(w, `<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1">`+
+			`<S:add-file name="a"><D:checked-in><D:href>/repo/good</D:href></D:checked-in><D:other><D:href>/repo/wrong</D:href></D:other></S:add-file>`+
+			`<S:add-file name="b"><D:checked-in><D:href>/repo/large</D:href></D:checked-in></S:add-file>`+
+			`</S:open-directory></S:update-report>`)
+	}))
+	defer server.Close()
+
+	session := openTestSession(t, server.URL+"/repo")
+	ed := &abortCtxEditor{}
+	rep, err := session.DoDiff(t.Context(), 2, "", svn.DepthInfinity, true, true, server.URL+"/repo", ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, "")
+	if finishErr := rep.FinishReport(t.Context()); finishErr != nil {
+		t.Fatal(finishErr)
+	}
+
+	// Verify AbortEdit receives a live cleanup context even when FinishReport's ctx was canceled.
+	cancelDuringReport = true
+	ed = &abortCtxEditor{}
+	rep, err = session.DoUpdate(t.Context(), 2, "", svn.DepthInfinity, false, false, ed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rep.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, "")
+	if finishErr := rep.FinishReport(reqCtx); finishErr == nil {
+		t.Fatal("expected canceled FinishReport to fail")
+	}
+	if ed.abortCtxErr != nil {
+		t.Fatalf("AbortEdit received canceled context: %v", ed.abortCtxErr)
+	}
+}
+
+func TestPrefetchBufferCapAndPoolReuse(t *testing.T) {
+	exact256K := strings.Repeat("a", maxPrefetchMemBytes)
+	spillInput := strings.Repeat("b", maxPrefetchMemBytes+4096)
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+		cl      int64
+		wantLen int
+	}{
+		{"chunked-exact-256k", exact256K, -1, maxPrefetchMemBytes},
+		{"known-len-exact-256k", exact256K, int64(len(exact256K)), maxPrefetchMemBytes},
+		{"chunked-spill-head", spillInput, -1, maxPrefetchCap},
+	} {
+		buf := make([]byte, 0, minPrefetchCap)
+		if err := readPrefetchHead(strings.NewReader(tc.payload), tc.cl, &buf); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(buf) != tc.wantLen || cap(buf) > maxPrefetchCap {
+			t.Fatalf("%s: len=%d cap=%d (maxCap=%d)", tc.name, len(buf), cap(buf), maxPrefetchCap)
+		}
+		releasePrefetchBuf(&buf)
+	}
+
+	// Verify releasePrefetchBuf retains maxPrefetchCap buffers and warm reads make 0 heap allocations.
+	warm := make([]byte, 0, maxPrefetchCap)
+	var reader strings.Reader
+	allocs := testing.AllocsPerRun(50, func() {
+		reader.Reset(spillInput)
+		if err := readPrefetchHead(&reader, -1, &warm); err != nil {
+			t.Fatal(err)
+		}
+		if cap(warm) != maxPrefetchCap {
+			t.Fatalf("cap=%d, want %d", cap(warm), maxPrefetchCap)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op on warm 256 KiB+1 prefetch head, got %v", allocs)
+	}
+
+	// Verify releasePrefetchBuf resets and retains maxPrefetchCap buffers.
+	releasePrefetchBuf(&warm)
+	if len(warm) != 0 || cap(warm) != maxPrefetchCap {
+		t.Fatalf("after releasePrefetchBuf: len=%d cap=%d", len(warm), cap(warm))
 	}
 }
