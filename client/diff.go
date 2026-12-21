@@ -363,3 +363,12 @@ func emitPropertyDiff(ctx context.Context, output io.Writer, name string, oldPro
 	}
 	return nil
 }
+
+func regularProps(properties svn.Props) svn.Props {
+	for key := range properties {
+		if !svn.IsRegularProp(key) {
+			delete(properties, key)
+		}
+	}
+	return properties
+}
