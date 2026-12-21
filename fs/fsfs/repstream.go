@@ -196,6 +196,11 @@ func (r *baseStream) next(w *delta.Window) error {
 			}
 		}
 	}
+	// The decoder already validated the window. A literal needs no second copy.
+	if len(w.Ops) == 1 && w.Ops[0].Kind == delta.OpNew {
+		r.pending = w.NewData
+		return nil
+	}
 	if len(w.Ops) == 1 && w.Ops[0].Kind == delta.OpSource {
 		op := w.Ops[0]
 		r.pending = r.view[op.Offset : op.Offset+op.Length]

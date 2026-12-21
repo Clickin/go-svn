@@ -84,6 +84,19 @@ func Open(ctx context.Context, repositoryPath string) (*Repository, error) {
 	return &Repository{path: filesystem.Path(), fs: filesystem}, nil
 }
 
+// OpenWithCache opens an FSFS repository sharing cache across handles.
+// If cache is nil, OpenWithCache behaves like Open.
+func OpenWithCache(ctx context.Context, repositoryPath string, cache *fsfs.Cache) (*Repository, error) {
+	if cache == nil {
+		return Open(ctx, repositoryPath)
+	}
+	filesystem, err := fsfs.OpenWithCache(ctx, repositoryPath, cache)
+	if err != nil {
+		return nil, err
+	}
+	return &Repository{path: filesystem.Path(), fs: filesystem}, nil
+}
+
 // Close releases storage resources shared with views of this repository.
 func (repository *Repository) Close() error {
 	if closer, ok := repository.fs.(io.Closer); ok {

@@ -1,0 +1,31 @@
+// Package cacheflags shares svnserve's FSFS options between both servers.
+package cacheflags
+
+import (
+	"flag"
+	"strconv"
+
+	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/fs/fsfs"
+)
+
+// Register registers svnserve's FSFS cache flags and returns a builder for the
+// configured *fsfs.Cache to call after parsing the flags.
+func Register(f *flag.FlagSet) func() *fsfs.Cache {
+	c := fsfs.DefaultCacheConfig()
+	for _, name := range []string{"M", "memory-cache-size"} {
+		f.Func(name, "FSFS cache size in MiB (default 16)", func(s string) error {
+			n, err := strconv.ParseUint(s, 10, strconv.IntSize-1)
+			c.Size = int(n)
+			return err
+		})
+	}
+	// svnserve.c:939-956: only an affirmative word enables a feature.
+	for name, dst := range map[string]*bool{"cache-txdeltas": &c.TxDeltas, "cache-fulltexts": &c.Fulltexts, "cache-revprops": &c.RevProps, "cache-nodeprops": &c.NodeProps, "block-read": &c.BlockRead} {
+		f.Func(name, "FSFS "+name+" (yes/no)", func(s string) error {
+			*dst, _ = config.ParseBool(s, false)
+			return nil
+		})
+	}
+	return func() *fsfs.Cache { return fsfs.NewCache(c) }
+}
