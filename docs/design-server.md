@@ -72,8 +72,11 @@ verification via `adbind/pki`, Microsoft Entra ID OIDC, and OpenPubkey SSH).
   certificates, Kerberos principals, Active Directory, OIDC/Entra ID,
   OpenPubkey SSH tunnels (see [design-auth.md](./design-auth.md)), or an
   embedder-supplied hook (`dav.Handler.User` / `server` authenticators).
-* Web UI. Directory `GET` returns the minimal HTML/XML directory listing (with
-  optional `SVNIndexXSLT` stylesheet URI) `mod_dav_svn` does, nothing more.
+* Mutable Web UI / forge features (issue tracker, code review, web-based
+  commits or lock edits). `gosvn-httpd` provides an optional, strictly
+  **read-only** server-rendered repository browser (`server/webui`, §6.11,
+  compile-time removable with `-tags gosvn_no_webui`), replacing deprecated
+  browser-side `SVNIndexXSLT`.
 
 ---
 
@@ -108,6 +111,7 @@ verification via `adbind/pki`, Microsoft Entra ID OIDC, and OpenPubkey SSH).
 | Compile-time feature tags | `gosvn_no_*` build tags (`gosvn_no_sshd`, `gosvn_no_ad`, `gosvn_no_pki`, `gosvn_no_krb5`, `gosvn_no_oidc`, `gosvn_no_opkssh`, `gosvn_no_pkcs12`, `gosvn_no_osservice`, alongside existing `gosvn_no_modernc`) + CI tag-matrix verification | **P6 / P7** (§6.9) |
 | Graceful config reload & preflight verification | Atomic build-validate-swap `SIGHUP` / SCM `ParamChange` reload (locations, `svnserve.conf`, `authz`, `passwd`/`htpasswd`, TLS certs/CAs/CRLs, SSH keys/CA/KRL, keytabs, AD/OIDC configs) plus `--check-config` (offline syntax/schema) and `--verify-config` (live repo/authz/backend loadability preflight) on **both** servers | **P7** (§7.3–§7.4) |
 | Native logging & direct syslog | `internal/serverlog`: shared `slog` sinks for `gosvnserve` & `gosvn-httpd` — file (with `SIGHUP` reopen for `logrotate`), JSON/text/Apache `svn` formats, native Linux `systemd` journal (`/run/systemd/journal/socket`), Windows Event Log, macOS `launchd`/local syslog, and optional direct RFC 5424/3164 syslog (`unix`/`udp`/`tcp`/`tls`, `!gosvn_no_syslog`) | **P7** (§6.10) |
+| Read-only Web UI (`server/webui`) | Pure-Go (`html/template` + `embed.FS`, zero external JS/CDN) read-only repository browser for `gosvn-httpd` replacing deprecated `SVNIndexXSLT`: directory tree with breadcrumbs/revision picker, commit/log pane, commit & range diff viewer (`internal/diff`), file/blame viewer, authz-filtered via `ralocal.Session`, compile-time removable (`-tags gosvn_no_webui`) | **P7** (§6.11) |
 | Operational polish | Optional HTTP `Digest` (`htdigest`), metrics hook (`server/ops`), abandoned DAV transaction TTL sweep | **P7** |
 
 ---
@@ -235,7 +239,12 @@ server/                      # Implemented core (+ P6 authn.go interfaces)
 │   └── channel.go           # ssh.Channel → svnproto.Server.ServeConn bridge + exit-status
 ├── ad/                      # (Proposed P6, !gosvn_no_ad — see design-auth.md §7–§9) adbind/ad + adbind/pki backend
 ├── oidc/                    # (Proposed P6, !gosvn_no_oidc — see design-auth.md §10.2) Entra ID / OIDC JWT + PAT bridge
-└── opkssh/                  # (Proposed P6, !gosvn_no_opkssh — see design-auth.md §10.1) OpenPubkey SSH verifier
+├── opkssh/                  # (Proposed P6, !gosvn_no_opkssh — see design-auth.md §10.1) OpenPubkey SSH verifier
+└── webui/                   # (Proposed P7, !gosvn_no_webui) read-only server-rendered HTML5 repository browser
+    ├── handler.go           # ?view=tree|log|commit|diff|file|blame dispatcher over *ralocal.Session
+    ├── diff.go              # unified & side-by-side HTML diff renderer backed by internal/diff
+    ├── assets/              # embedded (embed.FS) modern light/dark CSS + minimal SVG icons
+    └── templates/           # stdlib html/template views (parent index, tree+log pane, commit, diff, file, blame)
 internal/
 ├── cacheflags/              # Implemented shared FSFS cache flags
 ├── serverlog/               # (Proposed P7) shared slog sinks: file/reopen, journald, Windows Event Log, direct syslog (!gosvn_no_syslog)
@@ -557,6 +566,7 @@ compile time.
 | `gosvn_no_pkcs12` | `software.sslmate.com/src/go-pkcs12` in `auth/tlsid` | `gosvn` | Keeps stdlib PEM client certs; PKCS#12 `.p12`/`.pfx` files fail with an explicit build-tag error |
 | `gosvn_no_osservice` | `internal/osservice` (`systemd`/SCM hooks) | `gosvnserve`, `gosvn-httpd` | Foreground-only signal handling (useful for minimal scratch containers) |
 | `gosvn_no_syslog` | `internal/serverlog` direct syslog client (`RFC 5424`/`3164`, `unix`/`udp`/`tcp`/`tls`) | `gosvnserve`, `gosvn-httpd` | Keeps file/`stderr` and native OS logging (`journald`/Event Log); `--log-syslog` fails fast with build-tag diagnostic |
+| `gosvn_no_webui` | `server/webui` (read-only HTML5 repository browser, commit/log pane, diff/file/blame viewer) | `gosvn-httpd` | Falls back to minimal HTML5 directory `GET` listing; `--web-ui` fails fast with build-tag diagnostic |
 | `gosvn_no_modernc` | `modernc.org/sqlite` *(already implemented)* | `gosvn`, `gosvnserve`, `gosvn-httpd` | Omits embedded pure-Go SQLite (`rep-cache.db` disabled unless another `database/sql` driver is registered) |
 
 **Wiring pattern and UX**:
@@ -616,6 +626,75 @@ local `--log-file` plus remote TLS syslog for SIEM ingestion).
   `auth_failure`, `authz_denied`, `crl_revoked`, `config_reload`, `pki_renewed`)
   while stripping control characters/newlines to prevent log injection and
   never recording secrets, tokens, passphrases, or raw client arguments.
+
+### 6.11 `server/webui` — read-only HTML5 repository browser (proposed P7, `!gosvn_no_webui`)
+
+Browser vendors are deprecating and removing client-side XSLT 1.0
+(`<?xml-stylesheet type="text/xsl"?>`), which renders Apache's `SVNIndexXSLT`
+non-functional in modern browsers. `server/webui` replaces XSLT with a clean,
+modern, visually appealing **server-rendered HTML5** repository browser built
+entirely on Go's standard library (`html/template` + `embed.FS`, zero external
+CDN assets, zero npm/JS build chain, `CGO_ENABLED=0`, works in air-gapped
+networks).
+
+* **Zero interference with Subversion DAV clients**:
+  * Subversion clients (`svn`, `gosvn`, TortoiseSVN) never use directory `GET`
+    for browsing (they use `PROPFIND`/`REPORT`).
+  * Raw file `GET /svn/repo/trunk/file.go` (without `?view=...`) **always**
+    returns unmodified raw file bytes, `ETag`, and `Content-Type` so skelta
+    `GET`, `curl`, and direct downloads stay 100% compatible.
+  * When `--web-ui` (or per-location `"WebUI": true`) is enabled and a browser
+    issues `GET` on a parent path or repository directory with `Accept`
+    preferring `text/html`, `server/dav` delegates to `server/webui`. Explicit
+    `Accept: application/xml` (or legacy `IndexXSLT`) still serves XML;
+    `IndexXSLT` is marked deprecated and emits a `--check-config` warning.
+* **Views & layout** (query-driven so no repository path can ever collide;
+  static embedded CSS/SVG assets served under `/!ui/assets/...` alongside
+  `/!svn/`):
+  * **Repository & directory browser (default directory `GET`, `?p=<rev>`)**:
+    responsive two-pane layout with clickable path breadcrumbs, revision/peg
+    selector (`HEAD` or `rN`), sorted directory/file table (icon, name, size,
+    last-changed revision, author, relative/UTC date), and a **recent commits
+    / activity side pane** scoped to the current path (showing latest N
+    revisions, author, date, and summary).
+  * **Commit log (`?view=log&r=<rev>&limit=50`)**: paginated commit history for
+    the current path with changed-path action badges (`A`/`M`/`D`/`R`),
+    copy-from links, and merged-revision indicators.
+  * **Commit & range diff viewer (`?view=commit&r=<rev>` and
+    `?view=diff&r1=<rev>&r2=<rev>`)**: commit metadata + changed-paths summary
+    + unified and side-by-side HTML diffs generated server-side via
+    `internal/diff` + `ralocal.Session`, with binary-file detection, property
+    diffs, and per-file collapse/anchor links.
+  * **File & blame viewer (`?view=file&p=<rev>`, `?view=blame&p=<rev>`)**:
+    line-numbered text viewer (with linkable line anchors `#L42`), `svn:` and
+    custom property table, raw download link, and revision/author-annotated
+    blame view.
+  * **Parent repository index** (`ListParentPath`): clean card/table index of
+    authz-visible repositories showing youngest revision and last-commit date.
+* **Modern visual design & customization**:
+  * Responsive CSS Grid/Flexbox layout with automatic `prefers-color-scheme`
+    light/dark themes, crisp monospace code/diff typography, and accessible
+    contrast — functional with **zero JavaScript** (HTML `<details>`/`<summary>`
+    for collapsible diffs and forms for revision/diff selection).
+  * Operators can customize branding without XSLT via `--webui-css <file|url>`
+    (appended stylesheet) or `--webui-template-dir <dir>` (override any
+    `html/template` partial, validated by `--check-config` and hot-reloaded on
+    `SIGHUP`).
+* **Authz, security & DoS bounds**:
+  * Every view runs through the request's already-authenticated, authz-bound
+    `*ralocal.Session` (`SetUser`/`SetAuthz`) — unreadable directories, files,
+    changed paths, and log metadata are filtered/redacted identically to `svn`,
+    including AD and Entra ID group `authz` rules.
+  * Strictly read-only (`GET`/`HEAD` only); no state-changing forms (no CSRF
+    surface).
+  * `html/template` contextual auto-escaping + strict
+    `Content-Security-Policy: default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'`
+    and `X-Content-Type-Options: nosniff` on all Web UI pages.
+  * Configurable caps (`MaxWebUIFileBytes` default `2 MiB`,
+    `MaxWebUIDiffBytes` default `4 MiB`, `MaxWebUILogEntries` default `100`)
+    prevent large binaries or massive commits from exhausting server memory;
+    oversized files/diffs display a clean truncation notice with a raw-download
+    link.
 
 ---
 
@@ -787,11 +866,17 @@ exact file paths and line numbers; `--json` emits a structured array of
      field encoding, RFC 5424/3164 framing over local `unix`, `udp`, `tcp`, and
      `tls` listeners, bounded-queue drop behaviour on stalled collectors, and
      newline/control-char log-injection sanitization.
+   * **Read-only Web UI (`server/webui`)**: `httptest` tests verifying that
+     browser `GET` renders directory + commits pane, `?view=log`/`commit`/`diff`/
+     `file`/`blame` enforce `server/authz` filtering and log redaction, raw
+     file `GET` bytes/headers remain untouched for `svn` clients, CSP headers
+     and `html/template` escaping block XSS payloads in filenames/commit logs,
+     and oversized files/diffs truncate cleanly.
    * **Build-tag CI matrix**: `CGO_ENABLED=0 go build` + `go test` across key
      tag combinations (`gosvn_no_sshd`, `gosvn_no_ad`, `gosvn_no_pki`,
      `gosvn_no_krb5`, `gosvn_no_oidc`, `gosvn_no_opkssh`, `gosvn_no_osservice`,
-     `gosvn_no_syslog`, and minimal all-disabled) to prevent accidental
-     unconditional imports.
+     `gosvn_no_syslog`, `gosvn_no_webui`, and minimal all-disabled) to prevent
+     accidental unconditional imports.
 
 CI: `pure-go` matrix runs unit/conformance tests on all three OSes;
 `integration` job gains the reference-client acceptance suite; a nightly job
@@ -885,4 +970,4 @@ OIDC JWKS verification) uses the Go standard library and in-tree packages.
 | **P4 HTTP read-only** | **Implemented** | `server/dav` `!svn/` router, `OPTIONS`, `PROPFIND`, `GET`/`HEAD`, bulk & skelta `update-report`, all read `REPORT`s, `AccessPolicy`, TLS/HTTP2, `cmd/gosvn-httpd` + `--locations` | Conformance, HTTPv1/v2, and `mod_dontdothat` (`DenyRecursiveRoot`) tests passing |
 | **P5 HTTP write** | **Implemented** | `POST !svn/me` (`create-txn`, `create-txn-with-props`), `PUT`/`MKCOL`/`DELETE`/`COPY`/`MOVE`/`PROPPATCH` on `txr`/`vtxr`, `MERGE`, revprop `PROPPATCH`, `LOCK`/`UNLOCK`, `If:` parsing | Reference `svn` commit/lock/revprop & `gosvnsync` interop passing |
 | **P6 Enterprise authn & authz** | **Proposed** | `gokrb5/v9` `Negotiate` & SASL `GSSAPI` acceptors, multi-SPN keytab, `adbind/ad` backend + AD/Entra group `authz`, `adbind/pki` TLS auto-enrollment + CRL + KB5014754 mTLS mapping, Entra ID HTTP `Bearer`/JWT bridge, `server/sshd` native SSHD mode + `opkssh` verifier, `gosvn_no_*` build tags | Full specification and sub-phases A1–A7 in [design-auth.md](./design-auth.md) |
-| **P7 Operations, native services & replication** | **Partially implemented** | Implemented: `fsfs.Cache` + `internal/cacheflags`, `gosvnserve` Windows SCM `--service`, request/concurrency/timeout guards, `ListParentPath`, `svnsync` + `cmd/gosvnsync`. Remaining: shared `internal/osservice` (`systemd` `sd_notify`/watchdog/`LISTEN_FDS`, `gosvn-httpd` Windows SCM `--service` + Event Log, macOS `launchd` templates), `internal/serverlog` (native `journald`/Event Log/`launchd` + direct RFC 5424/3164 syslog), atomic graceful reload (`SIGHUP`/`ParamChange`), `--check-config` & `--verify-config` preflight validators, `gosvn_no_*` CI build-tag matrix, optional `server/ops` metrics hook & abandoned DAV txn TTL sweep | See §6.8–§6.10, §7.3–§7.4, [cmd/gosvnserve/README.md](../cmd/gosvnserve/README.md), and [cmd/gosvn-httpd/README.md](../cmd/gosvn-httpd/README.md) |
+| **P7 Operations, native services & replication** | **Partially implemented** | Implemented: `fsfs.Cache` + `internal/cacheflags`, `gosvnserve` Windows SCM `--service`, request/concurrency/timeout guards, `ListParentPath`, `svnsync` + `cmd/gosvnsync`. Remaining: shared `internal/osservice` (`systemd` `sd_notify`/watchdog/`LISTEN_FDS`, `gosvn-httpd` Windows SCM `--service` + Event Log, macOS `launchd` templates), `internal/serverlog` (native `journald`/Event Log/`launchd` + direct RFC 5424/3164 syslog), `server/webui` (read-only HTML5 repo browser with commits/log pane, diff & file/blame viewer replacing XSLT), atomic graceful reload (`SIGHUP`/`ParamChange`), `--check-config` & `--verify-config` preflight validators, `gosvn_no_*` CI build-tag matrix, optional `server/ops` metrics hook & abandoned DAV txn TTL sweep | See §6.8–§6.11, §7.3–§7.4, [cmd/gosvnserve/README.md](../cmd/gosvnserve/README.md), and [cmd/gosvn-httpd/README.md](../cmd/gosvn-httpd/README.md) |

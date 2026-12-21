@@ -1413,6 +1413,7 @@ matrix and example commands in [design-server.md](./design-server.md) §6.9):
 * `-tags gosvn_no_pkcs12` — excludes `go-pkcs12` (keeps stdlib PEM in `auth/tlsid`).
 * `-tags gosvn_no_osservice` — excludes `systemd`/Windows SCM hooks.
 * `-tags gosvn_no_syslog` — excludes direct RFC 5424/3164 syslog transport (`internal/serverlog` file and native OS sinks remain).
+* `-tags gosvn_no_webui` — excludes `server/webui` read-only HTML5 repository browser from `gosvn-httpd`.
 
 Each feature uses paired `*_enabled.go` / `*_disabled.go` wiring files in
 `cmd/` so excluded dependencies are never imported, runtime flags/config for
