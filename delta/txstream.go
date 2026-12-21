@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -33,7 +34,10 @@ func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 	if stream.done {
 		return nil, io.EOF
 	}
-	target, targetErr := readWindowChunk(stream.target)
+	// buildWindow copies literals; neither scratch buffer escapes into the window.
+	targetBuf := windowBuffers.Get().(*[MaxWindowSize]byte)
+	defer windowBuffers.Put(targetBuf)
+	target, targetErr := readWindowChunk(stream.target, targetBuf[:])
 	if targetErr != nil && targetErr != io.EOF {
 		return nil, fmt.Errorf("read delta target: %w", targetErr)
 	}
@@ -43,7 +47,9 @@ func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 		stream.checksum = &svn.Checksum{Kind: svn.ChecksumMD5, Digest: digest}
 		return nil, io.EOF
 	}
-	source, sourceErr := readWindowChunk(stream.source)
+	sourceBuf := windowBuffers.Get().(*[MaxWindowSize]byte)
+	defer windowBuffers.Put(sourceBuf)
+	source, sourceErr := readWindowChunk(stream.source, sourceBuf[:])
 	if sourceErr != nil && sourceErr != io.EOF {
 		return nil, fmt.Errorf("read delta source: %w", sourceErr)
 	}
@@ -90,8 +96,9 @@ func SendContents(contents []byte, handler WindowHandler) (svn.Checksum, error) 
 	return SendStream(nil, bytes.NewReader(contents), handler)
 }
 
-func readWindowChunk(reader io.Reader) ([]byte, error) {
-	buffer := make([]byte, MaxWindowSize)
+var windowBuffers = sync.Pool{New: func() any { return new([MaxWindowSize]byte) }}
+
+func readWindowChunk(reader io.Reader, buffer []byte) ([]byte, error) {
 	// ReadFull would turn a clean short final window into ErrUnexpectedEOF,
 	// indistinguishable from a truncated input reported by the reader itself.
 	count := 0

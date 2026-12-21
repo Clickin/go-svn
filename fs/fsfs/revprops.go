@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -52,11 +53,12 @@ func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnu
 		if manifest == nil {
 			return writeFileAtomic(filename, encoded.Bytes(), 0o444)
 		}
-		start, values, err := readRevpropPack(filename, revision)
+		start, values, err := filesystem.readRevpropPack(filename, revision)
 		if err != nil {
 			return err
 		}
 		index := int(int64(revision) - start)
+		values = slices.Clone(values)
 		values[index] = encoded.Bytes()
 		return filesystem.writeRevpropPack(filename, manifest, start, values, index)
 	})
@@ -105,16 +107,33 @@ func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error)
 	return filepath.Join(packDirectory, files[index]), files, nil
 }
 
-func readRevpropPack(name string, revision svn.Revnum) (int64, [][]byte, error) {
+type propPack struct {
+	start  int64
+	values [][]byte
+}
+
+func (filesystem *FS) readRevpropPack(name string, revision svn.Revnum) (int64, [][]byte, error) {
 	packed, err := os.ReadFile(name)
 	if err != nil {
 		return 0, nil, err
+	}
+	// Unlike immutable revisions these may change externally. Key by the
+	// exact on-disk generation, not just a revision or manifest filename.
+	cache := &filesystem.revprops
+	if cache.budget > 0 {
+		if p, ok := cache.get(string(packed)); ok && int64(revision) >= p.start && int64(revision)-p.start < int64(len(p.values)) {
+			return p.start, p.values, nil
+		}
 	}
 	data, err := decodePackedString(packed)
 	if err != nil {
 		return 0, nil, err
 	}
-	return parseRevpropPack(data, revision)
+	start, values, err := parseRevpropPack(data, revision)
+	if err == nil && cache.budget > 0 {
+		cache.put(string(packed), propPack{start, values}, 256+len(packed)+cap(data)+24*len(values))
+	}
+	return start, values, err
 }
 
 // revprops.c:write_packed_revprop balances two packs, isolating an oversized edit.
@@ -255,7 +274,7 @@ func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
 			}
 			return data, nil
 		}
-		start, values, err := readRevpropPack(name, revision)
+		start, values, err := filesystem.readRevpropPack(name, revision)
 		if os.IsNotExist(err) && attempt < 9 {
 			continue
 		}

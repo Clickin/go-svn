@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/cacheflags"
 	"github.com/otuschhoff/go-svn/server/dav"
 	"github.com/otuschhoff/go-svn/server/userdb"
 )
@@ -33,7 +34,9 @@ func main() {
 	maxReq := flag.Uint64("max-request-size", 0, "maximum HTTP request body in MiB (0 disables)")
 	var locations []string
 	flag.Func("location", "repeatable /mount=parent:DIR or /mount=repo:DIR", func(s string) error { locations = append(locations, s); return nil })
+	buildCache := cacheflags.Register(flag.CommandLine)
 	flag.Parse()
+	h.Cache = buildCache()
 	if *maxReq >= 1<<43 {
 		log.Fatal("--max-request-size out of range")
 	}

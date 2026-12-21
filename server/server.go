@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -19,8 +20,9 @@ import (
 
 // Locator finds repositories under Root like svnserve -r Root [--virtual-host].
 type Locator struct {
-	Root        string // Local directory; required.
-	VirtualHost bool   // Include the URL authority as the first path component.
+	Root        string      // Local directory; required.
+	VirtualHost bool        // Include the URL authority as the first path component.
+	Cache       *fsfs.Cache // Optional shared FSFS read cache for located repositories.
 }
 
 // Location is the result of Locate.
@@ -80,7 +82,7 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		return nil, fmt.Errorf("%w: No repository found in '%s'", svn.ErrRASvnReposNotFound, url)
 	}
 	local := svnpath.DirentLocalStyle(candidate)
-	repo, err := repos.Open(ctx, local)
+	repo, err := repos.OpenWithCache(ctx, local, l.Cache)
 	if err != nil {
 		return nil, err
 	}

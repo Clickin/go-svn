@@ -18,14 +18,16 @@ import (
 )
 
 type revisionFile struct {
-	reader *os.File
-	size   int64
-	start  int64
-	end    int64
-	first  svn.Revnum
-	count  int64
-	index  *l2pHeader
-	pages  *readCache[pageKey, []int64]
+	reader    *os.File
+	size      int64
+	start     int64
+	end       int64
+	first     svn.Revnum
+	count     int64
+	index     *l2pHeader
+	pages     *readCache[pageKey, []int64]
+	blocks    *readCache[pageKey, []byte]
+	blockSize int64
 }
 
 type logicalFooter struct {
@@ -48,6 +50,19 @@ type p2lEntry struct {
 func (file *revisionFile) readRange(start, end int64) ([]byte, error) {
 	if start < 0 || end < start || end > file.size || end-start > int64(^uint(0)>>1) {
 		return nil, fmt.Errorf("%w: invalid revision file range", svn.ErrFSCorrupt)
+	}
+	if size := file.blockSize; size > 0 && start < end && start/size == (end-1)/size {
+		base := start / size * size
+		key := pageKey{file.index.generation, base}
+		block, ok := file.blocks.get(key)
+		if !ok {
+			block = make([]byte, min(size, file.size-base))
+			if _, err := file.reader.ReadAt(block, base); err != nil {
+				return nil, err
+			}
+			file.blocks.put(key, block, 192+len(block))
+		}
+		return block[start-base : end-base : end-base], nil
 	}
 	data := make([]byte, int(end-start))
 	if _, err := file.reader.ReadAt(data, start); err != nil {
@@ -84,6 +99,10 @@ func (filesystem *FS) openRevision(revision svn.Revnum) (*revisionFile, error) {
 		return nil, err
 	}
 	if filesystem.format.Addressing == AddressingLogical {
+		if size := filesystem.config.BlockSize; size > 0 && size <= int64(filesystem.blocks.budget)-192 {
+			file.blocks = &filesystem.blocks
+			file.blockSize = size
+		}
 		if err := filesystem.readIndex(file, file.reader.Name(), info); err != nil {
 			file.reader.Close()
 			return nil, err

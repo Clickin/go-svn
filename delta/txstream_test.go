@@ -47,6 +47,21 @@ func TestTxDeltaStreamRoundTrip(t *testing.T) {
 	}
 }
 
+func TestWindowOwnership(t *testing.T) {
+	first := bytes.Repeat([]byte("x"), MaxWindowSize)
+	stream := NewTxDeltaStream(nil, io.MultiReader(bytes.NewReader(first), bytes.NewReader(bytes.Repeat([]byte("y"), MaxWindowSize))))
+	w, err := stream.NextWindow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.NextWindow(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(w.NewData, first) {
+		t.Fatal("next window overwrote returned literals")
+	}
+}
+
 func TestTxDeltaRandomProperty(t *testing.T) {
 	random := rand.New(rand.NewSource(1))
 	for iteration := 0; iteration < 200; iteration++ {

@@ -59,7 +59,7 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 		return err
 	}
 	instructions := encodeInstructions(window.Ops)
-	newData := append([]byte(nil), window.NewData...)
+	newData := window.NewData
 	if encoder.version == 1 {
 		var err error
 		instructions, err = encodeZlibSection(instructions, encoder.compression)
