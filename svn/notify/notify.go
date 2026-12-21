@@ -34,16 +34,22 @@ const (
 	ActionPropertyDeletedNonexistent
 	ActionRevisionPropertySet
 	ActionRevisionPropertyDeleted
+	ActionPatchHunk
 )
 
 type Notify struct {
-	Action   Action
-	Path     string
-	Kind     svn.NodeKind
-	Revision svn.Revnum
-	Error    error
-	MimeType string
-	Lock     *svn.Lock
+	Action                      Action
+	ContentState, PropertyState byte
+	Path                        string
+	Kind                        svn.NodeKind
+	Revision                    svn.Revnum
+	Error                       error
+	PropertyName                string
+	HunkHeader                  string
+	HunkOffset, HunkFuzz        int
+	SkipReason                  string
+	MimeType                    string
+	Lock                        *svn.Lock
 }
 
 type Func func(Notify)

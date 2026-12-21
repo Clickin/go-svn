@@ -56,7 +56,7 @@ type diffNode struct {
 	labelSuffix    string
 	incomingText   bool
 	repositoryPath string
-	copied         bool
+	copied, moved  bool
 	copyFromPath   string
 }
 
@@ -98,9 +98,9 @@ func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out i
 		case !aw && !bw:
 			return repositoryDiff(ctx, a, b, out, o, summary)
 		case !aw:
-			return workingDiff(ctx, a, b, false, left.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
+			return workingDiff(ctx, a, b, right.Target, false, left.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
 		case !bw:
-			return workingDiff(ctx, b, a, true, right.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
+			return workingDiff(ctx, b, a, left.Target, true, right.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
 		}
 	}
 	l, r := diffTree{a, aw}, diffTree{b, bw}
@@ -204,6 +204,9 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 		wroteHeader = true
 	}
 	oldPath, newPath := displayName+oldNode.labelSuffix, displayName+newNode.labelSuffix
+	if oldNode.displayPath != "" && newNode.displayPath != "" {
+		oldPath = oldNode.displayPath + oldNode.labelSuffix
+	}
 	propName := displayName
 	if options.Git {
 		propName = newNode.repositoryPath
@@ -237,7 +240,11 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 			if _, err := fmt.Fprintf(output, "diff --git %s %s\n", oldPath, newPath); err != nil {
 				return err
 			}
-			if newNode.copied {
+			if newNode.moved {
+				if _, err := fmt.Fprintf(output, "rename from %s\nrename to %s\n", oldPath[2:], propName); err != nil {
+					return err
+				}
+			} else if newNode.copied {
 				if _, err := fmt.Fprintf(output, "copy from %s@%d\ncopy to %s\n", oldPath[2:], leftRevision, propName); err != nil {
 					return err
 				}

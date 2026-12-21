@@ -25,7 +25,7 @@ type wcDiff struct {
 	local    bool
 }
 
-func workingDiff(ctx context.Context, repo, work *resolvedTarget, reverse, local bool, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
+func workingDiff(ctx context.Context, repo, work *resolvedTarget, display string, reverse, local bool, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
 	info := work.workingInfo
 	id, err := repo.session.UUID(ctx)
 	if err != nil {
@@ -36,7 +36,7 @@ func workingDiff(ctx context.Context, repo, work *resolvedTarget, reverse, local
 	}
 	w := &wcDiff{db: work.workingCopy, pending: make(map[string]*wc.Status), children: make(map[string][]string), deleted: make(map[string]bool), local: local}
 	o.workingCopy = true
-	e := &diffEditor{wc: w, reverse: reverse, directory: info.Kind == svn.NodeDir, display: info.Path, r1: repo.revision, r2: svn.InvalidRevnum, options: o, text: !o.PropertiesOnly || summary != nil, summary: summary, out: diffWriter{ctx, out}, files: make(map[*os.File]bool)}
+	e := &diffEditor{wc: w, reverse: reverse, directory: info.Kind == svn.NodeDir, display: filepath.Clean(strings.TrimSuffix(display, "@")), r1: repo.revision, r2: svn.InvalidRevnum, options: o, text: !o.PropertiesOnly || summary != nil, summary: summary, out: diffWriter{ctx, out}, files: make(map[*os.File]bool)}
 	defer e.cleanup()
 	if reverse {
 		e.r1, e.r2 = e.r2, e.r1
@@ -200,7 +200,7 @@ func (e *diffEditor) compareWorking(ctx context.Context, name string, remote dif
 		if err != nil {
 			return err
 		}
-		disk = diffNode{kind: info.Kind, properties: info.WorkingProperties, copied: copyBase, copyFromPath: info.CopyFromPath}
+		disk = diffNode{kind: info.Kind, properties: info.WorkingProperties, copied: copyBase, moved: copyBase && info.MovedFrom != "", copyFromPath: info.CopyFromPath}
 		if disk.kind == svn.NodeFile && e.text {
 			disk.content, err = canonicalDiffWorking(info)
 			if err != nil {

@@ -263,10 +263,19 @@ func (database *Database) versionedPaths(ctx context.Context, target string, dep
 	}
 	defer rows.Close()
 	var result []string
+	files := map[string]bool{}
 	for rows.Next() {
 		var candidate, kind string
 		if err := rows.Scan(&candidate, &kind); err != nil {
 			return nil, err
+		}
+		// A replacement file hides deleted descendants of the old directory.
+		if i := strings.LastIndexByte(candidate, '/'); i >= 0 && files[candidate[:i]] {
+			files[candidate] = true
+			continue
+		}
+		if kind == svn.NodeFile.String() {
+			files[candidate] = true
 		}
 		if withinDepth(target, candidate, depth, kind != svn.NodeDir.String()) {
 			result = append(result, candidate)
@@ -302,7 +311,9 @@ func (database *Database) statusForInfo(ctx context.Context, info *Info) (*Statu
 			status.NodeStatus = StatusConflicted
 		}
 	}
-	status.PropertyStatus = propertyStatus(info.BaseProperties, info.WorkingProperties)
+	if info.Schedule != ScheduleDelete {
+		status.PropertyStatus = propertyStatus(info.BaseProperties, info.WorkingProperties)
+	}
 	if info.Schedule != ScheduleDelete && info.Presence != PresenceNotPresent && info.Presence != PresenceExcluded && info.Presence != PresenceServerExcluded {
 		filesystemStatus, err := database.filesystemStatus(ctx, info)
 		if err != nil {
