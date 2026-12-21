@@ -157,7 +157,7 @@ func (client *Client) resolveTarget(ctx context.Context, value string, options I
 		return result, nil
 	}
 
-	database, err := wc.Open(ctx, targetValue, wc.Options{})
+	database, err := wc.Open(ctx, targetValue, wc.Options{Callbacks: client.Callbacks})
 	if err != nil {
 		return nil, err
 	}

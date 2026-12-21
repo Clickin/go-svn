@@ -24,7 +24,7 @@ func (client *Client) notify(event notify.Notify) {
 }
 
 func (client *Client) openWorkingCopy(ctx context.Context, targetPath string) (*wc.Database, ra.Session, error) {
-	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
+	database, err := wc.Open(ctx, targetPath, wc.Options{Callbacks: client.Callbacks, Writable: true})
 	if err != nil {
 		return nil, nil, err
 	}

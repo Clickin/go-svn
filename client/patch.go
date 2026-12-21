@@ -73,7 +73,7 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	if err != nil {
 		return err
 	}
-	db, err := wc.Open(ctx, root, wc.Options{Writable: !options.DryRun})
+	db, err := wc.Open(ctx, root, wc.Options{Callbacks: client.Callbacks, Writable: !options.DryRun})
 	if err != nil {
 		return err
 	}

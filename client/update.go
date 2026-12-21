@@ -11,6 +11,14 @@ import (
 
 func (client *Client) Checkout(ctx context.Context, repositoryURL, destination string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
 	options.Notify = client.combineNotify(options.Notify)
+	if options.Format == 0 {
+		format, err := client.WorkingCopyFormat("")
+		if err != nil {
+			return svn.InvalidRevnum, err
+		}
+		options.Format = format
+	}
+	options.Callbacks = client.Callbacks
 	session, _, err := ra.Open(ctx, repositoryURL, client.Callbacks)
 	if err != nil {
 		return svn.InvalidRevnum, err

@@ -66,6 +66,13 @@ func FindRoot(ctx context.Context, targetPath string) (string, error) {
 		if info, err := os.Stat(filepath.Join(current, ".svn", "wc.db")); err == nil && !info.IsDir() {
 			return current, nil
 		}
+		if _, err := os.Stat(filepath.Join(current, ".svn", "entries")); err == nil {
+			format, err := entriesFormat(current)
+			if err != nil {
+				return "", err
+			}
+			return "", formatError(current, format)
+		}
 		parent := filepath.Dir(current)
 		if parent == current {
 			break
@@ -82,6 +89,11 @@ func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) e
 	var configured sql.NullString
 	if err := prepared.QueryRowContext(ctx).Scan(&database.wcID, &configured); err != nil {
 		return fmt.Errorf("%w: WCROOT: %v", svn.ErrWCCorrupt, err)
+	}
+	if database.format == MaxFormat {
+		if err := database.sql.QueryRowContext(ctx, "SELECT store_pristine=0 FROM SETTINGS WHERE wc_id=?", database.wcID).Scan(&database.optional); err != nil {
+			return fmt.Errorf("%w: settings: %v", svn.ErrWCCorrupt, err)
+		}
 	}
 	database.wcRoot = discoveredRoot
 	if configured.Valid && configured.String != "" {

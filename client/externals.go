@@ -131,7 +131,7 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 	externalOptions.Notify = client.combineNotify(options.Notify)
 	databasePath := filepath.Join(destination, ".svn", "wc.db")
 	if _, err := os.Stat(databasePath); err == nil {
-		database, err := wc.Open(ctx, destination, wc.Options{Writable: true})
+		database, err := wc.Open(ctx, destination, wc.Options{Callbacks: client.Callbacks, Writable: true})
 		if err != nil {
 			return err
 		}

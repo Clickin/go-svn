@@ -80,6 +80,12 @@ func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, 
 }
 
 func (database *Database) RunWorkQueue(ctx context.Context) error {
+	if err := database.runWorkQueue(ctx); err != nil {
+		return err
+	}
+	return database.syncPristines(ctx)
+}
+func (database *Database) runWorkQueue(ctx context.Context) error {
 	if !database.writable {
 		return fmt.Errorf("%w: database is read-only", svn.ErrWCNotLocked)
 	}

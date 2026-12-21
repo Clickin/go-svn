@@ -81,14 +81,63 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 }
 
 func (database *Database) recordUpdateExternals(ctx context.Context, editor *updateEditor, editorPath string, value []byte) error {
-	definitionPath := editor.relpath(editorPath)
+	if editor.options.IgnoreExternals {
+		value = nil
+	}
+	return database.recordExternalsAt(ctx, editor.relpath(editorPath), editor.repositoryPath(editorPath), value)
+}
+
+func (database *Database) RefreshExternals(ctx context.Context, targetPath string) error {
+	target, err := database.localRelpath(targetPath)
+	if err != nil {
+		return err
+	}
+	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
+ FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
+ WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal'
+ AND (n.local_relpath=? OR n.local_relpath LIKE ? ESCAPE '#')
+ AND (instr(COALESCE(a.properties,n.properties),'svn:externals')>0 OR n.local_relpath IN
+ (SELECT def_local_relpath FROM EXTERNALS WHERE wc_id=?))`, database.wcID, target, descendantPattern(target), database.wcID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type definition struct {
+		local, repos string
+		value        []byte
+	}
+	var dirs []definition
+	for rows.Next() {
+		var d definition
+		var data []byte
+		if err := rows.Scan(&d.local, &d.repos, &data); err != nil {
+			return err
+		}
+		properties, err := parseProperties(data)
+		if err != nil {
+			return err
+		}
+		d.value = properties[props.Externals]
+		dirs = append(dirs, d)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		if err := database.recordExternalsAt(ctx, d.local, d.repos, d.value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (database *Database) recordExternalsAt(ctx context.Context, definitionPath, definitionReposPath string, value []byte) error {
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND def_local_relpath=?`, database.wcID, definitionPath); err != nil {
 		return err
 	}
-	if editor.options.IgnoreExternals || len(value) == 0 {
+	if len(value) == 0 {
 		return nil
 	}
-	definitionReposPath := editor.repositoryPath(editorPath)
 	definitions, err := ParseExternals(string(value))
 	if err != nil {
 		return nil
