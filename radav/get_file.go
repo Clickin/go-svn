@@ -31,6 +31,9 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 			return svn.InvalidRevnum, nil, err
 		}
 	}
+	if output == nil && wantProps {
+		return resolved, props, nil
+	}
 	response, err := session.transport.request(ctx, "GET", resource, nil, nil)
 	if err != nil {
 		return svn.InvalidRevnum, nil, err

@@ -1,7 +1,9 @@
 package diff
 
 import (
+	"context"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -20,6 +22,28 @@ func TestOperationsHonorWhitespaceAndEOL(t *testing.T) {
 	}
 	if got := Unified([]byte("a  b\r\n"), []byte("a b\n"), "old", "new", Options{IgnoreSpaceChange: true, IgnoreEOL: true}); len(got) != 0 {
 		t.Fatalf("ignored diff=%q", got)
+	}
+}
+
+func TestSnakeTie(t *testing.T) {
+	a, b := []byte("a\nb\n"), []byte("b\na\n")
+	if got := string(Unified(a, b, "a", "b", Options{})); got != "--- a\n+++ b\n@@ -1,2 +1,2 @@\n+b\n a\n-b\n" {
+		t.Fatal(got)
+	}
+	if got := CarryOrigins(a, b, []int{1, 1}, 2, Options{}); !reflect.DeepEqual(got, []int{2, 1}) {
+		t.Fatal(got)
+	}
+}
+func TestLargeDiff(t *testing.T) {
+	tail := strings.Repeat("line\n", 20000)
+	a, b := []byte("a\n"+tail), []byte("b\n"+tail)
+	if got := Operations(a, b, Options{}); len(got) != 20002 {
+		t.Fatal(len(got))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := operations(ctx, a, b, Options{}); err != context.Canceled {
+		t.Fatal(err)
 	}
 }
 

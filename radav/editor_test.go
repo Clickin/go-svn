@@ -34,7 +34,7 @@ func TestUpdateAndReplayDriveEditors(t *testing.T) {
 			if request.URL.Path != "/repo/!svn/me" {
 				t.Fatalf("update path=%q", request.URL.Path)
 			}
-			if !strings.Contains(string(body), `send-all="true"`) || !strings.Contains(string(body), `<S:src-path>/repo</S:src-path>`) {
+			if !strings.Contains(string(body), `linkpath="/branch &amp; name"`) || !strings.Contains(string(body), `send-all="true"`) || !strings.Contains(string(body), `<S:src-path>/repo</S:src-path>`) {
 				t.Fatalf("update body=%s", body)
 			}
 			_, _ = io.WriteString(writer, `<S:update-report xmlns:S="svn:" send-all="true"><S:target-revision rev="3"/><S:open-directory rev="1"><S:add-directory name="dir"><S:add-file name="file"><S:set-prop name="custom">value</S:set-prop></S:add-file></S:add-directory></S:open-directory></S:update-report>`)
@@ -59,6 +59,9 @@ func TestUpdateAndReplayDriveEditors(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := reporter.SetPath(ctx, "", 1, svn.DepthInfinity, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.LinkPath(ctx, "linked", server.URL+"/repo/branch%20%26%20name", 1, svn.DepthInfinity, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := reporter.FinishReport(ctx); err != nil {
@@ -102,7 +105,7 @@ func TestSkeltaUpdateFetchesFulltext(t *testing.T) {
 		if strings.Contains(string(body), "send-all") || !strings.Contains(string(body), `<S:include-props>yes</S:include-props>`) {
 			t.Fatalf("skelta body=%s", body)
 		}
-		_, _ = io.WriteString(writer, `<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1"><S:add-file name="file"><D:checked-in><D:href>/repo/content</D:href></D:checked-in></S:add-file></S:open-directory></S:update-report>`)
+		_, _ = io.WriteString(writer, `<S:update-report xmlns:S="svn:" xmlns:D="DAV:"><S:open-directory rev="1"><S:add-file name="file"><D:checked-in><D:href>/repo/content</D:href></D:checked-in></S:add-file><S:delete-entry name="old" rev="1"/></S:open-directory></S:update-report>`)
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
@@ -117,8 +120,22 @@ func TestSkeltaUpdateFetchesFulltext(t *testing.T) {
 	if err := reporter.FinishReport(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(editor.calls, ","); got != "root:1,add-file:file,delta:8,delta-close,close-file,close-dir,close-edit" {
+	if got := strings.Join(editor.calls, ","); got != "root:1,add-file:file,delta:8,delta-close,close-file,delete,close-dir,close-edit" {
 		t.Fatalf("calls=%s", got)
+	}
+	editor.calls = nil
+	reporter, err = session.DoDiff(t.Context(), 2, "", svn.DepthInfinity, true, true, server.URL+"/repo", editor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.FinishReport(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(editor.calls, ","); got != "root:1,add-file:file,delete,delta:8,delta-close,close-file,close-dir,close-edit" {
+		t.Fatalf("diff calls=%s", got)
 	}
 }
 
@@ -143,7 +160,10 @@ func (editor *recordingDAVEditor) AbortEdit(context.Context) error {
 
 type recordingDAVDir struct{ editor *recordingDAVEditor }
 
-func (dir *recordingDAVDir) DeleteEntry(context.Context, string, svn.Revnum) error { return nil }
+func (dir *recordingDAVDir) DeleteEntry(context.Context, string, svn.Revnum) error {
+	dir.editor.calls = append(dir.editor.calls, "delete")
+	return nil
+}
 func (dir *recordingDAVDir) AddDirectory(_ context.Context, name string, _ *delta.CopySource) (delta.DirEditor, error) {
 	dir.editor.calls = append(dir.editor.calls, "add-dir:"+name)
 	return &recordingDAVDir{editor: dir.editor}, nil

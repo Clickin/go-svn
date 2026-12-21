@@ -94,6 +94,9 @@ func TestReadSessionAgainstSvnserve(t *testing.T) {
 		t.Fatalf("root lock = %#v", lock)
 	}
 	var contents bytes.Buffer
+	if rev, _, err := session.GetFile(ctx, "trunk/README.txt", svn.InvalidRevnum, nil, true); err != nil || rev != revision {
+		t.Fatalf("props only: r%d: %v", rev, err)
+	}
 	fileRevision, props, err := session.GetFile(ctx, "trunk/README.txt", svn.InvalidRevnum, &contents, true)
 	if err != nil {
 		t.Fatal(err)

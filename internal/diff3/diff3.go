@@ -1,6 +1,11 @@
 package diff3
 
-import "bytes"
+import (
+	"bytes"
+	"slices"
+
+	"github.com/otuschhoff/go-svn/internal/diff"
+)
 
 type Result struct {
 	Contents   []byte
@@ -9,13 +14,13 @@ type Result struct {
 
 type hunk struct {
 	start, end int
-	lines      [][]byte
+	lines      []string
 }
 
 func Merge(base, mine, theirs []byte, oldLabel, newLabel string) Result {
-	baseLines := splitLines(base)
-	mineHunks := differences(baseLines, splitLines(mine))
-	theirHunks := differences(baseLines, splitLines(theirs))
+	baseLines := diff.Lines(base)
+	mineHunks := differences(base, mine)
+	theirHunks := differences(base, theirs)
 	var output bytes.Buffer
 	position, mineIndex, theirIndex := 0, 0, 0
 	conflicted := false
@@ -57,7 +62,7 @@ func Merge(base, mine, theirs []byte, oldLabel, newLabel string) Result {
 		switch {
 		case !mineChanged:
 			writeLines(&output, theirResult)
-		case !theirsChanged || equalLines(mineResult, theirResult):
+		case !theirsChanged || slices.Equal(mineResult, theirResult):
 			writeLines(&output, mineResult)
 		default:
 			conflicted = true
@@ -89,8 +94,8 @@ func touches(change hunk, start, end int) bool {
 	return change.start < end && change.end > start
 }
 
-func apply(base [][]byte, start, end int, changes []hunk) [][]byte {
-	var result [][]byte
+func apply(base []string, start, end int, changes []hunk) []string {
+	var result []string
 	position := start
 	for _, change := range changes {
 		result = append(result, base[position:change.start]...)
@@ -100,75 +105,30 @@ func apply(base [][]byte, start, end int, changes []hunk) [][]byte {
 	return append(result, base[position:end]...)
 }
 
-func differences(base, target [][]byte) []hunk {
-	lengths := make([][]int, len(base)+1)
-	for index := range lengths {
-		lengths[index] = make([]int, len(target)+1)
-	}
-	for left := len(base) - 1; left >= 0; left-- {
-		for right := len(target) - 1; right >= 0; right-- {
-			if bytes.Equal(base[left], target[right]) {
-				lengths[left][right] = lengths[left+1][right+1] + 1
-			} else if lengths[left+1][right] >= lengths[left][right+1] {
-				lengths[left][right] = lengths[left+1][right]
-			} else {
-				lengths[left][right] = lengths[left][right+1]
-			}
-		}
-	}
-	left, right := 0, 0
-	var result []hunk
-	for left < len(base) || right < len(target) {
-		if left < len(base) && right < len(target) && bytes.Equal(base[left], target[right]) {
-			left++
-			right++
+func differences(base, target []byte) []hunk {
+	var hunks []hunk
+	pos := 0
+	for _, op := range diff.Operations(base, target, diff.Options{}) {
+		if op.Kind == diff.Equal {
+			pos++
 			continue
 		}
-		start := left
-		var replacement [][]byte
-		for left < len(base) || right < len(target) {
-			if left < len(base) && right < len(target) && bytes.Equal(base[left], target[right]) {
-				break
-			}
-			if right < len(target) && (left == len(base) || lengths[left][right+1] > lengths[left+1][right]) {
-				replacement = append(replacement, target[right])
-				right++
-			} else {
-				left++
-			}
+		if len(hunks) == 0 || hunks[len(hunks)-1].end != pos {
+			hunks = append(hunks, hunk{start: pos, end: pos})
 		}
-		result = append(result, hunk{start: start, end: left, lines: replacement})
+		h := &hunks[len(hunks)-1]
+		if op.Kind == diff.Delete {
+			pos++
+			h.end = pos
+		} else {
+			h.lines = append(h.lines, op.Line)
+		}
 	}
-	return result
+	return hunks
 }
 
-func splitLines(contents []byte) [][]byte {
-	if len(contents) == 0 {
-		return nil
-	}
-	var lines [][]byte
-	for len(contents) > 0 {
-		index := bytes.IndexByte(contents, '\n')
-		if index < 0 {
-			lines = append(lines, append([]byte(nil), contents...))
-			break
-		}
-		lines = append(lines, append([]byte(nil), contents[:index+1]...))
-		contents = contents[index+1:]
-	}
-	return lines
-}
-
-func writeLines(output *bytes.Buffer, lines [][]byte) {
+func writeLines(output *bytes.Buffer, lines []string) {
 	for _, line := range lines {
-		output.Write(line)
+		output.WriteString(line)
 	}
-}
-
-func equalLines(left, right [][]byte) bool {
-	return bytes.Equal(join(left), join(right))
-}
-
-func join(lines [][]byte) []byte {
-	return bytes.Join(lines, nil)
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/radav/davxml"
@@ -29,6 +30,7 @@ func TestDecodeDAVXMLWithColonInCustomProperty(t *testing.T) {
 
 func TestPropfindAndGetReads(t *testing.T) {
 	content := []byte("hello dav\n")
+	var gets atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.Method {
 		case "OPTIONS":
@@ -52,6 +54,7 @@ func TestPropfindAndGetReads(t *testing.T) {
 				_, _ = io.WriteString(writer, multistatusXML(root+file))
 			}
 		case "GET":
+			gets.Add(1)
 			sum := md5.Sum(content)
 			writer.Header().Set("Content-MD5", base64.StdEncoding.EncodeToString(sum[:]))
 			_, _ = writer.Write(content)
@@ -65,6 +68,12 @@ func TestPropfindAndGetReads(t *testing.T) {
 	entries, revision, props, err := session.GetDir(context.Background(), "trunk", 3, svn.DirentAll)
 	if err != nil || revision != 3 || len(entries) != 1 || entries[0].Path != "file.txt" || entries[0].Kind != svn.NodeFile || entries[0].Size != 10 || entries[0].CreatedRev != 2 || entries[0].LastAuthor != "bob" || string(props["project"]) != "yes" {
 		t.Fatalf("entries=%#v revision=%d props=%v error=%v", entries, revision, props, err)
+	}
+	if _, p, err := session.GetFile(t.Context(), "trunk/file.txt", 3, nil, true); err != nil || string(p["svn:eol-style"]) != "LF" || gets.Load() != 0 {
+		t.Fatalf("props-only: %v GETs=%d err=%v", p, gets.Load(), err)
+	}
+	if _, _, err := session.GetFile(t.Context(), "trunk/file.txt", 3, io.Discard, false); err != nil || gets.Load() != 1 {
+		t.Fatalf("discard: GETs=%d err=%v", gets.Load(), err)
 	}
 	var output bytes.Buffer
 	fileRevision, fileProps, err := session.GetFile(context.Background(), "trunk/file.txt", 3, &output, true)

@@ -2,7 +2,9 @@ package diff
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -28,88 +30,86 @@ type Operation struct {
 }
 
 func Lines(data []byte) []string {
-	if len(data) == 0 {
-		return nil
-	}
-	lines := strings.SplitAfter(string(data), "\n")
-	if lines[len(lines)-1] == "" {
-		lines = lines[:len(lines)-1]
+	var lines []string
+	for s := string(data); len(s) > 0; {
+		i := strings.IndexAny(s, "\r\n")
+		if i < 0 {
+			return append(lines, s)
+		}
+		if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+			i++
+		}
+		lines = append(lines, s[:i+1])
+		s = s[i+1:]
 	}
 	return lines
 }
 
-func normalize(line string, options Options) string {
-	body, ending := splitLineEnding(line)
-	if options.IgnoreEOL {
-		ending = ""
+// libsvn_diff/util.c:264-306: even leading and trailing runs count for -b.
+func normalize(line string, o Options) string {
+	if o.IgnoreEOL && strings.HasSuffix(line, "\r\n") {
+		line = line[:len(line)-2] + "\n"
+	} else if o.IgnoreEOL && strings.HasSuffix(line, "\r") {
+		line = line[:len(line)-1] + "\n"
 	}
-	if options.IgnoreAllSpace {
-		return strings.Join(strings.Fields(body), "") + ending
+	if !o.IgnoreAllSpace && !o.IgnoreSpaceChange {
+		return line
 	}
-	if options.IgnoreSpaceChange {
-		return strings.Join(strings.Fields(body), " ") + ending
+	var b strings.Builder
+	space := false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ', '\t', '\v', '\f':
+			if !o.IgnoreAllSpace && !space {
+				b.WriteByte(' ')
+			}
+			space = true
+		default:
+			b.WriteByte(line[i])
+			space = false
+		}
 	}
-	return body + ending
-}
-
-func splitLineEnding(line string) (string, string) {
-	if strings.HasSuffix(line, "\r\n") {
-		return strings.TrimSuffix(line, "\r\n"), "\r\n"
-	}
-	if strings.HasSuffix(line, "\n") {
-		return strings.TrimSuffix(line, "\n"), "\n"
-	}
-	if strings.HasSuffix(line, "\r") {
-		return strings.TrimSuffix(line, "\r"), "\r"
-	}
-	return line, ""
+	return b.String()
 }
 
 func Operations(oldData, newData []byte, options Options) []Operation {
-	oldLines, newLines := Lines(oldData), Lines(newData)
-	table := make([][]int, len(oldLines)+1)
-	for index := range table {
-		table[index] = make([]int, len(newLines)+1)
-	}
-	for oldIndex := len(oldLines) - 1; oldIndex >= 0; oldIndex-- {
-		for newIndex := len(newLines) - 1; newIndex >= 0; newIndex-- {
-			if normalize(oldLines[oldIndex], options) == normalize(newLines[newIndex], options) {
-				table[oldIndex][newIndex] = table[oldIndex+1][newIndex+1] + 1
-			} else if table[oldIndex+1][newIndex] >= table[oldIndex][newIndex+1] {
-				table[oldIndex][newIndex] = table[oldIndex+1][newIndex]
-			} else {
-				table[oldIndex][newIndex] = table[oldIndex][newIndex+1]
-			}
-		}
-	}
-	operations := make([]Operation, 0, len(oldLines)+len(newLines))
-	for oldIndex, newIndex := 0, 0; oldIndex < len(oldLines) || newIndex < len(newLines); {
-		switch {
-		case oldIndex < len(oldLines) && newIndex < len(newLines) && normalize(oldLines[oldIndex], options) == normalize(newLines[newIndex], options):
-			operations = append(operations, Operation{Kind: Equal, Line: newLines[newIndex]})
-			oldIndex++
-			newIndex++
-		case newIndex < len(newLines) && (oldIndex == len(oldLines) || table[oldIndex][newIndex+1] > table[oldIndex+1][newIndex]):
-			operations = append(operations, Operation{Kind: Add, Line: newLines[newIndex]})
-			newIndex++
-		default:
-			operations = append(operations, Operation{Kind: Delete, Line: oldLines[oldIndex]})
-			oldIndex++
-		}
-	}
-	return operations
+	ops, _ := operations(context.Background(), oldData, newData, options)
+	return ops
 }
 
 func Unified(oldData, newData []byte, oldLabel, newLabel string, options Options) []byte {
-	return unified(oldData, newData, oldLabel, newLabel, options, true, "@@", "file")
+	var out bytes.Buffer
+	_ = WriteUnified(context.Background(), &out, oldData, newData, oldLabel, newLabel, options, nil)
+	return out.Bytes()
 }
 
 func UnifiedProperty(oldData, newData []byte) []byte {
-	return unified(oldData, newData, "", "", Options{}, false, "##", "property")
+	var out bytes.Buffer
+	_ = WriteProperty(context.Background(), &out, oldData, newData)
+	return out.Bytes()
 }
 
-func unified(oldData, newData []byte, oldLabel, newLabel string, options Options, headers bool, marker, noun string) []byte {
-	operations := Operations(oldData, newData, options)
+func WriteProperty(ctx context.Context, w io.Writer, a, b []byte) error {
+	return unified(ctx, w, a, b, Options{}, nil, "##", "property")
+}
+
+// WriteUnified calls start only when a hunk survives normalization.
+func WriteUnified(ctx context.Context, w io.Writer, a, b []byte, oldLabel, newLabel string, o Options, start func() error) error {
+	return unified(ctx, w, a, b, o, func() error {
+		if start != nil {
+			if err := start(); err != nil {
+				return err
+			}
+		}
+		_, err := fmt.Fprintf(w, "--- %s\n+++ %s\n", oldLabel, newLabel)
+		return err
+	}, "@@", "file")
+}
+func unified(ctx context.Context, output io.Writer, a, b []byte, options Options, startHeader func() error, marker, noun string) error {
+	operations, err := operations(ctx, a, b, options)
+	if err != nil {
+		return err
+	}
 	var changes []int
 	for index, operation := range operations {
 		if operation.Kind != Equal {
@@ -119,10 +119,12 @@ func unified(oldData, newData []byte, oldLabel, newLabel string, options Options
 	if len(changes) == 0 {
 		return nil
 	}
-	var output bytes.Buffer
-	if headers {
-		fmt.Fprintf(&output, "--- %s\n+++ %s\n", oldLabel, newLabel)
+	if startHeader != nil {
+		if err := startHeader(); err != nil {
+			return err
+		}
 	}
+	previous, oldStart, newStart := 0, 1, 1
 	contextLines := 3
 	if options.ContextSet {
 		contextLines = options.ContextLines
@@ -145,7 +147,10 @@ func unified(oldData, newData []byte, oldLabel, newLabel string, options Options
 		if end > len(operations) {
 			end = len(operations)
 		}
-		oldStart, newStart := linePositions(operations, start)
+		dx, dy := linePositions(operations[previous:start])
+		oldStart += dx
+		newStart += dy
+		previous = start
 		oldCount, newCount := 0, 0
 		for _, operation := range operations[start:end] {
 			if operation.Kind != Add {
@@ -155,7 +160,9 @@ func unified(oldData, newData []byte, oldLabel, newLabel string, options Options
 				newCount++
 			}
 		}
-		fmt.Fprintf(&output, "%s -%s +%s %s\n", marker, formatRange(oldStart, oldCount), formatRange(newStart, newCount), marker)
+		if _, err := fmt.Fprintf(output, "%s -%s +%s %s\n", marker, formatRange(oldStart, oldCount), formatRange(newStart, newCount), marker); err != nil {
+			return err
+		}
 		for _, operation := range operations[start:end] {
 			prefix := byte(' ')
 			if operation.Kind == Delete {
@@ -163,19 +170,28 @@ func unified(oldData, newData []byte, oldLabel, newLabel string, options Options
 			} else if operation.Kind == Add {
 				prefix = '+'
 			}
-			output.WriteByte(prefix)
-			output.WriteString(operation.Line)
-			if !strings.HasSuffix(operation.Line, "\n") {
-				fmt.Fprintf(&output, "\n\\ No newline at end of %s\n", noun)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if _, err := output.Write([]byte{prefix}); err != nil {
+				return err
+			}
+			if _, err := io.WriteString(output, operation.Line); err != nil {
+				return err
+			}
+			if !strings.HasSuffix(operation.Line, "\n") && !strings.HasSuffix(operation.Line, "\r") {
+				if _, err := fmt.Fprintf(output, "\n\\ No newline at end of %s\n", noun); err != nil {
+					return err
+				}
 			}
 		}
 	}
-	return output.Bytes()
+	return ctx.Err()
 }
 
-func linePositions(operations []Operation, end int) (int, int) {
-	oldLine, newLine := 1, 1
-	for _, operation := range operations[:end] {
+func linePositions(operations []Operation) (int, int) {
+	oldLine, newLine := 0, 0
+	for _, operation := range operations {
 		if operation.Kind != Add {
 			oldLine++
 		}
@@ -197,8 +213,15 @@ func formatRange(start, count int) string {
 }
 
 func CarryOrigins(oldData, newData []byte, oldOrigins []int, revision int, options Options) []int {
-	operations := Operations(oldData, newData, options)
-	result := make([]int, 0, len(Lines(newData)))
+	result, _ := CarryOriginsContext(context.Background(), oldData, newData, oldOrigins, revision, options)
+	return result
+}
+func CarryOriginsContext(ctx context.Context, oldData, newData []byte, oldOrigins []int, revision int, options Options) ([]int, error) {
+	operations, err := operations(ctx, oldData, newData, options)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]int, 0, len(operations))
 	oldIndex := 0
 	for _, operation := range operations {
 		switch operation.Kind {
@@ -215,5 +238,5 @@ func CarryOrigins(oldData, newData []byte, oldOrigins []int, revision int, optio
 			result = append(result, revision)
 		}
 	}
-	return result
+	return result, ctx.Err()
 }

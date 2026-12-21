@@ -94,7 +94,7 @@ func (session *Session) replay(ctx context.Context, revision, lowWaterMark svn.R
 			}
 			editor = opened
 		}
-		return session.driveEditor(ctx, decoder, editor, true)
+		return session.driveEditor(ctx, decoder, editor, "replay", true)
 	})
 	if err != nil && editor != nil {
 		if abortErr := editor.AbortEdit(ctx); abortErr != nil {
