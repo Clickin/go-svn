@@ -1,0 +1,720 @@
+package wc
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/otuschhoff/go-svn/internal/svnio"
+	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
+)
+
+// Revert restores local working-copy modifications at targetPath to their base state.
+func (database *Database) Revert(ctx context.Context, targetPath string, options RevertOptions) error {
+	relpath, err := database.localRelpath(targetPath)
+	if err != nil {
+		return err
+	}
+	if options.Depth == svn.DepthUnknown {
+		options.Depth = svn.DepthEmpty
+	}
+	paths, err := database.revertPaths(ctx, relpath, options.Depth)
+	if err != nil {
+		return err
+	}
+	if len(paths) == 0 {
+		return fmt.Errorf("%w", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", targetPath)))
+	}
+	selected, changed, conflicts, err := database.selectRevertTargets(ctx, relpath, paths, options)
+	if err != nil {
+		return err
+	}
+	raised, err := database.resolveRevertConflicts(ctx, conflicts, options.Depth)
+	if err != nil {
+		return err
+	}
+	addedPaths, copiedDirs, err := database.clearRevertedNodes(ctx, relpath, selected, options)
+	if err != nil {
+		return err
+	}
+	if err = database.removeRevertedAdditions(addedPaths, copiedDirs); err != nil {
+		return err
+	}
+	if err = database.restoreRevertedNodes(ctx, selected); err != nil {
+		return err
+	}
+	if err = database.RunWorkQueue(ctx); err != nil {
+		return err
+	}
+	database.emitRevertNotifications(changed, raised, options)
+	return nil
+}
+
+func (database *Database) selectRevertTargets(ctx context.Context, relpath string, paths []string, options RevertOptions) ([]string, []string, []string, error) {
+	var changed, conflicts, obstructions []string
+	selected := paths[:0]
+	for _, current := range paths {
+		if hasPrefixDir(obstructions, current) {
+			continue
+		}
+		keep, conflicted, modified, obstructed, err := database.evaluateRevertPath(ctx, relpath, current, options)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if obstructed {
+			obstructions = append(obstructions, current)
+			continue
+		}
+		if !keep {
+			continue
+		}
+		p := filepath.Join(database.wcRoot, filepath.FromSlash(current))
+		selected = append(selected, current)
+		if conflicted {
+			conflicts = append(conflicts, p)
+		}
+		if modified && options.Notify != nil {
+			changed = append(changed, p)
+		}
+	}
+	return selected, changed, conflicts, nil
+}
+
+func (database *Database) evaluateRevertPath(ctx context.Context, relpath, current string, options RevertOptions) (bool, bool, bool, bool, error) {
+	p := filepath.Join(database.wcRoot, filepath.FromSlash(current))
+	info, err := database.InfoIncludingConflicts(ctx, p)
+	if err != nil {
+		return false, false, false, false, err
+	}
+	if isNestedWorkingCopy(current, p, info) {
+		if options.Skip != nil {
+			options.Skip(p)
+		}
+		return false, false, false, true, nil
+	}
+	if !matchesRevertFilter(current, relpath, info, options) {
+		return false, false, false, false, nil
+	}
+	if err = database.checkRevertAddedDirDepth(ctx, current, info, options.Depth); err != nil {
+		return false, false, false, false, err
+	}
+	keep, modified, err := database.classifyRevertTarget(ctx, relpath, p, info, options)
+	return keep, info.Conflict != nil, modified, false, err
+}
+
+func hasPrefixDir(roots []string, current string) bool {
+	return slices.ContainsFunc(roots, func(root string) bool {
+		return strings.HasPrefix(current, root+"/")
+	})
+}
+
+func isNestedWorkingCopy(current, p string, info *Info) bool {
+	if current == "" || (info.Kind != svn.NodeDir && info.Presence != PresenceNotPresent) {
+		return false
+	}
+	stat, err := os.Lstat(filepath.Join(p, ".svn", "wc.db"))
+	return err == nil && stat.Mode().IsRegular()
+}
+
+func matchesRevertFilter(current, relpath string, info *Info, options RevertOptions) bool {
+	if len(options.Changelists) != 0 && !slices.Contains(options.Changelists, info.Changelist) {
+		return false
+	}
+	return !info.FileExternal || current == relpath
+}
+
+func (database *Database) checkRevertAddedDirDepth(ctx context.Context, current string, info *Info, depth svn.Depth) error {
+	if info.Kind != svn.NodeDir || info.OperationDepth <= 0 || info.Schedule == ScheduleDelete || info.OperationDepth != relpathDepth(current) || depth == svn.DepthInfinity {
+		return nil
+	}
+	var children bool
+	err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES_CURRENT WHERE wc_id=? AND parent_relpath=? AND op_depth>0 AND presence!='base-deleted')`, database.wcID, current).Scan(&children)
+	if err != nil {
+		return fmt.Errorf("check added dir children: %w", err)
+	}
+	if children {
+		return fmt.Errorf("%w", svn.NewError(svn.ErrWCInvalidOperationDepth, "Try 'svn revert --depth infinity' instead?"))
+	}
+	return nil
+}
+
+func (database *Database) classifyRevertTarget(ctx context.Context, relpath, p string, info *Info, options RevertOptions) (bool, bool, error) {
+	if options.Notify == nil && len(info.BaseProperties[props.Keywords]) == 0 {
+		return true, false, nil
+	}
+	st, err := database.statusForInfo(ctx, info)
+	if err != nil {
+		return false, false, err
+	}
+	modified := st.NodeStatus != StatusNormal || st.PropertyStatus != StatusNormal || st.Conflicted || info.Copied && info.OperationDepth >= max(1, relpathDepth(relpath))
+	if !modified && info.Kind == svn.NodeFile {
+		skip, modeChanged := checkRevertFileMode(p, info)
+		if skip {
+			return false, false, nil
+		}
+		modified = modeChanged
+	}
+	if !modified && info.Checksum != nil && len(info.BaseProperties[props.Keywords]) != 0 && len(info.BaseProperties[props.Special]) == 0 {
+		modified, err = database.expandedKeywordsModified(ctx, p)
+		if err != nil {
+			return false, false, err
+		}
+	}
+	return true, modified, nil
+}
+
+func checkRevertFileMode(p string, info *Info) (bool, bool) {
+	stat, err := os.Lstat(p)
+	if err != nil || !stat.Mode().IsRegular() {
+		return false, false
+	}
+	readonly := len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil && !info.Copied
+	modeChanged := (stat.Mode()&0o222 == 0) != readonly || (stat.Mode()&0o111 != 0) != (len(info.WorkingProperties[props.Executable]) != 0)
+	if modeChanged {
+		return false, true
+	}
+	unchangedKeywords := info.OperationDepth == 0 && stat.Size() == info.TranslatedSize && !info.LastModified.IsZero() && stat.ModTime().UnixMicro() == info.LastModified.UnixMicro() && len(info.BaseProperties[props.Keywords]) != 0
+	return unchangedKeywords, false
+}
+
+func (database *Database) expandedKeywordsModified(ctx context.Context, p string) (bool, error) {
+	// Status contracts keywords; revert must compare the expanded bytes.
+	base, err := database.OpenTranslatedTextBase(ctx, p)
+	if err != nil {
+		return false, err
+	}
+	want := sha256.New()
+	_, err = io.Copy(want, base)
+	_ = base.Close()
+	if err != nil {
+		return false, fmt.Errorf("hash translated base: %w", err)
+	}
+	file, err := os.Open(p) //nolint:gosec // validated WC path
+	if err != nil {
+		return false, fmt.Errorf("open working file %s: %w", p, err)
+	}
+	got := sha256.New()
+	_, err = io.Copy(got, file)
+	_ = file.Close()
+	if err != nil {
+		return false, fmt.Errorf("hash working file %s: %w", p, err)
+	}
+	return !bytes.Equal(want.Sum(nil), got.Sum(nil)), nil
+}
+
+func (database *Database) resolveRevertConflicts(ctx context.Context, conflicts []string, depth svn.Depth) ([]notify.Notify, error) {
+	var raised []notify.Notify
+	for _, p := range conflicts {
+		if depth == svn.DepthEmpty {
+			if err := database.collectMovedChildrenOnRevert(ctx, p, &raised); err != nil {
+				return nil, err
+			}
+		}
+		if err := database.ResolveWithChoice(ctx, p, ConflictWorking); err != nil {
+			return nil, err
+		}
+	}
+	return raised, nil
+}
+
+func (database *Database) collectMovedChildrenOnRevert(ctx context.Context, p string, raised *[]notify.Notify) error {
+	info, err := database.InfoIncludingConflicts(ctx, p)
+	if err != nil {
+		return err
+	}
+	if info.Kind != svn.NodeDir || info.Conflict.TreeReason != "deleted" || info.Conflict.Operation != "update" {
+		return nil
+	}
+	_, err = database.movedChildren(ctx, info.RelativePath, info.Revision, func(n notify.Notify) {
+		*raised = append(*raised, n)
+	})
+	return err
+}
+
+func (database *Database) clearRevertedNodes(ctx context.Context, relpath string, paths []string, options RevertOptions) ([]string, map[string]bool, error) {
+	var addedPaths []string
+	copiedDirs := map[string]bool{}
+	minDepth := max(1, relpathDepth(relpath))
+	for _, current := range paths {
+		kind, added, err := database.queryRevertAddedKind(ctx, current, minDepth, options.RemoveAdded)
+		if err != nil {
+			return nil, nil, err
+		}
+		if added {
+			copiedDirs[current] = kind == "dir"
+			addedPaths = append(addedPaths, current)
+		}
+		if err = database.clearRevertedRow(ctx, current, minDepth, options.Depth); err != nil {
+			return nil, nil, err
+		}
+	}
+	return addedPaths, copiedDirs, nil
+}
+
+func (database *Database) queryRevertAddedKind(ctx context.Context, current string, minDepth int, removeAdded bool) (string, bool, error) {
+	// revert.c: remove copied directories bottom-up only if empty.
+	var kind string
+	err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_CURRENT n WHERE n.wc_id=? AND n.local_relpath=? AND n.op_depth>=?
+ AND (? OR (n.presence='normal' AND n.repos_id IS NOT NULL))
+ AND NOT EXISTS (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=n.wc_id AND b.local_relpath=n.local_relpath)`,
+		database.wcID, current, minDepth, removeAdded).Scan(&kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("query added node kind: %w", err)
+	}
+	return kind, true, nil
+}
+
+func (database *Database) clearRevertedRow(ctx context.Context, current string, minDepth int, depth svn.Depth) error {
+	// wc_db.c: a shallow revert makes each remaining delete a separate operation.
+	if depth != svn.DepthInfinity && current != "" {
+		if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET op_depth=op_depth+1 WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND op_depth=? AND presence='base-deleted'`, database.wcID, descendantPattern(current), relpathDepth(current)); err != nil {
+			return fmt.Errorf("shift shallow delete depth: %w", err)
+		}
+	}
+	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND moved_to=?`, database.wcID, current); err != nil {
+		return fmt.Errorf("clear moved_to: %w", err)
+	}
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>=?`, database.wcID, current, minDepth); err != nil {
+		return fmt.Errorf("delete reverted nodes: %w", err)
+	}
+	if _, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL, conflict_old=NULL, conflict_new=NULL,
+		conflict_working=NULL, prop_reject=NULL, text_mod=NULL, tree_conflict_data=NULL, conflict_data=NULL,
+		older_checksum=NULL, left_checksum=NULL, right_checksum=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, current); err != nil {
+		return fmt.Errorf("clear actual node: %w", err)
+	}
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND changelist IS NULL`, database.wcID, current); err != nil {
+		return fmt.Errorf("prune actual node: %w", err)
+	}
+	return nil
+}
+
+func (database *Database) removeRevertedAdditions(addedPaths []string, copiedDirs map[string]bool) error {
+	for index := len(addedPaths) - 1; index >= 0; index-- {
+		added := addedPaths[index]
+		root, err := os.OpenRoot(database.wcRoot)
+		if err != nil {
+			return fmt.Errorf("open wc root: %w", err)
+		}
+		name := filepath.FromSlash(added)
+		stat, err := root.Lstat(name)
+		if err == nil && stat.IsDir() == copiedDirs[added] {
+			err = root.Remove(name)
+		}
+		_ = root.Close()
+		if err != nil && !os.IsNotExist(err) && (!copiedDirs[added] || !errors.Is(err, os.ErrExist)) {
+			return fmt.Errorf("remove reverted addition %s: %w", added, err)
+		}
+	}
+	return nil
+}
+
+func (database *Database) restoreRevertedNodes(ctx context.Context, paths []string) error {
+	for _, current := range paths {
+		var kind string
+		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_CURRENT WHERE wc_id=? AND local_relpath=? AND presence='normal'`, database.wcID, current).Scan(&kind)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("query restored node kind: %w", err)
+		}
+		if kind == "dir" {
+			if err = os.MkdirAll(filepath.Join(database.wcRoot, filepath.FromSlash(current)), 0o755); err != nil { //nolint:gosec // standard working-copy directory mode
+				return fmt.Errorf("restore directory %s: %w", current, err)
+			}
+		} else if _, err = database.Enqueue(ctx, WorkItem(workFileInstall, current, "0", "1")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (database *Database) emitRevertNotifications(changed []string, raised []notify.Notify, options RevertOptions) {
+	for _, p := range changed {
+		options.Notify(p)
+	}
+	if database.callbacks != nil && database.callbacks.Notify != nil {
+		for _, n := range raised {
+			database.callbacks.Notify(n)
+		}
+	}
+}
+
+func (database *Database) revertPaths(ctx context.Context, relpath string, depth svn.Depth) ([]string, error) {
+	condition, arguments, err := revertPathFilter(database.wcID, relpath, depth)
+	if err != nil {
+		return nil, err
+	}
+	//nolint:gosec // condition is chosen from a fixed set of parameterized SQL clauses in revertPathFilter
+	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath FROM (
+ SELECT local_relpath,parent_relpath,kind FROM NODES_CURRENT WHERE wc_id=?
+ UNION SELECT local_relpath,parent_relpath,'unknown' FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL AND NOT EXISTS(SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=ACTUAL_NODE.wc_id AND n.local_relpath=ACTUAL_NODE.local_relpath)
+ ) WHERE `+condition+` ORDER BY LENGTH(local_relpath), local_relpath`, append([]any{database.wcID}, arguments...)...)
+	if err != nil {
+		return nil, fmt.Errorf("query revert paths: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var paths []string
+	for rows.Next() {
+		var current string
+		if err = rows.Scan(&current); err != nil {
+			return nil, fmt.Errorf("scan revert path: %w", err)
+		}
+		paths = append(paths, current)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate revert paths: %w", err)
+	}
+	return paths, nil
+}
+
+func revertPathFilter(wcID int64, relpath string, depth svn.Depth) (string, []any, error) {
+	switch depth {
+	case svn.DepthEmpty:
+		return "local_relpath=?", []any{wcID, relpath}, nil
+	case svn.DepthFiles:
+		return "(local_relpath=? OR (parent_relpath=? AND kind!='dir'))", []any{wcID, relpath, relpath}, nil
+	case svn.DepthImmediates:
+		return "(local_relpath=? OR parent_relpath=?)", []any{wcID, relpath, relpath}, nil
+	case svn.DepthInfinity:
+		return "(local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", []any{wcID, relpath, descendantPattern(relpath)}, nil
+	case svn.DepthUnknown, svn.DepthExclude:
+		return "", nil, fmt.Errorf("%w: invalid revert depth %s", svn.ErrIncorrectParams, depth)
+	}
+	return "", nil, fmt.Errorf("%w: invalid revert depth %s", svn.ErrIncorrectParams, depth)
+}
+
+// Resolve marks conflicts at targetPath as resolved using ConflictWorking.
+func (database *Database) Resolve(ctx context.Context, targetPath string) error {
+	return database.ResolveWithChoice(ctx, targetPath, ConflictWorking)
+}
+
+// ResolveWithChoice resolves text, property, and tree conflicts at targetPath
+// according to choice.
+func (database *Database) ResolveWithChoice(ctx context.Context, targetPath string, choice ConflictChoice) error {
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
+	if err != nil {
+		return err
+	}
+	if info.Conflict == nil {
+		return database.clearConflict(ctx, info.RelativePath)
+	}
+	done, err := database.resolveTreeConflictChoice(ctx, info, choice)
+	if err != nil || done {
+		return err
+	}
+	markers := []string{info.Conflict.OldPath, info.Conflict.NewPath, info.Conflict.WorkingPath, info.Conflict.PropertyPath}
+	if err = database.validateConflictMarkers(info, markers); err != nil {
+		return err
+	}
+	if err = database.resolvePropertyConflictChoice(ctx, info, choice); err != nil {
+		return err
+	}
+	selected, err := resolveTextConflictChoice(targetPath, info, choice)
+	if err != nil {
+		return err
+	}
+	if err = installConflictMarker(selected, info.Path); err != nil {
+		return err
+	}
+	if err = removeConflictMarkers(markers); err != nil {
+		return err
+	}
+	return database.clearConflict(ctx, info.RelativePath)
+}
+
+func (database *Database) resolveTreeConflictChoice(ctx context.Context, info *Info, choice ConflictChoice) (bool, error) {
+	if !info.Conflict.Tree {
+		return false, nil
+	}
+	switch choice {
+	case ConflictWorking, ConflictMine:
+		if choice == ConflictWorking && info.Conflict.Operation == "update" && info.Conflict.TreeReason == "moved-away" && info.MovedTo != "" && !info.Conflict.Text && !info.Conflict.Property {
+			return true, database.resolveMovedUpdate(ctx, info, true)
+		}
+		return false, nil
+	case ConflictMineConflict:
+		return true, database.resolveMovedUpdate(ctx, info, false)
+	case ConflictTheirs:
+		if info.Conflict.Operation == "merge" || info.Presence == PresenceNotPresent {
+			return false, svn.ErrClientConflictOptionNotApplicable
+		}
+		return false, database.resolveTreeWithIncoming(ctx, info)
+	case ConflictBase:
+		return false, fmt.Errorf("%w: base is not a tree-conflict resolution choice", svn.ErrClientConflictOptionNotApplicable)
+	case ConflictPostpone, ConflictTheirsConflict:
+		return false, fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
+	}
+	return false, fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
+}
+
+func (database *Database) validateConflictMarkers(info *Info, markers []string) error {
+	// Info has already resolved these paths. Never use a marker outside the victim's directory.
+	parent, prefix := filepath.Dir(info.Path), info.Path+"."
+	if info.Kind == svn.NodeDir && (info.Path == database.wcRoot || filepath.Dir(info.Conflict.PropertyPath) == info.Path) {
+		parent, prefix = info.Path, dirConflictPrefix(info.Path, info.Conflict.PropertyPath)
+	}
+	for _, marker := range markers {
+		if marker != "" && (filepath.Dir(marker) != parent || !strings.HasPrefix(marker, prefix)) {
+			return svn.ErrWCCorrupt
+		}
+	}
+	return nil
+}
+
+func dirConflictPrefix(dirPath, propPath string) string {
+	base := filepath.Base(propPath)
+	if number, ok := strings.CutPrefix(base, "dir_conflicts."); ok && strings.HasSuffix(number, ".prej") {
+		if _, err := strconv.ParseUint(strings.TrimSuffix(number, ".prej"), 10, 64); err == nil {
+			return propPath
+		}
+	}
+	return filepath.Join(dirPath, "dir_conflicts.prej")
+}
+
+func (database *Database) resolvePropertyConflictChoice(ctx context.Context, info *Info, choice ConflictChoice) error {
+	c := info.Conflict
+	if !c.Property || (choice != ConflictBase && choice != ConflictTheirs && choice != ConflictTheirsConflict) {
+		return nil
+	}
+	values := c.propertyIncoming
+	if choice == ConflictBase {
+		values = c.propertyBase
+	}
+	if values == nil {
+		return svn.ErrWCCorrupt
+	}
+	for _, name := range c.PropertyNames {
+		value, ok := values[name]
+		if ok && value == nil {
+			value = []byte{}
+		}
+		if err := database.SetProperty(ctx, info.Path, name, value, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveTextConflictChoice(targetPath string, info *Info, choice ConflictChoice) (string, error) {
+	if !info.Conflict.Text {
+		return "", nil
+	}
+	switch choice {
+	case ConflictWorking:
+		return "", nil
+	case ConflictMine:
+		return info.Conflict.WorkingPath, nil
+	case ConflictBase:
+		return info.Conflict.OldPath, nil
+	case ConflictTheirs:
+		return info.Conflict.NewPath, nil
+	case ConflictMineConflict, ConflictTheirsConflict:
+		return "", resolveTextConflictHunksInPlace(targetPath, info, choice == ConflictMineConflict)
+	case ConflictPostpone:
+		return "", fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
+	}
+	return "", fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
+}
+
+func resolveTextConflictHunksInPlace(targetPath string, info *Info, chooseMine bool) error {
+	st, err := os.Lstat(targetPath)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", targetPath, err)
+	}
+	if !st.Mode().IsRegular() || props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+		return svn.ErrClientConflictOptionNotApplicable
+	}
+	contents, err := os.ReadFile(targetPath) //nolint:gosec // validated WC target path
+	if err != nil {
+		return fmt.Errorf("read %s: %w", targetPath, err)
+	}
+	contents = ResolveConflictHunks(contents, chooseMine)
+	if err = os.WriteFile(targetPath, contents, 0o644); err != nil { //nolint:gosec // validated WC target path
+		return fmt.Errorf("write %s: %w", targetPath, err)
+	}
+	return nil
+}
+
+func installConflictMarker(selected, destination string) error {
+	if selected == "" {
+		return nil
+	}
+	marker, err := os.Lstat(selected)
+	if err != nil {
+		return fmt.Errorf("stat conflict marker %s: %w", selected, err)
+	}
+	if !marker.Mode().IsRegular() {
+		return svn.ErrWCCorrupt
+	}
+	if err = svnio.Rename(selected, destination); err != nil {
+		return fmt.Errorf("install conflict marker %s: %w", destination, err)
+	}
+	return nil
+}
+
+func removeConflictMarkers(markers []string) error {
+	for _, marker := range markers {
+		if marker == "" {
+			continue
+		}
+		if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove conflict marker %s: %w", marker, err)
+		}
+	}
+	return nil
+}
+
+func (database *Database) clearConflict(ctx context.Context, relpath string) error {
+	_, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET conflict_old=NULL, conflict_new=NULL, conflict_working=NULL,
+		prop_reject=NULL, tree_conflict_data=NULL, conflict_data=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath)
+	if err != nil {
+		return fmt.Errorf("clear conflict %s: %w", relpath, err)
+	}
+	return nil
+}
+
+// ResolveConflictHunks resolves diff3 conflict markers in contents by keeping
+// either the mine or theirs side of each conflicted hunk.
+func ResolveConflictHunks(contents []byte, chooseMine bool) []byte {
+	lines := bytes.SplitAfter(contents, []byte("\n"))
+	result := make([]byte, 0, len(contents))
+	for index := 0; index < len(lines); {
+		if !bytes.HasPrefix(lines[index], []byte("<<<<<<<")) {
+			result = append(result, lines[index]...)
+			index++
+			continue
+		}
+		mineEnd, theirsStart, end, ok := findConflictHunk(lines, index+1)
+		if !ok {
+			return contents
+		}
+		if chooseMine {
+			result = append(result, bytes.Join(lines[index+1:mineEnd], nil)...)
+		} else {
+			result = append(result, bytes.Join(lines[theirsStart:end], nil)...)
+		}
+		index = end + 1
+	}
+	return result
+}
+
+func findConflictHunk(lines [][]byte, mineStart int) (int, int, int, bool) {
+	mineEnd, sepIdx := findConflictSeparator(lines, mineStart)
+	if mineEnd < 0 || sepIdx < 0 {
+		return 0, 0, 0, false
+	}
+	end := findLinePrefix(lines, sepIdx+1, []byte(">>>>>>>"))
+	if end < 0 {
+		return 0, 0, 0, false
+	}
+	return mineEnd, sepIdx + 1, end, true
+}
+
+func findConflictSeparator(lines [][]byte, start int) (int, int) {
+	for i := start; i < len(lines); i++ {
+		if bytes.HasPrefix(lines[i], []byte("|||||||")) {
+			return i, findLinePrefix(lines, i+1, []byte("======="))
+		}
+		if bytes.HasPrefix(lines[i], []byte("=======")) {
+			return i, i
+		}
+	}
+	return -1, -1
+}
+
+func findLinePrefix(lines [][]byte, start int, prefix []byte) int {
+	for i := start; i < len(lines); i++ {
+		if bytes.HasPrefix(lines[i], prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+func (database *Database) resolveTreeWithIncoming(ctx context.Context, info *Info) error {
+	baseCount, err := database.clearTreeConflictLayers(ctx, info.RelativePath)
+	if err != nil {
+		return err
+	}
+	if err = os.RemoveAll(info.Path); err != nil {
+		return fmt.Errorf("remove %s: %w", info.Path, err)
+	}
+	if baseCount == 0 {
+		return nil
+	}
+	return database.restoreBaseSubtree(ctx, info.RelativePath)
+}
+
+func (database *Database) clearTreeConflictLayers(ctx context.Context, relpath string) (int, error) {
+	transaction, err := database.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin tree conflict resolve: %w", err)
+	}
+	defer func() { _ = transaction.Rollback() }()
+	pattern := descendantPattern(relpath)
+	if _, err = transaction.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND
+		(local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>0`, database.wcID, relpath, pattern); err != nil {
+		return 0, fmt.Errorf("delete working layers: %w", err)
+	}
+	var baseCount int
+	if err = transaction.QueryRowContext(ctx, `SELECT COUNT(*) FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=0`, database.wcID, relpath).Scan(&baseCount); err != nil {
+		return 0, fmt.Errorf("count base nodes: %w", err)
+	}
+	query := `UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`
+	if baseCount == 0 {
+		query = `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`
+	}
+	if _, err = transaction.ExecContext(ctx, query, database.wcID, relpath, pattern); err != nil {
+		return 0, fmt.Errorf("update actual nodes: %w", err)
+	}
+	if err = transaction.Commit(); err != nil {
+		return 0, fmt.Errorf("commit tree conflict resolve: %w", err)
+	}
+	return baseCount, nil
+}
+
+func (database *Database) restoreBaseSubtree(ctx context.Context, relpath string) error {
+	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath, kind FROM NODES_BASE WHERE wc_id=? AND
+		(local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, relpath, descendantPattern(relpath))
+	if err != nil {
+		return fmt.Errorf("query base subtree: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	type baseNode struct{ relpath, kind string }
+	var nodes []baseNode
+	for rows.Next() {
+		var node baseNode
+		if err = rows.Scan(&node.relpath, &node.kind); err != nil {
+			return fmt.Errorf("scan base node: %w", err)
+		}
+		nodes = append(nodes, node)
+	}
+	if err = rows.Err(); err != nil {
+		return fmt.Errorf("iterate base subtree: %w", err)
+	}
+	for _, node := range nodes {
+		if node.kind == svn.NodeDir.String() {
+			if err = os.MkdirAll(filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath)), 0o755); err != nil { //nolint:gosec // standard working-copy directory mode
+				return fmt.Errorf("restore dir %s: %w", node.relpath, err)
+			}
+		} else if _, err = database.Enqueue(ctx, WorkItem(workFileInstall, node.relpath, "0", "1")); err != nil {
+			return err
+		}
+	}
+	return database.RunWorkQueue(ctx)
+}
