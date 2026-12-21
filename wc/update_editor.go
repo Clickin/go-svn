@@ -1285,4 +1285,3 @@ func (directory *updateDirectory) absentNode(ctx context.Context, name string, k
  VALUES(?,?,0,?,?,?,?,'server-excluded',?)`, db.wcID, rel, svnpath.RelpathDirname(rel), db.repository.ID, e.repositoryPath(name), e.target, kind.String())
 	return err
 }
-
