@@ -84,13 +84,28 @@ func Open(ctx context.Context, repositoryPath string) (*Repository, error) {
 	return &Repository{path: filesystem.Path(), fs: filesystem}, nil
 }
 
+// OpenOptions configures OpenWithOptions.
+type OpenOptions struct {
+	Cache          *fsfs.Cache
+	RepCacheDriver string
+}
+
 // OpenWithCache opens an FSFS repository sharing cache across handles.
 // If cache is nil, OpenWithCache behaves like Open.
 func OpenWithCache(ctx context.Context, repositoryPath string, cache *fsfs.Cache) (*Repository, error) {
-	if cache == nil {
+	return OpenWithOptions(ctx, repositoryPath, OpenOptions{Cache: cache})
+}
+
+// OpenWithOptions opens a repository with explicit FSFS cache and rep-cache
+// SQLite driver settings. When opts is zero, OpenWithOptions behaves like Open.
+func OpenWithOptions(ctx context.Context, repositoryPath string, opts OpenOptions) (*Repository, error) {
+	if opts == (OpenOptions{}) {
 		return Open(ctx, repositoryPath)
 	}
-	filesystem, err := fsfs.OpenWithCache(ctx, repositoryPath, cache)
+	filesystem, err := fsfs.OpenWithOptions(ctx, repositoryPath, fsfs.OpenOptions{
+		Cache:          opts.Cache,
+		RepCacheDriver: opts.RepCacheDriver,
+	})
 	if err != nil {
 		return nil, err
 	}

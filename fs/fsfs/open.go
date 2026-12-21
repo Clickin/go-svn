@@ -27,8 +27,31 @@ type FS struct {
 	uuidMu         sync.RWMutex
 	uuid           string
 	instanceID     string
+	repCacheDriver string
 	*Cache
 	cachePrefix string
+}
+
+// OpenOptions configures OpenWithOptions.
+type OpenOptions struct {
+	// Cache is an optional shared FSFS read cache. When nil, a fresh default
+	// cache is allocated for the opened *FS.
+	Cache *Cache
+
+	// RepCacheDriver selects the database/sql driver name used to open
+	// db/rep-cache.db. Empty defaults to "sqlite".
+	//
+	// By default, fs/fsfs registers modernc.org/sqlite under "sqlite". Build
+	// with -tags gosvn_no_modernc to omit that import when supplying your own
+	// SQLite driver.
+	//
+	// Driver contract: the driver must accept a file: URI DSN without
+	// driver-specific query parameters, support standard SQLite PRAGMAs
+	// (busy_timeout, case_sensitive_like, synchronous, recursive_triggers,
+	// foreign_keys, locking_mode, journal_mode, temp_store, user_version),
+	// multi-statement ExecContext calls without arguments, WITHOUT ROWID
+	// tables (format 8), and SetMaxOpenConns(1).
+	RepCacheDriver string
 }
 
 func init() {
@@ -38,12 +61,18 @@ func init() {
 }
 
 func Open(ctx context.Context, path string) (*FS, error) {
-	return OpenWithCache(ctx, path, nil)
+	return OpenWithOptions(ctx, path, OpenOptions{})
 }
 
 // OpenWithCache opens an FSFS repository sharing cache across handles.
 // If cache is nil, a fresh default cache is allocated for this FS.
 func OpenWithCache(ctx context.Context, path string, cache *Cache) (*FS, error) {
+	return OpenWithOptions(ctx, path, OpenOptions{Cache: cache})
+}
+
+// OpenWithOptions opens an FSFS repository with explicit cache and rep-cache
+// driver settings.
+func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -98,7 +127,8 @@ func OpenWithCache(ctx context.Context, path string, cache *Cache) (*FS, error) 
 	if len(uuidLines) == 0 {
 		return nil, fmt.Errorf("%w: repository UUID is missing", svn.ErrFSCorrupt)
 	}
-	filesystem := &FS{path: absolute, format: format, config: configuration, uuid: uuidLines[0]}
+	filesystem := &FS{path: absolute, format: format, config: configuration, uuid: uuidLines[0], repCacheDriver: opts.RepCacheDriver}
+	cache := opts.Cache
 	if cache == nil {
 		cache = NewCache(DefaultCacheConfig())
 	}

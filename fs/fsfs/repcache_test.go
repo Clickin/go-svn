@@ -3,12 +3,15 @@ package fsfs
 import (
 	"bytes"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -340,5 +343,65 @@ func TestRepSharingDisabled(t *testing.T) {
 	}
 	if _, err = os.Stat(filepath.Join(f.path, "db", "rep-cache.db")); !os.IsNotExist(err) {
 		t.Errorf("unexpected cache: %v", err)
+	}
+}
+
+type countingDriver struct {
+	base  driver.Driver
+	opens *atomic.Int32
+}
+
+func (d countingDriver) Open(name string) (driver.Conn, error) {
+	d.opens.Add(1)
+	return d.base.Open(name)
+}
+
+var (
+	customDriverOnce  sync.Once
+	customDriverOpens atomic.Int32
+)
+
+func TestRepCacheCustomDriver(t *testing.T) {
+	const customName = "sqlite-custom-repcache-test"
+	customDriverOnce.Do(func() {
+		db, err := sql.Open("sqlite", ":memory:")
+		if err != nil {
+			t.Fatalf("open default sqlite driver: %v", err)
+		}
+		drv := db.Driver()
+		_ = db.Close()
+		sql.Register(customName, countingDriver{base: drv, opens: &customDriverOpens})
+	})
+
+	ctx := t.Context()
+	created := concurrentRepo(t)
+	_ = created.Close()
+
+	before := customDriverOpens.Load()
+	f, err := OpenWithOptions(ctx, created.path, OpenOptions{RepCacheDriver: customName})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cacheCommit(t, f, []byte("shared-via-custom-driver"), "/a")
+	cacheCommit(t, f, []byte("shared-via-custom-driver"), "/b")
+	if customDriverOpens.Load() == before {
+		t.Fatal("expected custom rep-cache driver to be opened")
+	}
+	a, b := cacheNode(t, f, 1, "/a").Text, cacheNode(t, f, 2, "/b").Text
+	if a.Revision != b.Revision || a.Item != b.Item {
+		t.Fatalf("representations not shared via custom driver: %+v vs %+v", a, b)
+	}
+
+	bad, err := OpenWithOptions(ctx, created.path, OpenOptions{RepCacheDriver: "nonexistent-sqlite-driver"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bad.Close()
+	bad.cacheMu.Lock()
+	openErr := bad.openRepCache(ctx)
+	bad.cacheMu.Unlock()
+	if openErr == nil {
+		t.Fatal("expected error for unregistered rep-cache driver")
 	}
 }
