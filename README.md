@@ -32,18 +32,39 @@ gosvn log --xml https://svn.example.com/repos/project/trunk
 ```
 
 Run `gosvn help` or `gosvn help COMMAND` for the supported command surface.
+For log messages, lock comments and textual `svn:` properties, `--encoding`
+supports UTF-8, ASCII and ISO-8859-1 (Latin-1). Other encodings return an
+error. Custom properties retain their original bytes and reject `--encoding`.
+
 Authentication can come from `--username` and `--password`, the Subversion auth
-cache, or a terminal prompt. Use `--non-interactive` in automation and pass
-`--no-auth-cache` when credentials must not be persisted (like Apache `svn`,
-this still reads existing cached credentials).
+cache, or a terminal prompt. In automation, use `--non-interactive` with
+`--password-from-stdin` to read one line instead of exposing the password
+in the process list. Do not also read files or targets from stdin. Pass
+`--no-auth-cache` when credentials must not be persisted. Like Apache svn,
+this still reads existing credentials. `gosvn auth` lists cache entries
+without revealing passwords unless `--show-passwords` is specified. Preview
+`gosvn auth PATTERN ...` before using `--remove` with the same patterns;
+removal deletes matching disk records. The default `store-plaintext-passwords = ask`
+does not store passwords non-interactively. Explicitly enabling plaintext
+storage writes unencrypted secrets; protect the config directory.
 
 **Change for embedders:** Library sessions no longer load user configuration
 or register a disk auth provider automatically. To opt into the same defaults
 as `gosvn` and `gosvnsync`, call `cfg, err := config.Load("")` (or pass a
 config directory), check the error, then pass
 `&ra.Callbacks{Config: cfg, Auth: auth.NewCommandLineBaton(cfg, false)}` to
-`ra.Open`. Pass `true` for `--no-auth-cache` semantics (read but do not save).
-`DisableDiskCache` is deprecated and ignored.
+`ra.Open`. The baton is non-interactive unless you set its `Prompt` callbacks.
+Pass `true` for `--no-auth-cache` semantics (read but do not save).
+Supplying only `Config` does not enable the cache. You can still supply your
+own providers. `DisableDiskCache` is deprecated and ignored.
+
+For local replay, `ra.Open` with a `file:` URL and nil callbacks preserves
+the caller's revision author. Callers driving authentication themselves should call
+`Baton.Accepted` only after a credential succeeds. Platform password stores
+selected by `[auth] password-stores` (Keychain, GNOME Keyring, KWallet,
+Wincrypt, etc.) are not available. Go neither decrypts these records nor
+writes fake keyring entries. Windows uses the same portable file provider;
+Unix 0600 mode does not configure Windows ACLs.
 
 ## Libraries
 
