@@ -113,14 +113,14 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 func readFSFSFormat(absolute string) (Format, error) {
 	repositoryFormat, err := readNumber(filepath.Join(absolute, "format"))
 	if err != nil {
-		return Format{}, fmt.Errorf("%w: repository format: %v", svn.ErrFSNotFound, err)
+		return Format{}, fmt.Errorf("%w: repository format: %w", svn.ErrFSNotFound, err)
 	}
 	if repositoryFormat != 5 && repositoryFormat != 3 {
 		return Format{}, formatError("unsupported repository format %d", repositoryFormat)
 	}
 	fsType, err := os.ReadFile(filepath.Join(absolute, "db", "fs-type"))
 	if err != nil {
-		return Format{}, fmt.Errorf("%w: read fs-type: %v", svn.ErrFSNotFound, err)
+		return Format{}, fmt.Errorf("%w: read fs-type: %w", svn.ErrFSNotFound, err)
 	}
 	if strings.TrimSpace(string(fsType)) != "fsfs" {
 		return Format{}, formatError("filesystem type is not fsfs")
@@ -130,7 +130,7 @@ func readFSFSFormat(absolute string) (Format, error) {
 		data, err = []byte("1\n"), nil
 	}
 	if err != nil {
-		return Format{}, fmt.Errorf("%w: read FSFS format: %v", svn.ErrFSNotFound, err)
+		return Format{}, fmt.Errorf("%w: read FSFS format: %w", svn.ErrFSNotFound, err)
 	}
 	return parseFormat(data)
 }
@@ -152,7 +152,7 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 func readUUIDLines(absolute string) ([]byte, []string, error) {
 	uuidData, err := os.ReadFile(filepath.Join(absolute, "db", "uuid"))
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: read UUID: %v", svn.ErrFSCorrupt, err)
+		return nil, nil, fmt.Errorf("%w: read UUID: %w", svn.ErrFSCorrupt, err)
 	}
 	uuidLines := strings.Fields(string(uuidData))
 	if len(uuidLines) == 0 {
