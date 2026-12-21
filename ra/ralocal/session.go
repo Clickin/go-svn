@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path"
@@ -82,7 +83,7 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	}
 	session.ownsRepository = true
 	// Historically file sessions expose the decoded child path in their URL.
-	if base != "" {
+	if base != "" && !strings.ContainsAny(base, "#?") {
 		session.url = rootURL + "/" + base
 	}
 	return session, session.URL(), nil
@@ -112,6 +113,7 @@ func (session *Session) getUsername(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	session.credentials.Accepted(ctx, creds)
 	session.SetUser(creds.Username)
 	return nil
 }
@@ -276,7 +278,7 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 		return svn.InvalidRevnum, nil, err
 	}
 	if kind == svn.NodeNone {
-		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, name)
+		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: revision %d, path '/%s'", resolved, fullPath))
 	}
 	if kind != svn.NodeFile {
 		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file", "/"+fullPath))
@@ -288,7 +290,7 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 	}
 	var props svn.Props
 	if wantProps {
-		props, err = root.NodeProps(ctx, fullPath)
+		props, err = session.entryProps(ctx, root, fullPath)
 	}
 	return resolved, props, err
 }
@@ -300,14 +302,10 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	if err != nil {
 		return nil, svn.InvalidRevnum, nil, err
 	}
-	kind, err := root.CheckPath(ctx, fullPath)
-	if err != nil || kind != svn.NodeDir {
-		if err == nil {
-			err = svn.NewError(svn.ErrFSNotFound, name)
-		}
-		return nil, svn.InvalidRevnum, nil, err
-	}
 	children, err := root.DirEntries(ctx, fullPath)
+	if errors.Is(err, svn.ErrFSNotDirectory) {
+		err = session.notDirectory(ctx, root, fullPath, resolved)
+	}
 	if err != nil {
 		return nil, svn.InvalidRevnum, nil, err
 	}
@@ -324,7 +322,7 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 		entry.Path = child.Name
 		entries = append(entries, *entry)
 	}
-	props, err := root.NodeProps(ctx, fullPath)
+	props, err := session.entryProps(ctx, root, fullPath)
 	return entries, resolved, props, err
 }
 
@@ -479,7 +477,7 @@ func (session *Session) interestingFileRevisions(ctx context.Context, nodePath s
 		if merged {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
+		return nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'/%s' is not a file", nodePath))
 	}
 	history, err := root.NodeHistory(ctx, nodePath, true)
 	if err != nil {
@@ -671,9 +669,25 @@ func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Prop
 		}
 		tokens[target] = token
 	}
+	props := make(svn.Props, len(properties)+2)
+	maps.Copy(props, properties)
+	props["svn:txn-client-compat-version"] = []byte("1.14.5")
+	props["svn:txn-user-agent"] = []byte("go-svn/0")
+	if !keepLocks && len(tokens) > 0 {
+		// ra_plugin.c: deltify_etc releases even unchanged paths, after publication.
+		repo, base, targets, done := session.repository, session.base, maps.Clone(lockTokens), callback
+		callback = func(info *ra.CommitInfo) error {
+			var err error
+			if done != nil {
+				err = done(info)
+			}
+			_ = repo.UnlockMany(ctx, base, targets, false, nil)
+			return err
+		}
+	}
 	return session.repository.GetCommitEditor(ctx, repos.CommitOptions{
-		BasePath: session.base, RepositoryURL: session.rootURL, Properties: properties,
-		LockTokens: tokens, KeepLocks: keepLocks, Callback: callback, Authz: session.authz,
+		BasePath: session.base, RepositoryURL: session.rootURL, Properties: props,
+		LockTokens: tokens, KeepLocks: true, Callback: callback, Authz: session.authz,
 	})
 }
 
