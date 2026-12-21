@@ -128,7 +128,7 @@ changing semantics.
 - [gosvnserve Reference](cmd/gosvnserve/README.md) — daemon flags, limits, caching, and Windows SCM
 - [gosvn-httpd Reference](cmd/gosvn-httpd/README.md) — multi-location JSON mounts, authz modes, and redirects
 - [Design Specification](DESIGN.md) & [Server Design](docs/design-server.md) — architecture and protocol scope
-- [Kerberos / mTLS Design](docs/design-kerberos-mtls.md) — authentication design notes
+- [Authentication Design](docs/design-auth.md) — Kerberos/GSSAPI/SSPI/PKINIT, Active Directory, mTLS/PKI, Entra ID, and OpenPubkey SSH
 - [Changelog](CHANGELOG.md) — notable changes and migration notes
 
 ## Dependency policy
