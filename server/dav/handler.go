@@ -49,8 +49,9 @@ type Handler struct {
 }
 
 const (
-	xmlType     = `text/xml; charset="utf-8"`
-	declaration = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+	xmlType          = `text/xml; charset="utf-8"`
+	declaration      = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+	maxIfHeaderBytes = 8190 // httpd.h LimitRequestFieldSize
 )
 
 type resource struct {
@@ -191,16 +192,67 @@ func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, e
 `, status, message, message, detail, separator)
 }
 
+type responseTracker struct {
+	http.ResponseWriter
+	committed bool
+}
+
+func (rt *responseTracker) WriteHeader(statusCode int) {
+	rt.committed = true
+	rt.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (rt *responseTracker) Write(p []byte) (int, error) {
+	rt.committed = true
+	n, err := rt.ResponseWriter.Write(p)
+	if err != nil {
+		return n, fmt.Errorf("write response: %w", err)
+	}
+	return n, nil
+}
+
+func (rt *responseTracker) Unwrap() http.ResponseWriter {
+	return rt.ResponseWriter
+}
+
 // ServeHTTP opens a separate authenticated RA session for each request.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rt := &responseTracker{ResponseWriter: w}
+	w = rt
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			return
+		}
+		if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+			panic(http.ErrAbortHandler)
+		}
+		// Never log raw panic values or request headers/credentials.
+		logger := h.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Error("dav: request panic")
+		if rt.committed {
+			panic(http.ErrAbortHandler)
+		}
+		hdr := rt.Header()
+		hdr.Del("Content-Length")
+		hdr.Del("Content-Encoding")
+		hdr.Del("Content-Disposition")
+		hdr.Del("ETag")
+		hdr.Del("Last-Modified")
+		hdr.Del("Accept-Ranges")
+		h.sendHTML(rt, r, http.StatusInternalServerError, "")
+	}()
 	if h.MaxRequestSize > 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, h.MaxRequestSize)
 	}
 	// httpd.h:197-198 LimitRequestFieldSize; ra_serf/commit.c:1450-1468
 	// retries a DELETE with a lock-token-list body after a 400.
 	for _, v := range r.Header.Values("If") {
-		if len("If: ")+len(v) > 8190 {
-			h.sendHTML(w, r, 400, "Size of a request header field exceeds server limit.")
+		if len("If: ")+len(v) > maxIfHeaderBytes {
+			h.sendHTML(w, r, http.StatusBadRequest, "Size of a request header field exceeds server limit.")
 			return
 		}
 	}
@@ -259,7 +311,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// mod_dav_svn/repos.c:2475-2487: sanitize storage errors.
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
-			sendError(w, 404, 2, "Could not find the requested SVN filesystem")
+			sendError(w, http.StatusNotFound, svn.ErrAPRNoEnt, "Could not find the requested SVN filesystem")
 		} else {
 			http.NotFound(w, r)
 		}

@@ -9,12 +9,24 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
+
+const reparentTeardownTimeout = 5 * time.Second
+
+func reparentRestore(ctx context.Context, session ra.Session, originalURL string) error {
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reparentTeardownTimeout)
+	defer cancel()
+	if err := session.Reparent(restoreCtx, originalURL); err != nil {
+		return fmt.Errorf("restore session URL %s: %w", originalURL, err)
+	}
+	return nil
+}
 
 func Checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options UpdateOptions) (*Database, error) {
 	if session == nil {
@@ -65,7 +77,7 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 				}
 				if (options.StorePristine == nil || *options.StorePristine) != db.StorePristine() {
 					db.Close()
-					return nil, svn.NewError(svn.Code(155042), fmt.Sprintf("'%s' is an existing working copy with different 'store-pristine' setting", info.Path))
+					return nil, fmt.Errorf("%w", svn.NewError(svn.ErrWCDifferentStorePristine, fmt.Sprintf("'%s' is an existing working copy with different 'store-pristine' setting", info.Path)))
 				}
 				if options.Depth != svn.DepthUnknown {
 					depth := options.Depth
@@ -175,6 +187,13 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	// libsvn_client/{update,switch}.c: the editor and RA share an anchor.
 	targetPath = filepath.Join(database.wcRoot, filepath.FromSlash(target))
 	editorAnchor := targetPath
+	var restoreURL string
+	restored := false
+	defer func() {
+		if !restored && restoreURL != "" {
+			_ = reparentRestore(ctx, session, restoreURL)
+		}
+	}()
 	if target != "" {
 		info, err := database.Info(ctx, targetPath)
 		if switchURL == "" {
@@ -227,7 +246,7 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 			if err := session.Reparent(ctx, anchor.URL); err != nil {
 				return svn.InvalidRevnum, err
 			}
-			defer session.Reparent(context.Background(), originalURL)
+			restoreURL = originalURL
 		}
 	}
 	var preserve map[string]bool
@@ -295,6 +314,12 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 	if err := database.refreshInherited(ctx, session, target, revision, options.Depth); err != nil {
 		return svn.InvalidRevnum, err
 	}
+	if restoreURL != "" {
+		restored = true
+		if err := reparentRestore(ctx, session, restoreURL); err != nil {
+			return svn.InvalidRevnum, err
+		}
+	}
 	return revision, nil
 }
 
@@ -320,9 +345,10 @@ func (database *Database) refreshInherited(ctx context.Context, session ra.Sessi
 		return err
 	}
 	original := session.URL()
+	restored := false
 	defer func() {
-		if session.URL() != original {
-			_ = session.Reparent(context.Background(), original)
+		if !restored && session.URL() != original {
+			_ = reparentRestore(ctx, session, original)
 		}
 	}()
 	for rel, repos := range paths {
@@ -347,6 +373,12 @@ func (database *Database) refreshInherited(ctx context.Context, session ra.Sessi
 			return err
 		}
 		if err := database.CacheInheritedProps(ctx, local, items); err != nil {
+			return err
+		}
+	}
+	if session.URL() != original {
+		restored = true
+		if err := reparentRestore(ctx, session, original); err != nil {
 			return err
 		}
 	}

@@ -67,51 +67,96 @@ type configData struct {
 	stamp configStamp
 }
 
+const (
+	maxConfigFileBytes   = 16 << 20
+	maxConfigPoolEntries = 64
+)
+
 func diskConfig(path string) (configData, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // operator-configured server config path
 	if err != nil {
-		return configData{}, err
+		return configData{}, fmt.Errorf("open config %s: %w", path, err)
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return configData{}, err
+		return configData{}, fmt.Errorf("stat config %s: %w", path, err)
 	}
-	data, err := io.ReadAll(f)
-	return configData{data, configStamp{info.ModTime().UnixNano(), sha256.Sum256(data)}}, err
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	if err != nil {
+		return configData{}, fmt.Errorf("read config %s: %w", path, err)
+	}
+	if len(data) > maxConfigFileBytes {
+		return configData{}, fmt.Errorf("%w: config file exceeds %d bytes", svn.ErrMalformedFile, maxConfigFileBytes)
+	}
+	return configData{data, configStamp{info.ModTime().UnixNano(), sha256.Sum256(data)}}, nil
+}
+
+type configCall[T any] struct {
+	done chan struct{}
+	val  *T
+	err  error
 }
 
 // Cache immutable parse results only; each connection gets its own access flags.
+// Concurrent misses for the same stamp are coalesced so only one goroutine parses.
 type configPool[T any] struct {
-	mu      sync.Mutex
-	entries map[[2]configStamp]*T
+	mu       sync.Mutex
+	entries  map[[2]configStamp]*T
+	inflight map[[2]configStamp]*configCall[T]
 }
+
+var errConfigParseAborted = errors.New("config parse aborted")
 
 func (p *configPool[T]) get(file, groups configData, parse func() (*T, error)) (*T, error) {
 	key := [2]configStamp{file.stamp, groups.stamp}
 	p.mu.Lock()
-	v := p.entries[key]
-	p.mu.Unlock()
-	if v != nil {
+	if v := p.entries[key]; v != nil {
+		p.mu.Unlock()
 		return v, nil
 	}
-	v, err := parse()
-	if err != nil {
-		return nil, err
+	if call := p.inflight[key]; call != nil {
+		p.mu.Unlock()
+		<-call.done
+		return call.val, call.err
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	if p.inflight == nil {
+		p.inflight = make(map[[2]configStamp]*configCall[T])
+	}
+	call := &configCall[T]{done: make(chan struct{})}
+	p.inflight[key] = call
+	p.mu.Unlock()
+
+	completed := false
+	defer func() {
+		p.mu.Lock()
+		delete(p.inflight, key)
+		if !completed {
+			call.val = nil
+			call.err = errConfigParseAborted
+		} else if call.err == nil && call.val != nil {
+			p.storeLocked(key, call.val)
+		}
+		p.mu.Unlock()
+		close(call.done)
+	}()
+
+	call.val, call.err = parse()
+	completed = true
+	return call.val, call.err
+}
+
+func (p *configPool[T]) storeLocked(key [2]configStamp, val *T) {
 	if p.entries == nil {
 		p.entries = make(map[[2]configStamp]*T)
 	}
-	if len(p.entries) >= 64 {
+	if len(p.entries) >= maxConfigPoolEntries {
 		for k := range p.entries {
 			delete(p.entries, k)
 			break
 		}
 	}
-	p.entries[key] = v
-	return v, nil
+	p.entries[key] = val
 }
 
 var configs configPool[config.Document]

@@ -26,11 +26,10 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 			}
 		}
 	}
-	rootValue, err := transaction.filesystem.RevisionRoot(ctx, youngest)
+	latest, err := transaction.filesystem.revisionRoot(ctx, youngest)
 	if err != nil {
 		return err
 	}
-	latest := rootValue.(*Root)
 	if err := mergeTxnDirectory(ctx, transaction.root.node, latest, "/"); err != nil {
 		return err
 	}
