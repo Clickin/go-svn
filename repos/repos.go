@@ -86,7 +86,13 @@ func Open(ctx context.Context, repositoryPath string) (*Repository, error) {
 
 // OpenOptions configures OpenWithOptions.
 type OpenOptions struct {
-	Cache          *fsfs.Cache
+	Cache *fsfs.Cache
+
+	// RepCacheDriver selects the database/sql driver for db/rep-cache.db.
+	// Empty defaults to "sqlite". repos.Open and ra.Open with file:// URLs
+	// use the driver registered under "sqlite". For a per-repository name
+	// over file://, pass the result of repos.OpenWithOptions to ralocal.NewSession.
+	// See fsfs.OpenOptions for the driver contract.
 	RepCacheDriver string
 }
 

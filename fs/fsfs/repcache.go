@@ -11,14 +11,29 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func resolveRepCacheDriver(name string) (string, error) {
+	if name == "" {
+		name = "sqlite"
+	}
+	if !slices.Contains(sql.Drivers(), name) {
+		return "", fmt.Errorf("%w: SQLite driver %q for rep-cache.db is not registered", svn.ErrSQLiteError, name)
+	}
+	return name, nil
+}
 
 // rep-cache.c:123. Caller holds cacheMu through the SQLite operation.
 func (fs *FS) openRepCache(ctx context.Context) error {
 	if fs.cache != nil {
 		return nil
+	}
+	driver, err := resolveRepCacheDriver(fs.repCacheDriver)
+	if err != nil {
+		return err
 	}
 	dir := filepath.Join(fs.path, "db")
 	path := filepath.Join(dir, "rep-cache.db")
@@ -46,10 +61,6 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 		name = "/" + name
 	}
 	u := url.URL{Scheme: "file", Path: name}
-	driver := fs.repCacheDriver
-	if driver == "" {
-		driver = "sqlite"
-	}
 	db, err := sql.Open(driver, u.String())
 	if err != nil {
 		return err
