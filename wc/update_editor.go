@@ -17,12 +17,16 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/diff3"
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
 type UpdateOptions struct {
+	Format          int
+	StorePristine   *bool
+	Callbacks       *ra.Callbacks
 	Depth           svn.Depth
 	SetDepth        *svn.Depth
 	Parents         bool
@@ -85,7 +89,7 @@ type updateFile struct {
 	baseChecksum  *svn.Checksum
 	baseRevision  svn.Revnum
 	temporary     *os.File
-	source        *os.File
+	source        pristineReader
 	localModified bool
 	localDeleted  bool
 	localAdded    bool
@@ -141,7 +145,7 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 	if editor.aborted {
 		return fmt.Errorf("%w: update was aborted", svn.ErrCancelled)
 	}
-	if err := editor.database.RunWorkQueue(ctx); err != nil {
+	if err := editor.database.runWorkQueue(ctx); err != nil {
 		editor.rollback()
 		return err
 	}
@@ -150,6 +154,9 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 		return err
 	}
 	editor.transactionOpen = false
+	if err := editor.database.syncPristines(ctx); err != nil {
+		return err
+	}
 	if editor.options.Notify != nil {
 		editor.options.Notify(notify.Notify{Action: notify.ActionUpdateCompleted, Path: editor.localPath(""), Revision: editor.target})
 	}
@@ -731,12 +738,11 @@ func (file *updateFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) 
 	}
 	var err error
 	if file.baseChecksum != nil {
-		reader, openErr := file.editor.database.OpenPristine(ctx, *file.baseChecksum)
+		reader, openErr := file.editor.database.openPristine(ctx, *file.baseChecksum)
 		if openErr != nil {
 			return nil, openErr
 		}
-		file.source, err = os.Open(reader.(*os.File).Name())
-		reader.Close()
+		file.source = reader
 	} else {
 		file.source, err = os.Open(os.DevNull)
 	}
@@ -1052,6 +1058,9 @@ func (database *Database) installPristine(ctx context.Context, source string, sh
 		}
 	}
 	_, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO PRISTINE (checksum, compression, size, refcount, md5_checksum) VALUES (?, NULL, ?, 0, ?)`, sha1Checksum.Serialize(), size, md5Checksum.Serialize())
+	if err == nil && database.optional {
+		_, err = database.sql.ExecContext(ctx, "UPDATE PRISTINE SET hydrated=1 WHERE checksum=?", sha1Checksum.Serialize())
+	}
 	return err
 }
 

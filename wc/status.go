@@ -369,22 +369,18 @@ func (database *Database) filesystemStatus(ctx context.Context, info *Info) (Sta
 }
 
 func (database *Database) matchesPristine(ctx context.Context, info *Info, special bool) (bool, error) {
-	pristine, err := database.OpenPristine(ctx, *info.Checksum)
-	if err != nil && database.format != 32 {
-		return false, err
-	}
-	var expected []byte
-	if pristine != nil {
+	expected := info.Checksum.Digest
+	if !database.optional {
+		pristine, err := database.OpenPristine(ctx, *info.Checksum)
+		if err != nil {
+			return false, err
+		}
 		defer pristine.Close()
 		hash := sha1.New()
 		if _, err := io.Copy(hash, pristine); err != nil {
 			return false, err
 		}
 		expected = hash.Sum(nil)
-	} else if info.Checksum.Kind == svn.ChecksumSHA1 {
-		expected = info.Checksum.Digest
-	} else {
-		return false, err
 	}
 	actual := sha1.New()
 	if special {

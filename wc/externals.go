@@ -215,6 +215,28 @@ func externalURLLike(value string) bool {
 	return strings.Contains(value, "://") || strings.HasPrefix(value, "^") || strings.HasPrefix(value, "/") || strings.HasPrefix(value, "../") || strings.HasPrefix(value, "./")
 }
 
+func validCopyName(name string) bool {
+	return filepath.IsLocal(name) && name != "." && !strings.ContainsAny(name, "/\\\x00") && !strings.EqualFold(name, ".svn")
+}
+
+func (database *Database) ExternalPath(local string) (string, error) {
+	name := database.wcRoot
+	for _, part := range strings.Split(local, "/") {
+		if !validCopyName(part) {
+			return "", svn.ErrBadFilename
+		}
+		name = filepath.Join(name, part)
+		stat, err := os.Lstat(name)
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		if err == nil && stat.Mode()&os.ModeSymlink != 0 {
+			return "", svn.ErrWCObstructedUpdate
+		}
+	}
+	return name, nil
+}
+
 type External struct {
 	LocalPath           string
 	ParentPath          string

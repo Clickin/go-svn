@@ -34,11 +34,12 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 	// Matches libsvn_client/checkout.c: initialize_area seeds the incomplete root at pathrev->rev.
 	database, err := Create(ctx, destination, CreateOptions{
 		RepositoryRoot: root, RepositoryUUID: uuid, RepositoryPath: strings.TrimPrefix(sessionPath(root, session.URL()), "/"),
-		Revision: revision, Depth: options.Depth,
+		Revision: revision, Depth: options.Depth, Format: options.Format, StorePristine: options.StorePristine,
 	})
 	if err != nil {
 		return nil, err
 	}
+	database.callbacks = options.Callbacks
 	if _, err := database.Update(ctx, session, destination, revision, options); err != nil {
 		database.Close()
 		return nil, err

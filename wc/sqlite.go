@@ -10,14 +10,17 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const CurrentFormat = 31
+const CurrentFormat = 31 // Default format for new working copies.
+const MaxFormat = 32
 
 type Options struct {
 	AllowNewerFormat bool
-	AllowFormat32    bool
+	AllowFormat32    bool // Deprecated: format 32 is always supported.
+	Callbacks        *ra.Callbacks
 	Writable         bool
 }
 
@@ -34,6 +37,8 @@ type Database struct {
 	sql        *sql.DB
 	path       string
 	format     int
+	optional   bool
+	callbacks  *ra.Callbacks
 	wcRoot     string
 	wcID       int64
 	repository Repository
@@ -62,7 +67,7 @@ func OpenDatabase(ctx context.Context, databasePath string, options Options) (*D
 	}
 	handle.SetMaxOpenConns(1)
 	handle.SetMaxIdleConns(1)
-	database := &Database{sql: handle, path: absolute, statements: make(map[statement]*sql.Stmt), inherited: make(map[string][]InheritedProperties), writable: options.Writable}
+	database := &Database{sql: handle, path: absolute, callbacks: options.Callbacks, statements: make(map[statement]*sql.Stmt), inherited: make(map[string][]InheritedProperties), writable: options.Writable}
 	if err := database.initialize(ctx, options); err != nil {
 		handle.Close()
 		return nil, err
@@ -108,18 +113,23 @@ func (database *Database) initialize(ctx context.Context, options Options) error
 	if err := database.sql.QueryRowContext(ctx, "PRAGMA user_version").Scan(&database.format); err != nil {
 		return fmt.Errorf("read working copy format: %w", err)
 	}
-	if database.format < CurrentFormat {
-		return fmt.Errorf("%w: working copy format %d, expected %d", svn.ErrWCUpgradeRequired, database.format, CurrentFormat)
-	}
-	if database.format == 32 && options.AllowFormat32 && options.Writable {
-		return fmt.Errorf("%w: working copy format 32 is read-only", svn.ErrWCUnsupportedFormat)
-	}
-	format32Allowed := database.format == 32 && options.AllowFormat32
-	if database.format > CurrentFormat && !format32Allowed && !options.AllowNewerFormat {
-		return fmt.Errorf("%w: working copy format %d, expected %d", svn.ErrWCUnsupportedFormat, database.format, CurrentFormat)
+	if database.format < CurrentFormat || database.format > MaxFormat && !options.AllowNewerFormat {
+		return formatError(filepath.Dir(filepath.Dir(database.path)), database.format)
 	}
 	return nil
 }
+
+func formatError(root string, format int) error {
+	if format < 4 {
+		return svn.NewError(svn.ErrWCUnsupportedFormat, fmt.Sprintf("Working copy format of '%s' is too old (%d); please check out your working copy again", root, format))
+	}
+	if format > MaxFormat {
+		return svn.NewError(svn.ErrWCUnsupportedFormat, fmt.Sprintf("This client is too old to work with the working copy at\n'%s' (format %d).\nYou need to get a newer Subversion client. For more details, see\n  https://subversion.apache.org/faq.html#working-copy-format-change\n", root, format))
+	}
+	return svn.NewError(svn.ErrWCUpgradeRequired, fmt.Sprintf("The working copy at '%s'\nis too old (format %d) to work with client version '1.15.0 (r1937767)' (expects format 31 to 32). You need to upgrade the working copy first.\n", root, format))
+}
+
+func (database *Database) StorePristine() bool { return !database.optional }
 
 func (database *Database) DatabasePath() string { return database.path }
 func (database *Database) Format() int          { return database.format }
