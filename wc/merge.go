@@ -1,42 +1,130 @@
 package wc
 
 import (
-	"bytes"
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+
+	"github.com/otuschhoff/go-svn/props"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
 func (database *Database) RecordPropertyConflict(ctx context.Context, targetPath string, propertyNames []string, mine, theirs svn.Props) error {
+	return database.RecordPropertyMergeConflict(ctx, targetPath, propertyNames, nil, mine, theirs)
+}
+
+// RecordPropertyMergeConflict keeps the incoming left side distinct from WC BASE.
+func (database *Database) RecordPropertyMergeConflict(ctx context.Context, targetPath string, propertyNames []string, original, mine, theirs svn.Props) error {
+	return database.RecordPropertyConflictWithSources(ctx, targetPath, propertyNames, original, mine, theirs, ConflictVersion{}, ConflictVersion{})
+}
+
+func (database *Database) RecordPropertyConflictWithSources(ctx context.Context, targetPath string, propertyNames []string, original, mine, theirs svn.Props, left, right ConflictVersion) error {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
 	}
-	rejectName := filepath.Base(targetPath) + ".prej"
-	var reject bytes.Buffer
+	if original == nil {
+		original = info.BaseProperties
+	}
+	names := make(svn.Props)
+	keys := skel.NewList()
 	for _, name := range propertyNames {
-		fmt.Fprintf(&reject, "Trying to change property '%s'\n", name)
-		fmt.Fprintf(&reject, "but the property has been locally changed from %q to %q.\n", mine[name], theirs[name])
+		names[name] = nil
+		keys.Children = append(keys.Children, skel.NewString(name))
 	}
-	if err := os.WriteFile(filepath.Join(filepath.Dir(targetPath), rejectName), reject.Bytes(), 0o644); err != nil {
-		return err
+	reject := propertyRejectContents(names, info.BaseProperties, original, mine, theirs)
+	return database.recordMergeMarkers(ctx, info, left, right, "prop", []string{filepath.Base(info.Path) + ".prej"}, [][]byte{reject}, keys, skel.PropsToProplist(original), skel.PropsToProplist(mine), skel.PropsToProplist(theirs))
+}
+
+// libsvn_wc/conflicts.c:345-496. Markers are WC-relative, never overwrite
+// an unrelated file or follow an existing symlink at a suggested name.
+func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, left, right ConflictVersion, kind string, names []string, contents [][]byte, details ...*skel.Node) (err error) {
+	if left.Root == "" {
+		left.Root, left.UUID, left.Path, left.Kind = info.RepositoryRoot, info.RepositoryUUID, info.RepositoryPath, info.Kind
+		right.Root, right.UUID, right.Path, right.Kind = left.Root, left.UUID, left.Path, left.Kind
+		if right.Revision == 0 && left.Revision == 0 {
+			left.Revision, right.Revision = info.Revision, info.Revision
+		}
 	}
-	root, err := database.Info(ctx, database.wcRoot)
-	if err != nil {
-		return err
+	var created []string
+	defer func() {
+		if err != nil {
+			for _, name := range created {
+				_ = os.Remove(name)
+			}
+		}
+	}()
+	markers := skel.NewList()
+	dir := filepath.Dir(info.Path)
+	if info.Kind == svn.NodeDir {
+		dir = info.Path
+		names[0] = "dir_conflicts.prej"
 	}
-	editor := &updateEditor{database: database, repositoryBase: root.RepositoryPath, target: info.Revision}
+	for i, name := range names {
+		if name == "" {
+			markers.Children = append(markers.Children, skel.NewList())
+			continue
+		}
+		candidate := filepath.Join(dir, name)
+		f, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		for n := 1; os.IsExist(err); n++ {
+			f, err = os.OpenFile(candidate+"."+strconv.Itoa(n), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		}
+		if err != nil {
+			return err
+		}
+		created = append(created, f.Name())
+		_, writeErr := f.Write(contents[i])
+		closeErr := f.Close()
+		if writeErr != nil {
+			return writeErr
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		rel, err := database.localRelpath(f.Name())
+		if err != nil {
+			return err
+		}
+		markers.Children = append(markers.Children, skel.NewString(rel))
+	}
+	conflict := conflictSkeleton("merge", left, right)
+	if info.Conflict != nil && info.Conflict.Data != nil {
+		conflict = info.Conflict.Data
+	}
+	record := skel.NewList(skel.NewString(kind), markers)
+	record.Children = append(record.Children, details...)
+	return database.storeConflict(ctx, info.RelativePath, conflict, record)
+}
+
+// ConflictVersion identifies one repository endpoint of a merge conflict.
+type ConflictVersion struct {
+	Root, UUID, Path string
+	Revision         svn.Revnum
+	Kind             svn.NodeKind
+}
+
+// RecordMergeTreeConflict stores both source locations, not the WC target's
+// location (libsvn_wc/conflicts.c:conflict__prepend_location).
+func (database *Database) RecordMergeTreeConflict(ctx context.Context, targetPath, reason, action string, left, right ConflictVersion) error {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
 	}
-	record := skel.NewList(skel.NewString("prop"), skel.NewList(skel.NewString(rejectName)))
-	return database.appendConflictRecord(ctx, editor, relpath, info.Kind, record)
+	return database.storeConflict(ctx, relpath, conflictSkeleton("merge", left, right), skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(reason), skel.NewString(action)))
+}
+
+func conflictSkeleton(operation string, left, right ConflictVersion) *skel.Node {
+	version := func(v ConflictVersion) *skel.Node {
+		return skel.NewList(skel.NewString("subversion"), skel.NewString(v.Root), skel.NewString(v.UUID),
+			skel.NewString(v.Path), skel.NewString(strconv.FormatInt(int64(v.Revision), 10)), skel.NewString(v.Kind.String()))
+	}
+	header := skel.NewList(skel.NewString(operation), skel.NewList(version(left), version(right)))
+	return skel.NewList(header, skel.NewList())
 }
 
 func (database *Database) RecordTreeConflict(ctx context.Context, targetPath string, kind svn.NodeKind, reason, action string, revision svn.Revnum) error {
@@ -52,29 +140,37 @@ func (database *Database) RecordTreeConflict(ctx context.Context, targetPath str
 	return database.recordTreeConflict(ctx, editor, relpath, kind, reason, action)
 }
 
+// ConflictExtension returns the configured extension to repeat after a marker label.
+func (database *Database) ConflictExtension(name string) string {
+	if database.callbacks == nil || database.callbacks.Config == nil {
+		return ""
+	}
+	ext := filepath.Ext(name)
+	for _, pattern := range database.callbacks.Config.GetList("miscellany", "preserved-conflict-file-exts", nil) {
+		if match, _ := filepath.Match(pattern, strings.TrimPrefix(ext, ".")); match {
+			return ext
+		}
+	}
+	return ""
+}
+
 func (database *Database) RecordTextConflict(ctx context.Context, targetPath string, base, mine, theirs []byte, start, end svn.Revnum) error {
+	return database.RecordTextConflictWithSources(ctx, targetPath, base, mine, theirs, ConflictVersion{Revision: start}, ConflictVersion{Revision: end})
+}
+
+func (database *Database) RecordTextConflictWithSources(ctx context.Context, targetPath string, base, mine, theirs []byte, left, right ConflictVersion) error {
+	start, end := left.Revision, right.Revision
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
 	}
 	baseName := filepath.Base(targetPath)
-	oldMarker := baseName + ".merge-left.r" + strconv.FormatInt(int64(start), 10)
-	mineMarker := baseName + ".working"
-	newMarker := baseName + ".merge-right.r" + strconv.FormatInt(int64(end), 10)
-	for name, contents := range map[string][]byte{oldMarker: base, mineMarker: mine, newMarker: theirs} {
-		if err := os.WriteFile(filepath.Join(filepath.Dir(targetPath), name), contents, 0o644); err != nil {
-			return err
-		}
+	ext := database.ConflictExtension(baseName)
+	oldMarker := baseName + ".merge-left.r" + strconv.FormatInt(int64(start), 10) + ext
+	mineMarker := baseName + ".working" + ext
+	if props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+		mineMarker = ""
 	}
-	root, err := database.Info(ctx, database.wcRoot)
-	if err != nil {
-		return err
-	}
-	editor := &updateEditor{database: database, repositoryBase: root.RepositoryPath, target: end}
-	relpath, err := database.localRelpath(targetPath)
-	if err != nil {
-		return err
-	}
-	record := skel.NewList(skel.NewString("text"), skel.NewList(skel.NewString(oldMarker), skel.NewString(mineMarker), skel.NewString(newMarker)))
-	return database.appendConflictRecord(ctx, editor, relpath, info.Kind, record)
+	newMarker := baseName + ".merge-right.r" + strconv.FormatInt(int64(end), 10) + ext
+	return database.recordMergeMarkers(ctx, info, left, right, "text", []string{oldMarker, mineMarker, newMarker}, [][]byte{base, mine, theirs})
 }

@@ -27,16 +27,25 @@ type Difference struct {
 type DiffCallback func(context.Context, *Difference) error
 
 func (database *Database) Diff(ctx context.Context, targetPath string, depth svn.Depth, callback DiffCallback) error {
+	return database.diff(ctx, targetPath, depth, nil, callback)
+}
+
+func (database *Database) diff(ctx context.Context, targetPath string, depth svn.Depth, selectNode func(*Status, *Info) (bool, error), callback DiffCallback) error {
 	return database.Status(ctx, targetPath, StatusOptions{Depth: depth, Verbose: true}, func(status *Status) error {
-		if status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal {
+		if !status.Conflicted && !status.Copied && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal {
 			return nil
 		}
 		if status.NodeStatus == StatusUnversioned || status.NodeStatus == StatusIgnored || status.NodeStatus == StatusExternal {
 			return nil
 		}
-		info, err := database.Info(ctx, status.Path)
+		info, err := database.InfoIncludingConflicts(ctx, status.Path)
 		if err != nil {
 			return err
+		}
+		if selectNode != nil {
+			if ok, err := selectNode(status, info); !ok || err != nil {
+				return err
+			}
 		}
 		difference := &Difference{
 			Path: info.Path, RelativePath: info.RelativePath, Kind: info.Kind, Status: status,
@@ -46,7 +55,7 @@ func (database *Database) Diff(ctx context.Context, targetPath string, depth svn
 		var base, working io.ReadCloser
 		if info.Kind == svn.NodeFile || info.Kind == svn.NodeSymlink {
 			baseChecksum := info.Checksum
-			if info.Schedule == ScheduleReplace {
+			if info.Schedule == ScheduleReplace && !info.Copied {
 				baseRow, baseErr := database.readNode(ctx, "NODES_BASE", info.RelativePath)
 				if baseErr != nil {
 					return baseErr
@@ -59,7 +68,7 @@ func (database *Database) Diff(ctx context.Context, targetPath string, depth svn
 					baseChecksum = &checksum
 				}
 			}
-			if baseChecksum != nil && info.Schedule != ScheduleAdd {
+			if baseChecksum != nil && (info.Schedule != ScheduleAdd || info.Copied) {
 				base, err = database.OpenPristine(ctx, *baseChecksum)
 				if err != nil {
 					return err

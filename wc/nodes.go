@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -82,12 +83,94 @@ const nodeColumns = `local_relpath, op_depth, COALESCE(repos_id, 0), COALESCE(re
 	COALESCE(changed_revision, -1), COALESCE(changed_date, 0), COALESCE(changed_author, ''),
 	COALESCE(translated_size, -1), COALESCE(last_mod_time, 0), COALESCE(file_external, 0)`
 
+// InfoIncludingConflicts also returns tree-conflict victims with no NODES row.
+func (database *Database) InfoIncludingConflicts(ctx context.Context, targetPath string) (*Info, error) {
+	info, err := database.Info(ctx, targetPath)
+	if !errors.Is(err, svn.ErrWCPathNotFound) {
+		return info, err
+	}
+	rel, pathErr := database.localRelpath(targetPath)
+	if pathErr != nil {
+		return nil, pathErr
+	}
+	row, readErr := database.readActual(ctx, rel)
+	if readErr != nil {
+		return nil, readErr
+	}
+	if row == nil || row.conflict == nil || !row.conflict.Tree {
+		return nil, err
+	}
+	return &Info{Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel, Presence: PresenceNotPresent,
+		Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum, Kind: svn.NodeNone, Schedule: ScheduleNormal, Depth: svn.DepthUnknown, Conflict: row.conflict}, nil
+}
+
+// WalkInfo includes excluded nodes and tree-conflict victims without a NODES row.
+func (database *Database) WalkInfo(ctx context.Context, target string, depth svn.Depth, visit func(*Info) error) error {
+	root, err := database.InfoIncludingConflicts(ctx, target)
+	if err != nil {
+		return err
+	}
+	if root.Kind == svn.NodeUnknown && root.Presence == PresenceIncomplete {
+		return svn.NewError(svn.ErrNodeUnknownKind, fmt.Sprintf("'%s' has unrecognized node kind", target))
+	}
+	if err := visit(root); err != nil {
+		return err
+	}
+	if root.Kind != svn.NodeDir || depth == svn.DepthEmpty {
+		return nil
+	}
+	paths, err := database.versionedPaths(ctx, root.RelativePath, depth)
+	if err != nil {
+		return err
+	}
+	victims := map[string]*Status{}
+	if err := database.addConflictVictims(ctx, root.RelativePath, depth, victims); err != nil {
+		return err
+	}
+	for path := range victims {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	for i, path := range paths {
+		if path == root.RelativePath || i > 0 && paths[i-1] == path {
+			continue
+		}
+		info, err := database.InfoIncludingConflicts(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(path)))
+		if err != nil {
+			return err
+		}
+		if info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.Conflict == nil {
+			continue
+		}
+		if err := visit(info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// BaseInfo reads the pristine node underneath local changes.
+func (database *Database) BaseInfo(ctx context.Context, targetPath string) (*Info, error) {
+	rel, err := database.localRelpath(targetPath)
+	if err != nil {
+		return nil, err
+	}
+	row, err := database.readNode(ctx, "NODES_BASE", rel)
+	if err != nil {
+		return nil, err
+	}
+	return database.infoFromRows(ctx, row, row, nil)
+}
+
 func (database *Database) Info(ctx context.Context, targetPath string) (*Info, error) {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return nil, err
 	}
 	current, err := database.readNode(ctx, "NODES_CURRENT", relpath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", filepath.Join(database.wcRoot, relpath)))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +204,20 @@ func (database *Database) readNode(ctx context.Context, table, relpath string) (
 }
 
 func (database *Database) infoFromRows(ctx context.Context, current, base *nodeRow, actual *actualRow) (*Info, error) {
+	// A delete or replacement inside a copy covers the next lower layer,
+	// not necessarily BASE (libsvn_wc/wc_db.c: read_info).
+	if current.opDepth > 1 && (current.presence == string(PresenceBaseDeleted) || current.opDepth == relpathDepth(current.relpath)) {
+		var lower nodeRow
+		err := scanNode(database.sql.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0 AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, database.wcID, current.relpath, current.opDepth), &lower)
+		if err == nil {
+			base = &lower
+			if lower.presence != string(PresenceNormal) {
+				base = nil
+			}
+		} else if err != sql.ErrNoRows {
+			return nil, err
+		}
+	}
 	metadata := current
 	if current.presence == string(PresenceBaseDeleted) && base != nil {
 		metadata = base
@@ -141,12 +238,13 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		return nil, err
 	}
 	baseProperties := properties.Clone()
-	if base != nil {
+	copied := metadata.opDepth > 0 && metadata.revision.IsValid()
+	if base != nil && !copied {
 		baseProperties, err = parseProperties([]byte(base.properties))
 		if err != nil {
 			return nil, err
 		}
-	} else if current.opDepth > 0 && !current.revision.IsValid() {
+	} else if current.opDepth > 0 && !copied {
 		baseProperties = make(svn.Props)
 	}
 	if actual != nil && actual.properties != nil {
@@ -155,7 +253,6 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 			return nil, err
 		}
 	}
-	copied := current.opDepth > 0 && current.revision.IsValid()
 	info := &Info{
 		Path: filepath.Join(database.wcRoot, filepath.FromSlash(current.relpath)), RelativePath: current.relpath,
 		Kind: kind, Presence: Presence(current.presence), Revision: metadata.revision,
@@ -170,6 +267,18 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		info.CopyFromPath, info.CopyFromRevision = metadata.reposPath, metadata.revision
 	}
 	info.Schedule = scheduleFor(current, base)
+	if info.Schedule == ScheduleReplace && !copied {
+		// A deletion below a replaced directory belongs to the old tree.
+		var hidden int
+		err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth<? AND presence='base-deleted')`, database.wcID, current.relpath, current.opDepth).Scan(&hidden)
+		if err != nil {
+			return nil, err
+		}
+		if hidden != 0 {
+			info.Schedule = ScheduleAdd
+		}
+		info.BaseProperties = make(svn.Props)
+	}
 	if metadata.changedDate != 0 {
 		info.ChangedDate = time.UnixMicro(metadata.changedDate).UTC()
 	}
@@ -183,7 +292,9 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		}
 		info.Checksum = &checksum
 	}
-	if metadata.reposPath != "" {
+	if metadata.reposPath == "" && metadata.reposID != 0 {
+		info.URL = database.repository.Root
+	} else if metadata.reposPath != "" {
 		baseURL, err := url.Parse(database.repository.Root)
 		if err != nil {
 			return nil, err
@@ -208,29 +319,39 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		info.Changelist, info.Conflict = actual.changelist, actual.conflict
 		if info.Conflict != nil {
 			parent := filepath.Dir(info.Path)
-			info.Conflict.OldPath = conflictMarkerPath(parent, info.Conflict.OldPath)
-			info.Conflict.NewPath = conflictMarkerPath(parent, info.Conflict.NewPath)
-			info.Conflict.WorkingPath = conflictMarkerPath(parent, info.Conflict.WorkingPath)
-			info.Conflict.PropertyPath = conflictMarkerPath(parent, info.Conflict.PropertyPath)
+			if info.Path == database.wcRoot {
+				parent = info.Path
+			}
+			info.Conflict.OldPath = database.conflictMarkerPath(parent, info.Conflict.OldPath)
+			info.Conflict.NewPath = database.conflictMarkerPath(parent, info.Conflict.NewPath)
+			info.Conflict.WorkingPath = database.conflictMarkerPath(parent, info.Conflict.WorkingPath)
+			info.Conflict.PropertyPath = database.conflictMarkerPath(parent, info.Conflict.PropertyPath)
 		}
 	}
 	info.Lock, err = database.readLock(ctx, metadata.reposID, metadata.reposPath)
 	return info, err
 }
 
-func conflictMarkerPath(parent, marker string) string {
+func (database *Database) conflictMarkerPath(parent, marker string) string {
 	if marker == "" || filepath.IsAbs(marker) {
 		return marker
+	}
+	// Older Go WCs stored just a basename, native skels use WC-relative paths.
+	if strings.Contains(marker, "/") {
+		parent = database.wcRoot
 	}
 	return filepath.Join(parent, filepath.FromSlash(marker))
 }
 
 func scheduleFor(current, base *nodeRow) Schedule {
-	if current.presence == string(PresenceBaseDeleted) {
+	if current.presence == string(PresenceBaseDeleted) || current.opDepth > 0 && current.presence == string(PresenceNotPresent) {
 		return ScheduleDelete
 	}
 	if current.opDepth == 0 {
 		return ScheduleNormal
+	}
+	if current.revision.IsValid() && current.opDepth < relpathDepth(current.relpath) {
+		return ScheduleAdd
 	}
 	if base != nil && base.presence != string(PresenceNotPresent) {
 		return ScheduleReplace

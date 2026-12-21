@@ -3,26 +3,36 @@ package wc
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"errors"
 	"fmt"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type AddOptions struct {
-	Depth          svn.Depth
-	Force          bool
-	Parents        bool
-	NoIgnore       bool
-	GlobalIgnores  []string
-	AutoProps      map[string]svn.Props
-	DetectMIMEType bool
+	Depth           svn.Depth
+	Force           bool
+	Parents         bool
+	NoIgnore        bool
+	GlobalIgnores   []string
+	AutoProps       map[string]svn.Props
+	DetectMIMEType  bool
+	NoAutoProps     bool
+	ConfigAutoProps map[string]string
+	Notify          notify.Func
 }
 
 type DeleteOptions struct {
@@ -33,6 +43,9 @@ type DeleteOptions struct {
 type RevertOptions struct {
 	Depth       svn.Depth
 	RemoveAdded bool
+	Changelists []string
+	Notify      func(path string)
+	Skip        func(path string)
 }
 
 func (database *Database) Add(ctx context.Context, targetPath string, options AddOptions) error {
@@ -40,10 +53,18 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 	if err != nil {
 		return err
 	}
-	if relpath == "" {
-		return fmt.Errorf("%w: cannot add a working copy root", svn.ErrEntryExists)
+	for _, part := range strings.Split(relpath, "/") {
+		if strings.EqualFold(part, ".svn") {
+			return svn.NewError(svn.ErrReservedFilenameSpecified, fmt.Sprintf("'%s' is a reserved name", part))
+		}
+	}
+	if info, err := database.InfoIncludingConflicts(ctx, targetPath); err == nil && info.Conflict != nil && info.Conflict.Tree {
+		return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("'%s' is an existing item in conflict; please mark the conflict as resolved before adding a new item here", targetPath))
 	}
 	stat, err := os.Lstat(targetPath)
+	if os.IsNotExist(err) {
+		return fmt.Errorf("%w: '%s' not found", svn.ErrWCPathNotFound, targetPath)
+	}
 	if err != nil {
 		return err
 	}
@@ -53,7 +74,7 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 	}
 	parent, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(parentRelpath)))
 	if (err != nil || parent.Kind != svn.NodeDir) && options.Parents {
-		if err := database.addParents(ctx, parentRelpath); err != nil {
+		if err := database.addParents(ctx, parentRelpath, options.Notify); err != nil {
 			return err
 		}
 		parent, err = database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(parentRelpath)))
@@ -61,67 +82,27 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 	if err != nil || parent.Kind != svn.NodeDir {
 		return fmt.Errorf("%w: parent of %s is not versioned", svn.ErrWCPathNotFound, targetPath)
 	}
-	if !options.NoIgnore {
-		ignored, err := database.isIgnored(ctx, relpath, options.GlobalIgnores)
-		if err != nil {
-			return err
-		}
-		if ignored {
-			return fmt.Errorf("%w: %s is ignored", svn.ErrEntryNotFound, targetPath)
-		}
-	}
-	if _, err := database.Info(ctx, targetPath); err == nil && !options.Force {
-		return fmt.Errorf("%w: %s", svn.ErrEntryExists, targetPath)
-	}
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
 	}
-	opDepth := relpathDepth(relpath)
-	return database.addPath(ctx, relpath, stat, opDepth, options.Depth, options)
+	return database.addPath(ctx, relpath, stat, options.Depth, options)
 }
 
-func (database *Database) addPath(ctx context.Context, relpath string, stat os.FileInfo, opDepth int, depth svn.Depth, options AddOptions) error {
-	kind := "file"
-	nodeDepth := ""
-	properties := make(svn.Props)
-	if stat.IsDir() {
-		kind, nodeDepth = "dir", svn.DepthInfinity.String()
-	} else {
-		for pattern, values := range options.AutoProps {
-			if matched, _ := path.Match(pattern, path.Base(relpath)); matched {
-				for name, value := range values {
-					properties[name] = append([]byte(nil), value...)
-				}
-			}
-		}
-		if stat.Mode()&os.ModeSymlink != 0 {
-			properties[props.Special] = []byte("*")
-		} else if options.DetectMIMEType && len(properties[props.MIMEType]) == 0 {
-			file, err := os.Open(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
-			if err != nil {
-				return err
-			}
-			data, readErr := io.ReadAll(io.LimitReader(file, 8192))
-			file.Close()
-			if readErr != nil {
-				return readErr
-			}
-			if mimeType := props.DetectMIMEType(relpath, data); mimeType != "" {
-				properties[props.MIMEType] = []byte(mimeType)
-			}
-		}
-	}
-	parent := path.Dir(relpath)
-	if parent == "." {
-		parent = ""
-	}
-	_, err := database.sql.ExecContext(ctx, `INSERT INTO NODES
-		(wc_id, local_relpath, op_depth, parent_relpath, presence, kind, properties, depth)
-		VALUES (?, ?, ?, ?, 'normal', ?, ?, NULLIF(?, ''))
-		ON CONFLICT(wc_id, local_relpath, op_depth) DO UPDATE SET presence='normal', kind=excluded.kind, properties=excluded.properties`,
-		database.wcID, relpath, opDepth, parent, kind, propertyBytes(properties), nodeDepth)
-	if err != nil || !stat.IsDir() || depth == svn.DepthEmpty {
+func (database *Database) addPath(ctx context.Context, relpath string, stat os.FileInfo, depth svn.Depth, options AddOptions) error {
+	name := filepath.Join(database.wcRoot, filepath.FromSlash(relpath))
+	info, err := database.Info(ctx, name)
+	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
 		return err
+	}
+	if info != nil && info.Presence != PresenceNotPresent && info.Schedule != ScheduleDelete {
+		if !options.Force {
+			return svn.NewError(svn.ErrEntryExists, fmt.Sprintf("'%s' is already under version control", name))
+		}
+	} else if err := database.scheduleAdd(ctx, relpath, stat, options); err != nil {
+		return err
+	}
+	if !stat.IsDir() || depth == svn.DepthEmpty {
+		return nil
 	}
 	entries, err := os.ReadDir(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
 	if err != nil {
@@ -130,6 +111,11 @@ func (database *Database) addPath(ctx context.Context, relpath string, stat os.F
 	for _, entry := range entries {
 		if entry.Name() == ".svn" {
 			continue
+		}
+		if entry.IsDir() {
+			if _, err := os.Lstat(filepath.Join(name, entry.Name(), ".svn")); err == nil {
+				continue
+			}
 		}
 		childDepth := depth
 		if depth == svn.DepthFiles || depth == svn.DepthImmediates {
@@ -152,14 +138,86 @@ func (database *Database) addPath(ctx context.Context, relpath string, stat os.F
 				continue
 			}
 		}
-		if err := database.addPath(ctx, childRelpath, info, opDepth, childDepth, options); err != nil {
+		if err := database.addPath(ctx, childRelpath, info, childDepth, options); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (database *Database) addParents(ctx context.Context, parentRelpath string) error {
+func (database *Database) scheduleAdd(ctx context.Context, relpath string, stat os.FileInfo, options AddOptions) error {
+	kind := "file"
+	nodeDepth := ""
+	properties := make(svn.Props)
+	if stat.IsDir() {
+		kind, nodeDepth = "dir", svn.DepthInfinity.String()
+	} else {
+		if !stat.Mode().IsRegular() && stat.Mode()&os.ModeSymlink == 0 {
+			return svn.ErrUnsupportedFeature
+		}
+		if !options.NoAutoProps && stat.Mode().IsRegular() {
+			for pattern, values := range options.AutoProps {
+				if matched, _ := path.Match(strings.ToLower(pattern), strings.ToLower(path.Base(relpath))); matched {
+					for name, value := range values {
+						properties[name] = append([]byte(nil), value...)
+					}
+				}
+			}
+			if err := database.inheritedAutoProps(ctx, relpath, properties, options.ConfigAutoProps); err != nil {
+				return err
+			}
+		}
+		if stat.Mode()&os.ModeSymlink != 0 {
+			properties[props.Special] = []byte("*")
+		} else if options.DetectMIMEType && len(properties[props.MIMEType]) == 0 {
+			file, err := os.Open(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
+			if err != nil {
+				return err
+			}
+			data, readErr := io.ReadAll(io.LimitReader(file, 8192))
+			file.Close()
+			if readErr != nil {
+				return readErr
+			}
+			if mimeType := props.DetectMIMEType("", data); props.IsBinaryMIMEType(mimeType) {
+				properties[props.MIMEType] = []byte(mimeType)
+			}
+		}
+		if stat.Mode().IsRegular() {
+			if stat.Mode()&0100 != 0 {
+				properties[props.Executable] = []byte("*")
+			}
+			if style, ok := properties[props.EOLStyle]; ok {
+				info := &Info{Path: filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), Kind: svn.NodeFile, WorkingProperties: properties}
+				if _, err := canonicalWCProperty(info, props.EOLStyle, style, false); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	parent := path.Dir(relpath)
+	if parent == "." {
+		parent = ""
+	}
+	_, err := database.sql.ExecContext(ctx, `INSERT INTO NODES
+		(wc_id, local_relpath, op_depth, parent_relpath, presence, kind, properties, depth)
+		VALUES (?, ?, ?, ?, 'normal', ?, ?, NULLIF(?, ''))
+		ON CONFLICT(wc_id, local_relpath, op_depth) DO UPDATE SET presence='normal', kind=excluded.kind, properties=excluded.properties`,
+		database.wcID, relpath, relpathDepth(relpath), parent, kind, propertyBytes(properties), nodeDepth)
+	if err == nil && stat.IsDir() {
+		err = database.SetChangelist(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), "")
+	}
+	if err == nil && options.Notify != nil {
+		k := svn.NodeFile
+		if stat.IsDir() {
+			k = svn.NodeDir
+		}
+		options.Notify(notify.Notify{Action: notify.ActionCommitAdded, Path: filepath.Join(database.wcRoot, filepath.FromSlash(relpath)), Kind: k, MimeType: string(properties[props.MIMEType])})
+	}
+	return err
+}
+
+func (database *Database) addParents(ctx context.Context, parentRelpath string, fn notify.Func) error {
 	var missing []string
 	for current := parentRelpath; current != ""; current = path.Dir(current) {
 		if _, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(current))); err == nil {
@@ -175,7 +233,7 @@ func (database *Database) addParents(ctx context.Context, parentRelpath string) 
 		if err != nil || !stat.IsDir() {
 			return fmt.Errorf("%w: missing parent %s", svn.ErrWCPathNotFound, missing[index])
 		}
-		if err := database.addPath(ctx, missing[index], stat, relpathDepth(missing[index]), svn.DepthEmpty, AddOptions{NoIgnore: true}); err != nil {
+		if err := database.addPath(ctx, missing[index], stat, svn.DepthEmpty, AddOptions{Notify: fn}); err != nil {
 			return err
 		}
 	}
@@ -183,7 +241,14 @@ func (database *Database) addParents(ctx context.Context, parentRelpath string) 
 }
 
 func (database *Database) Mkdir(ctx context.Context, targetPath string, parents bool) error {
+	return database.MkdirWithNotify(ctx, targetPath, parents, nil)
+}
+
+func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string, parents bool, fn notify.Func) error {
 	mode := os.FileMode(0o755)
+	if info, err := database.InfoIncludingConflicts(ctx, targetPath); err == nil && info.Conflict != nil && info.Conflict.Tree {
+		return database.Add(ctx, targetPath, AddOptions{})
+	}
 	var err error
 	if parents {
 		err = os.MkdirAll(targetPath, mode)
@@ -193,29 +258,104 @@ func (database *Database) Mkdir(ctx context.Context, targetPath string, parents 
 	if err != nil {
 		return err
 	}
-	return database.Add(ctx, targetPath, AddOptions{Depth: svn.DepthInfinity, Parents: parents})
+	return database.Add(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})
 }
 
 func (database *Database) Copy(ctx context.Context, sourcePath, destinationPath string) error {
+	return database.CopyWithParents(ctx, sourcePath, destinationPath, false, nil)
+}
+
+func (database *Database) CopyWithParents(ctx context.Context, sourcePath, destinationPath string, parents bool, fn notify.Func) error {
+	return database.copyWithParents(ctx, sourcePath, destinationPath, parents, false, fn)
+}
+
+func (database *Database) copyWithParents(ctx context.Context, sourcePath, destinationPath string, parents, moving bool, fn notify.Func) error {
 	sourceRelpath, err := database.localRelpath(sourcePath)
 	if err != nil {
 		return err
 	}
-	destinationRelpath, err := database.localRelpath(destinationPath)
+	dst := database
+	root, err := FindRoot(ctx, filepath.Dir(destinationPath))
 	if err != nil {
 		return err
 	}
-	if sourceRelpath == "" || destinationRelpath == "" || strings.HasPrefix(destinationRelpath, sourceRelpath+"/") {
-		return fmt.Errorf("%w: invalid WC copy", svn.ErrUnsupportedFeature)
+	if root != database.wcRoot {
+		dst, err = Open(ctx, filepath.Dir(destinationPath), Options{Writable: true, Callbacks: database.callbacks})
+		if err != nil {
+			return err
+		}
+		defer dst.Close()
+		if dst.RepositoryUUID() != database.RepositoryUUID() {
+			return svn.NewError(svn.ErrWCInvalidSchedule, fmt.Sprintf("Cannot copy to '%s', as it is not from repository '%s'", destinationPath, database.RepositoryRoot()))
+		}
 	}
-	if _, err := database.Info(ctx, sourcePath); err != nil {
+	destinationRelpath, err := dst.localRelpath(destinationPath)
+	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(destinationPath); !os.IsNotExist(err) {
-		return fmt.Errorf("%w: %s", svn.ErrEntryExists, destinationPath)
+	srcAbs := filepath.Join(database.wcRoot, filepath.FromSlash(sourceRelpath))
+	dstAbs := filepath.Join(dst.wcRoot, filepath.FromSlash(destinationRelpath))
+	rel, err := filepath.Rel(srcAbs, dstAbs)
+	if destinationRelpath == "" || err == nil && filepath.IsLocal(rel) {
+		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot copy path '%s' into its own child '%s'", sourcePath, destinationPath))
 	}
-	if err := copyTree(sourcePath, destinationPath); err != nil {
+	source, err := database.Info(ctx, sourcePath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
+	}
+	if err != nil {
 		return err
+	}
+	if source.Schedule == ScheduleDelete {
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", source.Path))
+	}
+	if source.Presence == PresenceServerExcluded {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", source.Path))
+	}
+	if source.Presence != PresenceNormal {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", sourcePath))
+	}
+	var events []notify.Notify
+	if err := dst.prepareCopyDestination(ctx, destinationRelpath, parents, &events); err != nil {
+		return err
+	}
+	if fn != nil {
+		for _, event := range events {
+			fn(event)
+		}
+	}
+	victims, err := database.conflictVictims(ctx, sourceRelpath)
+	if err != nil {
+		return err
+	}
+	markers := map[string]bool{}
+	if source.Kind == svn.NodeDir {
+		externals, err := database.Externals(ctx)
+		if err != nil {
+			return err
+		}
+		for _, ext := range externals {
+			if ext.Kind == svn.NodeDir && ext.LocalPath != sourceRelpath && svnpath.RelpathIsAncestor(sourceRelpath, ext.LocalPath) {
+				local, err := database.ExternalPath(ext.LocalPath)
+				if err != nil {
+					return err
+				}
+				if _, err := os.Stat(filepath.Join(local, ".svn", "wc.db")); err == nil {
+					markers[local] = true
+				}
+			}
+		}
+	}
+	for _, p := range victims {
+		info, err := database.InfoIncludingConflicts(ctx, p)
+		if err != nil {
+			return err
+		}
+		if c := info.Conflict; c != nil {
+			for _, marker := range []string{c.OldPath, c.NewPath, c.WorkingPath, c.PropertyPath} {
+				markers[marker] = true
+			}
+		}
 	}
 	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_CURRENT WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, sourceRelpath, descendantPattern(sourceRelpath))
 	if err != nil {
@@ -228,6 +368,14 @@ func (database *Database) Copy(ctx context.Context, sourcePath, destinationPath 
 			rows.Close()
 			return err
 		}
+		if !svnpath.RelpathIsCanonical(node.relpath) || !svnpath.RelpathIsAncestor(sourceRelpath, node.relpath) {
+			rows.Close()
+			return svn.ErrWCCorrupt
+		}
+		if node.fileExternal && node.relpath != sourceRelpath {
+			markers[filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath))] = true
+			continue
+		}
 		nodes = append(nodes, node)
 	}
 	if err := rows.Err(); err != nil {
@@ -235,101 +383,436 @@ func (database *Database) Copy(ctx context.Context, sourcePath, destinationPath 
 		return err
 	}
 	rows.Close()
-	opDepth := relpathDepth(destinationRelpath)
-	transaction, err := database.sql.BeginTx(ctx, nil)
+	var partial error
+	for _, node := range nodes {
+		if node.presence != string(PresenceServerExcluded) && node.presence != string(PresenceIncomplete) {
+			continue
+		}
+		victim := filepath.Join(database.wcRoot, node.relpath)
+		switch {
+		case node.presence == string(PresenceServerExcluded):
+			partial = svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot copy '%s' excluded by server", victim))
+		case node.kind == "unknown":
+			partial = svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("cannot handle node kind for '%s'", victim))
+		default:
+			partial = svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot handle status of '%s'", victim))
+		}
+		if moving {
+			return partial
+		}
+		// copy.c creates each directory with incomplete placeholders before descending.
+		visited := nodes[:0]
+		for _, child := range nodes {
+			if child.relpath < node.relpath {
+				visited = append(visited, child)
+				continue
+			}
+			parent := svnpath.RelpathDirname(child.relpath)
+			if parent >= node.relpath {
+				continue
+			}
+			markers[filepath.Join(database.wcRoot, child.relpath)] = true
+			if child.opDepth == 0 || child.presence == string(PresenceIncomplete) {
+				visited = append(visited, nodeRow{relpath: child.relpath, kind: "unknown", presence: "incomplete", revision: svn.InvalidRevnum, changedRevision: svn.InvalidRevnum, translatedSize: -1})
+			}
+		}
+		nodes = visited
+		break
+	}
+	actual := make(map[string][]byte)
+	if dst != database {
+		var layers []nodeRow
+		for _, node := range nodes {
+			if node.presence == string(PresenceBaseDeleted) {
+				var lower nodeRow
+				err := scanNode(database.sql.QueryRowContext(ctx, "SELECT "+nodeColumns+" FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1", database.wcID, node.relpath, node.opDepth), &lower)
+				if err != nil {
+					return err
+				}
+				layers = append(layers, lower)
+			}
+			layers = append(layers, node)
+			row, err := database.readActual(ctx, node.relpath)
+			if err != nil {
+				return err
+			}
+			if row != nil {
+				actual[node.relpath] = row.properties
+			}
+		}
+		nodes = layers
+		for i := range nodes {
+			node := &nodes[i]
+			if node.reposID != 0 {
+				if node.reposID != database.repository.ID {
+					return svn.ErrWCInvalidSchedule
+				}
+				node.reposID = dst.repository.ID
+			}
+			if node.checksum == "" {
+				continue
+			}
+			sum, err := svn.ParseChecksum(node.checksum)
+			if err != nil {
+				return err
+			}
+			if database.optional {
+				f, err := database.OpenPristine(ctx, sum)
+				if err != nil {
+					return err
+				}
+				data, err := io.ReadAll(f)
+				f.Close()
+				if err != nil {
+					return err
+				}
+				if !sum.Equal(svn.Sum(svn.ChecksumSHA1, data)) {
+					return svn.ErrChecksumMismatch
+				}
+				if _, err := dst.installPristineBytes(ctx, data); err != nil {
+					return err
+				}
+				continue
+			}
+			p, err := database.Pristine(ctx, sum)
+			if err != nil {
+				return err
+			}
+			if sum.Kind != svn.ChecksumSHA1 || len(sum.Digest) != 20 {
+				return svn.ErrWCCorruptTextBase
+			}
+			file := filepath.Join(database.wcRoot, ".svn", "pristine", sum.Hex()[:2], sum.Hex()+".svn-base")
+			if err := dst.installPristine(ctx, file, sum, p.MD5, p.Size); err != nil {
+				return err
+			}
+		}
+	}
+	if err := copyTree(source.Path, dstAbs, markers); err != nil {
+		return err
+	}
+	transaction, err := dst.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer transaction.Rollback()
+	// Mixed revisions and switches start their own copy operations.
+	origins := make(map[string]nodeRow, len(nodes))
 	for _, node := range nodes {
 		suffix := strings.TrimPrefix(node.relpath, sourceRelpath)
-		relpath := destinationRelpath + suffix
-		parent := path.Dir(relpath)
-		if parent == "." {
-			parent = ""
+		relpath := path.Join(destinationRelpath, suffix)
+		parent := svnpath.RelpathDirname(relpath)
+		depth := relpathDepth(relpath)
+		if node.presence == string(PresenceBaseDeleted) {
+			// Preserve the copied pristine under a local deletion (wc_db.c).
+			copyDepth := relpathDepth(destinationRelpath)
+			if dst == database {
+				_, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
+            SELECT wc_id,?,?,?,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author FROM NODES
+            WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, relpath, copyDepth, parent, database.wcID, node.relpath, node.opDepth)
+				if err != nil {
+					return err
+				}
+			}
+			depth = copyDepth + node.opDepth - relpathDepth(sourceRelpath)
+		}
+		if p, ok := origins[parent]; ok {
+			inherited := svnpath.RelpathJoin(p.reposPath, path.Base(relpath))
+			switch {
+			case node.presence == string(PresenceIncomplete) || node.presence == string(PresenceNotPresent) || node.presence == string(PresenceExcluded) || node.revision.IsValid() && node.revision == p.revision && node.reposPath == inherited && node.opDepth < relpathDepth(node.relpath):
+				depth = p.opDepth
+			case node.opDepth == 0 && p.revision.IsValid() && node.revision.IsValid():
+				// Deleting a mixed-revision child must still hide the parent's snapshot.
+				if _, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
+				VALUES(?,?,?,?,?,?,?,'not-present',?)`, dst.wcID, relpath, p.opDepth, parent, p.reposID, inherited, p.revision, node.kind); err != nil {
+					return err
+				}
+			}
+		}
+		node.opDepth = depth
+		if node.presence != string(PresenceBaseDeleted) {
+			origins[relpath] = node
+		}
+		// Keep delete markers for children present only in the old tree.
+		var movedTo sql.NullString
+		if err := transaction.QueryRowContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted' RETURNING moved_to`, dst.wcID, relpath, depth).Scan(&movedTo); err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		// Move the source of nested moves too, even when the destination stays outside.
+		if moving && node.relpath != sourceRelpath && node.movedTo != "" {
+			movedTo = sql.NullString{String: node.movedTo, Valid: true}
+			if strings.HasPrefix(node.movedTo, sourceRelpath+"/") {
+				movedTo.String = destinationRelpath + strings.TrimPrefix(node.movedTo, sourceRelpath)
+			}
+			if _, err := transaction.ExecContext(ctx, "UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND local_relpath=? AND moved_to=?", database.wcID, node.relpath, node.movedTo); err != nil {
+				return err
+			}
 		}
 		_, err = transaction.ExecContext(ctx, `INSERT INTO NODES
-			(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, moved_here,
-			kind, properties, depth, checksum, symlink_target, changed_revision, changed_date, changed_author, file_external)
-			VALUES (?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, ''), NULLIF(?, -1), 'normal', 0, ?, ?, NULLIF(?, ''),
-			NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, -1), NULLIF(?, 0), NULLIF(?, ''), ?)`,
-			database.wcID, relpath, opDepth, parent, node.reposID, node.reposPath, node.revision, node.kind,
+			(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, moved_here,moved_to,
+			kind, properties, depth, checksum, symlink_target, changed_revision, changed_date, changed_author, file_external, translated_size,last_mod_time)
+			VALUES (?, ?, ?, ?, NULLIF(?, 0), NULLIF(?, ''), NULLIF(?, -1), ?, ?, ?, ?, ?, NULLIF(?, ''),
+			NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, -1), NULLIF(?, 0), NULLIF(?, ''), ?,NULLIF(?,-1),NULLIF(?,0))`,
+			dst.wcID, relpath, depth, parent, node.reposID, node.reposPath, node.revision, node.presence, moving && node.movedHere, movedTo, node.kind,
 			[]byte(node.properties), node.depth, node.checksum, node.symlinkTarget, node.changedRevision, node.changedDate,
-			node.changedAuthor, node.fileExternal)
+			node.changedAuthor, node.fileExternal, node.translatedSize, node.lastModified)
 		if err != nil {
 			return err
 		}
+		if dst != database {
+			if data := actual[node.relpath]; data != nil && node.presence != string(PresenceBaseDeleted) {
+				if _, err := transaction.ExecContext(ctx, "INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties) VALUES(?,?,?,?) ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties", dst.wcID, relpath, parent, data); err != nil {
+					return err
+				}
+			}
+		} else if _, err := transaction.ExecContext(ctx, `INSERT INTO ACTUAL_NODE(wc_id,local_relpath,parent_relpath,properties)
+ SELECT wc_id,?,?,properties FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND properties IS NOT NULL
+ ON CONFLICT(wc_id,local_relpath) DO UPDATE SET properties=excluded.properties`, relpath, parent, database.wcID, node.relpath); err != nil {
+			return err
+		}
 	}
-	return transaction.Commit()
+	if moving {
+		// A descendant may have been moved in from outside the tree.
+		if _, err := transaction.ExecContext(ctx, `UPDATE NODES SET moved_to=? || substr(moved_to,length(?)+1)
+WHERE wc_id=? AND moved_to LIKE ? ESCAPE '#' AND local_relpath NOT LIKE ? ESCAPE '#'`, destinationRelpath, sourceRelpath, database.wcID, descendantPattern(sourceRelpath), descendantPattern(sourceRelpath)); err != nil {
+			return err
+		}
+	}
+	if err := transaction.Commit(); err != nil {
+		return err
+	}
+	for rel, node := range origins {
+		if node.kind != "file" || node.presence != "normal" || !strings.Contains(node.properties, props.NeedsLock) {
+			continue
+		}
+		if err := dst.syncFileFlags(ctx, rel); err != nil {
+			return err
+		}
+	}
+	if err := dst.repairTimestamps(ctx, dstAbs); err != nil {
+		return err
+	}
+	if err := dst.syncPristines(ctx); err != nil {
+		return err
+	}
+	return partial
 }
 
 func (database *Database) Move(ctx context.Context, sourcePath, destinationPath string, force bool) error {
+	return database.MoveWithParents(ctx, sourcePath, destinationPath, false, nil)
+}
+
+func (database *Database) MoveWithParents(ctx context.Context, sourcePath, destinationPath string, parents bool, fn notify.Func) error {
+	return database.MoveWithRevisions(ctx, sourcePath, destinationPath, parents, true, fn)
+}
+
+// MoveWithRevisions rejects mixed subtrees unless copy-plus-delete is allowed.
+func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, destinationPath string, parents, allowMixed bool, fn notify.Func) error {
 	sourceRelpath, err := database.localRelpath(sourcePath)
 	if err != nil {
 		return err
 	}
-	destinationRelpath, err := database.localRelpath(destinationPath)
+	root, err := FindRoot(ctx, filepath.Dir(destinationPath))
 	if err != nil {
 		return err
+	}
+	crossWC := root != database.wcRoot
+	destinationRelpath, err := database.localRelpath(destinationPath)
+	if err != nil && !crossWC {
+		return err
+	}
+	if sourceRelpath == "" || strings.HasPrefix(destinationRelpath, sourceRelpath+"/") {
+		return svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Cannot move path '%s' into its own child '%s'", filepath.Join(database.wcRoot, sourceRelpath), filepath.Join(database.wcRoot, destinationRelpath)))
 	}
 	sourceInfo, err := database.Info(ctx, sourcePath)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		if _, statErr := os.Lstat(sourcePath); os.IsNotExist(statErr) {
+			return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Path '%s' does not exist", sourcePath))
+		}
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' is not under version control", sourcePath))
+	}
 	if err != nil {
 		return err
 	}
-	if err := database.Copy(ctx, sourcePath, destinationPath); err != nil {
+	if sourceInfo.FileExternal {
+		return svn.NewError(svn.ErrWCCannotMoveFileExternal, fmt.Sprintf("Cannot move the external at '%s'; please edit the svn:externals property on '%s'.", sourceInfo.Path, filepath.Dir(sourceInfo.Path)))
+	}
+	if sourceInfo.RepositoryPath == "" && sourceInfo.Schedule == ScheduleNormal {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be moved", sourcePath))
+	}
+	if _, err := os.Lstat(sourcePath); err != nil {
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err))
+	}
+	recordMove := !crossWC
+	if sourceInfo.Kind == svn.NodeDir {
+		if recordMove && sourceInfo.Schedule == ScheduleNormal {
+			var lo, hi sql.NullInt64
+			err := database.sql.QueryRowContext(ctx, `SELECT min(revision),max(revision) FROM NODES_BASE
+WHERE wc_id=? AND (local_relpath=? OR (local_relpath>? || '/' AND local_relpath<? || '0'))
+AND presence IN ('normal','incomplete') AND file_external IS NULL`, database.wcID, sourceRelpath, sourceRelpath, sourceRelpath).Scan(&lo, &hi)
+			if err != nil {
+				return err
+			}
+			if lo.Int64 != hi.Int64 {
+				if !allowMixed {
+					return svn.NewError(svn.ErrWCMixedRevisions, fmt.Sprintf("Cannot move mixed-revision subtree '%s' [%d:%d]; try updating it first", sourceInfo.Path, lo.Int64, hi.Int64))
+				}
+				recordMove = false
+			}
+		}
+		// copyTree deliberately omits administrative data; never delete a nested WC.
+		if err := filepath.WalkDir(sourcePath, func(name string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if strings.EqualFold(entry.Name(), ".svn") {
+				return svn.ErrWCObstructedUpdate
+			}
+			return ctx.Err()
+		}); err != nil {
+			return err
+		}
+	}
+	if err := database.copyWithParents(ctx, sourcePath, destinationPath, parents, recordMove, fn); err != nil {
 		return err
 	}
 	if err := database.Delete(ctx, sourcePath, DeleteOptions{Force: true}); err != nil {
 		return err
+	}
+	if !recordMove {
+		return nil
+	}
+	if sourceInfo.Changelist != "" {
+		if err := database.SetChangelist(ctx, destinationPath, sourceInfo.Changelist); err != nil {
+			return err
+		}
+		if sourceInfo.Schedule == ScheduleAdd {
+			if err := database.SetChangelist(ctx, sourcePath, ""); err != nil {
+				return err
+			}
+		}
 	}
 	if sourceInfo.MovedFrom != "" {
 		sourceRelpath, err = database.localRelpath(sourceInfo.MovedFrom)
 		if err != nil {
 			return err
 		}
-		if sourceRelpath == destinationRelpath && sourceInfo.Kind == svn.NodeFile {
-			// Moving a file back cancels the move, retaining the working text and properties.
-			_, err = database.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=?", database.wcID, destinationRelpath, relpathDepth(destinationRelpath))
+		if sourceRelpath == destinationRelpath {
+			// Cancel only matching move layers; leave nested changes intact.
+			_, err = database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth=? AND EXISTS
+ (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=NODES.wc_id AND b.local_relpath=NODES.local_relpath AND b.repos_path=NODES.repos_path AND b.revision=NODES.revision)`, database.wcID, destinationRelpath, descendantPattern(destinationRelpath), relpathDepth(destinationRelpath))
 			return err
 		}
-	} else if !sourceInfo.Revision.IsValid() || sourceInfo.Schedule == ScheduleAdd {
+	} else if !sourceInfo.Revision.IsValid() || sourceInfo.Schedule == ScheduleAdd && sourceInfo.OperationDepth == relpathDepth(sourceRelpath) {
 		return nil
 	}
-	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_here=1 WHERE wc_id=? AND local_relpath=? AND op_depth=?`, database.wcID, destinationRelpath, relpathDepth(destinationRelpath)); err != nil {
+	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_here=1 WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth=?`, database.wcID, destinationRelpath, descendantPattern(destinationRelpath), relpathDepth(destinationRelpath)); err != nil {
 		return err
 	}
 	_, err = database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=? WHERE wc_id=? AND local_relpath=? AND op_depth=?`, destinationRelpath, database.wcID, sourceRelpath, relpathDepth(sourceRelpath))
 	return err
 }
 
+func (database *Database) conflictVictims(ctx context.Context, rel string) ([]string, error) {
+	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, rel, descendantPattern(rel))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		paths = append(paths, filepath.Join(database.wcRoot, filepath.FromSlash(p)))
+	}
+	return paths, rows.Err()
+}
+
 func (database *Database) Delete(ctx context.Context, targetPath string, options DeleteOptions) error {
+	return database.DeleteWithNotify(ctx, targetPath, options, nil)
+}
+
+// DeleteWithNotify also reports descendants removed with the target.
+func (database *Database) DeleteWithNotify(ctx context.Context, targetPath string, options DeleteOptions, fn notify.Func) error {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
 	}
 	if relpath == "" {
-		return fmt.Errorf("%w: cannot delete working copy root", svn.ErrWCInvalidOpOnCwd)
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' is the root of a working copy and cannot be deleted", database.wcRoot))
 	}
-	info, err := database.Info(ctx, targetPath)
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
+	if err == nil && info.Presence == PresenceNotPresent && info.Conflict != nil && info.Kind == svn.NodeNone {
+		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", info.Path))
+	}
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		if options.KeepLocal {
+			return nil
+		}
+		if options.Force {
+			for current := relpath; current != ""; current = svnpath.RelpathDirname(current) {
+				if strings.EqualFold(path.Base(current), ".svn") {
+					return svn.ErrReservedFilenameSpecified
+				}
+				st, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(current)))
+				if err != nil {
+					return err
+				}
+				if current != relpath && !st.IsDir() {
+					return svn.ErrWCObstructedUpdate
+				}
+			}
+			return os.Remove(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
+		}
+		return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", filepath.Join(database.wcRoot, relpath)))
+	}
 	if err != nil {
 		return err
 	}
-	if !options.Force {
+	if info.FileExternal {
+		return svn.NewError(svn.ErrWCCannotDeleteFileExternal, fmt.Sprintf("Cannot remove the external at '%s'; please edit or delete the svn:externals property on '%s'", info.Path, filepath.Dir(info.Path)))
+	}
+	if info.Presence == PresenceServerExcluded {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot delete '%s' as it is excluded by server", info.Path))
+	}
+	if info.Kind == svn.NodeDir {
+		var hidden string
+		err := database.sql.QueryRowContext(ctx, `SELECT local_relpath FROM NODES_BASE WHERE wc_id=? AND presence='server-excluded' AND local_relpath LIKE ? ESCAPE '#' LIMIT 1`, database.wcID, descendantPattern(relpath)).Scan(&hidden)
+		if err == nil {
+			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot delete '%s' as '%s' is excluded by server", info.Path, filepath.Join(database.wcRoot, filepath.FromSlash(hidden))))
+		}
+		if err != sql.ErrNoRows {
+			return err
+		}
+	}
+	if info.RepositoryPath == "" && info.Schedule == ScheduleNormal {
+		return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be deleted", targetPath))
+	}
+	if !options.Force && !options.KeepLocal {
 		if err := database.checkDeleteSafe(ctx, targetPath); err != nil {
 			return err
 		}
 	}
-	if info.OperationDepth > 0 {
-		var baseCount int
-		_ = database.sql.QueryRowContext(ctx, `SELECT COUNT(*) FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=0`, database.wcID, relpath).Scan(&baseCount)
-		if baseCount == 0 {
-			_, err = database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>0`, database.wcID, relpath, escapeLike(relpath)+"/%")
-		} else {
-			err = database.insertDeleteLayer(ctx, relpath)
+	if options.Force || options.KeepLocal {
+		paths, err := database.conflictVictims(ctx, relpath)
+		if err != nil {
+			return err
 		}
-	} else {
-		err = database.insertDeleteLayer(ctx, relpath)
+		for _, p := range paths {
+			if err := database.ResolveWithChoice(ctx, p, ConflictWorking); err != nil {
+				return err
+			}
+		}
 	}
+	var deleted []string
+	if fn != nil && info.Kind == svn.NodeDir {
+		deleted, err = database.versionedPaths(ctx, relpath, svn.DepthInfinity)
+		if err != nil {
+			return err
+		}
+	}
+	err = database.insertDeleteLayer(ctx, relpath)
 	if err != nil {
 		return err
 	}
@@ -339,16 +822,28 @@ func (database *Database) Delete(ctx context.Context, targetPath string, options
 		}
 	}
 	if !options.KeepLocal {
-		return os.RemoveAll(targetPath)
+		if err := os.RemoveAll(targetPath); err != nil {
+			return err
+		}
+	}
+	if fn != nil {
+		fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: targetPath})
+		for _, p := range deleted {
+			if p != relpath {
+				fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: filepath.Join(database.wcRoot, filepath.FromSlash(p))})
+			}
+		}
 	}
 	return nil
 }
 
 func (database *Database) checkDeleteSafe(ctx context.Context, targetPath string) error {
 	return database.Status(ctx, targetPath, StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}, func(status *Status) error {
-		unsafe := status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted ||
-			status.NodeStatus == StatusAdded || status.NodeStatus == StatusReplaced || status.NodeStatus == StatusMissing ||
-			status.NodeStatus == StatusObstructed || status.NodeStatus == StatusUnversioned
+		// delete.c: a deleted node can still carry a tree conflict.
+		deletedTree := status.NodeStatus == StatusDeleted && status.TreeConflicted && !status.Conflict.Text && !status.Conflict.Property
+		unsafe := status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted && !deletedTree ||
+			(status.NodeStatus == StatusAdded || status.NodeStatus == StatusReplaced) && !status.Copied && status.Kind != svn.NodeDir ||
+			status.NodeStatus == StatusObstructed || status.NodeStatus == StatusUnversioned || status.NodeStatus == StatusExternal || status.NodeStatus == StatusIgnored
 		if unsafe {
 			return fmt.Errorf("%w: %s has local modifications", svn.ErrClientModified, status.Path)
 		}
@@ -358,6 +853,10 @@ func (database *Database) checkDeleteSafe(ctx context.Context, targetPath string
 
 func (database *Database) insertDeleteLayer(ctx context.Context, relpath string) error {
 	opDepth := relpathDepth(relpath)
+	if opDepth == 0 {
+		return svn.ErrWCInvalidOpOnCwd
+	}
+	// Deleting a copied child must leave the parent copy layer below it.
 	if _, err := database.sql.ExecContext(ctx, `SAVEPOINT insert_delete_layer`); err != nil {
 		return err
 	}
@@ -365,15 +864,27 @@ func (database *Database) insertDeleteLayer(ctx context.Context, relpath string)
 		_, _ = database.sql.ExecContext(ctx, `ROLLBACK TO insert_delete_layer`)
 		_, _ = database.sql.ExecContext(ctx, `RELEASE insert_delete_layer`)
 	}
+	// Removing the destination breaks the move, not the source deletion.
+	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND (moved_to=? OR moved_to LIKE ? ESCAPE '#')`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+		rollback()
+		return err
+	}
+	// Keep move-out links when an enclosing delete subsumes a child delete.
+	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES AS n SET op_depth=?1 WHERE wc_id=?2 AND local_relpath LIKE ?3 ESCAPE '#'
+ AND op_depth>?1 AND presence='base-deleted' AND moved_to IS NOT NULL AND moved_to NOT LIKE ?3 ESCAPE '#'
+ AND NOT EXISTS(SELECT 1 FROM NODES x WHERE x.wc_id=n.wc_id AND x.local_relpath=n.local_relpath AND x.op_depth>=?1 AND x.op_depth<n.op_depth)`, opDepth, database.wcID, descendantPattern(relpath)); err != nil {
+		rollback()
+		return err
+	}
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND
-		(local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>0`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+ (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND op_depth>=? AND NOT (op_depth=? AND presence='base-deleted' AND moved_to IS NOT NULL)`, database.wcID, relpath, descendantPattern(relpath), opDepth, opDepth); err != nil {
 		rollback()
 		return err
 	}
 	if _, err := database.sql.ExecContext(ctx, `INSERT OR REPLACE INTO NODES
 		(wc_id, local_relpath, op_depth, parent_relpath, presence, kind)
-		SELECT wc_id, local_relpath, ?, parent_relpath, 'base-deleted', kind FROM NODES_BASE
-		WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, opDepth, database.wcID, relpath, descendantPattern(relpath)); err != nil {
+		SELECT wc_id, local_relpath, ?, parent_relpath, 'base-deleted', kind FROM NODES_CURRENT
+		WHERE wc_id=? AND presence IN ('normal','incomplete') AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')`, opDepth, database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		rollback()
 		return err
 	}
@@ -381,33 +892,130 @@ func (database *Database) insertDeleteLayer(ctx context.Context, relpath string)
 	return err
 }
 
+// libsvn_wc/props.c: force skips MIME/EOL checks, not kind or structural validation.
+func canonicalWCProperty(info *Info, name string, value []byte, force bool) ([]byte, error) {
+	if !props.ValidPropertyName(name) {
+		return nil, svn.ErrClientPropertyName
+	}
+	if name == props.Externals && info.Kind == svn.NodeDir {
+		definitions, err := parseExternals(string(value), info.Path)
+		if err != nil {
+			return nil, err
+		}
+		seen := map[string]bool{}
+		for _, d := range definitions {
+			if seen[d.LocalPath] {
+				return nil, svn.NewError(svn.ErrWCDuplicateExternalsTarget, fmt.Sprintf("Invalid svn:externals property on '%s': target '%s' appears more than once", info.Path, d.LocalPath))
+			}
+			seen[d.LocalPath] = true
+		}
+		return lineProperty(value), nil
+	}
+	if force && info.Kind == svn.NodeFile && (name == props.MIMEType || name == props.EOLStyle) {
+		return value, nil
+	}
+	if name == props.Mergeinfo {
+		lines := strings.Split(string(value), "\n")
+		for i, line := range lines {
+			if line != "" && !strings.HasPrefix(line, "/") {
+				lines[i] = "/" + line
+			}
+		}
+		value = []byte(strings.Join(lines, "\n"))
+	}
+	canonical, err := props.Canonicalize(name, value, info.Kind)
+	if errors.Is(err, svn.ErrClientPropertyName) {
+		if force {
+			return value, nil
+		}
+		return nil, svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("'%s' is not a valid svn: property name; use '--force' to set it", name))
+	}
+	if errors.Is(err, svn.ErrBadPropKind) {
+		kind := "file"
+		if info.Kind == svn.NodeDir {
+			kind = "directory"
+		}
+		return nil, svn.Wrap(svn.ErrIllegalTarget, fmt.Sprintf("Cannot set '%s' on a %s ('%s')", name, kind, info.Path), err)
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch name {
+	case props.Ignore, props.GlobalIgnores, props.AutoProps:
+		return lineProperty(canonical), nil
+	case props.Keywords, props.MIMEType:
+		return []byte(strings.TrimSpace(string(value))), nil
+	case props.EOLStyle:
+		if props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+			return nil, svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Can't set '%s': file '%s' has binary mime type property", name, info.Path))
+		}
+		f, err := os.Open(info.Path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if err = props.Translate(f, io.Discard, "LF", nil, false, false); err != nil {
+			if errors.Is(err, svn.ErrIOInconsistentEol) {
+				return nil, svn.Wrap(svn.ErrIllegalTarget, fmt.Sprintf("File '%s' has inconsistent newlines", info.Path), err)
+			}
+			return nil, err
+		}
+	case props.Mergeinfo:
+		if info.Kind != svn.NodeDir && strings.ContainsAny(string(canonical), "*") {
+			for _, line := range strings.Split(string(canonical), "\n") {
+				if strings.Contains(line[strings.LastIndexByte(line, ':')+1:], "*") {
+					return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Cannot set non-inheritable mergeinfo on a non-directory ('%s')", info.Path))
+				}
+			}
+		}
+	}
+	return canonical, nil
+}
+
+func lineProperty(value []byte) []byte {
+	text := strings.ReplaceAll(strings.ReplaceAll(string(value), "\r\n", "\n"), "\r", "\n")
+	if !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	return []byte(text)
+}
+
 func (database *Database) SetProperty(ctx context.Context, targetPath, name string, value []byte, force bool) error {
 	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
 	}
-	if value != nil && !force {
-		value, err = props.Canonicalize(name, value, info.Kind)
+	if info.Schedule == ScheduleDelete {
+		return svn.NewError(svn.ErrWCInvalidSchedule, fmt.Sprintf("Can't set properties on '%s': invalid status for updating properties.", info.Path))
+	}
+	if value != nil {
+		value, err = canonicalWCProperty(info, name, value, force)
 		if err != nil {
 			return err
 		}
 	}
 	properties := info.WorkingProperties.Clone()
+	if properties == nil {
+		properties = svn.Props{}
+	}
 	if value == nil {
 		delete(properties, name)
 	} else {
 		properties[name] = append([]byte(nil), value...)
 	}
-	if info.OperationDepth > 0 && info.Schedule == ScheduleAdd {
+	if info.OperationDepth > 0 && info.Schedule == ScheduleAdd && !info.Copied {
 		_, err = database.sql.ExecContext(ctx, `UPDATE NODES SET properties=? WHERE wc_id=? AND local_relpath=? AND op_depth=?`, propertyBytes(properties), database.wcID, info.RelativePath, info.OperationDepth)
-		return err
-	}
-	parent := path.Dir(info.RelativePath)
-	if parent == "." {
-		parent = ""
-	}
-	_, err = database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id, local_relpath, parent_relpath, properties)
+	} else {
+		parent := path.Dir(info.RelativePath)
+		if parent == "." {
+			parent = ""
+		}
+		_, err = database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id, local_relpath, parent_relpath, properties)
 		VALUES (?, ?, ?, ?) ON CONFLICT(wc_id, local_relpath) DO UPDATE SET properties=excluded.properties`, database.wcID, info.RelativePath, nullableParent(info.RelativePath, parent), propertyBytes(properties))
+	}
+	if err == nil && info.Kind == svn.NodeFile && (name == props.Executable || name == props.NeedsLock && value == nil) {
+		return database.syncFileFlags(ctx, info.RelativePath)
+	}
 	return err
 }
 
@@ -441,22 +1049,139 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if err != nil {
 		return err
 	}
-	var addedPaths []string
+	if len(paths) == 0 {
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", targetPath))
+	}
+	var changed, conflicts, obstructions []string
+	selected := paths[:0]
 	for _, current := range paths {
-		// libsvn_wc/revert.c: added_keep_local does not preserve copied files.
-		var remove bool
-		err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=? AND n.local_relpath=? AND n.op_depth>0
- AND (? OR (n.kind='file' AND n.repos_id IS NOT NULL))
- AND NOT EXISTS (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=n.wc_id AND b.local_relpath=n.local_relpath))`,
-			database.wcID, current, options.RemoveAdded).Scan(&remove)
+		p := filepath.Join(database.wcRoot, filepath.FromSlash(current))
+		if slices.ContainsFunc(obstructions, func(root string) bool { return strings.HasPrefix(current, root+"/") }) {
+			continue
+		}
+		info, err := database.InfoIncludingConflicts(ctx, p)
 		if err != nil {
 			return err
 		}
-		if remove {
+		if current != "" && (info.Kind == svn.NodeDir || info.Presence == PresenceNotPresent) {
+			if stat, err := os.Lstat(filepath.Join(p, ".svn", "wc.db")); err == nil && stat.Mode().IsRegular() {
+				obstructions = append(obstructions, current)
+				if options.Skip != nil {
+					options.Skip(p)
+				}
+				continue
+			}
+		}
+		if len(options.Changelists) != 0 && !slices.Contains(options.Changelists, info.Changelist) {
+			continue
+		}
+		if info.FileExternal && current != relpath {
+			continue
+		}
+		if info.Kind == svn.NodeDir && info.OperationDepth > 0 && info.Schedule != ScheduleDelete && info.OperationDepth == relpathDepth(current) && options.Depth != svn.DepthInfinity {
+			var children bool
+			if err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES_CURRENT WHERE wc_id=? AND parent_relpath=? AND op_depth>0 AND presence!='base-deleted')`, database.wcID, current).Scan(&children); err != nil {
+				return err
+			}
+			if children {
+				return svn.NewError(svn.ErrWCInvalidOperationDepth, "Try 'svn revert --depth infinity' instead?")
+			}
+		}
+		selected = append(selected, current)
+		if info.Conflict != nil {
+			conflicts = append(conflicts, p)
+		}
+		if options.Notify == nil && len(info.BaseProperties[props.Keywords]) == 0 {
+			continue
+		}
+		st, err := database.statusForInfo(ctx, info)
+		if err != nil {
+			return err
+		}
+		modified := st.NodeStatus != StatusNormal || st.PropertyStatus != StatusNormal || st.Conflicted || info.Copied && info.OperationDepth >= max(1, relpathDepth(relpath))
+		if !modified && info.Kind == svn.NodeFile {
+			if stat, err := os.Lstat(p); err == nil && stat.Mode().IsRegular() {
+				readonly := len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil && !info.Copied
+				modified = (stat.Mode()&0222 == 0) != readonly || (stat.Mode()&0111 != 0) != (len(info.WorkingProperties[props.Executable]) != 0)
+				if !modified && info.OperationDepth == 0 && stat.Size() == info.TranslatedSize && !info.LastModified.IsZero() && stat.ModTime().UnixMicro() == info.LastModified.UnixMicro() && len(info.BaseProperties[props.Keywords]) != 0 {
+					selected = selected[:len(selected)-1]
+					continue
+				}
+			}
+		}
+		if !modified && info.Checksum != nil && len(info.BaseProperties[props.Keywords]) != 0 && len(info.BaseProperties[props.Special]) == 0 {
+			// Status contracts keywords; revert must compare the expanded bytes.
+			base, err := database.OpenTranslatedTextBase(ctx, p)
+			if err != nil {
+				return err
+			}
+			want := sha256.New()
+			_, err = io.Copy(want, base)
+			base.Close()
+			if err != nil {
+				return err
+			}
+			file, err := os.Open(p)
+			if err != nil {
+				return err
+			}
+			got := sha256.New()
+			_, err = io.Copy(got, file)
+			file.Close()
+			if err != nil {
+				return err
+			}
+			modified = !bytes.Equal(want.Sum(nil), got.Sum(nil))
+		}
+		if modified && options.Notify != nil {
+			changed = append(changed, p)
+		}
+	}
+	paths = selected
+	var raised []notify.Notify
+	for _, p := range conflicts {
+		if options.Depth == svn.DepthEmpty {
+			info, err := database.InfoIncludingConflicts(ctx, p)
+			if err != nil {
+				return err
+			}
+			if info.Kind == svn.NodeDir && info.Conflict.TreeReason == "deleted" && info.Conflict.Operation == "update" {
+				if _, err := database.movedChildren(ctx, info.RelativePath, info.Revision, func(n notify.Notify) { raised = append(raised, n) }); err != nil {
+					return err
+				}
+			}
+		}
+		if err := database.ResolveWithChoice(ctx, p, ConflictWorking); err != nil {
+			return err
+		}
+	}
+	var addedPaths []string
+	copiedDirs := map[string]bool{}
+	for _, current := range paths {
+		// revert.c: remove copied directories bottom-up only if empty.
+		var kind string
+		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_CURRENT n WHERE n.wc_id=? AND n.local_relpath=? AND n.op_depth>=?
+ AND (? OR (n.presence='normal' AND n.repos_id IS NOT NULL))
+ AND NOT EXISTS (SELECT 1 FROM NODES_BASE b WHERE b.wc_id=n.wc_id AND b.local_relpath=n.local_relpath)`,
+			database.wcID, current, max(1, relpathDepth(relpath)), options.RemoveAdded).Scan(&kind)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		if err == nil {
+			copiedDirs[current] = kind == "dir"
 			addedPaths = append(addedPaths, current)
 		}
-		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0`, database.wcID, current); err != nil {
+		// wc_db.c: a shallow revert makes each remaining delete a separate operation.
+		if options.Depth != svn.DepthInfinity && current != "" {
+			depth := relpathDepth(current)
+			if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET op_depth=op_depth+1 WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND op_depth=? AND presence='base-deleted'`, database.wcID, descendantPattern(current), depth); err != nil {
+				return err
+			}
+		}
+		if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND moved_to=?`, database.wcID, current); err != nil {
+			return err
+		}
+		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>=?`, database.wcID, current, max(1, relpathDepth(relpath))); err != nil {
 			return err
 		}
 		if _, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL, conflict_old=NULL, conflict_new=NULL,
@@ -470,23 +1195,23 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	}
 	for index := len(addedPaths) - 1; index >= 0; index-- {
 		added := addedPaths[index]
-		if !options.RemoveAdded {
-			root, err := os.OpenRoot(database.wcRoot)
-			if err != nil {
-				return err
-			}
-			err = root.Remove(filepath.FromSlash(added))
-			root.Close()
-			if err != nil && !os.IsNotExist(err) {
-				return err
-			}
-		} else if err := os.RemoveAll(filepath.Join(database.wcRoot, filepath.FromSlash(added))); err != nil {
+		root, err := os.OpenRoot(database.wcRoot)
+		if err != nil {
+			return err
+		}
+		name := filepath.FromSlash(added)
+		stat, err := root.Lstat(name)
+		if err == nil && stat.IsDir() == copiedDirs[added] {
+			err = root.Remove(name)
+		}
+		root.Close()
+		if err != nil && !os.IsNotExist(err) && !(copiedDirs[added] && errors.Is(err, os.ErrExist)) {
 			return err
 		}
 	}
 	for _, current := range paths {
 		var kind string
-		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_BASE WHERE wc_id=? AND local_relpath=? AND presence='normal'`, database.wcID, current).Scan(&kind)
+		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_CURRENT WHERE wc_id=? AND local_relpath=? AND presence='normal'`, database.wcID, current).Scan(&kind)
 		if err == sql.ErrNoRows {
 			continue
 		}
@@ -501,7 +1226,18 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 			return err
 		}
 	}
-	return database.RunWorkQueue(ctx)
+	if err := database.RunWorkQueue(ctx); err != nil {
+		return err
+	}
+	for _, p := range changed {
+		options.Notify(p)
+	}
+	if database.callbacks != nil && database.callbacks.Notify != nil {
+		for _, n := range raised {
+			database.callbacks.Notify(n)
+		}
+	}
+	return nil
 }
 
 func (database *Database) revertPaths(ctx context.Context, relpath string, depth svn.Depth) ([]string, error) {
@@ -521,7 +1257,10 @@ func (database *Database) revertPaths(ctx context.Context, relpath string, depth
 	default:
 		return nil, fmt.Errorf("%w: invalid revert depth %s", svn.ErrIncorrectParams, depth)
 	}
-	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath FROM NODES_CURRENT WHERE wc_id=? AND `+condition+` ORDER BY LENGTH(local_relpath), local_relpath`, arguments...)
+	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath FROM (
+ SELECT local_relpath,parent_relpath,kind FROM NODES_CURRENT WHERE wc_id=?
+ UNION SELECT local_relpath,parent_relpath,'unknown' FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL AND NOT EXISTS(SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=ACTUAL_NODE.wc_id AND n.local_relpath=ACTUAL_NODE.local_relpath)
+ ) WHERE `+condition+` ORDER BY LENGTH(local_relpath), local_relpath`, append([]any{database.wcID}, arguments...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -542,7 +1281,7 @@ func (database *Database) Resolve(ctx context.Context, targetPath string) error 
 }
 
 func (database *Database) ResolveWithChoice(ctx context.Context, targetPath string, choice ConflictChoice) error {
-	info, err := database.Info(ctx, targetPath)
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
 	if err != nil {
 		return err
 	}
@@ -550,7 +1289,15 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 		if info.Conflict.Tree {
 			switch choice {
 			case ConflictWorking, ConflictMine:
+				if choice == ConflictWorking && info.Conflict.Operation == "update" && info.Conflict.TreeReason == "moved-away" && info.MovedTo != "" && !info.Conflict.Text && !info.Conflict.Property {
+					return database.resolveMovedUpdate(ctx, info, true)
+				}
+			case ConflictMineConflict:
+				return database.resolveMovedUpdate(ctx, info, false)
 			case ConflictTheirs:
+				if info.Conflict.Operation == "merge" || info.Presence == PresenceNotPresent {
+					return svn.ErrClientConflictOptionNotApplicable
+				}
 				if err := database.resolveTreeWithIncoming(ctx, info); err != nil {
 					return err
 				}
@@ -558,6 +1305,41 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 				return fmt.Errorf("%w: base is not a tree-conflict resolution choice", svn.ErrClientConflictOptionNotApplicable)
 			default:
 				return fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
+			}
+		}
+		// Info has already resolved these paths. Never use a marker outside the victim's directory.
+		markers := []string{info.Conflict.OldPath, info.Conflict.NewPath, info.Conflict.WorkingPath, info.Conflict.PropertyPath}
+		parent, prefix := filepath.Dir(info.Path), info.Path+"."
+		if info.Kind == svn.NodeDir && (info.Path == database.wcRoot || filepath.Dir(info.Conflict.PropertyPath) == info.Path) {
+			parent, prefix = info.Path, filepath.Join(info.Path, "dir_conflicts.prej")
+			base := filepath.Base(info.Conflict.PropertyPath)
+			if number, ok := strings.CutPrefix(base, "dir_conflicts."); ok && strings.HasSuffix(number, ".prej") {
+				if _, err := strconv.ParseUint(strings.TrimSuffix(number, ".prej"), 10, 64); err == nil {
+					prefix = info.Conflict.PropertyPath
+				}
+			}
+		}
+		for _, marker := range markers {
+			if marker != "" && (filepath.Dir(marker) != parent || !strings.HasPrefix(marker, prefix)) {
+				return svn.ErrWCCorrupt
+			}
+		}
+		if c := info.Conflict; c.Property && (choice == ConflictBase || choice == ConflictTheirs || choice == ConflictTheirsConflict) {
+			values := c.propertyIncoming
+			if choice == ConflictBase {
+				values = c.propertyBase
+			}
+			if values == nil {
+				return svn.ErrWCCorrupt
+			}
+			for _, name := range c.PropertyNames {
+				value, ok := values[name]
+				if ok && value == nil {
+					value = []byte{}
+				}
+				if err := database.SetProperty(ctx, info.Path, name, value, true); err != nil {
+					return err
+				}
 			}
 		}
 		selected := ""
@@ -571,6 +1353,13 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 			case ConflictTheirs:
 				selected = info.Conflict.NewPath
 			case ConflictMineConflict, ConflictTheirsConflict:
+				st, err := os.Lstat(targetPath)
+				if err != nil {
+					return err
+				}
+				if !st.Mode().IsRegular() || props.IsBinaryMIMEType(string(info.WorkingProperties[props.MIMEType])) {
+					return svn.ErrClientConflictOptionNotApplicable
+				}
 				contents, err := os.ReadFile(targetPath)
 				if err != nil {
 					return err
@@ -584,19 +1373,31 @@ func (database *Database) ResolveWithChoice(ctx context.Context, targetPath stri
 			}
 		}
 		if selected != "" {
-			source := filepath.Join(filepath.Dir(targetPath), filepath.FromSlash(selected))
-			if err := copyFile(source, targetPath); err != nil {
+			marker, err := os.Lstat(selected)
+			if err != nil {
+				return err
+			}
+			if !marker.Mode().IsRegular() {
+				return svn.ErrWCCorrupt
+			}
+			if err := svnio.Rename(selected, info.Path); err != nil {
 				return err
 			}
 		}
-		for _, marker := range []string{info.Conflict.OldPath, info.Conflict.NewPath, info.Conflict.WorkingPath, info.Conflict.PropertyPath} {
+		for _, marker := range markers {
 			if marker != "" {
-				_ = os.Remove(filepath.Join(filepath.Dir(targetPath), filepath.FromSlash(marker)))
+				if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+					return err
+				}
 			}
 		}
 	}
-	_, err = database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET conflict_old=NULL, conflict_new=NULL, conflict_working=NULL,
-		prop_reject=NULL, tree_conflict_data=NULL, conflict_data=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, info.RelativePath)
+	return database.clearConflict(ctx, info.RelativePath)
+}
+
+func (database *Database) clearConflict(ctx context.Context, relpath string) error {
+	_, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET conflict_old=NULL, conflict_new=NULL, conflict_working=NULL,
+		prop_reject=NULL, tree_conflict_data=NULL, conflict_data=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath)
 	return err
 }
 
@@ -739,7 +1540,10 @@ func scanNode(scanner nodeScanner, node *nodeRow) error {
 		&node.changedRevision, &node.changedDate, &node.changedAuthor, &node.translatedSize, &node.lastModified, &node.fileExternal)
 }
 
-func copyTree(source, destination string) error {
+func copyTree(source, destination string, markers map[string]bool) error {
+	if markers[source] {
+		return nil
+	}
 	info, err := os.Lstat(source)
 	if err != nil {
 		return err
@@ -752,7 +1556,7 @@ func copyTree(source, destination string) error {
 		return os.Symlink(target, destination)
 	}
 	if !info.IsDir() {
-		return copyFile(source, destination)
+		return copyFile(source, destination, info.Mode().Perm())
 	}
 	if err := os.MkdirAll(destination, info.Mode().Perm()); err != nil {
 		return err
@@ -765,7 +1569,7 @@ func copyTree(source, destination string) error {
 		if entry.Name() == ".svn" {
 			continue
 		}
-		if err := copyTree(filepath.Join(source, entry.Name()), filepath.Join(destination, entry.Name())); err != nil {
+		if err := copyTree(filepath.Join(source, entry.Name()), filepath.Join(destination, entry.Name()), markers); err != nil {
 			return err
 		}
 	}

@@ -3,6 +3,7 @@ package wc
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -107,11 +108,21 @@ func (database *Database) initialize(ctx context.Context, options Options) error
 	}
 	for _, pragma := range pragmas {
 		if _, err := database.sql.ExecContext(ctx, pragma); err != nil {
+			var sqliteErr interface{ Code() int }
+			if errors.As(err, &sqliteErr) {
+				switch sqliteErr.Code() & 0xff {
+				case 11, 14, 26: // SQLITE_CORRUPT, SQLITE_CANTOPEN, SQLITE_NOTADB
+					return svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The working copy database at '%s' is corrupt", filepath.Dir(filepath.Dir(database.path))))
+				}
+			}
 			return fmt.Errorf("configure working copy database: %w", err)
 		}
 	}
 	if err := database.sql.QueryRowContext(ctx, "PRAGMA user_version").Scan(&database.format); err != nil {
 		return fmt.Errorf("read working copy format: %w", err)
+	}
+	if database.format == 0 {
+		return svn.NewError(svn.ErrSQLiteError, "Working copy database has no schema")
 	}
 	if database.format < CurrentFormat || database.format > MaxFormat && !options.AllowNewerFormat {
 		return formatError(filepath.Dir(filepath.Dir(database.path)), database.format)

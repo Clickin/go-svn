@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -16,6 +17,89 @@ import (
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestCrawlSubtreeBeforeSibling(t *testing.T) {
+	ctx := t.Context()
+	repo := inmem.NewRepository("memory://order", "uuid")
+	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{"A": inmem.Directory(map[string]*inmem.Node{"f": inmem.File(nil)}), "A-b": inmem.File(nil)})})
+	s, err := repo.Open("memory://order")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	root := filepath.Join(t.TempDir(), "wc")
+	db, err := Checkout(ctx, s, root, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.sql.Exec("UPDATE NODES SET revision=2 WHERE local_relpath IN ('A','A-b')"); err != nil {
+		t.Fatal(err)
+	}
+	r := &reportRecorder{}
+	if err := db.Crawl(ctx, root, svn.DepthInfinity, r); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.calls) != 4 || r.calls[2].path != "A/f" {
+		t.Fatalf("report: %+v", r.calls)
+	}
+}
+
+func TestEmptyUpdateBumpsBase(t *testing.T) {
+	ctx := t.Context()
+	repo := inmem.NewRepository("memory://bump", "uuid")
+	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
+		"dir":  inmem.Directory(map[string]*inmem.Node{"child": inmem.File(nil)}),
+		"file": inmem.File(nil), "gone": inmem.File(nil), "hidden": inmem.File(nil), "external": inmem.File(nil),
+		"sparse": inmem.Directory(map[string]*inmem.Node{"child": inmem.File(nil)}),
+	})})
+	session, err := repo.Open("memory://bump")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	root := filepath.Join(t.TempDir(), "wc")
+	db, err := Checkout(ctx, session, root, 1, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.sql.Exec(`UPDATE NODES SET repos_path='branch/child' WHERE local_relpath='dir/child';
+        UPDATE NODES SET presence='not-present' WHERE local_relpath='gone';
+        UPDATE NODES SET presence='server-excluded' WHERE local_relpath='hidden';
+        UPDATE NODES SET presence='excluded' WHERE local_relpath='sparse';
+        UPDATE NODES SET file_external=1 WHERE local_relpath='external'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		depth                 svn.Depth
+		rev, file, dir, child svn.Revnum
+	}{
+		{svn.DepthFiles, 2, 2, 1, 1}, {svn.DepthImmediates, 3, 3, 3, 1}, {svn.DepthInfinity, 4, 4, 4, 4},
+	} {
+		ed, err := NewUpdateEditor(ctx, db, root, UpdateOptions{Depth: test.depth})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ed.SetTargetRevision(ctx, test.rev); err != nil {
+			t.Fatal(err)
+		}
+		if err := ed.CloseEdit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for name, want := range map[string]svn.Revnum{"": test.rev, "file": test.file, "dir": test.dir, "dir/child": test.child, "external": 1, "sparse/child": 1} {
+			info, err := db.Info(ctx, filepath.Join(root, name))
+			if err != nil || info.Revision != want || name == "dir/child" && info.RepositoryPath != "branch/child" {
+				t.Fatalf("%s %q: want r%d, got %+v (%v)", test.depth, name, want, info, err)
+			}
+		}
+	}
+	for _, name := range []string{"gone", "hidden"} {
+		if _, err := db.Info(ctx, filepath.Join(root, name)); !errors.Is(err, svn.ErrWCPathNotFound) {
+			t.Fatalf("%s marker: %v", name, err)
+		}
+	}
+}
 
 func TestInMemorySparseCheckoutAndUpdate(t *testing.T) {
 	ctx := context.Background()
@@ -126,6 +210,106 @@ func TestReporterSetupFailureRollsBackTransaction(t *testing.T) {
 	}
 }
 
+func TestUpdateEntryMetadata(t *testing.T) {
+	ctx := t.Context()
+	working := filepath.Join(t.TempDir(), "working")
+	db, err := Create(ctx, working, CreateOptions{RepositoryRoot: "memory://repository", RepositoryUUID: "uuid", Revision: 1, Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	editor, err := NewUpdateEditor(ctx, db, working, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := editor.SetTargetRevision(ctx, 4); err != nil {
+		t.Fatal(err)
+	}
+	root, err := editor.OpenRoot(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := root.AddFile(ctx, "file", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := file.ApplyTextDelta(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.Close(); err != nil {
+		t.Fatal(err)
+	}
+	const date = "2024-02-01T12:00:00.123456Z"
+	for key, value := range map[string]string{"committed-rev": "2", "last-author": "alice", "committed-date": date} {
+		if err := root.ChangeProp(ctx, "svn:entry:"+key, []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+		if err := file.ChangeProp(ctx, "svn:entry:"+key, []byte(value)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := file.Close(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := editor.CloseEdit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", "file"} {
+		info, err := db.Info(ctx, filepath.Join(working, name))
+		if err != nil || info.Revision != 4 || info.ChangedRevision != 2 || info.ChangedAuthor != "alice" || svn.FormatDate(info.ChangedDate) != date || len(info.BaseProperties) != 0 {
+			t.Errorf("%q: %+v, %v", name, info, err)
+		}
+	}
+}
+
+func TestServerExcludedSubtree(t *testing.T) {
+	db := createTestWorkingCopy(t)
+	defer db.Close()
+	ctx := t.Context()
+	root := db.RootPath()
+	ed, err := NewUpdateEditor(ctx, db, root, UpdateOptions{Depth: svn.DepthInfinity})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ed.AbortEdit(ctx)
+	if err := ed.SetTargetRevision(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := ed.OpenRoot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := parent.AddDirectory(ctx, "dir", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.AbsentDirectory(ctx, "dir/hidden"); err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := ed.CloseEdit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "dir")
+	if err := db.Copy(ctx, target, filepath.Join(root, "copy")); !errors.Is(err, svn.ErrWCPathUnexpectedStatus) {
+		t.Errorf("copy: %v", err)
+	}
+	for _, p := range []string{filepath.Join(target, "hidden"), target} {
+		if err := db.Delete(ctx, p, DeleteOptions{Force: true}); !errors.Is(err, svn.ErrWCPathUnexpectedStatus) {
+			t.Errorf("delete %s: %v", p, err)
+		}
+	}
+}
+
 func TestUpdateEditorRejectsPathTraversal(t *testing.T) {
 	ctx := context.Background()
 	working := filepath.Join(t.TempDir(), "working")
@@ -141,6 +325,9 @@ func TestUpdateEditorRejectsPathTraversal(t *testing.T) {
 	root, err := editor.OpenRoot(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := root.AddDirectory(ctx, ".svn", nil); !errors.Is(err, svn.ErrWCObstructedUpdate) {
+		t.Errorf("admin directory: %v", err)
 	}
 	outside := filepath.Join(filepath.Dir(working), "outside")
 	for _, name := range []string{"../outside", "dir/../../outside", "/absolute", `dir\outside`} {
@@ -991,7 +1178,7 @@ func TestSwitchPersistsRepositoryPath(t *testing.T) {
 		t.Fatalf("svnadmin create: %v\n%s", err, output)
 	}
 	repositoryURL := fileURL(t, repository)
-	for _, branch := range []string{"trunk", "branch"} {
+	for _, branch := range []string{"trunk", "b one"} {
 		seed := filepath.Join(root, branch)
 		if err := os.Mkdir(seed, 0o755); err != nil {
 			t.Fatal(err)
@@ -1014,14 +1201,14 @@ func TestSwitchPersistsRepositoryPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	if _, err := database.Switch(context.Background(), session, working, repositoryURL+"/branch", svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+	if _, err := database.Switch(context.Background(), session, working, repositoryURL+"/b%20one", svn.InvalidRevnum, UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
-	if contents, err := os.ReadFile(filepath.Join(working, "name")); err != nil || string(contents) != "branch\n" {
+	if contents, err := os.ReadFile(filepath.Join(working, "name")); err != nil || string(contents) != "b one\n" {
 		t.Fatalf("switched contents = %q, error = %v", contents, err)
 	}
 	output, err := exec.Command(svnTool, "info", "--show-item", "url", working).CombinedOutput()
-	if err != nil || string(output) != repositoryURL+"/branch\n" {
+	if err != nil || string(output) != repositoryURL+"/b%20one\n" {
 		t.Fatalf("switched URL: %v\n%s", err, output)
 	}
 }
@@ -1057,6 +1244,9 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 	}
 	defer database.Close()
 	target := filepath.Join(working, "file")
+	if err := os.WriteFile(target+".prej", []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
 	if err := database.SetProperty(context.Background(), target, "custom", []byte("mine"), false); err != nil {
 		t.Fatal(err)
 	}
@@ -1081,11 +1271,22 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := database.Status(t.Context(), target, StatusOptions{Verbose: true}, func(s *Status) error {
+		if s.PropertyStatus != StatusConflicted || s.TextStatus != StatusNormal {
+			t.Errorf("conflict columns: %s %s", s.TextStatus, s.PropertyStatus)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if string(info.BaseProperties["custom"]) != "theirs" || string(info.WorkingProperties["custom"]) != "mine" || info.Conflict == nil || !info.Conflict.Property {
 		t.Fatalf("property conflict info = %#v", info)
 	}
-	if _, err := os.Stat(filepath.Join(working, "file.prej")); err != nil {
-		t.Fatal(err)
+	if b, err := os.ReadFile(target + ".prej"); err != nil || string(b) != "keep" {
+		t.Fatal("overwrote unrelated marker")
+	}
+	if b, err := os.ReadFile(filepath.Join(working, "file.2.prej")); err != nil || !strings.Contains(string(b), "mine|||||||") || !strings.HasPrefix(string(b), "Trying to add new property 'custom'") {
+		t.Fatalf("property reject: %q %v", b, err)
 	}
 	if err := database.Resolve(context.Background(), target); err != nil {
 		t.Fatal(err)

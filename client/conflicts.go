@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	"github.com/otuschhoff/go-svn/wc"
 )
 
@@ -30,7 +31,7 @@ func (client *Client) DescribeConflict(ctx context.Context, targetPath string) (
 		return nil, err
 	}
 	defer database.Close()
-	info, err := database.Info(ctx, targetPath)
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +53,7 @@ func (client *Client) DescribeConflicts(ctx context.Context, targetPath string, 
 		if !status.Conflicted && !status.TreeConflicted {
 			return nil
 		}
-		info, err := database.Info(ctx, status.Path)
+		info, err := database.InfoIncludingConflicts(ctx, status.Path)
 		if err != nil {
 			return err
 		}
@@ -101,6 +102,14 @@ func (client *Client) ResolveConflicts(ctx context.Context, targetPath string, d
 		if err := client.ResolveWithChoice(ctx, description.Path, choice); err != nil {
 			return err
 		}
+		action := notify.ActionResolved
+		if description.Tree && (choice == wc.ConflictMineConflict || choice == wc.ConflictWorking) {
+			if description.LocalChange == "moved-away" && choice == wc.ConflictWorking {
+				client.notify(notify.Notify{Action: notify.ActionMoveBroken, Path: description.Path, Kind: description.Kind})
+			}
+			action = notify.ActionResolvedTree
+		}
+		client.notify(notify.Notify{Action: action, Path: description.Path, Kind: description.Kind})
 	}
 	return nil
 }

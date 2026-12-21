@@ -232,20 +232,3 @@ func (db *Database) syncPristines(ctx context.Context) error {
 	}
 	return nil
 }
-
-func (database *Database) installPristineBytes(ctx context.Context, contents []byte) (svn.Checksum, error) {
-	f, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "pristine-")
-	if err != nil {
-		return svn.Checksum{}, err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(contents)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return svn.Checksum{}, err
-	}
-	sum := svn.Sum(svn.ChecksumSHA1, contents)
-	return sum, database.installPristine(ctx, f.Name(), sum, svn.Sum(svn.ChecksumMD5, contents), int64(len(contents)))
-}

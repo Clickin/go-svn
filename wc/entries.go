@@ -245,7 +245,7 @@ func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbac
 	// Publish only a complete WC. Preserve the original admin areas and roll
 	// back renames on failure; never remove a stage holding original metadata.
 	admin := filepath.Join(stage, ".svn")
-	backup := filepath.Join(admin, "legacy")
+	backup := filepath.Join(stage, "legacy")
 	if err := os.Mkdir(backup, 0700); err != nil {
 		return err
 	}

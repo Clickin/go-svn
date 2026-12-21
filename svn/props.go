@@ -1,6 +1,9 @@
 package svn
 
-import "strings"
+import (
+	"bytes"
+	"strings"
+)
 
 type Props map[string][]byte
 
@@ -10,7 +13,7 @@ func (props Props) Clone() Props {
 	}
 	clone := make(Props, len(props))
 	for name, value := range props {
-		clone[name] = append([]byte(nil), value...)
+		clone[name] = bytes.Clone(value)
 	}
 	return clone
 }

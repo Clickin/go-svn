@@ -21,6 +21,7 @@ type Session struct {
 	url        string
 	optionsURL string // Reparent may move the editor anchor to an unreadable ancestor.
 	info       ServerInfo
+	redirect   string
 }
 
 func init() {
@@ -39,6 +40,9 @@ func openSession(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) 
 		return nil, corrected, err
 	}
 	session := &Session{transport: transport, url: corrected, optionsURL: corrected, info: info}
+	if parsed.String() != corrected {
+		session.redirect = corrected
+	}
 	if info.RevRootStub == "" {
 		if err := session.completeLegacyIdentity(ctx); err != nil {
 			return nil, corrected, err
@@ -96,6 +100,9 @@ func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 	}
 	return nil
 }
+
+// RedirectedURL is the final OPTIONS redirect destination, or empty if not redirected.
+func (session *Session) RedirectedURL() string { return session.redirect }
 
 func (session *Session) URL() string { return session.url }
 func (session *Session) Reparent(_ context.Context, rawURL string) error {

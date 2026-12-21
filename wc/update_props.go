@@ -4,19 +4,19 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
-func (database *Database) reconcileUpdateProperties(ctx context.Context, editor *updateEditor, editorPath string, kind svn.NodeKind, base, mine, theirs svn.Props) error {
+func (database *Database) reconcileUpdateProperties(ctx context.Context, editor *updateEditor, editorPath string, kind svn.NodeKind, base, mine, theirs svn.Props, state *byte) error {
 	merged := theirs.Clone()
 	conflicted := make(svn.Props)
 	original := make(svn.Props)
@@ -27,11 +27,24 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 		baseValue, baseOK := base[name]
 		mineValue, mineOK := mine[name]
 		theirsValue, theirsOK := theirs[name]
+		if !propertyEqual(theirsValue, theirsOK, baseValue, baseOK) {
+			if !propertyEqual(mineValue, mineOK, baseValue, baseOK) {
+				*state = 'G'
+			} else if *state == 0 {
+				*state = 'U'
+			}
+		}
 		switch {
 		case propertyEqual(mineValue, mineOK, baseValue, baseOK):
 		case propertyEqual(theirsValue, theirsOK, baseValue, baseOK), propertyEqual(mineValue, mineOK, theirsValue, theirsOK):
 			setPropertyValue(merged, name, mineValue, mineOK)
 		default:
+			if name == props.Mergeinfo && mineOK && theirsOK {
+				if value, ok := mergeinfo.CombineForked(baseValue, mineValue, theirsValue); ok {
+					merged[name] = value
+					continue
+				}
+			}
 			switch editor.options.Accept {
 			case ConflictBase:
 				setPropertyValue(merged, name, baseValue, baseOK)
@@ -54,50 +67,52 @@ func (database *Database) reconcileUpdateProperties(ctx context.Context, editor 
 	}
 	if propsEqual(merged, theirs) && len(conflicted) == 0 {
 		_, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath)
-		if err == nil && kind == svn.NodeDir {
-			err = database.recordUpdateExternals(ctx, editor, editorPath, theirs[props.Externals])
-		}
 		return err
 	}
 	_, err := database.sql.ExecContext(ctx, `INSERT INTO ACTUAL_NODE (wc_id, local_relpath, parent_relpath, properties)
 		VALUES (?, ?, ?, ?) ON CONFLICT(wc_id, local_relpath) DO UPDATE SET properties=excluded.properties`,
 		database.wcID, relpath, nullableParent(relpath, parent), propertyBytes(merged))
 	if err != nil || len(conflicted) == 0 {
-		if err == nil && kind == svn.NodeDir {
-			err = database.recordUpdateExternals(ctx, editor, editorPath, theirs[props.Externals])
-		}
 		return err
 	}
-	prejName := filepath.Base(editor.localPath(editorPath)) + ".prej"
-	reject := propertyRejectContents(conflicted, original, mineConflict, theirsConflict)
-	if err := os.WriteFile(filepath.Join(filepath.Dir(editor.localPath(editorPath)), prejName), reject, 0o644); err != nil {
+	*state = 'C'
+	baseName := relpath
+	if kind == svn.NodeDir {
+		baseName = path.Join(relpath, "dir_conflicts")
+	}
+	reject := propertyRejectContents(conflicted, base, original, mineConflict, theirsConflict)
+	prejName, err := editor.writeMarker(baseName, ".prej", reject)
+	if err != nil {
 		return err
+	}
+	conflictNames := skel.NewList()
+	for _, name := range propertyNames(conflicted) {
+		conflictNames.Children = append(conflictNames.Children, skel.NewString(name))
 	}
 	record := skel.NewList(
-		skel.NewString("prop"), skel.NewList(skel.NewString(prejName)), skel.PropsToProplist(conflicted),
+		skel.NewString("prop"), skel.NewList(skel.NewString(prejName)), conflictNames,
 		skel.PropsToProplist(original), skel.PropsToProplist(mineConflict), skel.PropsToProplist(theirsConflict),
 	)
 	return database.appendConflictRecord(ctx, editor, editorPath, kind, record)
 }
 
-func (database *Database) recordUpdateExternals(ctx context.Context, editor *updateEditor, editorPath string, value []byte) error {
-	if editor.options.IgnoreExternals {
-		value = nil
-	}
-	return database.recordExternalsAt(ctx, editor.relpath(editorPath), editor.repositoryPath(editorPath), value)
-}
-
-func (database *Database) RefreshExternals(ctx context.Context, targetPath string) error {
-	target, err := database.localRelpath(targetPath)
+// Include locally set and just-committed definitions even on an empty edit.
+// RefreshExternals registers definitions inherited by a repository copy.
+func (db *Database) RefreshExternals(ctx context.Context, targetPath string) error {
+	target, err := db.localRelpath(targetPath)
 	if err != nil {
 		return err
 	}
-	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
+	return db.collectExternals(ctx, target, "", "")
+}
+
+func (db *Database) collectExternals(ctx context.Context, target, base, anchor string) error {
+	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
  FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
  WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal'
  AND (n.local_relpath=? OR n.local_relpath LIKE ? ESCAPE '#')
  AND (instr(COALESCE(a.properties,n.properties),'svn:externals')>0 OR n.local_relpath IN
- (SELECT def_local_relpath FROM EXTERNALS WHERE wc_id=?))`, database.wcID, target, descendantPattern(target), database.wcID)
+ (SELECT def_local_relpath FROM EXTERNALS WHERE wc_id=?))`, db.wcID, target, descendantPattern(target), db.wcID)
 	if err != nil {
 		return err
 	}
@@ -117,6 +132,9 @@ func (database *Database) RefreshExternals(ctx context.Context, targetPath strin
 		if err != nil {
 			return err
 		}
+		if d.repos == "" && d.local != "" {
+			d.repos = path.Join(base, strings.TrimPrefix(d.local, anchor))
+		}
 		d.value = properties[props.Externals]
 		dirs = append(dirs, d)
 	}
@@ -124,19 +142,16 @@ func (database *Database) RefreshExternals(ctx context.Context, targetPath strin
 		return err
 	}
 	for _, d := range dirs {
-		if err := database.recordExternalsAt(ctx, d.local, d.repos, d.value); err != nil {
+		if err := db.recordUpdateExternals(ctx, d.local, d.repos, d.value); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (database *Database) recordExternalsAt(ctx context.Context, definitionPath, definitionReposPath string, value []byte) error {
+func (database *Database) recordUpdateExternals(ctx context.Context, definitionPath, definitionReposPath string, value []byte) error {
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND def_local_relpath=?`, database.wcID, definitionPath); err != nil {
 		return err
-	}
-	if len(value) == 0 {
-		return nil
 	}
 	definitions, err := ParseExternals(string(value))
 	if err != nil {
@@ -196,16 +211,42 @@ func (database *Database) appendConflictRecord(ctx context.Context, editor *upda
 		}
 		conflict = parsed
 	} else {
-		version := func(revision svn.Revnum) *skel.Node {
-			return skel.NewList(skel.NewString("subversion"), skel.NewString(database.repository.Root), skel.NewString(database.repository.UUID),
-				skel.NewString(editor.repositoryPath(editorPath)), skel.NewString(strconv.FormatInt(int64(revision), 10)),
-				skel.NewString(strconv.FormatInt(int64(revision), 10)), skel.NewString(kind.String()))
+		leftKind, rightKind := kind, kind
+		if len(record.Children) >= 4 && string(record.Children[0].Atom) == "tree" {
+			switch string(record.Children[3].Atom) {
+			case "deleted":
+				rightKind = svn.NodeNone
+			case "added":
+				leftKind = svn.NodeNone
+			}
 		}
-		conflict = skel.NewList(
-			skel.NewList(skel.NewString("update"), skel.NewList(version(editor.target-1), version(editor.target))),
-			skel.NewList(),
-		)
+		conflict = skel.NewList(editor.conflictHeader(editorPath, editor.target-1, leftKind, rightKind), skel.NewList())
 	}
+	return database.storeConflict(ctx, relpath, conflict, record)
+}
+
+// libsvn_wc/conflicts.c: each location has one revision followed by its kind.
+func (editor *updateEditor) conflictHeader(name string, base svn.Revnum, left, right svn.NodeKind) *skel.Node {
+	operation := "update"
+	if editor.options.SwitchURL != "" {
+		operation = "switch"
+	}
+	leftPath := editor.repositoryPath(name)
+	if old, ok := editor.original[name]; ok {
+		base, leftPath = old.revision, old.reposPath
+	}
+	version := func(revision svn.Revnum, kind svn.NodeKind, reposPath string) *skel.Node {
+		repo := editor.database.repository
+		return skel.NewList(skel.NewString("subversion"), skel.NewString(repo.Root), skel.NewString(repo.UUID), skel.NewString(reposPath), skel.NewString(strconv.FormatInt(int64(revision), 10)), skel.NewString(kind.String()))
+	}
+	old := version(base, left, leftPath)
+	if left == svn.NodeNone {
+		old = skel.NewList()
+	}
+	return skel.NewList(skel.NewString(operation), skel.NewList(old, version(editor.target, right, editor.repositoryPath(name))))
+}
+
+func (database *Database) storeConflict(ctx context.Context, relpath string, conflict, record *skel.Node) error {
 	if len(conflict.Children) != 2 || !conflict.Children[1].IsList() {
 		return fmt.Errorf("%w: invalid conflict skeleton", svn.ErrWCCorrupt)
 	}
@@ -225,6 +266,15 @@ func (database *Database) appendConflictRecord(ctx context.Context, editor *upda
 }
 
 func (database *Database) recordTreeConflict(ctx context.Context, editor *updateEditor, editorPath string, kind svn.NodeKind, reason, action string) error {
+	if reason == "deleted" && action == "edited" {
+		info, err := database.Info(ctx, editor.localPath(editorPath))
+		if err != nil {
+			return err
+		}
+		if info.MovedTo != "" {
+			reason = "moved-away"
+		}
+	}
 	record := skel.NewList(skel.NewString("tree"), skel.NewList(), skel.NewString(reason), skel.NewString(action))
 	return database.appendConflictRecord(ctx, editor, editorPath, kind, record)
 }
@@ -261,24 +311,66 @@ func propsEqual(left, right svn.Props) bool {
 		return false
 	}
 	for name, value := range left {
-		if !bytes.Equal(value, right[name]) {
+		if other, ok := right[name]; !ok || !bytes.Equal(value, other) {
 			return false
 		}
 	}
 	return true
 }
 
-func propertyRejectContents(names, original, mine, theirs svn.Props) []byte {
+func propertyRejectContents(names, pristine, original, mine, theirs svn.Props) []byte {
 	var output bytes.Buffer
 	for _, name := range propertyNames(names) {
-		fmt.Fprintf(&output, "Conflict for property '%s':\n", name)
+		_, baseOK := original[name]
+		wcValue, wcOK := pristine[name]
+		_, mineOK := mine[name]
+		_, theirsOK := theirs[name]
+		switch {
+		case !baseOK && !mineOK:
+			fmt.Fprintf(&output, "Trying to add new property '%s'\nbut the property has been locally deleted.\nIncoming property value:\n%s\n", name, theirs[name])
+			continue
+		case !baseOK:
+			fmt.Fprintf(&output, "Trying to add new property '%s'\nbut the property already exists.\n", name)
+		case !theirsOK && !mineOK:
+			fmt.Fprintf(&output, "Trying to delete property '%s'\nbut the property has been locally deleted and had a different value.\n", name)
+			continue
+		case !theirsOK && !wcOK:
+			fmt.Fprintf(&output, "Trying to delete property '%s'\nbut the property has been locally added.\n", name)
+		case !theirsOK && !bytes.Equal(wcValue, original[name]):
+			fmt.Fprintf(&output, "Trying to delete property '%s'\nbut the local property value is different.\n", name)
+		case !theirsOK:
+			fmt.Fprintf(&output, "Trying to delete property '%s'\nbut the property has been locally modified.\n", name)
+		case !wcOK && !mineOK:
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the property does not exist locally.\n", name)
+		case !wcOK:
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the property has been locally added with a different value.\n", name)
+		case mineOK && bytes.Equal(wcValue, mine[name]):
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the local property value conflicts with the incoming change.\n", name)
+		case !mineOK:
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the property has been locally deleted.\n", name)
+		default:
+			fmt.Fprintf(&output, "Trying to change property '%s'\nbut the property has already been locally changed to a different value.\n", name)
+		}
 		output.WriteString("<<<<<<< (local property value)\n")
 		output.Write(mine[name])
-		output.WriteString("\n||||||| (incoming 'changed from' value)\n")
+		output.WriteString("||||||| (incoming 'changed from' value)\n")
 		output.Write(original[name])
-		output.WriteString("\n=======\n")
+		output.WriteString("=======\n")
 		output.Write(theirs[name])
-		output.WriteString("\n>>>>>>> (incoming 'changed to' value)\n")
+		output.WriteString(">>>>>>> (incoming 'changed to' value)\n")
 	}
-	return output.Bytes()
+	if utf8.Valid(output.Bytes()) {
+		return output.Bytes()
+	}
+	var escaped bytes.Buffer
+	for data := output.Bytes(); len(data) > 0; {
+		r, n := utf8.DecodeRune(data)
+		if r == utf8.RuneError && n == 1 {
+			fmt.Fprintf(&escaped, "?\\%02x", data[0])
+		} else {
+			escaped.Write(data[:n])
+		}
+		data = data[n:]
+	}
+	return escaped.Bytes()
 }

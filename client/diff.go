@@ -3,10 +3,16 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
+
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -24,20 +30,28 @@ type DiffTarget struct {
 }
 
 type DiffOptions struct {
-	Depth             svn.Depth
-	IgnoreAllSpace    bool
-	IgnoreSpaceChange bool
-	IgnoreEOL         bool
-	ContextLines      int
-	ContextSet        bool
-	IgnoreProperties  bool
-	PropertiesOnly    bool
-	NoDiffAdded       bool
-	NoDiffDeleted     bool
-	Git               bool
-	PatchCompatible   bool
-	ShowCopiesAsAdds  bool
-	workingCopy       bool
+	// ExternalDiff is an explicitly trusted executable and arguments, run without a shell.
+	ExternalDiff          []string
+	ExternalStderr        io.Writer
+	tempDir               string
+	Depth                 svn.Depth
+	IgnoreAllSpace        bool
+	IgnoreSpaceChange     bool
+	IgnoreEOL             bool
+	Force, NoticeAncestry bool
+	Changelists           []string
+	baseOnly              bool
+	ContextLines          int
+	ContextSet            bool
+	IgnoreProperties      bool
+	PropertiesOnly        bool
+	NoDiffAdded           bool
+	NoDiffDeleted         bool
+	Git                   bool
+	PatchCompatible       bool
+	ShowCopiesAsAdds      bool
+	workingCopy           bool
+	display               string
 }
 
 type DiffSummary struct {
@@ -49,6 +63,7 @@ type DiffSummary struct {
 }
 
 type diffNode struct {
+	workingPath    string
 	kind           svn.NodeKind
 	content        []byte
 	properties     svn.Props
@@ -77,35 +92,83 @@ func (client *Client) DiffSummarize(ctx context.Context, left, right DiffTarget,
 }
 
 func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
-	a, err := client.resolveTarget(ctx, left.Target, InfoOptions{Revision: left.Revision})
+	var fallback *resolvedTarget
+	resolve := func(t DiffTarget) (*resolvedTarget, error) {
+		result, err := client.resolveTarget(ctx, t.Target, InfoOptions{Revision: t.Revision})
+		// A one-path diff can span creation or deletion in either direction.
+		if left.Target == right.Target && (errors.Is(err, svn.ErrFSNotFound) || errors.Is(err, svn.ErrClientUnrelatedResources)) {
+			fallback, err = client.resolveTarget(ctx, t.Target, InfoOptions{Revision: t.Revision, PegRevision: t.Revision})
+			return fallback, err
+		}
+		return result, err
+	}
+	a, err := resolve(left)
 	if err != nil {
 		return err
 	}
 	defer a.close()
-	b, err := client.resolveTarget(ctx, right.Target, InfoOptions{Revision: right.Revision})
+	b, err := resolve(right)
 	if err != nil {
 		return err
 	}
 	defer b.close()
+	if fallback != nil && a.url != b.url && a.workingInfo == nil && b.workingInfo == nil {
+		// An absent endpoint uses the surviving historical name, not the peg name.
+		other := b
+		if fallback == b {
+			other = a
+		}
+		fallback.url = other.url
+		if err := fallback.session.Reparent(ctx, other.url); err != nil {
+			return err
+		}
+	}
 	if o.Depth == svn.DepthUnknown {
 		o.Depth = svn.DepthInfinity
 	}
 	// svn/diff-cmd.c:219-222: patch-compatible implies copies as adds.
 	o.ShowCopiesAsAdds = o.ShowCopiesAsAdds || o.PatchCompatible
 	aw, bw := isWorkingDiff(a, left), isWorkingDiff(b, right)
+	if a.repositoryRoot == b.repositoryRoot && !aw && !bw && left.Revision.Kind != right.Revision.Kind {
+		aw = left.Revision.Kind == svn.RevisionBase && a.workingInfo != nil
+		bw = right.Revision.Kind == svn.RevisionBase && b.workingInfo != nil
+		o.baseOnly = aw || bw
+	}
 	if a.repositoryRoot == b.repositoryRoot {
 		switch {
 		case !aw && !bw:
+			if a.workingInfo != nil {
+				o.display, _, _ = splitPegTarget(left.Target)
+			}
+			if b.workingInfo != nil {
+				o.display, _, _ = splitPegTarget(right.Target)
+			}
 			return repositoryDiff(ctx, a, b, out, o, summary)
 		case !aw:
-			return workingDiff(ctx, a, b, right.Target, false, left.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
+			display := right.Target
+			if summary != nil && a.workingInfo != nil && b.workingInfo.Copied {
+				display, _, _ = splitPegTarget(left.Target)
+			}
+			return workingDiff(ctx, a, b, display, false, left.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
 		case !bw:
 			return workingDiff(ctx, b, a, left.Target, true, right.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
 		}
 	}
 	l, r := diffTree{a, aw}, diffTree{b, bw}
 	o.workingCopy = r.working
+	var labels diffEditor
+	if aw && bw {
+		labels.labels("file://"+filepath.ToSlash(a.workingInfo.Path), "file://"+filepath.ToSlash(b.workingInfo.Path))
+	}
 	return walkDiff(ctx, l, r, o.Depth, !o.PropertiesOnly || summary != nil, func(name string, old, next diffNode) error {
+		if aw && bw {
+			display := name
+			if a.workingInfo.Kind == svn.NodeFile {
+				display = filepath.Base(a.workingInfo.Path)
+			}
+			old.displayPath, next.displayPath = display, display
+			old.labelSuffix, next.labelSuffix = labels.leftSuffix, labels.rightSuffix
+		}
 		if next.copied && summary == nil && !o.ShowCopiesAsAdds && l.working && a.repositoryRoot == b.repositoryRoot {
 			rel, inside := svnpath.RelpathIsChild(a.workingInfo.RepositoryPath, next.copyFromPath)
 			if inside && filepath.IsLocal(filepath.FromSlash(rel)) {
@@ -144,7 +207,7 @@ func canonicalDiffWorking(info *wc.Info) ([]byte, error) {
 		Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
 	})
 	var canonical bytes.Buffer
-	if err := props.DetranslateFile(contents, &canonical, string(info.WorkingProperties[props.EOLStyle]), keywords, false); err != nil {
+	if err := props.DetranslateFile(contents, &canonical, string(info.WorkingProperties[props.EOLStyle]), keywords, true); err != nil {
 		return nil, err
 	}
 	return canonical.Bytes(), nil
@@ -172,10 +235,10 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 	} else if !newExists {
 		status = 'D'
 	}
-	propertiesChanged := !equalProps(oldNode.properties, newNode.properties)
+	propertiesChanged := !options.IgnoreProperties && !equalProps(oldNode.properties, newNode.properties)
 	textChanged := !bytes.Equal(oldNode.content, newNode.content) || oldExists != newExists || options.Git && (oldNode.incomingText || newNode.incomingText)
 	if !textChanged && !propertiesChanged && !(newNode.copied && (options.Git || options.NoDiffAdded)) {
-		if options.workingCopy && newNode.copied && !options.PropertiesOnly {
+		if options.workingCopy && newNode.kind == svn.NodeFile && newNode.copied && !options.PropertiesOnly && oldNode.labelSuffix == "" && newNode.labelSuffix == "" {
 			if _, err := fmt.Fprintf(output, "Index: %s\n===================================================================\n", displayName); err != nil {
 				return err
 			}
@@ -240,6 +303,21 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 			if _, err := fmt.Fprintf(output, "diff --git %s %s\n", oldPath, newPath); err != nil {
 				return err
 			}
+			if status == 'M' && kind == svn.NodeFile && !newNode.copied && gitFileMode(oldNode) != gitFileMode(newNode) {
+				if _, err := fmt.Fprintf(output, "old mode %s\nnew mode %s\n", gitFileMode(oldNode), gitFileMode(newNode)); err != nil {
+					return err
+				}
+			} else if status == 'M' && !newNode.copied && len(oldNode.properties[props.Special]) != 0 && len(newNode.properties[props.Special]) != 0 && textChanged {
+				blob := func(data []byte) []byte {
+					h := sha1.New()
+					fmt.Fprintf(h, "blob %d\x00", len(data))
+					h.Write(data)
+					return h.Sum(nil)[:4]
+				}
+				if _, err := fmt.Fprintf(output, "index %x..%x %s\n", blob(oldNode.content), blob(newNode.content), gitFileMode(oldNode)); err != nil {
+					return err
+				}
+			}
 			if newNode.moved {
 				if _, err := fmt.Fprintf(output, "rename from %s\nrename to %s\n", oldPath[2:], propName); err != nil {
 					return err
@@ -264,8 +342,23 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 	if kind == svn.NodeFile && (textChanged || options.Git && newNode.copied) && !options.PropertiesOnly && !wroteHeader {
 		oldMIME, newMIME := string(oldNode.properties[props.MIMEType]), string(newNode.properties[props.MIMEType])
 		oldBinary, newBinary := props.IsBinaryMIMEType(oldMIME), props.IsBinaryMIMEType(newMIME)
-		binary := oldBinary || newBinary
-		if !binary {
+		binary := !options.Force && (oldBinary || newBinary)
+		if options.Git {
+			if len(oldNode.properties[props.Special]) != 0 {
+				oldNode.content = bytes.TrimPrefix(oldNode.content, []byte("link "))
+			}
+			if len(newNode.properties[props.Special]) != 0 {
+				newNode.content = bytes.TrimPrefix(newNode.content, []byte("link "))
+			}
+		}
+		if !binary && len(options.ExternalDiff) > 0 {
+			if err := start(); err != nil {
+				return err
+			}
+			if err := options.externalDiff(ctx, output, oldLabel, newLabel, oldNode, newNode); err != nil {
+				return err
+			}
+		} else if !binary {
 			if err := internaldiff.WriteUnified(ctx, output, oldNode.content, newNode.content, oldLabel, newLabel, diffOptions, start); err != nil {
 				return err
 			}
@@ -307,11 +400,52 @@ func emitDiffNode(ctx context.Context, output io.Writer, name string, oldNode, n
 	return nil
 }
 
+// libsvn_subr/io.c: svn_io_run_diff2. Status 1 means differences.
+func (o DiffOptions) externalDiff(ctx context.Context, out io.Writer, left, right string, a, b diffNode) error {
+	args := slices.Clone(o.ExternalDiff[1:])
+	if len(args) == 0 {
+		args = []string{"-u"}
+	}
+	args = append(args, "-L", left, "-L", right)
+	for _, node := range []*diffNode{&a, &b} {
+		if node.workingPath != "" {
+			args = append(args, node.workingPath)
+			continue
+		}
+		f, err := os.CreateTemp(o.tempDir, "svn-diff-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		_, err = f.Write(node.content)
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			return err
+		}
+		args = append(args, f.Name())
+	}
+	cmd := exec.CommandContext(ctx, o.ExternalDiff[0], args...)
+	cmd.Stdout, cmd.Stderr = out, o.ExternalStderr
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 1 {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %v", svn.ErrExternalProgram, err)
+	}
+	return nil
+}
+
 func gitFileMode(node diffNode) string {
 	if len(node.properties[props.Special]) != 0 {
-		return "120000"
+		return "120644"
 	}
-	if len(node.properties[props.Executable]) != 0 {
+	if _, ok := node.properties[props.Executable]; ok {
 		return "100755"
 	}
 	return "100644"
@@ -364,18 +498,30 @@ func emitPropertyDiff(ctx context.Context, output io.Writer, name string, oldPro
 		if _, err := fmt.Fprintf(output, "%s: %s\n", action, propertyName); err != nil {
 			return err
 		}
+		if propertyName == props.Mergeinfo {
+			oldInfo, oldErr := mergeinfo.Parse(string(oldValue))
+			newInfo, newErr := mergeinfo.Parse(string(newValue))
+			if oldErr == nil && newErr == nil {
+				removed, added := mergeinfo.Diff(oldInfo, newInfo, true)
+				if _, err := fmt.Fprintf(output, "## -0,%d +0,%d ##\n", len(removed), len(added)); err != nil {
+					return err
+				}
+				for _, change := range []struct {
+					label string
+					info  mergeinfo.Mergeinfo
+				}{{"Reverse-merged", removed}, {"Merged", added}} {
+					for _, key := range slices.Sorted(maps.Keys(change.info)) {
+						if _, err := fmt.Fprintf(output, "   %s %s:r%s\n", change.label, key, change.info[key]); err != nil {
+							return err
+						}
+					}
+				}
+				continue
+			}
+		}
 		if err := internaldiff.WriteProperty(ctx, output, oldValue, newValue); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func regularProps(properties svn.Props) svn.Props {
-	for key := range properties {
-		if !svn.IsRegularProp(key) {
-			delete(properties, key)
-		}
-	}
-	return properties
 }

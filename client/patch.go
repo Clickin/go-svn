@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -461,7 +462,7 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 			}
 		}
 		if add {
-			if err := r.db.Add(ctx, dst, wc.AddOptions{Depth: svn.DepthEmpty}); err != nil {
+			if err := r.db.Add(ctx, dst, wc.AddOptions{Depth: svn.DepthEmpty, NoAutoProps: true, DetectMIMEType: true}); err != nil {
 				return err
 			}
 		}
@@ -557,7 +558,7 @@ func installPatched(path, data string, mode os.FileMode, link bool) error {
 	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return svnio.Rename(tmp, path)
 }
 
 func (r *patchRun) parents(ctx context.Context, path string) error {

@@ -10,6 +10,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type commitEditor struct {
@@ -256,7 +257,12 @@ func (editor *commitEditor) copyNode(source *delta.CopySource, kind svn.NodeKind
 	}
 	name := source.Path
 	if relative, ok := relativeURL(editor.session.repository.rootURL, name); ok {
-		name = relative
+		// libsvn_repos/commit.c: add_file_or_directory decodes URLs, not raw paths.
+		var err error
+		name, err = svnpath.URIDecode(relative)
+		if err != nil {
+			return nil, svn.ErrRAIllegalURL
+		}
 	}
 	revision, err := editor.session.revision(source.Rev)
 	if err != nil {

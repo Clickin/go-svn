@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -45,9 +46,10 @@ func FindRoot(ctx context.Context, targetPath string) (string, error) {
 	}
 	if info, statErr := os.Stat(absolute); statErr == nil && !info.IsDir() {
 		absolute = filepath.Dir(absolute)
-	} else if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return "", statErr
-	} else if errors.Is(statErr, os.ErrNotExist) {
+	} else if statErr != nil {
+		if !errors.Is(statErr, os.ErrNotExist) && !errors.Is(statErr, syscall.ENOTDIR) {
+			return "", statErr
+		}
 		for {
 			parent := filepath.Dir(absolute)
 			if parent == absolute {
@@ -66,10 +68,13 @@ func FindRoot(ctx context.Context, targetPath string) (string, error) {
 		if info, err := os.Stat(filepath.Join(current, ".svn", "wc.db")); err == nil && !info.IsDir() {
 			return current, nil
 		}
-		if _, err := os.Stat(filepath.Join(current, ".svn", "entries")); err == nil {
+		if entries, err := os.Stat(filepath.Join(current, ".svn", "entries")); err == nil {
 			format, err := entriesFormat(current)
 			if err != nil {
 				return "", err
+			}
+			if format == 12 && entries.Size() == 3 {
+				return "", svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The working copy database at '%s' is missing", current))
 			}
 			return "", formatError(current, format)
 		}
@@ -118,10 +123,31 @@ func (database *Database) Relocate(ctx context.Context, repositoryRoot string) e
 	if err != nil || parsed.Scheme == "" {
 		return fmt.Errorf("%w: %s", svn.ErrRAIllegalURL, repositoryRoot)
 	}
-	if _, err := database.sql.ExecContext(ctx, `UPDATE REPOSITORY SET root=? WHERE id=?`, repositoryRoot, database.repository.ID); err != nil {
+	// File externals can already reference the destination repository row.
+	tx, err := database.sql.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	database.repository.Root = repositoryRoot
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO REPOSITORY(root,uuid) VALUES(?,?)`, repositoryRoot, database.repository.UUID); err != nil {
+		return err
+	}
+	var dst int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM REPOSITORY WHERE root=? AND uuid=?`, repositoryRoot, database.repository.UUID).Scan(&dst); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return svn.ErrRAUUIDMismatch
+		}
+		return err
+	}
+	for _, table := range []string{"NODES", "EXTERNALS", "LOCK"} {
+		if _, err := tx.ExecContext(ctx, "UPDATE "+table+" SET repos_id=? WHERE repos_id=?", dst, database.repository.ID); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	database.repository.ID, database.repository.Root = dst, repositoryRoot
 	return nil
 }
 func (database *Database) RepositoryUUID() string { return database.repository.UUID }

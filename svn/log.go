@@ -30,4 +30,5 @@ type LogEntry struct {
 	RevProps         Props
 	HasChildren      bool
 	SubtractiveMerge bool
+	NonInheritable   bool // Set by client mergeinfo queries, not RA log.
 }

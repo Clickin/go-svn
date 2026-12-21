@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/ra"
@@ -30,8 +31,9 @@ func TestReferenceWorkingModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCommand(t, svnadmin, "create", repositoryPath)
-	runCommand(t, svnmucc, "-U", "file://"+repositoryPath, "mkdir", "trunk", "mkdir", "trunk/dir", "put", alphaPath, "trunk/a.txt", "put", betaPath, "trunk/b.txt", "put", alphaPath, "trunk/replace.txt", "put", alphaPath, "trunk/remote-mod.txt", "put", alphaPath, "trunk/remote-del.txt", "propset", "svn:eol-style", "CRLF", "trunk/b.txt", "propset", "svn:keywords", "Id", "trunk/b.txt", "-m", "seed")
-	runCommand(t, svnTool, "checkout", "--quiet", "file://"+repositoryPath+"/trunk", workingPath)
+	repositoryURL := fileURL(t, repositoryPath)
+	runCommand(t, svnmucc, "-U", repositoryURL, "mkdir", "trunk", "mkdir", "trunk/dir", "put", alphaPath, "trunk/a.txt", "put", betaPath, "trunk/b.txt", "put", alphaPath, "trunk/replace.txt", "put", alphaPath, "trunk/remote-mod.txt", "put", alphaPath, "trunk/remote-del.txt", "propset", "svn:eol-style", "CRLF", "trunk/b.txt", "propset", "svn:keywords", "Id", "trunk/b.txt", "-m", "seed")
+	runCommand(t, svnTool, "checkout", "--quiet", repositoryURL+"/trunk", workingPath)
 	runCommand(t, svnTool, "lock", "--quiet", "-m", "test lock", filepath.Join(workingPath, "b.txt"))
 	if err := os.WriteFile(filepath.Join(workingPath, "new.txt"), []byte("new\n"), 0o666); err != nil {
 		t.Fatal(err)
@@ -64,14 +66,14 @@ func TestReferenceWorkingModel(t *testing.T) {
 	if err := os.WriteFile(remotePath, []byte("remote\n"), 0o666); err != nil {
 		t.Fatal(err)
 	}
-	runCommand(t, svnmucc, "-U", "file://"+repositoryPath, "put", remotePath, "trunk/remote.txt", "put", remotePath, "trunk/remote-mod.txt", "rm", "trunk/remote-del.txt", "-m", "remote change")
+	runCommand(t, svnmucc, "-U", repositoryURL, "put", remotePath, "trunk/remote.txt", "put", remotePath, "trunk/remote-mod.txt", "rm", "trunk/remote-del.txt", "-m", "remote change")
 
 	database, err := Open(context.Background(), filepath.Join(workingPath, "b.txt"), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	if database.RootPath() != workingPath || database.RepositoryRoot() != "file://"+repositoryPath || database.RepositoryUUID() == "" {
+	if database.RootPath() != workingPath || database.RepositoryRoot() != repositoryURL || database.RepositoryUUID() == "" {
 		t.Fatalf("root metadata = %q, %q, %q", database.RootPath(), database.RepositoryRoot(), database.RepositoryUUID())
 	}
 	tests := []struct {
@@ -224,7 +226,7 @@ func TestReferenceWorkingModel(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	session, _, err := ra.Open(context.Background(), "file://"+repositoryPath+"/trunk", nil)
+	session, _, err := ra.Open(context.Background(), repositoryURL+"/trunk", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,22 +323,27 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 	if err != nil || string(linkTarget) != "missing-target" {
 		t.Fatalf("translated special = %q, error = %v", linkTarget, err)
 	}
-	if err := os.Remove(filepath.Join(workingPath, "link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("changed-target", filepath.Join(workingPath, "link")); err != nil {
-		t.Fatal(err)
-	}
-	var linkStatus *Status
-	if err := database.Status(context.Background(), filepath.Join(workingPath, "link"), StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(status *Status) error {
-		linkStatus = status
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if linkStatus == nil || linkStatus.NodeStatus != StatusModified {
-		t.Fatalf("changed special status = %#v", linkStatus)
-	}
+	t.Run("changed-special", func(t *testing.T) {
+		if err := os.Remove(filepath.Join(workingPath, "link")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("changed-target", filepath.Join(workingPath, "link")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			t.Fatal(err)
+		}
+		var linkStatus *Status
+		if err := database.Status(context.Background(), filepath.Join(workingPath, "link"), StatusOptions{Depth: svn.DepthEmpty, Verbose: true}, func(status *Status) error {
+			linkStatus = status
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if linkStatus == nil || linkStatus.NodeStatus != StatusModified {
+			t.Fatalf("changed special status = %#v", linkStatus)
+		}
+	})
 	externals, err := database.Externals(context.Background())
 	if err != nil {
 		t.Fatal(err)

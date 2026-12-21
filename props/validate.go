@@ -43,13 +43,16 @@ var knownNodeProps = map[string]bool{
 	Ignore: true, GlobalIgnores: true, Externals: true, Mergeinfo: true, AutoProps: true,
 }
 
+// KnownNodeProperty reports whether name is a built-in svn: node property.
+func KnownNodeProperty(name string) bool { return knownNodeProps[name] }
+
 // Canonicalize validates a property and returns its canonical Subversion value.
 func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) {
-	if !validPropertyName(name) {
+	if !ValidPropertyName(name) {
 		return nil, fmt.Errorf("%w: invalid property name %q", svn.ErrClientPropertyName, name)
 	}
 	if !svn.IsSVNProp(name) {
-		return append([]byte(nil), value...), nil
+		return bytes.Clone(value), nil
 	}
 	if name == Date || name == Log {
 		if kind != svn.NodeNone {
@@ -137,7 +140,7 @@ func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) 
 	}
 }
 
-func validPropertyName(name string) bool {
+func ValidPropertyName(name string) bool {
 	if name == "" || !isNameStart(name[0]) {
 		return false
 	}
