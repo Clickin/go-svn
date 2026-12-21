@@ -1,12 +1,11 @@
 package dav
 
 import (
-	"bytes"
 	"context"
+	"fmt"
 	"net/http"
-	"os"
-	"strings"
 
+	"github.com/otuschhoff/go-svn/server"
 	"github.com/otuschhoff/go-svn/server/authz"
 )
 
@@ -57,23 +56,11 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request, anonOK bool) (st
 
 func (q *request) loadRules(file string) (*authz.Authz, error) {
 	// mod_authz_svn.c:414-536. Resolve ^/ against this repository, not the request path.
-	if name, ok := strings.CutPrefix(file, "^/"); ok {
-		var data bytes.Buffer
-		root, _, err := q.repository.Root(q.ctx, q.youngest)
-		if err != nil {
-			return nil, err
-		}
-		if err = root.FileContents(q.ctx, "/"+name, &data); err != nil {
-			return nil, err
-		}
-		return authz.Parse(&data, nil)
-	}
-	f, err := os.Open(file)
+	rules, err := server.LoadAuthzFile(q.ctx, q.repository, q.youngest, file)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load authz %s: %w", file, err)
 	}
-	defer f.Close()
-	return authz.Parse(f, nil)
+	return rules, nil
 }
 
 func (a *AccessPolicy) member(user string) bool {

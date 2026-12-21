@@ -3,6 +3,7 @@ package fsfs
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -140,7 +142,7 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 		return 0, nil
 	}
 	minimum, err := readNumber(filepath.Join(absolute, "db", "min-unpacked-rev"))
-	if os.IsNotExist(err) && format.Number < 4 {
+	if errors.Is(err, os.ErrNotExist) && format.Number < 4 {
 		return 0, nil
 	}
 	if err != nil || minimum < 0 || minimum%format.ShardSize != 0 {
@@ -242,7 +244,7 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 }
 
 func readNumber(path string) (int64, error) {
-	data, err := readFile(path)
+	data, err := svnio.ReadFile(path)
 	if err != nil {
 		return 0, err
 	}

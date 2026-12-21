@@ -20,6 +20,7 @@ type CreateOptions struct {
 	RepositoryPath string
 	Revision       svn.Revnum
 	Depth          svn.Depth
+	SQLiteDriver   string
 }
 
 func Create(ctx context.Context, rootPath string, options CreateOptions) (*Database, error) {
@@ -62,7 +63,7 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 	}
 	databasePath := filepath.Join(adminPath, "wc.db")
 	dsn := sqliteDSN(databasePath, "rwc")
-	handle, err := sql.Open("sqlite", dsn)
+	handle, err := sql.Open(sqliteDriverName(options.SQLiteDriver), dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -112,5 +113,5 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 	if closeErr != nil {
 		return nil, closeErr
 	}
-	return Open(ctx, absolute, Options{Writable: true})
+	return Open(ctx, absolute, Options{Writable: true, SQLiteDriver: options.SQLiteDriver})
 }

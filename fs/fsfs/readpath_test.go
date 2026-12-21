@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -214,7 +215,7 @@ func TestReplacedRevisionInvalidatesIndex(t *testing.T) {
 	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
-	if err := renameFile(replacement, path); err != nil {
+	if err := svnio.Rename(replacement, path); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.RevisionRoot(ctx, 0); !errors.Is(err, svn.ErrFSCorrupt) {
