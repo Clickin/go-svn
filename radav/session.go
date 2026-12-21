@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
@@ -245,7 +246,7 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 		}
 		for _, entry := range entries {
 			relative := strings.TrimPrefix(path.Join(strings.TrimPrefix(current, name), entry.Path), "/")
-			if matches(patterns, relative) {
+			if svnutf.Matches(patterns, relative) {
 				masked := maskDirent(entry, fields)
 				masked.Path = relative
 				if err := handler(relative, &masked); err != nil {
