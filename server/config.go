@@ -258,3 +258,32 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 	data, err := repos.ReadFile(ctx, head, "/"+rel)
 	return configData{data, configStamp{digest: sha256.Sum256(data)}}, err
 }
+
+// LoadAuthzFile loads and parses an authz file from disk or a repository-relative
+// "^/" path at revision, reusing the shared SHA-256-keyed parse cache.
+func LoadAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Revnum, file string) (*authz.Authz, error) {
+	rules, err := readAuthzSource(ctx, repo, revision, file)
+	if err != nil {
+		return nil, err
+	}
+	return rulesets.get(rules, configData{}, func() (*authz.Authz, error) {
+		return authz.Parse(bytes.NewReader(rules.data), nil)
+	})
+}
+
+func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.Revnum, file string) (configData, error) {
+	name, ok := strings.CutPrefix(file, "^/")
+	if !ok {
+		return diskConfig(file)
+	}
+	root, _, err := repo.Root(ctx, revision)
+	if err != nil {
+		return configData{}, fmt.Errorf("open authz revision %d: %w", revision, err)
+	}
+	var data bytes.Buffer
+	if err = root.FileContents(ctx, "/"+name, &data); err != nil {
+		return configData{}, fmt.Errorf("read authz %s: %w", file, err)
+	}
+	raw := data.Bytes()
+	return configData{raw, configStamp{digest: sha256.Sum256(raw)}}, nil
+}

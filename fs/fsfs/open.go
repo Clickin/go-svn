@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -242,7 +243,7 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 }
 
 func readNumber(path string) (int64, error) {
-	data, err := readFile(path)
+	data, err := svnio.ReadFile(path)
 	if err != nil {
 		return 0, err
 	}

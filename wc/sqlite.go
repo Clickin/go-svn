@@ -23,6 +23,17 @@ type Options struct {
 	AllowFormat32    bool // Deprecated: format 32 is always supported.
 	Callbacks        *ra.Callbacks
 	Writable         bool
+	// SQLiteDriver selects the database/sql driver name for .svn/wc.db.
+	// Empty defaults to "sqlite". Build with -tags gosvn_no_modernc to omit
+	// the default modernc.org/sqlite import when supplying your own driver.
+	SQLiteDriver string
+}
+
+func sqliteDriverName(name string) string {
+	if name == "" {
+		return "sqlite"
+	}
+	return name
 }
 
 type statement string
@@ -62,7 +73,7 @@ func OpenDatabase(ctx context.Context, databasePath string, options Options) (*D
 		mode = "rw"
 	}
 	dsn := sqliteDSN(absolute, mode)
-	handle, err := sql.Open("sqlite", dsn)
+	handle, err := sql.Open(sqliteDriverName(options.SQLiteDriver), dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open working copy database: %w", err)
 	}

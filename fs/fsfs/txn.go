@@ -13,6 +13,7 @@ import (
 	"time"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -336,7 +337,10 @@ func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) e
 	if err != nil {
 		return err
 	}
-	return renameFile(temporaryName, name)
+	if err := svnio.Rename(temporaryName, name); err != nil {
+		return fmt.Errorf("replace %s: %w", name, err)
+	}
+	return nil
 }
 
 func syncDirectory(dir string) error {
