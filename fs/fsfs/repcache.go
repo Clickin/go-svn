@@ -13,7 +13,6 @@ import (
 	"runtime"
 
 	"github.com/otuschhoff/go-svn/svn"
-	_ "modernc.org/sqlite"
 )
 
 // rep-cache.c:123. Caller holds cacheMu through the SQLite operation.
@@ -47,7 +46,11 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 		name = "/" + name
 	}
 	u := url.URL{Scheme: "file", Path: name}
-	db, err := sql.Open("sqlite", u.String())
+	driver := fs.repCacheDriver
+	if driver == "" {
+		driver = "sqlite"
+	}
+	db, err := sql.Open(driver, u.String())
 	if err != nil {
 		return err
 	}

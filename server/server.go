@@ -20,9 +20,10 @@ import (
 
 // Locator finds repositories under Root like svnserve -r Root [--virtual-host].
 type Locator struct {
-	Root        string      // Local directory; required.
-	VirtualHost bool        // Include the URL authority as the first path component.
-	Cache       *fsfs.Cache // Optional shared FSFS read cache for located repositories.
+	Root           string      // Local directory; required.
+	VirtualHost    bool        // Include the URL authority as the first path component.
+	Cache          *fsfs.Cache // Optional shared FSFS read cache for located repositories.
+	RepCacheDriver string      // Optional database/sql driver name for FSFS rep-cache.db.
 }
 
 // Location is the result of Locate.
@@ -82,7 +83,10 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		return nil, fmt.Errorf("%w: No repository found in '%s'", svn.ErrRASvnReposNotFound, url)
 	}
 	local := svnpath.DirentLocalStyle(candidate)
-	repo, err := repos.OpenWithCache(ctx, local, l.Cache)
+	repo, err := repos.OpenWithOptions(ctx, local, repos.OpenOptions{
+		Cache:          l.Cache,
+		RepCacheDriver: l.RepCacheDriver,
+	})
 	if err != nil {
 		return nil, err
 	}

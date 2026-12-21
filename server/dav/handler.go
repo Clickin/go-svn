@@ -44,6 +44,7 @@ type Handler struct {
 	DisableV2         bool                       // Advertise only HTTPv1 discovery resources.
 	MaxRequestSize    int64                      // Maximum HTTP request body bytes; zero disables the limit.
 	Cache             *fsfs.Cache                // Optional shared FSFS read cache across requests.
+	RepCacheDriver    string                     // Optional database/sql driver name for FSFS rep-cache.db.
 	Logger            *slog.Logger               // Optional diagnostics; requests and credentials are not logged.
 }
 
@@ -239,7 +240,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		mount += "/" + name
 	}
 	ctx := r.Context()
-	repo, e := repos.OpenWithCache(ctx, dir, h.Cache)
+	repo, e := repos.OpenWithOptions(ctx, dir, repos.OpenOptions{
+		Cache:          h.Cache,
+		RepCacheDriver: h.RepCacheDriver,
+	})
 	if e != nil {
 		if h.Access != nil {
 			if _, ok := h.login(w, r, false); !ok {
