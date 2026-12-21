@@ -382,7 +382,7 @@ func TestRepCacheCustomDriver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	cacheCommit(t, f, []byte("shared-via-custom-driver"), "/a")
 	cacheCommit(t, f, []byte("shared-via-custom-driver"), "/b")
 	if customDriverOpens.Load() == before {
@@ -397,7 +397,7 @@ func TestRepCacheCustomDriver(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer bad.Close()
+	defer func() { _ = bad.Close() }()
 	bad.cacheMu.Lock()
 	openErr := bad.openRepCache(ctx)
 	bad.cacheMu.Unlock()
