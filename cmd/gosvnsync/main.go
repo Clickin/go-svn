@@ -68,6 +68,10 @@ func (c credentials) open(ctx context.Context, url string, cfg *config.Config, n
 	return session, err
 }
 
+type cliError string
+
+func (e cliError) Error() string { return string(e) }
+
 const usage = `usage: svnsync SUBCOMMAND [ARGS & OPTIONS ...]
   initialize (init) DEST_URL SOURCE_URL [--allow-non-empty]
   synchronize (sync) DEST_URL [SOURCE_URL]
@@ -160,8 +164,8 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New(usage)
 		}
 	default:
-		//nolint:staticcheck // ST1005: preserve CLI text; svnsync.c:2301-2306 exits without an SVN error
-		return fmt.Errorf("Unknown command: '%s'", cmd)
+		// Preserve CLI text; svnsync.c:2301-2306 exits without an SVN error.
+		return cliError("Unknown command: '" + cmd + "'")
 	}
 	if rev != "" && cmd != "copy-revprops" {
 		return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Subcommand '%s' doesn't accept option '-r'", cmd))
