@@ -331,3 +331,33 @@ func TestServerBaseContextCancellation(t *testing.T) {
 		t.Fatalf("Serve error = %v, want ErrServerClosed", serveErr)
 	}
 }
+
+func TestServerShutdownWhileMaxConnectionsSaturated(t *testing.T) {
+	srv := newServer(t)
+	srv.MaxConnections = 1
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ln) }()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	buf := make([]byte, 64)
+	if _, readErr := conn.Read(buf); readErr != nil {
+		t.Fatal(readErr)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown while MaxConnections saturated: %v", err)
+	}
+	if serveErr := <-serveDone; !errors.Is(serveErr, ErrServerClosed) {
+		t.Fatalf("Serve error = %v, want ErrServerClosed", serveErr)
+	}
+}

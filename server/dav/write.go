@@ -27,6 +27,7 @@ const (
 	staleActivityTTL      = 24 * time.Hour
 	maxSweepEntries       = 512
 	maxTrackedSweepDirs   = 256
+	maxActivityFileBytes  = 4 << 10
 )
 
 //nolint:gochecknoglobals // process-wide throttle timestamps for DAV activities.d sweeps
@@ -126,7 +127,7 @@ func abortActivityTxn(ctx context.Context, repo *repos.Repository, activityPath 
 	if err != nil {
 		return
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(f, 4<<10))
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxActivityFileBytes))
 	_ = f.Close()
 	if readErr != nil {
 		return

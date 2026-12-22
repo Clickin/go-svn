@@ -40,7 +40,7 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 	url := svnpath.URICanonicalize(rawURL)
 	scheme, path, _ := strings.Cut(url, "://")
 	if !svnpath.IsURL(url) || (scheme != "svn" && !strings.HasPrefix(scheme, "svn+")) {
-		return nil, fmt.Errorf("%w: Non-svn URL passed to svn server: '%s'", svn.ErrBadURL, url)
+		return nil, svn.NewError(svn.ErrBadURL, fmt.Sprintf("Non-svn URL passed to svn server: '%s'", url))
 	}
 	host, rest, _ := strings.Cut(path, "/")
 	if !l.VirtualHost {
@@ -55,10 +55,10 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		path = "vhost/" + path
 	}
 	if err != nil || !validPath(path) {
-		return nil, fmt.Errorf("%w: Couldn't determine repository path for '%s'", svn.ErrBadFilename, url)
+		return nil, svn.NewError(svn.ErrBadFilename, fmt.Sprintf("Couldn't determine repository path for '%s'", url))
 	}
 	if l.Root == "" {
-		return nil, fmt.Errorf("%w: server root is required for '%s'", svn.ErrBadFilename, url)
+		return nil, svn.NewError(svn.ErrBadFilename, fmt.Sprintf("server root is required for '%s'", url))
 	}
 	root, err := svnpath.DirentAbsolute(filepath.ToSlash(l.Root))
 	if err != nil {
@@ -80,7 +80,7 @@ func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
 		}
 	}
 	if candidate == "" || !svnpath.DirentIsAncestor(root, candidate) {
-		return nil, fmt.Errorf("%w: No repository found in '%s'", svn.ErrRASvnReposNotFound, url)
+		return nil, svn.NewError(svn.ErrRASvnReposNotFound, fmt.Sprintf("No repository found in '%s'", url))
 	}
 	local := svnpath.DirentLocalStyle(candidate)
 	repo, err := repos.OpenWithOptions(ctx, local, repos.OpenOptions{

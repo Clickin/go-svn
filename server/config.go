@@ -157,7 +157,7 @@ func diskConfig(path string) (configData, error) {
 	data := *bufPtr
 	if len(data) > maxConfigFileBytes {
 		releaseConfigBuf(bufPtr)
-		return configData{}, fmt.Errorf("%w: config file exceeds %d bytes", svn.ErrMalformedFile, maxConfigFileBytes)
+		return configData{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("config file exceeds %d bytes", maxConfigFileBytes))
 	}
 	return configData{buf: bufPtr, data: data, stamp: configStamp{info.ModTime().UnixNano(), sha256.Sum256(data)}}, nil
 }
@@ -219,7 +219,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 		if reason, _, quoted := strings.Cut(err.Error(), ` "`); quoted {
 			err = errors.New(reason)
 		}
-		return nil, fmt.Errorf("%w: %s: %w", svn.ErrMalformedFile, configFile, err)
+		return nil, svn.Wrap(svn.ErrMalformedFile, configFile+": "+err.Error(), err)
 	}
 	base := filepath.Dir(configFile)
 	c := &RepoConfig{}
@@ -232,14 +232,14 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 		}
 		// Like load_pwdb_config, omit password authentication in these two cases.
 		if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, svn.ErrBadFilename) {
-			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthnFailed, path, err)
+			return nil, svn.Wrap(svn.ErrAuthnFailed, path+": "+err.Error(), err)
 		}
 	}
 	if name, ok := doc.Lookup("general", "authz-db"); ok {
 		path := accessPath(base, name)
 		rules, err := readAccessFile(ctx, loc, path)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, err)
+			return nil, svn.Wrap(svn.ErrAuthzInvalidConfig, path+": "+err.Error(), err)
 		}
 		defer rules.release()
 		var groups configData
@@ -247,7 +247,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 			groupPath := accessPath(base, name)
 			groups, err = readAccessFile(ctx, loc, groupPath)
 			if err != nil {
-				return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, groupPath, err)
+				return nil, svn.Wrap(svn.ErrAuthzInvalidConfig, groupPath+": "+err.Error(), err)
 			}
 			defer groups.release()
 			path += " (groups: " + groupPath + ")"
@@ -260,7 +260,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 			return authz.Parse(bytes.NewReader(rules.data), g)
 		})
 		if err != nil {
-			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, err)
+			return nil, svn.Wrap(svn.ErrAuthzInvalidConfig, path+": "+err.Error(), err)
 		}
 		force := doc.Get("general", "force-username-case", "")
 		if force == "upper" || force == "lower" {
@@ -305,7 +305,7 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 	}
 	path, err := svnpath.URIToDirent(name)
 	if err != nil {
-		return configData{}, fmt.Errorf("%w: %w", svn.ErrBadURL, err)
+		return configData{}, svn.Wrap(svn.ErrBadURL, "", err)
 	}
 	if !svnpath.DirentIsAbsolute(path) {
 		return configData{}, svn.ErrBadURL

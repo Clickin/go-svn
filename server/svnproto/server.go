@@ -18,6 +18,11 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	minAcceptBackoff = 5 * time.Millisecond
+	maxAcceptBackoff = time.Second
+)
+
 var ErrServerClosed = errors.New("svnproto: server closed")
 
 // Server must not be copied or reconfigured after first use.
@@ -38,7 +43,7 @@ type Server struct {
 	MaxAuthAttempts  int           // Attempts per authentication exchange; zero is unlimited.
 
 	mu        sync.Mutex
-	listeners map[net.Listener]struct{}
+	listeners map[net.Listener]context.CancelFunc
 	active    map[*connection]context.CancelFunc
 	done      chan struct{}
 	wg        sync.WaitGroup
@@ -47,23 +52,6 @@ type Server struct {
 // Serve owns l and runs svnserve.c's serve_interruptable loop per connection.
 func (s *Server) Serve(l net.Listener) error {
 	defer l.Close()
-	s.mu.Lock()
-	if s.done != nil {
-		s.mu.Unlock()
-		return ErrServerClosed
-	}
-	if s.listeners == nil {
-		s.listeners = make(map[net.Listener]struct{})
-	}
-	s.listeners[l] = struct{}{}
-	s.wg.Add(1)
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.listeners, l)
-		s.mu.Unlock()
-		s.wg.Done()
-	}()
 	baseCtx := context.Background()
 	if s.BaseContext != nil {
 		baseCtx = s.BaseContext(l)
@@ -73,6 +61,23 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 	serveCtx, cancelServe := context.WithCancel(baseCtx)
 	defer cancelServe()
+	s.mu.Lock()
+	if s.done != nil {
+		s.mu.Unlock()
+		return ErrServerClosed
+	}
+	if s.listeners == nil {
+		s.listeners = make(map[net.Listener]context.CancelFunc)
+	}
+	s.listeners[l] = cancelServe
+	s.wg.Add(1)
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.listeners, l)
+		s.mu.Unlock()
+		s.wg.Done()
+	}()
 	var slots chan struct{}
 	if s.MaxConnections > 0 {
 		slots = make(chan struct{}, s.MaxConnections)
@@ -80,7 +85,19 @@ func (s *Server) Serve(l net.Listener) error {
 	var delay time.Duration
 	for {
 		if slots != nil {
-			slots <- struct{}{}
+			// Unblock promptly on Shutdown or BaseContext cancellation even when
+			// MaxConnections is saturated.
+			select {
+			case slots <- struct{}{}:
+			case <-serveCtx.Done():
+				s.mu.Lock()
+				closed := s.done != nil
+				s.mu.Unlock()
+				if closed {
+					return ErrServerClosed
+				}
+				return serveCtx.Err()
+			}
 		}
 		rw, err := l.Accept()
 		if err != nil {
@@ -101,8 +118,20 @@ func (s *Server) Serve(l net.Listener) error {
 			// without spinning until descriptors or memory become available.
 			if errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
 				errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM) || winsockExhausted(err) {
-				delay = min(max(5*time.Millisecond, 2*delay), time.Second)
-				time.Sleep(delay)
+				delay = min(max(minAcceptBackoff, 2*delay), maxAcceptBackoff)
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-serveCtx.Done():
+					timer.Stop()
+					s.mu.Lock()
+					closed := s.done != nil
+					s.mu.Unlock()
+					if closed {
+						return ErrServerClosed
+					}
+					return serveCtx.Err()
+				}
 				continue
 			}
 			return err
@@ -110,10 +139,10 @@ func (s *Server) Serve(l net.Listener) error {
 		delay = 0
 		// Account for accepted sockets even before ServeConn registers them.
 		s.wg.Go(func() {
-			_ = s.ServeConn(serveCtx, rw, "")
 			if slots != nil {
-				<-slots
+				defer func() { <-slots }()
 			}
+			_ = s.ServeConn(serveCtx, rw, "")
 		})
 	}
 }
@@ -287,7 +316,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	if s.done == nil {
 		s.done = make(chan struct{})
-		for l := range s.listeners {
+		for l, cancel := range s.listeners {
+			cancel()
 			l.Close()
 		}
 		for _, cancel := range s.active {
