@@ -84,9 +84,13 @@ func (e replayEditor) open(tag, p string, n svn.Revnum) error {
 }
 
 func (e replayEditor) add(kind, p string, c *delta.CopySource) error {
-	fmt.Fprintf(e.b, `<S:add-%s name="%s"`, kind, escape(p))
+	if _, err := fmt.Fprintf(e.b, `<S:add-%s name="%s"`, kind, escape(p)); err != nil {
+		return err
+	}
 	if c != nil {
-		fmt.Fprintf(e.b, ` copyfrom-path="%s" copyfrom-rev="%d"`, escape(c.Path), c.Rev)
+		if _, err := fmt.Fprintf(e.b, ` copyfrom-path="%s" copyfrom-rev="%d"`, escape(c.Path), c.Rev); err != nil {
+			return err
+		}
 	}
 	_, err := e.b.WriteString("/>")
 	return err
@@ -123,9 +127,16 @@ func (e replayEditor) prop(kind, k string, v []byte) error {
 	if _, err := fmt.Fprintf(e.b, `<S:change-%s-prop name="%s">`, kind, escape(k)); err != nil {
 		return fmt.Errorf("write replay property header: %w", err)
 	}
+	const (
+		rawLineBytes     = 57 // libsvn_subr/base64.c:39-47: 76 encoded columns.
+		encodedLineBytes = 76
+	)
+	var line [encodedLineBytes]byte
 	for len(v) > 0 {
-		n := min(len(v), 57) // libsvn_subr/base64.c:39-47: 76 encoded columns.
-		if _, err := e.b.WriteString(base64.StdEncoding.EncodeToString(v[:n])); err != nil {
+		n := min(len(v), rawLineBytes)
+		encLen := base64.StdEncoding.EncodedLen(n)
+		base64.StdEncoding.Encode(line[:encLen], v[:n])
+		if _, err := e.b.Write(line[:encLen]); err != nil {
 			return fmt.Errorf("write replay property value: %w", err)
 		}
 		if err := e.b.WriteByte('\n'); err != nil {

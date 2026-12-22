@@ -168,10 +168,9 @@ func DirentIsUnderRoot(base, relative string) (string, bool) {
 	if runtime.GOOS == "windows" {
 		relative = strings.ReplaceAll(relative, `\`, "/")
 	}
-	parts := strings.Split(relative, "/")
 	result := DirentCanonicalize(base)
 	depth := 0
-	for _, part := range parts {
+	for part := range strings.SplitSeq(relative, "/") {
 		switch part {
 		case ".", "":
 		case "..":
@@ -206,8 +205,9 @@ func DirentAbsolute(value string) (string, error) {
 
 func direntRoot(value string) string {
 	if runtime.GOOS == "windows" && isUNC(value) {
-		parts := strings.SplitN(value[2:], "/", 3)
-		return "//" + parts[0] + "/" + parts[1]
+		host, rest, _ := strings.Cut(value[2:], "/")
+		share, _, _ := strings.Cut(rest, "/")
+		return "//" + host + "/" + share
 	}
 	if runtime.GOOS == "windows" && isDrive(value) {
 		if len(value) >= 3 && value[2] == '/' {
@@ -233,6 +233,10 @@ func isUNC(value string) bool {
 	if !strings.HasPrefix(value, "//") {
 		return false
 	}
-	parts := strings.Split(value[2:], "/")
-	return len(parts) >= 2 && parts[0] != "" && parts[0] != "." && parts[0] != ".." && parts[1] != "" && parts[1] != "." && parts[1] != ".."
+	host, rest, ok := strings.Cut(value[2:], "/")
+	if !ok || host == "" || host == "." || host == ".." {
+		return false
+	}
+	share, _, _ := strings.Cut(rest, "/")
+	return share != "" && share != "." && share != ".."
 }

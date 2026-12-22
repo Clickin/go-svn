@@ -300,7 +300,7 @@ func (q *request) locationsReport(b *bufio.Writer, x *report) error {
 	}
 	for _, r := range slices.Sorted(maps.Keys(m)) {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("locations report canceled: %w", ctxErr)
+			return ctxErr
 		}
 		if _, writeErr := fmt.Fprintf(b, `<S:location rev="%d" path="%s"/>`, r, escape(m[r])); writeErr != nil {
 			return fmt.Errorf("write location: %w", writeErr)
@@ -313,7 +313,7 @@ func (q *request) locationSegmentsReport(b *bufio.Writer, x *report) error {
 	p := x.get("path")
 	err := q.GetLocationSegments(q.ctx, p, x.rev("peg-revision"), x.rev("start-revision"), x.rev("end-revision"), func(s ra.LocationSegment) error {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("location-segments canceled: %w", ctxErr)
+			return ctxErr
 		}
 		if _, writeErr := b.WriteString("<S:location-segment"); writeErr != nil {
 			return fmt.Errorf("write location-segment: %w", writeErr)
@@ -353,7 +353,7 @@ func (q *request) mergeinfoReport(b *bufio.Writer, x *report) error {
 	}
 	for _, k := range slices.Sorted(maps.Keys(m)) {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("mergeinfo report canceled: %w", ctxErr)
+			return ctxErr
 		}
 		if _, writeErr := fmt.Fprintf(b, "<S:mergeinfo-item><S:mergeinfo-path>%s</S:mergeinfo-path><S:mergeinfo-info>%s</S:mergeinfo-info></S:mergeinfo-item>", escape(k), escape(mergeinfo.String(m[k]))); writeErr != nil {
 			return fmt.Errorf("write mergeinfo-item: %w", writeErr)
@@ -369,7 +369,7 @@ func (q *request) inheritedPropsReport(b *bufio.Writer, x *report) error {
 	}
 	for _, item := range items {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("inherited-props report canceled: %w", ctxErr)
+			return ctxErr
 		}
 		if _, writeErr := fmt.Fprintf(b, "<S:iprop-item><S:iprop-path>%s</S:iprop-path>", escape(item.Path)); writeErr != nil {
 			return fmt.Errorf("write iprop-path: %w", writeErr)
@@ -398,7 +398,7 @@ func (q *request) locksReport(b *bufio.Writer, x *report) error {
 	}
 	for _, k := range slices.Sorted(maps.Keys(locks)) {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("locks report canceled: %w", ctxErr)
+			return ctxErr
 		}
 		if writeErr := writeReportLock(b, locks[k]); writeErr != nil {
 			return writeErr

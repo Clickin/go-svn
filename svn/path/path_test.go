@@ -512,6 +512,33 @@ func TestFileURLReferenceTables(t *testing.T) {
 	}
 }
 
+func BenchmarkPathHotPaths(b *testing.B) {
+	b.Run("FspathCanonicalize_Canonical", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = FspathCanonicalize("/trunk/src/pkg/service/handler.go")
+		}
+	})
+	b.Run("RelpathCanonicalize_Canonical", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = RelpathCanonicalize("trunk/src/pkg/service/handler.go")
+		}
+	})
+	b.Run("URICanonicalize_Canonical", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = URICanonicalize("https://svn.example.com/repos/project/trunk/main.go")
+		}
+	})
+	b.Run("URISkipAncestor", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = URISkipAncestor("https://svn.example.com/repos", "https://svn.example.com/repos/project/trunk/main.go")
+		}
+	})
+}
+
 func FuzzURICanonicalize(f *testing.F) {
 	for _, test := range portableURICases {
 		f.Add(test.input)

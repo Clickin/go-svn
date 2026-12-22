@@ -7,20 +7,57 @@ import (
 	"strings"
 )
 
+func isCanonicalComponents(value string, absolute bool) bool {
+	if absolute {
+		if value == "/" {
+			return true
+		}
+		return len(value) > 1 && value[0] == '/' && hasCleanSegments(value[1:])
+	}
+	return value == "" || hasCleanSegments(value)
+}
+
+func hasCleanSegments(s string) bool {
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == '/' {
+			seg := s[start:i]
+			if seg == "" || seg == "." {
+				return false
+			}
+			start = i + 1
+		}
+	}
+	return true
+}
+
 func canonicalComponents(value string, absolute bool) string {
-	parts := strings.Split(value, "/")
-	kept := make([]string, 0, len(parts))
-	for _, part := range parts {
+	if isCanonicalComponents(value, absolute) {
+		return value
+	}
+	var b strings.Builder
+	b.Grow(len(value) + 1)
+	if absolute {
+		b.WriteByte('/')
+	}
+	wrote := false
+	for part := range strings.SplitSeq(value, "/") {
 		if part == "" || part == "." {
 			continue
 		}
-		kept = append(kept, part)
+		if wrote {
+			b.WriteByte('/')
+		}
+		b.WriteString(part)
+		wrote = true
 	}
-	result := strings.Join(kept, "/")
-	if absolute {
-		return "/" + result
+	if !wrote {
+		if absolute {
+			return "/"
+		}
+		return ""
 	}
-	return result
+	return b.String()
 }
 
 func joinCanonical(base string, components ...string) string {
@@ -65,14 +102,16 @@ func skipAncestor(parent, child string) (string, bool) {
 		}
 		return child, true
 	}
-	prefix := parent
-	if !strings.HasSuffix(prefix, "/") {
-		prefix += "/"
+	if strings.HasSuffix(parent, "/") {
+		if !strings.HasPrefix(child, parent) {
+			return "", false
+		}
+		return child[len(parent):], true
 	}
-	if !strings.HasPrefix(child, prefix) {
+	if len(child) <= len(parent) || !strings.HasPrefix(child, parent) || child[len(parent)] != '/' {
 		return "", false
 	}
-	return child[len(prefix):], true
+	return child[len(parent)+1:], true
 }
 
 func longestAncestor(first, second string, dirname func(string) string, compatible func(string, string) bool) string {

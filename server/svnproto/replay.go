@@ -26,6 +26,9 @@ func replay(revs bool) func(*connection, context.Context, []rasvn.Item) error {
 			return err
 		}
 		for rev := start; rev <= end; rev++ {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			if revs {
 				props, err := c.session.RevProps(ctx, rev)
 				if err != nil {
@@ -38,7 +41,7 @@ func replay(revs bool) func(*connection, context.Context, []rasvn.Item) error {
 			// serve.c: replay_one_revision. Only abort-edit gets an acknowledgement.
 			editor := rasvn.NewCompressedEditor(c.writer, c.svndiff, c.compression, nil)
 			if err = c.session.Replay(ctx, rev, low, send, editor); err != nil {
-				if e := editor.AbortEdit(ctx); e != nil {
+				if e := editor.AbortEdit(context.WithoutCancel(ctx)); e != nil {
 					return e
 				}
 				if e := c.writer.Flush(); e != nil {

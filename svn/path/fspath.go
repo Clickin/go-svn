@@ -2,12 +2,11 @@ package path
 
 import (
 	stdpath "path"
-	"strings"
 )
 
 // FspathCanonicalize normalizes a repository path with a single leading slash.
 func FspathCanonicalize(value string) string {
-	return canonicalComponents("/"+strings.TrimLeft(value, "/"), true)
+	return canonicalComponents(value, true)
 }
 
 // FspathIsCanonical reports whether value is an absolute, normalized repository path.

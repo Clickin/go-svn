@@ -32,20 +32,24 @@ func URICanonicalize(value string) string {
 	if separator < 1 {
 		return ""
 	}
-	scheme := strings.ToLower(value[:separator])
+	origScheme := value[:separator]
+	scheme := strings.ToLower(origScheme)
 	remainder := value[separator+3:]
 	pathIndex := strings.IndexByte(remainder, '/')
-	authority := remainder
+	origAuthority := remainder
 	rawPath := ""
 	if pathIndex >= 0 {
-		authority = remainder[:pathIndex]
+		origAuthority = remainder[:pathIndex]
 		rawPath = remainder[pathIndex:]
 	}
-	authority = canonicalAuthority(scheme, authority)
+	authority := canonicalAuthority(scheme, origAuthority)
 	decodedPath := normalizeURIEscapes(rawPath)
 	canonicalPath := canonicalComponents(decodedPath, stdpath.IsAbs(decodedPath))
 	if canonicalPath == "/" {
 		canonicalPath = ""
+	}
+	if scheme == origScheme && authority == origAuthority && canonicalPath == rawPath {
+		return value
 	}
 	return scheme + "://" + authority + canonicalPath
 }
@@ -137,12 +141,42 @@ func URICondense(targets []string, removeRedundant bool) (string, []string, erro
 	return common, condensed, nil
 }
 
+//nolint:gochecknoglobals // immutable RFC 3986 Subversion URI safe-byte lookup table
+var uriSafeTable = buildURISafeTable()
+
+func buildURISafeTable() [256]bool {
+	var t [256]bool
+	for c := byte('a'); c <= 'z'; c++ {
+		t[c] = true
+	}
+	for c := byte('A'); c <= 'Z'; c++ {
+		t[c] = true
+	}
+	for c := byte('0'); c <= '9'; c++ {
+		t[c] = true
+	}
+	for i := range len("-._~!$&'()*+,;=:@/") {
+		t["-._~!$&'()*+,;=:@/"[i]] = true
+	}
+	return t
+}
+
 // URIEncode percent-encodes unsafe path bytes, preserving slashes.
 func URIEncode(value string) string {
+	firstUnsafe := 0
+	for firstUnsafe < len(value) && uriSafeTable[value[firstUnsafe]] {
+		firstUnsafe++
+	}
+	if firstUnsafe == len(value) {
+		return value
+	}
 	var result strings.Builder
+	result.Grow(len(value) + 8)
+	result.WriteString(value[:firstUnsafe])
 	const hexadecimal = "0123456789ABCDEF"
-	for _, current := range []byte(value) {
-		if isURISafe(current) {
+	for i := firstUnsafe; i < len(value); i++ {
+		current := value[i]
+		if uriSafeTable[current] {
 			result.WriteByte(current)
 		} else {
 			result.WriteByte('%')
@@ -155,6 +189,9 @@ func URIEncode(value string) string {
 
 // URIDecode decodes percent escapes without interpreting plus signs as spaces.
 func URIDecode(value string) (string, error) {
+	if strings.IndexByte(value, '%') < 0 {
+		return value, nil
+	}
 	decoded := make([]byte, 0, len(value))
 	for index := 0; index < len(value); index++ {
 		if value[index] != '%' {
@@ -238,6 +275,19 @@ func uriRoot(value string) string {
 	return value
 }
 
+func defaultSchemePort(scheme string) (string, bool) {
+	switch scheme {
+	case "http":
+		return "80", true
+	case "https":
+		return "443", true
+	case "svn":
+		return "3690", true
+	default:
+		return "", false
+	}
+}
+
 func canonicalAuthority(scheme, authority string) string {
 	userInfo := ""
 	hostPort := authority
@@ -245,8 +295,7 @@ func canonicalAuthority(scheme, authority string) string {
 		userInfo, hostPort = authority[:at+1], authority[at+1:]
 	}
 	hostPort = strings.ToLower(hostPort)
-	defaults := map[string]string{"http": "80", "https": "443", "svn": "3690"}
-	port, ok := defaults[scheme]
+	port, ok := defaultSchemePort(scheme)
 	if !ok {
 		return userInfo + hostPort
 	}
@@ -268,6 +317,9 @@ func canonicalAuthority(scheme, authority string) string {
 }
 
 func normalizeURIEscapes(value string) string {
+	if strings.IndexByte(value, '%') < 0 {
+		return URIEncode(value)
+	}
 	decoded := make([]byte, 0, len(value))
 	for index := 0; index < len(value); index++ {
 		current := value[index]
@@ -283,10 +335,6 @@ func normalizeURIEscapes(value string) string {
 		decoded = append(decoded, current)
 	}
 	return URIEncode(string(decoded))
-}
-
-func isURISafe(value byte) bool {
-	return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z' || value >= '0' && value <= '9' || strings.ContainsRune("-._~!$&'()*+,;=:@/", rune(value))
 }
 
 func fromHex(value byte) (byte, bool) {

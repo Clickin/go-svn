@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/repos"
@@ -72,9 +73,9 @@ func commitTokens(items []rasvn.Item) (map[string]string, error) {
 // serve.c: commit. The table replaces (rather than supplements) the legacy log.
 func commitProps(log string, items []rasvn.Item) (svn.Props, error) {
 	if items == nil {
-		return svn.Props{"svn:log": []byte(log)}, repos.ValidateWriteProp("svn:log", []byte(log))
+		return svn.Props{props.Log: []byte(log)}, repos.ValidateWriteProp(props.Log, []byte(log))
 	}
-	props := make(svn.Props, len(items))
+	revProps := make(svn.Props, len(items))
 	for _, item := range items {
 		if item.Kind != rasvn.ListKind {
 			return nil, svn.ErrRASvnMalformedData
@@ -85,14 +86,14 @@ func commitProps(log string, items []rasvn.Item) (svn.Props, error) {
 			return nil, err
 		}
 		// SetUser supplies the author. CommitTxn removes svn:txn-* after pre-commit.
-		if name != "svn:author" {
+		if name != revPropAuthor {
 			if err := repos.ValidateWriteProp(name, value); err != nil {
 				return nil, err
 			}
-			props[name] = value
+			revProps[name] = value
 		}
 	}
-	return props, nil
+	return revProps, nil
 }
 
 func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
@@ -169,7 +170,7 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 		return err
 	}
 	if !keep && len(tokens) != 0 {
-		_ = c.session.Unlock(ctx, tokens, false, func(string, *svn.Lock, error) error { return nil })
+		_ = c.session.Unlock(context.WithoutCancel(ctx), tokens, false, func(string, *svn.Lock, error) error { return nil })
 	}
 	var date, author, post *string
 	if !info.Date.IsZero() {
@@ -227,10 +228,10 @@ func editError(err error, kind string) error {
 		return svn.NewError(svn.ErrFSTxnOutOfDate, fmt.Sprintf("%s'%s' is out of date", kind, path))
 	}
 	if errors.Is(err, svn.ErrAuthzUnwritable) {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrAuthzUnwritable, "Access denied"))
+		return svn.NewError(svn.ErrAuthzUnwritable, "Access denied")
 	}
 	if errors.Is(err, svn.ErrAuthzUnreadable) {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrAuthzUnreadable, "Access denied"))
+		return svn.NewError(svn.ErrAuthzUnreadable, "Access denied")
 	}
 	return err
 }
