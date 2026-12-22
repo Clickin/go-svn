@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
@@ -104,7 +105,7 @@ func (e *editor) change(ctx context.Context, k string, v []byte, send func(conte
 		if err != nil {
 			return err
 		}
-		if k == "svn:mergeinfo" {
+		if k == props.Mergeinfo {
 			old := v
 			v, err = removeR0(v)
 			if err != nil {

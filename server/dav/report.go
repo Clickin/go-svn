@@ -18,10 +18,13 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/mergeinfo"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+const revPropAuthor = "svn:author"
 
 type report struct {
 	XMLName xml.Name
@@ -451,7 +454,7 @@ func (q *request) fileRevsReport(b *bufio.Writer, x *report) error {
 
 func (q *request) writeFileRevision(b *bufio.Writer, f ra.FileRevision) error {
 	if err := q.ctx.Err(); err != nil {
-		return fmt.Errorf("file-revs report canceled: %w", err)
+		return err
 	}
 	if _, err := fmt.Fprintf(b, `<S:file-rev path="%s" rev="%d">`, escape(f.Path), f.Revision); err != nil {
 		return fmt.Errorf("write file-rev start: %w", err)
@@ -490,7 +493,7 @@ func (q *request) writeFileRevDelta(b *bufio.Writer, stream delta.WindowReader) 
 	w := delta.NewSvndiffWriter(enc, q.diffVersion(), -1)
 	for {
 		if err := q.ctx.Err(); err != nil {
-			return fmt.Errorf("file-rev delta canceled: %w", err)
+			return err
 		}
 		win, err := stream.NextWindow()
 		if errors.Is(err, io.EOF) {
@@ -546,11 +549,11 @@ func logChangeActionTag(action svn.LogChangeAction) (string, bool) {
 
 func logRevPropTag(name string) string {
 	switch name {
-	case "svn:author":
+	case revPropAuthor:
 		return "D:creator-displayname"
-	case "svn:date":
+	case props.Date:
 		return "S:date"
-	case "svn:log":
+	case props.Log:
 		return "D:comment"
 	default:
 		return ""
@@ -580,7 +583,7 @@ func (q *request) logReport(b *bufio.Writer, x *report) error {
 	if x.has("no-revprops") {
 		opts.RevProps = []string{}
 	} else if !x.has("all-revprops") && opts.RevProps == nil {
-		opts.RevProps = []string{"svn:date", "svn:author", "svn:log"}
+		opts.RevProps = []string{props.Date, revPropAuthor, props.Log}
 	}
 	if err := q.Log(q.ctx, opts, func(l *svn.LogEntry) error {
 		return writeLogEntry(q.ctx, b, l)
@@ -592,7 +595,7 @@ func (q *request) logReport(b *bufio.Writer, x *report) error {
 
 func writeLogEntry(ctx context.Context, b *bufio.Writer, l *svn.LogEntry) error {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("log report canceled: %w", err)
+		return err
 	}
 	if _, err := b.WriteString("<S:log-item>"); err != nil {
 		return fmt.Errorf("write log-item start: %w", err)

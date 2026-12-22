@@ -21,6 +21,17 @@ func TestDateGoldenVectors(t *testing.T) {
 			t.Errorf("FormatDate(ParseDate(%q)) = %q, want %q", input, got, want)
 		}
 	}
+	for _, invalid := range []string{
+		"",
+		"2024-02-30T13:06:14.000000Z",
+		"2024-06-08T24:00:00.000000Z",
+		"2024-06-08T13:06:14.Z",
+		"2024-06-08T13:06:14.1234567Z",
+	} {
+		if _, err := ParseDate(invalid); err == nil {
+			t.Errorf("ParseDate(%q) succeeded unexpectedly", invalid)
+		}
+	}
 }
 
 func TestFormatDateUsesUTCAndMicroseconds(t *testing.T) {
@@ -28,6 +39,15 @@ func TestFormatDateUsesUTCAndMicroseconds(t *testing.T) {
 	value := time.Date(2024, 6, 8, 6, 6, 14, 897123999, location)
 	if got, want := FormatDate(value), "2024-06-08T13:06:14.897123Z"; got != want {
 		t.Fatalf("FormatDate() = %q, want %q", got, want)
+	}
+}
+
+func BenchmarkParseDate(b *testing.B) {
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := ParseDate("2024-06-08T13:06:14.897123Z"); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

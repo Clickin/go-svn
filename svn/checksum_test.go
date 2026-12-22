@@ -19,8 +19,12 @@ func TestChecksumVectors(t *testing.T) {
 		{ChecksumFNV1a32, "abcde", "749bcf08"},
 	}
 	for _, test := range tests {
-		if got := Sum(test.kind, []byte(test.data)).Hex(); got != test.want {
+		sum := Sum(test.kind, []byte(test.data))
+		if got := sum.Hex(); got != test.want {
 			t.Errorf("Sum(%s, %q) = %q, want %q", test.kind, test.data, got, test.want)
+		}
+		if sum.IsEmpty() != (test.data == "") {
+			t.Errorf("Sum(%s, %q).IsEmpty() = %v", test.kind, test.data, sum.IsEmpty())
 		}
 	}
 }
