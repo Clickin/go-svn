@@ -158,10 +158,19 @@ func EncodeSpecial(target string) []byte { return []byte("link " + target) }
 // DecodeSpecial extracts the target from a repository symlink representation.
 func DecodeSpecial(contents []byte) (string, error) {
 	if !bytes.HasPrefix(contents, []byte("link ")) {
-		return "", fmt.Errorf("%w: special file does not start with link marker", svn.ErrBadPropertyValue)
+		return "", svn.NewError(svn.ErrBadPropertyValue, "special file does not start with link marker")
 	}
 	return string(contents[len("link "):]), nil
 }
+
+type eolKind byte
+
+const (
+	eolNone eolKind = iota
+	eolCR
+	eolCRLF
+	eolLF
+)
 
 type translationState struct {
 	writer    *bufio.Writer
@@ -172,16 +181,16 @@ type translationState struct {
 	keyword   []byte
 	inKeyword bool
 	pendingCR bool
-	seenEOL   byte
+	seenEOL   eolKind
 }
 
 func (state *translationState) consume(value byte) error {
 	if state.pendingCR {
 		state.pendingCR = false
 		if value == '\n' {
-			return state.emitEOL(2)
+			return state.emitEOL(eolCRLF)
 		}
-		if err := state.emitEOL(1); err != nil {
+		if err := state.emitEOL(eolCR); err != nil {
 			return err
 		}
 	}
@@ -190,24 +199,24 @@ func (state *translationState) consume(value byte) error {
 		return nil
 	}
 	if value == '\n' {
-		return state.emitEOL(3)
+		return state.emitEOL(eolLF)
 	}
 	return state.emitTextByte(value)
 }
 
-func (state *translationState) emitEOL(style byte) error {
-	if state.eol != nil && state.seenEOL != 0 && state.seenEOL != style && !state.repair {
-		return fmt.Errorf("%w: mixed line endings", svn.ErrIOInconsistentEol)
+func (state *translationState) emitEOL(style eolKind) error {
+	if state.eol != nil && state.seenEOL != eolNone && state.seenEOL != style && !state.repair {
+		return svn.NewError(svn.ErrIOInconsistentEol, "mixed line endings")
 	}
 	state.seenEOL = style
 	eol := state.eol
 	if eol == nil {
 		switch style {
-		case 1:
+		case eolCR:
 			eol = []byte{'\r'}
-		case 2:
+		case eolCRLF:
 			eol = []byte{'\r', '\n'}
-		default:
+		case eolNone, eolLF:
 			eol = []byte{'\n'}
 		}
 	}
@@ -236,14 +245,14 @@ func (state *translationState) emitTextByte(value byte) error {
 		result := translateKeyword(state.keyword, state.keywords, state.expand)
 		state.inKeyword = false
 		state.keyword = state.keyword[:0]
-		if err := writeAll(state.writer, result); err != nil {
+		if _, err := state.writer.Write(result); err != nil {
 			return fmt.Errorf("write translated keyword: %w", err)
 		}
 		return nil
 	}
 	if len(state.keyword) > 255 || value == '\n' || value == '\r' {
 		state.inKeyword = false
-		err := writeAll(state.writer, state.keyword)
+		_, err := state.writer.Write(state.keyword)
 		state.keyword = state.keyword[:0]
 		if err != nil {
 			return fmt.Errorf("write unclosed keyword: %w", err)
@@ -254,12 +263,12 @@ func (state *translationState) emitTextByte(value byte) error {
 
 func (state *translationState) close() error {
 	if state.pendingCR {
-		if err := state.emitEOL(1); err != nil {
+		if err := state.emitEOL(eolCR); err != nil {
 			return err
 		}
 	}
 	if state.inKeyword {
-		if err := writeAll(state.writer, state.keyword); err != nil {
+		if _, err := state.writer.Write(state.keyword); err != nil {
 			return fmt.Errorf("write trailing keyword: %w", err)
 		}
 	}
@@ -339,20 +348,6 @@ func formatKeywordDate(value time.Time) string {
 		return ""
 	}
 	return value.UTC().Format("2006-01-02 15:04:05 +0000 (Mon, 02 Jan 2006)")
-}
-
-func writeAll(writer io.Writer, data []byte) error {
-	for len(data) > 0 {
-		written, err := writer.Write(data)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-		data = data[written:]
-	}
-	return nil
 }
 
 // KeywordNames returns the enabled keyword spellings in sorted order.

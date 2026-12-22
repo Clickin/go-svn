@@ -86,7 +86,8 @@ func alignedTokens(old, next []string, o Options) (int, int, []token, []token) {
 	for suffix < size-prefix && old[len(old)-1-suffix] == next[len(next)-1-suffix] {
 		suffix++
 	}
-	suffix = max(0, suffix-50)
+	const suffixAlignmentWindow = 50
+	suffix = max(0, suffix-suffixAlignmentWindow)
 	seen := map[string]byte{}
 	tokens := func(lines []string, mask byte) []token {
 		var result []token

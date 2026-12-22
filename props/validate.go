@@ -201,16 +201,16 @@ func canonicalMIME(value []byte) ([]byte, error) {
 }
 
 func validateIgnore(value string) error {
-	for _, line := range strings.Split(value, "\n") {
+	for line := range strings.SplitSeq(value, "\n") {
 		if strings.IndexByte(line, 0) >= 0 {
-			return fmt.Errorf("%w: invalid ignore pattern", svn.ErrBadPropertyValue)
+			return svn.NewError(svn.ErrBadPropertyValue, "invalid ignore pattern")
 		}
 	}
 	return nil
 }
 
 func validateAutoProps(value string) error {
-	for _, line := range strings.Split(value, "\n") {
+	for line := range strings.SplitSeq(value, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -219,7 +219,7 @@ func validateAutoProps(value string) error {
 		if !ok || strings.TrimSpace(pattern) == "" || strings.TrimSpace(assignments) == "" {
 			return fmt.Errorf("%w: invalid auto-props line %q", svn.ErrBadPropertyValue, line)
 		}
-		for _, assignment := range strings.Split(assignments, ";") {
+		for assignment := range strings.SplitSeq(assignments, ";") {
 			if err := validateAutoPropAssignment(strings.TrimSpace(assignment)); err != nil {
 				return err
 			}
@@ -245,7 +245,7 @@ func validateAutoPropAssignment(assignment string) error {
 }
 
 func validateExternals(value string) error {
-	for _, line := range strings.Split(value, "\n") {
+	for line := range strings.SplitSeq(value, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -296,7 +296,7 @@ func validateExternalURL(value string) error {
 
 func normalizeText(value []byte, ensureTrailingLF bool) ([]byte, error) {
 	if !utf8.Valid(value) || bytes.IndexByte(value, 0) >= 0 {
-		return nil, fmt.Errorf("%w: property value is not valid UTF-8 text", svn.ErrBadPropertyValue)
+		return nil, svn.NewError(svn.ErrBadPropertyValue, "property value is not valid UTF-8 text")
 	}
 	result := bytes.ReplaceAll(value, []byte("\r\n"), []byte("\n"))
 	result = bytes.ReplaceAll(result, []byte("\r"), []byte("\n"))

@@ -38,6 +38,7 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 	digest := md5.New()
 	output := io.MultiWriter(target, digest)
 	var sourceView []byte
+	var targetView []byte
 
 	for {
 		window, err := windows.NextWindow()
@@ -51,11 +52,11 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 		if err != nil {
 			return svn.Checksum{}, err
 		}
-		contents, err := ApplyWindow(sourceView, *window)
+		targetView, err = applyWindowInto(targetView[:0], sourceView, *window)
 		if err != nil {
 			return svn.Checksum{}, err
 		}
-		if _, err := output.Write(contents); err != nil {
+		if _, err := output.Write(targetView); err != nil {
 			return svn.Checksum{}, fmt.Errorf("write target view: %w", err)
 		}
 	}
@@ -70,6 +71,12 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 func readSourceView(source io.ReadSeeker, buffer []byte, window *Window) ([]byte, error) {
 	if window == nil {
 		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, "nil window before end of stream")
+	}
+	if window.SourceOffset < 0 || window.SourceLength < 0 || window.TargetLength < 0 {
+		return nil, invalidOps("negative window offset or length")
+	}
+	if window.SourceLength > MaxWindowSize || window.TargetLength > MaxWindowSize {
+		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, fmt.Sprintf("window view exceeds maximum size %d", MaxWindowSize))
 	}
 	if cap(buffer) < window.SourceLength {
 		buffer = make([]byte, window.SourceLength)

@@ -4,6 +4,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/internal/apr"
 )
@@ -238,12 +239,74 @@ func (l *level) add(n *node) {
 	}
 }
 
+const (
+	maxPooledLookupNodes = 256
+	maxPooledRepeated    = 64
+)
+
+type lookupScratch struct {
+	current  []*node
+	next     []*node
+	repeated recursiveVisits
+}
+
+//nolint:gochecknoglobals // process-wide sync.Pool for authz tree traversal scratch buffers
+var lookupScratchPool = sync.Pool{
+	New: func() any {
+		return &lookupScratch{
+			current: make([]*node, 0, 8),
+			next:    make([]*node, 0, 8),
+		}
+	},
+}
+
+func acquireLookupScratch() *lookupScratch {
+	if s, ok := lookupScratchPool.Get().(*lookupScratch); ok && s != nil {
+		return s
+	}
+	return &lookupScratch{
+		current: make([]*node, 0, 8),
+		next:    make([]*node, 0, 8),
+	}
+}
+
+func releaseLookupScratch(s *lookupScratch) {
+	if s == nil {
+		return
+	}
+	clear(s.current)
+	clear(s.next)
+	if cap(s.current) > maxPooledLookupNodes {
+		s.current = nil
+	} else {
+		s.current = s.current[:0]
+	}
+	if cap(s.next) > maxPooledLookupNodes {
+		s.next = nil
+	} else {
+		s.next = s.next[:0]
+	}
+	if len(s.repeated) > maxPooledRepeated {
+		s.repeated = nil
+	} else {
+		clear(s.repeated)
+	}
+	lookupScratchPool.Put(s)
+}
+
 // Ported from subversion/libsvn_repos/authz.c (1.15.0): init_lockup_state, lookup, next_segment, add_complex_matches
 func (t *filteredTree) lookup(path string, need access, recurse bool) bool {
-	current := level{localRule: localRule{seq: -1}, limits: rights{min: write}}
+	scratch := acquireLookupScratch()
+	current := level{nodes: scratch.current[:0], localRule: localRule{seq: -1}, limits: rights{min: write}}
 	current.add(&t.root)
-	var repeated recursiveVisits
-	var next level
+	next := level{nodes: scratch.next[:0]}
+	repeated := scratch.repeated
+	defer func() {
+		scratch.current = current.nodes
+		scratch.next = next.nodes
+		scratch.repeated = repeated
+		releaseLookupScratch(scratch)
+	}()
 	// Apache consumes one empty segment when looking up the root.
 	for part := range strings.SplitSeq(path, "/") {
 		if current.limits.max&need != need {

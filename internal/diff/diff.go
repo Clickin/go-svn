@@ -131,8 +131,9 @@ func unified(ctx context.Context, output io.Writer, a, b []byte, options Options
 			return err
 		}
 	}
+	const defaultContextLines = 3
 	previous, oldStart, newStart := 0, 1, 1
-	contextLines := 3
+	contextLines := defaultContextLines
 	if options.ContextSet {
 		contextLines = max(0, options.ContextLines)
 	}

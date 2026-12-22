@@ -36,11 +36,12 @@ func TestTraceCallOrder(t *testing.T) {
 	file, _ := root.AddFile(ctx, "a", nil)
 	handler, _ := file.ApplyTextDelta(ctx, nil)
 	_ = handler.Window(&Window{TargetLength: 3})
+	_ = handler.Window(nil)
 	_ = handler.Close()
 	_ = file.Close(ctx, nil)
 	_ = root.Close(ctx)
 	_ = editor.CloseEdit(ctx)
-	want := strings.Join([]string{"set-target-revision 2", "open-root 1", "add-file a", "apply-text-delta", "window 3", "close-windows", "close-file", "close-directory", "close-edit", ""}, "\n")
+	want := strings.Join([]string{"set-target-revision 2", "open-root 1", "add-file a", "apply-text-delta", "window 3", "window nil", "close-windows", "close-file", "close-directory", "close-edit", ""}, "\n")
 	if output.String() != want {
 		t.Fatalf("trace = %q, want %q", output.String(), want)
 	}

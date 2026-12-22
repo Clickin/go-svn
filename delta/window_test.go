@@ -77,3 +77,25 @@ func TestApplyStreamsWindowsAndChecksMD5(t *testing.T) {
 		t.Fatalf("Apply() wrote %q with checksum %s", target.String(), actual.Hex())
 	}
 }
+
+func TestApplyRejectsInvalidWindowLengthsWithoutPanic(t *testing.T) {
+	tests := []struct {
+		name   string
+		window Window
+		code   svn.Code
+	}{
+		{"negative source length", Window{SourceLength: -1}, svn.ErrSvndiffInvalidOps},
+		{"negative target length", Window{TargetLength: -1}, svn.ErrSvndiffInvalidOps},
+		{"oversized source length", Window{SourceLength: MaxWindowSize + 1}, svn.ErrSvndiffCorruptWindow},
+		{"oversized target length", Window{TargetLength: MaxWindowSize + 1}, svn.ErrSvndiffCorruptWindow},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			_, err := Apply(bytes.NewReader(nil), &out, Windows(tc.window), nil)
+			if !errors.Is(err, tc.code) {
+				t.Fatalf("Apply(%+v) error = %v, want %v", tc.window, err, tc.code)
+			}
+		})
+	}
+}

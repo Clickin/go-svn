@@ -148,7 +148,11 @@ func (wrapper *traceFile) Close(ctx context.Context, checksum *svn.Checksum) err
 }
 
 func (wrapper *traceWindows) Window(window *Window) error {
-	wrapper.trace.log("window %d", window.TargetLength)
+	if window == nil {
+		wrapper.trace.log("window nil")
+	} else {
+		wrapper.trace.log("window %d", window.TargetLength)
+	}
 	return wrapper.handler.Window(window)
 }
 

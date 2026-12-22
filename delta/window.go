@@ -36,6 +36,10 @@ type Window struct {
 
 // ApplyWindow applies one delta window to its already-selected source view.
 func ApplyWindow(source []byte, window Window) ([]byte, error) {
+	return applyWindowInto(nil, source, window)
+}
+
+func applyWindowInto(dst, source []byte, window Window) ([]byte, error) {
 	if err := window.Validate(); err != nil {
 		return nil, err
 	}
@@ -43,7 +47,10 @@ func ApplyWindow(source []byte, window Window) ([]byte, error) {
 		return nil, invalidOps("source view length is %d, want %d", len(source), window.SourceLength)
 	}
 
-	target := make([]byte, 0, window.TargetLength)
+	target := dst[:0]
+	if cap(target) < window.TargetLength {
+		target = make([]byte, 0, window.TargetLength)
+	}
 	for _, operation := range window.Ops {
 		switch operation.Kind {
 		case OpSource:
