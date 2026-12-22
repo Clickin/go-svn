@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -12,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -298,11 +298,16 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		sort.SliceStable(statuses, func(i, j int) bool {
-			if *updates && statuses[i].Path != statuses[j].Path && (statuses[i].Path == target || statuses[j].Path == target) {
-				return statuses[j].Path == target
+		slices.SortStableFunc(statuses, func(a, b *wc.Status) int {
+			if *updates && a.Path != b.Path {
+				if b.Path == target {
+					return -1
+				}
+				if a.Path == target {
+					return 1
+				}
 			}
-			return statuses[i].Path < statuses[j].Path
+			return cmp.Compare(a.Path, b.Path)
 		})
 		targetXML := statusXMLTarget{Path: target}
 		printEntry := func(status *wc.Status) {

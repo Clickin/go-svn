@@ -54,7 +54,7 @@ func removeR0(v []byte) ([]byte, error) {
 		}
 		i := strings.LastIndexByte(line, ':')
 		if i < 0 {
-			return nil, fmt.Errorf("%w: Missing colon in svn:mergeinfo property", svn.ErrMergeinfoParseError)
+			return nil, svn.NewError(svn.ErrMergeinfoParseError, "Missing colon in svn:mergeinfo property")
 		}
 		r := line[i+1:]
 		switch {

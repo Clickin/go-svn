@@ -2,7 +2,7 @@ package mergeinfo
 
 import (
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -49,7 +49,7 @@ func Parse(value string) (Mergeinfo, error) {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Mergeinfo for '%s' maps to an empty revision range", path))
 		}
 		if !svnpath.FspathIsCanonical(path) || hasDotSegment(path) {
-			return nil, fmt.Errorf("%w: invalid mergeinfo line %d", svn.ErrMergeinfoParseError, lineNumber+1)
+			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("invalid mergeinfo line %d", lineNumber+1))
 		}
 		parsed, err := ParseRangelist(ranges)
 		if err != nil {
@@ -62,7 +62,7 @@ func Parse(value string) (Mergeinfo, error) {
 
 func ParseRangelist(value string) (Rangelist, error) {
 	if strings.TrimSpace(value) == "" {
-		return nil, fmt.Errorf("%w: empty rangelist", svn.ErrMergeinfoParseError)
+		return nil, svn.NewError(svn.ErrMergeinfoParseError, "empty rangelist")
 	}
 	ranges := make(Rangelist, 0)
 	for _, field := range strings.Split(value, ",") {
@@ -101,7 +101,7 @@ func String(info Mergeinfo) string {
 	for path := range info {
 		paths = append(paths, path)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	var result strings.Builder
 	for _, path := range paths {
 		ranges := Normalize(info[path])
@@ -323,7 +323,7 @@ func combine(boundaries []svn.Revnum, predicate func(svn.Revnum, svn.Revnum) (bo
 	if len(boundaries) == 0 {
 		return nil
 	}
-	sort.Slice(boundaries, func(i, j int) bool { return boundaries[i] < boundaries[j] })
+	slices.Sort(boundaries)
 	unique := boundaries[:0]
 	for _, value := range boundaries {
 		if len(unique) == 0 || unique[len(unique)-1] != value {

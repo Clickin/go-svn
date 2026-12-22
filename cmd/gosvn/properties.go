@@ -378,7 +378,8 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 			if err == nil && name == props.MIMEType && props.IsBinaryMIMEType(string(value)) {
 				if stat, err := os.Lstat(p); err == nil && stat.Mode().IsRegular() {
 					if file, err := os.Open(p); err == nil {
-						sample, err := io.ReadAll(io.LimitReader(file, 1024))
+						const mimeSampleBytes = 1024
+						sample, err := io.ReadAll(io.LimitReader(file, mimeSampleBytes))
 						file.Close()
 						if err == nil && len(sample) > 0 && !props.IsBinaryMIMEType(props.DetectMIMEType("", sample)) {
 							fmt.Fprintf(cmd.stderr, "%s: warning: '%s' is a binary mime-type but file '%s' looks like text; diff, merge, blame, and other operations will stop working on this file\n", diagnosticName(), value, p)

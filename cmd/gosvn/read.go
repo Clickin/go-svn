@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -8,7 +9,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -131,7 +131,7 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 			if entry.Revision == 0 && entry.Message == "" {
 				return nil
 			}
-			sort.Slice(entry.ChangedPaths, func(i, j int) bool { return entry.ChangedPaths[i].Path < entry.ChangedPaths[j].Path })
+			slices.SortFunc(entry.ChangedPaths, func(i, j svn.ChangedPath) int { return cmp.Compare(i.Path, j.Path) })
 			group := groups[len(groups)-1]
 			if entry.HasChildren {
 				defer func() { parents = append(parents, entry.Revision); groups = append(groups, group) }()
@@ -798,6 +798,6 @@ func sortedPropertyNames(properties svn.Props) []string {
 	for name := range properties {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }

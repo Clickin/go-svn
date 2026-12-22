@@ -33,7 +33,7 @@ func External(ctx context.Context, tool string, mine, base, theirs []byte, mineL
 	if err != nil {
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
-			return Result{}, fmt.Errorf("%w: %s: %w", svn.ErrExternalProgram, tool, err)
+			return Result{}, svn.Wrap(svn.ErrExternalProgram, tool+": "+err.Error(), err)
 		}
 	}
 	return Result{Contents: out, Conflicted: err != nil}, nil

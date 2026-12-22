@@ -646,7 +646,7 @@ func (cmd *command) externalConflictTool(c *client.ConflictDescription, mode str
 	}
 	parts, err := cmdsplit.Split(tool)
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("%w: %w", svn.ErrExternalProgram, err)
+		return nil, nil, false, svn.Wrap(svn.ErrExternalProgram, err.Error(), err)
 	}
 	if len(parts) == 0 {
 		return nil, nil, false, fmt.Errorf("%w", svn.NewError(svn.ErrExternalProgram, "No external conflict tool configured"))
@@ -660,13 +660,13 @@ func (cmd *command) handleExternalConflictError(ctx context.Context, mode string
 	}
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() < 0 {
-		return false, fmt.Errorf("%w: %w", svn.ErrExternalProgram, err)
+		return false, svn.Wrap(svn.ErrExternalProgram, err.Error(), err)
 	}
 	if mode == "launch" {
 		if exit.ExitCode() == 1 {
 			return true, nil
 		}
-		return false, fmt.Errorf("%w: %w", svn.ErrExternalProgram, err)
+		return false, svn.Wrap(svn.ErrExternalProgram, err.Error(), err)
 	}
 	fmt.Fprintf(cmd.stderr, "system('%s') returned %d\n", strings.Join(args, " "), exit.ExitCode()<<8)
 	return false, nil

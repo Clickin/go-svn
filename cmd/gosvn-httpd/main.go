@@ -23,6 +23,14 @@ import (
 	"github.com/otuschhoff/go-svn/server/userdb"
 )
 
+const (
+	maxRequestMiB          = 1 << 43
+	readHeaderTimeout      = 10 * time.Second
+	idleTimeout            = 60 * time.Second
+	shutdownTimeout        = 10 * time.Second
+	passwordReloadInterval = 2 * time.Second
+)
+
 func main() {
 	var h dav.Handler
 	showVersion := flag.Bool("version", false, "print program version and exit")
@@ -50,7 +58,7 @@ func main() {
 		return
 	}
 	h.Cache = buildCache()
-	if *maxReq >= 1<<43 {
+	if *maxReq >= maxRequestMiB {
 		log.Fatal("--max-request-size out of range")
 	}
 	h.MaxRequestSize = int64(*maxReq << 20)
@@ -63,12 +71,8 @@ func main() {
 	var passwords string
 	var verify func(string, string) bool
 	if *file != "" {
-		data, e := os.ReadFile(*file)
-		if e != nil {
-			log.Fatal(e)
-		}
-		passwords = string(data)
-		verify, e = reloadingVerifier(*file)
+		var e error
+		passwords, verify, e = reloadingVerifier(*file)
 		if e != nil {
 			log.Fatal(e)
 		}
@@ -134,15 +138,15 @@ func main() {
 	s := &http.Server{
 		Addr:              *addr,
 		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       *readTimeout,
 		WriteTimeout:      *writeTimeout,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       idleTimeout,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		_ = s.Shutdown(shutdownCtx)
 	}()
@@ -175,6 +179,8 @@ const realm = `Basic realm="Subversion Repository"`
 
 type challenge struct{ http.ResponseWriter }
 
+func (w challenge) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w challenge) WriteHeader(n int) {
 	if n == http.StatusForbidden {
 		w.Header().Set("WWW-Authenticate", realm)
@@ -183,30 +189,66 @@ func (w challenge) WriteHeader(n int) {
 	w.ResponseWriter.WriteHeader(n)
 }
 
-func reloadingVerifier(filePath string) (func(string, string) bool, error) {
+type passwordReloader struct {
+	filePath    string
+	mu          sync.RWMutex
+	modTime     time.Time
+	size        int64
+	lastChecked time.Time
+	verify      func(string, string) bool
+}
+
+func (r *passwordReloader) check(name, password string) bool {
+	now := time.Now()
+	r.mu.RLock()
+	fn := r.verify
+	stale := now.Sub(r.lastChecked) >= passwordReloadInterval
+	r.mu.RUnlock()
+	if stale {
+		fn = r.refresh(now)
+	}
+	return fn(name, password)
+}
+
+func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if now.Sub(r.lastChecked) < passwordReloadInterval {
+		return r.verify
+	}
+	r.lastChecked = now
+	st, statErr := os.Stat(r.filePath)
+	if statErr != nil || (st.ModTime().Equal(r.modTime) && st.Size() == r.size) {
+		return r.verify
+	}
+	if raw, readErr := os.ReadFile(r.filePath); readErr == nil {
+		r.verify = userdb.HTPasswdFile(string(raw))
+		r.modTime, r.size = st.ModTime(), st.Size()
+	}
+	return r.verify
+}
+
+// reloadingVerifier loads filePath once and hot-reloads it at most once per
+// passwordReloadInterval using a RWMutex fast path so concurrent requests do
+// not serialize on os.Stat.
+func reloadingVerifier(filePath string) (string, func(string, string) bool, error) {
 	info, err := os.Stat(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("stat password file: %w", err)
+		return "", nil, fmt.Errorf("stat password file: %w", err)
 	}
 	data, err := os.ReadFile(filePath) //nolint:gosec // operator-configured --password-file
 	if err != nil {
-		return nil, fmt.Errorf("read password file: %w", err)
+		return "", nil, fmt.Errorf("read password file: %w", err)
 	}
-	var mu sync.Mutex
-	modTime, size := info.ModTime(), info.Size()
-	verify := userdb.HTPasswdFile(string(data))
-	return func(name, password string) bool {
-		mu.Lock()
-		if st, statErr := os.Stat(filePath); statErr == nil && (st.ModTime() != modTime || st.Size() != size) {
-			if raw, readErr := os.ReadFile(filePath); readErr == nil { //nolint:gosec // operator-configured --password-file
-				verify = userdb.HTPasswdFile(string(raw))
-				modTime, size = st.ModTime(), st.Size()
-			}
-		}
-		fn := verify
-		mu.Unlock()
-		return fn(name, password)
-	}, nil
+	initial := string(data)
+	reloader := &passwordReloader{
+		filePath:    filePath,
+		modTime:     info.ModTime(),
+		size:        info.Size(),
+		lastChecked: time.Now(),
+		verify:      userdb.HTPasswdFile(initial),
+	}
+	return initial, reloader.check, nil
 }
 
 func basic(h dav.Handler, data string, require bool) http.Handler {

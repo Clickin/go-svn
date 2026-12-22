@@ -464,7 +464,7 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 		}
 		baton.Prompt.SSLServerTrust = func(_ context.Context, _ string, failures uint32, _ string, _ bool) (*auth.Credentials, error) {
 			if failures&^acceptedFailures != 0 {
-				return nil, fmt.Errorf("%w: server certificate has unaccepted failures", svn.ErrAuthnCredsUnavailable)
+				return nil, svn.NewError(svn.ErrAuthnCredsUnavailable, "server certificate has unaccepted failures")
 			}
 			return &auth.Credentials{Failures: failures}, nil
 		}

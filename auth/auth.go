@@ -122,11 +122,11 @@ func (baton *Baton) GetCredentialsAfter(ctx context.Context, kind Kind, realm, u
 		return nil, err
 	}
 	if credentials == nil {
-		return nil, fmt.Errorf("%w: %s for %q", svn.ErrAuthnProvidersExhausted, kind, realm)
+		return nil, svn.NewError(svn.ErrAuthnProvidersExhausted, fmt.Sprintf("%s for %q", kind, realm))
 	}
 	credentials.Kind, credentials.Realm = kind, realm
 	if containsCredentials(rejected, credentials) {
-		return nil, fmt.Errorf("%w: %s for %q", svn.ErrAuthnProvidersExhausted, kind, realm)
+		return nil, svn.NewError(svn.ErrAuthnProvidersExhausted, fmt.Sprintf("%s for %q", kind, realm))
 	}
 	return credentials, nil
 }
@@ -243,7 +243,7 @@ func (baton *Baton) prompt(ctx context.Context, kind Kind, realm, username strin
 			return baton.Prompt.SSLClientCertPassword(ctx, realm, maySave)
 		}
 	}
-	return nil, fmt.Errorf("%w: %s", svn.ErrAuthnNoProvider, kind)
+	return nil, svn.NewError(svn.ErrAuthnNoProvider, string(kind))
 }
 
 // DiskProvider reads and writes Subversion auth cache files.
@@ -308,7 +308,7 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 		return fmt.Errorf("write auth cache: %w", err)
 	}
 	if credentials == nil {
-		return fmt.Errorf("%w: nil credentials", svn.ErrAuthnCredsNotSaved)
+		return svn.NewError(svn.ErrAuthnCredsNotSaved, "nil credentials")
 	}
 	path, err := provider.cachePath(credentials.Kind, credentials.Realm)
 	if err != nil {
@@ -389,5 +389,5 @@ func (provider *DiskProvider) cachePath(kind Kind, realm string) (string, error)
 }
 
 func unavailable(kind Kind, realm string) error {
-	return fmt.Errorf("%w: %s for %q", svn.ErrAuthnCredsUnavailable, kind, realm)
+	return svn.NewError(svn.ErrAuthnCredsUnavailable, fmt.Sprintf("%s for %q", kind, realm))
 }
