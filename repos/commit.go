@@ -191,7 +191,7 @@ func (editor *commitEditor) OpenRoot(_ context.Context, revision svn.Revnum) (de
 		revision = editor.base
 	}
 	if editor.done || !revision.IsValid() || revision > editor.base {
-		return nil, fmt.Errorf("%w: invalid commit root revision", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid commit root revision")
 	}
 	// libsvn_repos/commit.c: open_root leaves existence checks to the edit.
 	basePath := cleanCommitPath(editor.options.BasePath)
@@ -223,7 +223,7 @@ func lockTokenContent(tokens map[string]string) []byte {
 
 func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 	if editor.done {
-		return fmt.Errorf("%w: commit editor complete", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "commit editor complete")
 	}
 	editor.done = true
 	info, err := editor.repository.CommitTxn(ctx, editor.transaction, editor.options)
@@ -542,7 +542,7 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 		return err
 	}
 	if !bytes.Equal(digest.Sum(nil), checksum.Digest) {
-		return fmt.Errorf("%w: result checksum", svn.ErrChecksumMismatch)
+		return svn.NewError(svn.ErrChecksumMismatch, "result checksum")
 	}
 	return nil
 }
@@ -603,7 +603,7 @@ func (editor *commitEditor) copySourcePath(value string) (string, error) {
 		return "/", nil
 	}
 	if !strings.HasPrefix(value, root+"/") {
-		return "", fmt.Errorf("%w: copy source is outside repository", svn.ErrRAIllegalURL)
+		return "", svn.NewError(svn.ErrRAIllegalURL, "copy source is outside repository")
 	}
 	// libsvn_repos/commit.c: add_file_or_directory decodes the URL once.
 	rel, err := svnpath.URIDecode(strings.TrimPrefix(value, root))

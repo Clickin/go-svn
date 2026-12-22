@@ -9,7 +9,6 @@ import (
 	"maps"
 	"path"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -165,7 +164,7 @@ func (repository *Repository) applyLoadUUID(ctx context.Context, uuid string, ac
 	if filesystem, ok := repository.fs.(*fsfs.FS); ok {
 		return filesystem.SetUUID(ctx, uuid)
 	}
-	return fmt.Errorf("%w: filesystem does not support changing UUID", svn.ErrFSUnsupportedFormat)
+	return svn.NewError(svn.ErrFSUnsupportedFormat, "filesystem does not support changing UUID")
 }
 
 // Youngest returns the most recently committed revision number.
@@ -969,7 +968,7 @@ func svnChanges(changes map[string]fs.PathChange) []svn.ChangedPath {
 		}
 		result = append(result, svn.ChangedPath{Path: change.Path, Action: action, CopyfromPath: change.CopyFromPath, CopyfromRev: change.CopyFromRev, NodeKind: change.NodeKind, TextModified: tristate(change.TextModified), PropsModified: tristate(change.PropsModified)})
 	}
-	sort.Slice(result, func(left, right int) bool { return result[left].Path < result[right].Path })
+	slices.SortFunc(result, func(left, right svn.ChangedPath) int { return strings.Compare(left.Path, right.Path) })
 	return result
 }
 

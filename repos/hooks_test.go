@@ -45,7 +45,7 @@ func TestCommitHooks(t *testing.T) {
 	}
 	t.Run("pre-commit veto removes transaction", func(t *testing.T) {
 		repositoryPath := filepath.Join(t.TempDir(), "repository")
-		repository, err := Create(context.Background(), repositoryPath, CreateOptions{Format: 8})
+		repository, err := Create(t.Context(), repositoryPath, CreateOptions{Format: 8})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,7 +62,7 @@ func TestCommitHooks(t *testing.T) {
 
 	t.Run("arguments environment and post warning", func(t *testing.T) {
 		repositoryPath := filepath.Join(t.TempDir(), "repository")
-		repository, err := Create(context.Background(), repositoryPath, CreateOptions{Format: 8})
+		repository, err := Create(t.Context(), repositoryPath, CreateOptions{Format: 8})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +84,7 @@ func TestCommitHooks(t *testing.T) {
 		if info == nil || !strings.Contains(info.PostCommitError, "post-warning") {
 			t.Fatalf("commit info = %#v", info)
 		}
-		if youngest, err := repository.Youngest(context.Background()); err != nil || youngest != 1 {
+		if youngest, err := repository.Youngest(t.Context()); err != nil || youngest != 1 {
 			t.Fatalf("youngest = %d, error = %v", youngest, err)
 		}
 	})

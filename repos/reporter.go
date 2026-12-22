@@ -193,7 +193,7 @@ func (b *Report) FinishReport(ctx context.Context) (err error) {
 	}
 	info := b.paths.lookahead
 	if info == nil || info.name != b.target || info.link != "" || !info.rev.IsValid() {
-		return fmt.Errorf("%w: invalid top-level report", svn.ErrReposBadRevisionReport)
+		return svn.NewError(svn.ErrReposBadRevisionReport, "invalid top-level report")
 	}
 	rev := info.rev
 	if err = b.paths.advance(); err != nil {
@@ -201,7 +201,7 @@ func (b *Report) FinishReport(ctx context.Context) (err error) {
 	}
 	if next := b.paths.lookahead; next != nil && next.name == b.target {
 		if b.target == "" {
-			return fmt.Errorf("%w: two top-level reports with no target", svn.ErrReposBadRevisionReport)
+			return svn.NewError(svn.ErrReposBadRevisionReport, "two top-level reports with no target")
 		}
 		if err = b.paths.advance(); err != nil {
 			return err

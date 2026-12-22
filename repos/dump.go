@@ -120,6 +120,9 @@ func writeDumpRevisionHeader(writer io.Writer, revision svn.Revnum, propertyData
 }
 
 func collectDumpSnapshot(ctx context.Context, root fs.Root, directoryPath string, changes map[string]fs.PathChange) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	entries, err := root.DirEntries(ctx, directoryPath)
 	if err != nil {
 		return err

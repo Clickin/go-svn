@@ -14,11 +14,14 @@ import (
 
 // libsvn_repos/reporter.c (1.15.0): svn_repos_begin_report3 uses a
 // 1,000,000-byte svn_spillbuf. Keep the prefix in memory and spill the tail.
+const reportSpillLimit = 1_000_000
+
 type reportStream struct {
 	memory    bytes.Buffer
 	file      *os.File
 	writer    *bufio.Writer
 	reader    *bufio.Reader
+	scratch   []byte
 	remaining int64
 	maxField  uint64
 	lookahead *pathInfo
@@ -26,7 +29,7 @@ type reportStream struct {
 
 func (s *reportStream) Write(p []byte) (int, error) {
 	if s.file == nil {
-		if len(p) <= 1_000_000-s.memory.Len() {
+		if len(p) <= reportSpillLimit-s.memory.Len() {
 			n, _ := s.memory.Write(p) // bytes.Buffer.Write always returns a nil error.
 			return n, nil
 		}
@@ -130,7 +133,11 @@ func (s *reportStream) advance() error {
 		if n > s.maxField {
 			return svn.ErrReposBadRevisionReport
 		}
-		data := make([]byte, n)
+		size := int(n) //nolint:gosec // G115: bounded by s.maxField, which tracks Go string lengths written to this stream.
+		if cap(s.scratch) < size {
+			s.scratch = make([]byte, size)
+		}
+		data := s.scratch[:size]
 		if _, err := io.ReadFull(r, data); err != nil {
 			return err
 		}

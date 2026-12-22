@@ -149,11 +149,11 @@ func (s *loadState) handleRecord(ctx context.Context, record dumpRecord) error {
 		return s.beginRevision(ctx, record)
 	case record.headers["Node-path"] != "":
 		if s.version == 0 || s.current == nil || s.current.transaction == nil {
-			return fmt.Errorf("%w: node record outside a revision", svn.ErrMalformedFile)
+			return svn.NewError(svn.ErrMalformedFile, "node record outside a revision")
 		}
 		return s.repo.applyLoadNode(ctx, s.current, record, s.parentDir, s.revisionMap)
 	default:
-		return fmt.Errorf("%w: unknown dump record", svn.ErrMalformedFile)
+		return svn.NewError(svn.ErrMalformedFile, "unknown dump record")
 	}
 }
 
@@ -252,7 +252,7 @@ func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadR
 		return svn.NewError(svn.ErrIncompleteData, "node content is truncated")
 	}
 	if propertyLength+textLength != len(record.content) {
-		return fmt.Errorf("%w: node content lengths do not match Content-length", svn.ErrMalformedFile)
+		return svn.NewError(svn.ErrMalformedFile, "node content lengths do not match Content-length")
 	}
 	if propertyLength != 0 {
 		if err := applyLoadProps(ctx, revision.root, nodePath, record.content[:propertyLength], record.headers["Prop-delta"] == "true"); err != nil {
@@ -268,7 +268,7 @@ func (repository *Repository) applyLoadNode(ctx context.Context, revision *loadR
 func applyLoadAction(ctx context.Context, revision *loadRevision, nodePath, action string, headers map[string]string, parentDir string, revisions map[svn.Revnum]svn.Revnum) error {
 	switch action {
 	case "":
-		return fmt.Errorf("%w: node action is missing", svn.ErrMalformedFile)
+		return svn.NewError(svn.ErrMalformedFile, "node action is missing")
 	case "delete":
 		if err := revision.root.Delete(ctx, nodePath); err != nil {
 			return fmt.Errorf("delete %s: %w", nodePath, err)
@@ -313,7 +313,7 @@ func applyLoadAdd(ctx context.Context, revision *loadRevision, nodePath string, 
 			return fmt.Errorf("mkfile %s: %w", nodePath, err)
 		}
 	case svn.NodeNone, svn.NodeUnknown, svn.NodeSymlink:
-		return fmt.Errorf("%w: node kind is missing", svn.ErrMalformedFile)
+		return svn.NewError(svn.ErrMalformedFile, "node kind is missing")
 	}
 	return nil
 }
@@ -323,12 +323,12 @@ func parseCopyFromHeaders(headers map[string]string, revisions map[svn.Revnum]sv
 	revValue := headers["Node-copyfrom-rev"]
 	if revValue == "" {
 		if copyPathValue != "" {
-			return svn.InvalidRevnum, "", fmt.Errorf("%w: copyfrom revision is missing", svn.ErrMalformedFile)
+			return svn.InvalidRevnum, "", svn.NewError(svn.ErrMalformedFile, "copyfrom revision is missing")
 		}
 		return svn.InvalidRevnum, "", nil
 	}
 	if copyPathValue == "" {
-		return svn.InvalidRevnum, "", fmt.Errorf("%w: copyfrom path is missing", svn.ErrMalformedFile)
+		return svn.InvalidRevnum, "", svn.NewError(svn.ErrMalformedFile, "copyfrom path is missing")
 	}
 	parsed, err := strconv.ParseInt(revValue, 10, 64)
 	if err != nil || parsed < 0 {
@@ -485,7 +485,7 @@ func readDumpHeader(reader *bufio.Reader, headers map[string]string) (bool, erro
 		return false, fmt.Errorf("%w: invalid dump header %q", svn.ErrMalformedFile, line)
 	}
 	if len(headers) >= maxDumpHeaders {
-		return false, fmt.Errorf("%w: too many dump headers", svn.ErrMalformedFile)
+		return false, svn.NewError(svn.ErrMalformedFile, "too many dump headers")
 	}
 	headers[name] = value
 	if err != nil {
@@ -525,7 +525,7 @@ func joinLoadPath(parentDir, value string) (string, error) {
 	}
 	joined := path.Join(parentDir, value)
 	if parentDir != "/" && joined != parentDir && !strings.HasPrefix(joined, strings.TrimSuffix(parentDir, "/")+"/") {
-		return "", fmt.Errorf("%w: node path escapes load parent", svn.ErrMalformedFile)
+		return "", svn.NewError(svn.ErrMalformedFile, "node path escapes load parent")
 	}
 	return joined, nil
 }
@@ -544,7 +544,7 @@ func dumpLength(headers map[string]string, name string) (int, error) {
 
 func parseDumpProperties(data []byte, incremental bool, base svn.Props) (svn.Props, error) {
 	if !bytes.HasSuffix(data, []byte("PROPS-END\n")) {
-		return nil, fmt.Errorf("%w: property block has no PROPS-END", svn.ErrMalformedFile)
+		return nil, svn.NewError(svn.ErrMalformedFile, "property block has no PROPS-END")
 	}
 	converted := append([]byte(nil), data[:len(data)-len("PROPS-END\n")]...)
 	converted = append(converted, "END\n"...)
