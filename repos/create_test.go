@@ -1,7 +1,6 @@
 package repos
 
 import (
-	"context"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -19,11 +18,11 @@ func TestCreateReferenceCompatibility(t *testing.T) {
 	for _, format := range []int{6, 7, 8} {
 		t.Run(fmt.Sprintf("format%d", format), func(t *testing.T) {
 			repositoryPath := filepath.Join(t.TempDir(), "repository")
-			repository, err := Create(context.Background(), repositoryPath, CreateOptions{Format: format, ShardSize: 1000})
+			repository, err := Create(t.Context(), repositoryPath, CreateOptions{Format: format, ShardSize: 1000})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if youngest, err := repository.Youngest(context.Background()); err != nil || youngest != 0 {
+			if youngest, err := repository.Youngest(t.Context()); err != nil || youngest != 0 {
 				t.Fatalf("youngest = %d, error = %v", youngest, err)
 			}
 			verify, verifyErr := testutil.SVNCommand(t.Context(), svnadmin, "verify", repositoryPath)

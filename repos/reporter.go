@@ -289,7 +289,7 @@ func (b *Report) validateRoot(sk, tk svn.NodeKind) error {
 		return fmt.Errorf("%w: target %q does not exist", svn.ErrFSPathSyntax, b.dest)
 	}
 	if sk != svn.NodeDir || tk != svn.NodeDir {
-		return fmt.Errorf("%w: cannot replace a directory from within", svn.ErrFSPathSyntax)
+		return svn.NewError(svn.ErrFSPathSyntax, "cannot replace a directory from within")
 	}
 	return nil
 }

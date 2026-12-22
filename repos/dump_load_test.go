@@ -3,7 +3,6 @@ package repos
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"os/exec"
@@ -73,7 +72,7 @@ func TestLoadFixturesAllWritableFormats(t *testing.T) {
 		for _, fixture := range fixtures {
 			t.Run(filepath.Base(fixture)+"-format"+strconv.Itoa(format), func(t *testing.T) {
 				repositoryPath := filepath.Join(t.TempDir(), "repository")
-				repository, err := Create(context.Background(), repositoryPath, CreateOptions{Format: format})
+				repository, err := Create(t.Context(), repositoryPath, CreateOptions{Format: format})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -91,18 +90,18 @@ func TestDumpLoadsWithSVNAdmin(t *testing.T) {
 		t.Skip("svnadmin is not installed")
 	}
 	sourcePath := filepath.Join(t.TempDir(), "source")
-	source, err := Create(context.Background(), sourcePath, CreateOptions{Format: 8})
+	source, err := Create(t.Context(), sourcePath, CreateOptions{Format: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer testutil.Close(t, source)
 	loadDumpFixture(t, source, filepath.Join("..", "testdata", "repos", "basic.dump"))
-	revisionZero, err := source.RevisionProps(context.Background(), 0)
+	revisionZero, err := source.RevisionProps(t.Context(), 0)
 	if err != nil || string(revisionZero["svn:date"]) != "2020-01-01T00:00:00.000000Z\n" {
 		t.Fatalf("revision zero properties = %v, error = %v", revisionZero, err)
 	}
 	var fulltextDump bytes.Buffer
-	if dumpErr := source.Dump(context.Background(), &fulltextDump, DumpOptions{}); dumpErr != nil {
+	if dumpErr := source.Dump(t.Context(), &fulltextDump, DumpOptions{}); dumpErr != nil {
 		t.Fatal(dumpErr)
 	}
 	referenceDump, err := dumpCommand(t, svnadmin, "dump", "--quiet", sourcePath).Output()
@@ -113,31 +112,31 @@ func TestDumpLoadsWithSVNAdmin(t *testing.T) {
 		t.Fatalf("dump differs from svnadmin output\nGo dump:\n%s\nReference dump:\n%s", fulltextDump.Bytes(), referenceDump)
 	}
 	var rangeDump bytes.Buffer
-	if dumpErr := source.Dump(context.Background(), &rangeDump, DumpOptions{StartRevision: 3, EndRevision: 3}); dumpErr != nil {
+	if dumpErr := source.Dump(t.Context(), &rangeDump, DumpOptions{StartRevision: 3, EndRevision: 3}); dumpErr != nil {
 		t.Fatal(dumpErr)
 	}
 	rangeTargetPath := filepath.Join(t.TempDir(), "range-target")
-	rangeTarget, err := Create(context.Background(), rangeTargetPath, CreateOptions{Format: 8})
+	rangeTarget, err := Create(t.Context(), rangeTargetPath, CreateOptions{Format: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer testutil.Close(t, rangeTarget)
-	if err := rangeTarget.Load(context.Background(), bytes.NewReader(rangeDump.Bytes()), LoadOptions{}); err != nil {
+	if err := rangeTarget.Load(t.Context(), bytes.NewReader(rangeDump.Bytes()), LoadOptions{}); err != nil {
 		t.Fatalf("load non-incremental range: %v", err)
 	}
 	verifyRepository(t, svnadmin, rangeTargetPath)
 	for _, useDeltas := range []bool{false, true} {
 		var dump bytes.Buffer
-		if err := source.Dump(context.Background(), &dump, DumpOptions{UseDeltas: useDeltas}); err != nil {
+		if err := source.Dump(t.Context(), &dump, DumpOptions{UseDeltas: useDeltas}); err != nil {
 			t.Fatal(err)
 		}
 		goTargetPath := filepath.Join(t.TempDir(), "go-target")
-		goTarget, err := Create(context.Background(), goTargetPath, CreateOptions{Format: 8})
+		goTarget, err := Create(t.Context(), goTargetPath, CreateOptions{Format: 8})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer testutil.Close(t, goTarget)
-		if err := goTarget.Load(context.Background(), bytes.NewReader(dump.Bytes()), LoadOptions{UUID: UUIDForce}); err != nil {
+		if err := goTarget.Load(t.Context(), bytes.NewReader(dump.Bytes()), LoadOptions{UUID: UUIDForce}); err != nil {
 			t.Fatalf("Go load (deltas=%t): %v", useDeltas, err)
 		}
 		verifyRepository(t, svnadmin, goTargetPath)
