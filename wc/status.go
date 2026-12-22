@@ -9,7 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -158,7 +158,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	for relpath := range statuses {
 		paths = append(paths, relpath)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	for _, relpath := range paths {
 		status := statuses[relpath]
 		if !options.Verbose && options.ShowUpdates && (relpath != targetRelpath || targetBelowDelete) && status.NodeStatus == StatusDeleted && !status.Conflicted && status.RepositoryStatus == StatusNone {

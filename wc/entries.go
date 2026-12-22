@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -326,7 +326,7 @@ func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[
 			names = append(names, name)
 		}
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for _, name := range names {
 		e := entries[name]
 		child := svnpath.RelpathJoin(rel, name)

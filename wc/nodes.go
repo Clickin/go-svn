@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -140,7 +140,7 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 			paths = append(paths, victimPath)
 		}
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	for i, relpath := range paths {
 		if relpath == root.RelativePath || i > 0 && paths[i-1] == relpath {
 			continue

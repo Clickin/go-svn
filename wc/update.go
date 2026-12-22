@@ -1,13 +1,13 @@
 package wc
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -476,7 +476,7 @@ func (database *Database) pruneDepth(ctx context.Context, target string, depth s
 	if err := transaction.Commit(); err != nil {
 		return err
 	}
-	sort.Slice(candidates, func(left, right int) bool { return len(candidates[left]) < len(candidates[right]) })
+	slices.SortFunc(candidates, func(left, right string) int { return cmp.Compare(len(left), len(right)) })
 	removed := make([]string, 0, len(candidates))
 	for _, relpath := range candidates {
 		nested := false

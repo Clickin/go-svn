@@ -4,11 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
+	"slices"
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
+)
+
+// WC-NG ACTUAL_NODE conflict_data skeleton tags (libsvn_wc/conflicts.c).
+const (
+	conflictSchemeSVN = "subversion"
+	conflictKindText  = "text"
+	conflictKindProp  = "prop"
+	conflictKindTree  = "tree"
 )
 
 type Conflict struct {
@@ -65,10 +73,10 @@ func decodeActualColumns(properties []byte, oldPath, newPath, workingPath, prope
 			}
 			conflict.Data = parsed
 			decodeConflictRecords(parsed, conflict)
-			if len(parsed.Children) == 2 {
+			if len(parsed.Children) == 2 && parsed.Children[0] != nil {
 				header := parsed.Children[0].Children
-				if len(header) == 2 && len(header[1].Children) == 2 {
-					conflict.Operation = string(header[0].Atom)
+				if len(header) == 2 && header[1] != nil && len(header[1].Children) == 2 {
+					conflict.Operation = skelAtom(header[0])
 					conflict.Left = conflictVersion(header[1].Children[0])
 					conflict.Right = conflictVersion(header[1].Children[1])
 				}
@@ -79,61 +87,72 @@ func decodeActualColumns(properties []byte, oldPath, newPath, workingPath, prope
 	return actual, nil
 }
 
+// skelAtom returns node's atom string, or "" when node is nil or a list.
+func skelAtom(node *skel.Node) string {
+	if node == nil || !node.IsAtom() {
+		return ""
+	}
+	return string(node.Atom)
+}
+
 func conflictVersion(node *skel.Node) ConflictVersion {
-	fields := node.Children
-	if len(fields) < 6 || string(fields[0].Atom) != "subversion" {
+	if node == nil {
 		return ConflictVersion{}
 	}
-	rev, err := strconv.ParseInt(string(fields[4].Atom), 10, 64)
+	fields := node.Children
+	if len(fields) < 6 || skelAtom(fields[0]) != conflictSchemeSVN {
+		return ConflictVersion{}
+	}
+	rev, err := strconv.ParseInt(skelAtom(fields[4]), 10, 64)
 	if err != nil {
 		return ConflictVersion{}
 	}
-	kind, _ := svn.ParseNodeKind(string(fields[len(fields)-1].Atom))
-	return ConflictVersion{Root: string(fields[1].Atom), UUID: string(fields[2].Atom), Path: string(fields[3].Atom), Revision: svn.Revnum(rev), Kind: kind}
+	kind, _ := svn.ParseNodeKind(skelAtom(fields[len(fields)-1]))
+	return ConflictVersion{Root: skelAtom(fields[1]), UUID: skelAtom(fields[2]), Path: skelAtom(fields[3]), Revision: svn.Revnum(rev), Kind: kind}
 }
 
 func decodeConflictRecords(node *skel.Node, conflict *Conflict) {
 	if node == nil || !node.IsList() {
 		return
 	}
-	if len(node.Children) > 0 && node.Children[0].IsAtom() {
-		switch string(node.Children[0].Atom) {
-		case "text":
-			conflict.Text = true
-			if len(node.Children) > 1 && node.Children[1].IsList() && len(node.Children[1].Children) >= 3 {
-				markers := node.Children[1].Children
-				conflict.OldPath = string(markers[0].Atom)
-				conflict.WorkingPath = string(markers[1].Atom)
-				conflict.NewPath = string(markers[2].Atom)
-			}
-		case "prop":
-			conflict.Property = true
-			if len(node.Children) >= 6 {
-				if skel.IsValidProplist(node.Children[3]) && skel.IsValidProplist(node.Children[5]) {
-					conflict.propertyBase, _ = skel.ProplistToProps(node.Children[3])
-					conflict.propertyIncoming, _ = skel.ProplistToProps(node.Children[5])
-				}
-			}
-			if len(node.Children) > 2 {
-				for _, name := range node.Children[2].Children {
-					conflict.PropertyNames = append(conflict.PropertyNames, string(name.Atom))
-				}
-			}
-			if len(node.Children) > 1 && node.Children[1].IsList() && len(node.Children[1].Children) > 0 {
-				conflict.PropertyPath = string(node.Children[1].Children[0].Atom)
-			}
-		case "tree":
-			conflict.Tree = true
-			if len(node.Children) >= 4 {
-				conflict.TreeReason = string(node.Children[2].Atom)
-				conflict.TreeAction = string(node.Children[3].Atom)
-			}
+	if len(node.Children) == 0 || node.Children[0] == nil || !node.Children[0].IsAtom() {
+		for _, child := range node.Children {
+			decodeConflictRecords(child, conflict)
 		}
-		// Marker paths and property lists are data, not nested conflict records.
 		return
 	}
-	for _, child := range node.Children {
-		decodeConflictRecords(child, conflict)
+	// Marker paths and property lists are data, not nested conflict records.
+	switch string(node.Children[0].Atom) {
+	case conflictKindText:
+		conflict.Text = true
+		if len(node.Children) > 1 && node.Children[1] != nil && node.Children[1].IsList() && len(node.Children[1].Children) >= 3 {
+			markers := node.Children[1].Children
+			conflict.OldPath = skelAtom(markers[0])
+			conflict.WorkingPath = skelAtom(markers[1])
+			conflict.NewPath = skelAtom(markers[2])
+		}
+	case conflictKindProp:
+		conflict.Property = true
+		if len(node.Children) >= 6 && skel.IsValidProplist(node.Children[3]) && skel.IsValidProplist(node.Children[5]) {
+			conflict.propertyBase, _ = skel.ProplistToProps(node.Children[3])
+			conflict.propertyIncoming, _ = skel.ProplistToProps(node.Children[5])
+		}
+		if len(node.Children) > 2 && node.Children[2] != nil && node.Children[2].IsList() {
+			names := node.Children[2].Children
+			conflict.PropertyNames = slices.Grow(conflict.PropertyNames, len(names))
+			for _, name := range names {
+				conflict.PropertyNames = append(conflict.PropertyNames, skelAtom(name))
+			}
+		}
+		if len(node.Children) > 1 && node.Children[1] != nil && node.Children[1].IsList() && len(node.Children[1].Children) > 0 {
+			conflict.PropertyPath = skelAtom(node.Children[1].Children[0])
+		}
+	case conflictKindTree:
+		conflict.Tree = true
+		if len(node.Children) >= 4 {
+			conflict.TreeReason = skelAtom(node.Children[2])
+			conflict.TreeAction = skelAtom(node.Children[3])
+		}
 	}
 }
 
@@ -147,7 +166,7 @@ func parseProperties(data []byte) (svn.Props, error) {
 	}
 	properties, err := skel.ProplistToProps(parsed)
 	if err != nil {
-		return nil, svn.Wrap(svn.ErrWCCorrupt, fmt.Sprintf("%s: %s", svn.ErrWCCorrupt, err), err)
+		return nil, svn.Wrap(svn.ErrWCCorrupt, "properties skeleton: "+err.Error(), err)
 	}
 	return properties, nil
 }
