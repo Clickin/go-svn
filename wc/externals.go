@@ -30,7 +30,7 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	var modified *Info
 	if info, err := database.Info(ctx, targetPath); err == nil {
 		if !info.FileExternal {
-			return fmt.Errorf("%w: The file external '%s' cannot overwrite a versioned node", svn.ErrWCObstructedUpdate, targetPath)
+			return svn.NewError(svn.ErrWCObstructedUpdate, fmt.Sprintf("The file external '%s' cannot overwrite a versioned node", targetPath))
 		}
 		st, err := database.statusForInfo(ctx, info)
 		if err != nil {
@@ -319,7 +319,7 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 		if operative != "" {
 			external.Operative, err = svn.ParseRevision(operative)
 			if err != nil {
-				return nil, fmt.Errorf("%w: external operative revision: %w", svn.ErrWCCorrupt, err)
+				return nil, svn.Wrap(svn.ErrWCCorrupt, "external operative revision: "+err.Error(), err)
 			}
 			if external.Operative.Kind == svn.RevisionNumber {
 				external.OperativeRevision = external.Operative.Number
@@ -332,7 +332,7 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 		if peg != "" {
 			external.Peg, err = svn.ParseRevision(peg)
 			if err != nil {
-				return nil, fmt.Errorf("%w: external peg revision: %w", svn.ErrWCCorrupt, err)
+				return nil, svn.Wrap(svn.ErrWCCorrupt, "external peg revision: "+err.Error(), err)
 			}
 			if external.Peg.Kind == svn.RevisionNumber {
 				external.PegRevision = external.Peg.Number
@@ -344,7 +344,7 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 		}
 		external.Kind, err = svn.ParseNodeKind(kind)
 		if err != nil {
-			return nil, fmt.Errorf("%w: external kind: %w", svn.ErrWCCorrupt, err)
+			return nil, svn.Wrap(svn.ErrWCCorrupt, "external kind: "+err.Error(), err)
 		}
 		result = append(result, external)
 	}
@@ -401,7 +401,7 @@ func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 				return nil
 			}
 		}
-		return fmt.Errorf("%w: %s has local modifications", svn.ErrClientModified, s.Path)
+		return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", s.Path))
 	})
 	closeErr := nested.Close()
 	if err != nil {
@@ -455,7 +455,7 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 				return statusErr
 			}
 			if status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted {
-				return fmt.Errorf("%w: modified file external %s", svn.ErrWCLeftLocalMod, targetPath)
+				return svn.NewError(svn.ErrWCLeftLocalMod, fmt.Sprintf("modified file external %s", targetPath))
 			}
 		}
 		if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND file_external=1`, database.wcID, external.LocalPath); err != nil {

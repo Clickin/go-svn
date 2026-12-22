@@ -420,7 +420,7 @@ func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e
 	parentRel := nullableParent(rel, dir)
 	path, ok := svnpath.URISkipAncestor(db.repository.Root, e["url"])
 	if !ok {
-		return parent, fmt.Errorf("%w: %s", svn.ErrWCCorrupt, e["url"])
+		return parent, svn.NewError(svn.ErrWCCorrupt, e["url"])
 	}
 	if e["file-external"] != "" {
 		parts := strings.SplitN(e["file-external"], ":", 3)
@@ -529,7 +529,7 @@ func (u *entriesUpgrade) node(ctx context.Context, admin *os.Root, rel string, e
 					return err
 				}
 				if suffix == "base" && e["checksum"] != "" && !strings.EqualFold(e["checksum"], svn.Sum(svn.ChecksumMD5, data).Hex()) {
-					return fmt.Errorf("%w: %s", svn.ErrChecksumMismatch, rel)
+					return svn.NewError(svn.ErrChecksumMismatch, rel)
 				}
 				hash, err := db.installPristineBytes(ctx, data)
 				if err != nil {

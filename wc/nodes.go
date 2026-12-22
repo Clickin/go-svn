@@ -345,7 +345,7 @@ func (database *Database) readNode(ctx context.Context, table, relpath string) (
 		err = scanNode(database.sql.QueryRowContext(ctx, query, database.wcID, relpath), row)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: %s", svn.ErrWCPathNotFound, relpath)
+		return nil, svn.NewError(svn.ErrWCPathNotFound, relpath)
 	}
 	if err != nil {
 		return nil, err
@@ -415,13 +415,13 @@ func (database *Database) resolveLowerBase(ctx context.Context, current, base *n
 func (database *Database) buildBaseNodeInfo(current, base, metadata *nodeRow, actual *actualRow) (*Info, error) {
 	kind, err := svn.ParseNodeKind(metadata.kind)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrWCCorrupt, err)
+		return nil, svn.Wrap(svn.ErrWCCorrupt, err.Error(), err)
 	}
 	depth := svn.DepthInfinity
 	if metadata.depth != "" {
 		depth, err = svn.ParseDepth(metadata.depth)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", svn.ErrWCCorrupt, err)
+			return nil, svn.Wrap(svn.ErrWCCorrupt, err.Error(), err)
 		}
 	}
 	workingProps, baseProps, copied, err := decodeLayerProperties(current, base, metadata, actual)
@@ -451,7 +451,7 @@ func (database *Database) buildBaseNodeInfo(current, base, metadata *nodeRow, ac
 	if metadata.checksum != "" {
 		checksum, parseErr := svn.ParseChecksum(metadata.checksum)
 		if parseErr != nil {
-			return nil, fmt.Errorf("%w: %w", svn.ErrWCCorrupt, parseErr)
+			return nil, svn.Wrap(svn.ErrWCCorrupt, parseErr.Error(), parseErr)
 		}
 		info.Checksum = &checksum
 	}

@@ -249,7 +249,7 @@ func (editor *updateEditor) conflictHeader(name string, base svn.Revnum, left, r
 
 func (database *Database) storeConflict(ctx context.Context, relpath string, conflict, record *skel.Node) error {
 	if len(conflict.Children) != 2 || !conflict.Children[1].IsList() {
-		return fmt.Errorf("%w: invalid conflict skeleton", svn.ErrWCCorrupt)
+		return svn.NewError(svn.ErrWCCorrupt, "invalid conflict skeleton")
 	}
 	conflict.Children[1].Children = append(conflict.Children[1].Children, record)
 	serialized, err := conflict.MarshalBinary()

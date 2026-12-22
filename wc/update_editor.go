@@ -1,6 +1,7 @@
 package wc
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,7 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -134,7 +135,7 @@ type updateWindows struct {
 
 func NewUpdateEditor(ctx context.Context, database *Database, anchorPath string, options UpdateOptions) (delta.Editor, error) {
 	if database == nil || !database.writable {
-		return nil, fmt.Errorf("%w: writable working copy required", svn.ErrWCNotLocked)
+		return nil, svn.NewError(svn.ErrWCNotLocked, "writable working copy required")
 	}
 	anchor, err := database.localRelpath(anchorPath)
 	if err != nil {
@@ -148,7 +149,7 @@ func NewUpdateEditor(ctx context.Context, database *Database, anchorPath string,
 		var ok bool
 		repositoryBase, ok = svnpath.URISkipAncestor(database.repository.Root, options.SwitchURL)
 		if !ok {
-			return nil, fmt.Errorf("%w: %s", svn.ErrWCInvalidSwitch, options.SwitchURL)
+			return nil, svn.NewError(svn.ErrWCInvalidSwitch, options.SwitchURL)
 		}
 	}
 	if _, err := database.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
@@ -211,7 +212,7 @@ func (editor *updateEditor) retireFileExternal(ctx context.Context, name string)
 
 func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 	if editor.aborted {
-		return fmt.Errorf("%w: update was aborted", svn.ErrCancelled)
+		return svn.NewError(svn.ErrCancelled, "update was aborted")
 	}
 	if err := editor.bumpRevisions(ctx); err != nil {
 		editor.rollback(ctx)
@@ -487,7 +488,7 @@ func (editor *updateEditor) copySourceNode(ctx context.Context, source *delta.Co
 		var ok bool
 		repositoryPath, ok = svnpath.URISkipAncestor(editor.database.repository.Root, repositoryPath)
 		if !ok {
-			return nil, fmt.Errorf("%w: %s", svn.ErrRAIllegalURL, source.Path)
+			return nil, svn.NewError(svn.ErrRAIllegalURL, source.Path)
 		}
 	}
 	repositoryPath = strings.TrimPrefix(repositoryPath, "/")
@@ -554,9 +555,11 @@ func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editor
 	for repositoryPath := range byPath {
 		paths = append(paths, repositoryPath)
 	}
-	sort.Slice(paths, func(left, right int) bool {
-		leftDepth, rightDepth := strings.Count(paths[left], "/"), strings.Count(paths[right], "/")
-		return leftDepth < rightDepth || leftDepth == rightDepth && paths[left] < paths[right]
+	slices.SortFunc(paths, func(left, right string) int {
+		if c := cmp.Compare(strings.Count(left, "/"), strings.Count(right, "/")); c != 0 {
+			return c
+		}
+		return cmp.Compare(left, right)
 	})
 	for _, repositoryPath := range paths {
 		row := byPath[repositoryPath]
@@ -1149,11 +1152,11 @@ func validateEditorPath(name string) error {
 		return nil
 	}
 	if strings.ContainsAny(name, "\\\x00") || path.IsAbs(name) || path.Clean(name) != name {
-		return fmt.Errorf("%w: unsafe editor path %q", svn.ErrBadFilename, name)
+		return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("unsafe editor path %q", name))
 	}
 	for _, component := range strings.Split(name, "/") {
 		if component == ".." || strings.EqualFold(component, ".svn") {
-			return fmt.Errorf("%w: unsafe editor path %q", svn.ErrBadFilename, name)
+			return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("unsafe editor path %q", name))
 		}
 	}
 	return nil

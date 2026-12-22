@@ -2,7 +2,6 @@ package wc
 
 import (
 	"context"
-	"fmt"
 	"path"
 	"strings"
 
@@ -17,7 +16,7 @@ type WCLock struct {
 
 func (database *Database) AcquireLock(ctx context.Context, targetPath string, levels int) (*WCLock, error) {
 	if !database.writable {
-		return nil, fmt.Errorf("%w: database is read-only", svn.ErrWCNotLocked)
+		return nil, svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
@@ -42,7 +41,7 @@ func (database *Database) AcquireLock(ctx context.Context, targetPath string, le
 		}
 		if lockCovers(existing, existingLevels, relpath) || lockCovers(relpath, levels, existing) {
 			rows.Close()
-			return nil, fmt.Errorf("%w: %s", svn.ErrWCLocked, targetPath)
+			return nil, svn.NewError(svn.ErrWCLocked, targetPath)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -53,7 +52,7 @@ func (database *Database) AcquireLock(ctx context.Context, targetPath string, le
 		return nil, err
 	}
 	if _, err := transaction.ExecContext(ctx, `INSERT INTO WC_LOCK (wc_id, local_dir_relpath, locked_levels) VALUES (?, ?, ?)`, database.wcID, relpath, levels); err != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrWCLocked, err)
+		return nil, svn.Wrap(svn.ErrWCLocked, err.Error(), err)
 	}
 	if err := transaction.Commit(); err != nil {
 		return nil, err
@@ -70,7 +69,7 @@ func (lock *WCLock) Release(ctx context.Context) error {
 		return err
 	}
 	if affected, _ := result.RowsAffected(); affected == 0 {
-		return fmt.Errorf("%w: %s", svn.ErrWCNotLocked, lock.relpath)
+		return svn.NewError(svn.ErrWCNotLocked, lock.relpath)
 	}
 	lock.released = true
 	return nil

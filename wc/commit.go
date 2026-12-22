@@ -11,7 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/props"
@@ -71,7 +71,7 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 		return nil, svn.ErrIncorrectParams
 	}
 	if session == nil {
-		return nil, fmt.Errorf("%w: nil RA session", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil RA session")
 	}
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
@@ -170,7 +170,7 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 		}
 	}
 	if len(edits) == 0 {
-		return nil, fmt.Errorf("%w: no changes to commit", svn.ErrClientNoVersionedParent)
+		return nil, svn.NewError(svn.ErrClientNoVersionedParent, "no changes to commit")
 	}
 	if options.LogMessage != nil {
 		msg, err := options.LogMessage()
@@ -254,7 +254,7 @@ func (database *Database) collectEdits(ctx context.Context, session ra.Session, 
 	for local := range nodes {
 		locals = append(locals, local)
 	}
-	sort.Strings(locals)
+	slices.Sort(locals)
 	for _, local := range locals {
 		node := nodes[local]
 		info := node.info
@@ -654,7 +654,7 @@ func commitPaths(nodes map[string]*commitNode) []string {
 			paths = append(paths, relpath)
 		}
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	return paths
 }
 
@@ -697,7 +697,7 @@ func sendPropertyChanges(ctx context.Context, change func(context.Context, strin
 	for name := range names {
 		ordered = append(ordered, name)
 	}
-	sort.Strings(ordered)
+	slices.Sort(ordered)
 	for _, name := range ordered {
 		old, was := base[name]
 		value, present := working[name]

@@ -110,7 +110,7 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 		events = append(events, notify.Notify{Action: notify.ActionCommitAdded, Path: filepath.Join(destination, filepath.FromSlash(name)), Kind: item.Kind})
 		for _, child := range children {
 			if !validCopyName(child.Path) {
-				return fmt.Errorf("%w: %q", svn.ErrBadFilename, child.Path)
+				return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("%q", child.Path))
 			}
 			if err := visit(path.Join(name, child.Path), child); err != nil {
 				return err
@@ -125,7 +125,7 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 		return err
 	}
 	if _, statErr := os.Lstat(destination); !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("%w: %s", svn.ErrEntryExists, destination)
+		return svn.NewError(svn.ErrEntryExists, destination)
 	}
 	if _, err = db.sql.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
@@ -262,18 +262,18 @@ func (db *Database) prepareCopyDestination(ctx context.Context, dst string, pare
 				return svn.NewError(svn.ErrWCNotDirectory, fmt.Sprintf("Path '%s' is not a directory", file))
 			}
 			if stat != nil || info != nil && info.Presence != PresenceNotPresent && info.Schedule != ScheduleDelete {
-				return fmt.Errorf("%w: %s", svn.ErrEntryExists, file)
+				return svn.NewError(svn.ErrEntryExists, file)
 			}
 			return nil
 		}
 		if stat != nil && !stat.IsDir() {
-			return fmt.Errorf("%w: %s", svn.ErrWCNotDirectory, file)
+			return svn.NewError(svn.ErrWCNotDirectory, file)
 		}
 		if info != nil && info.Kind == svn.NodeDir && info.Presence == PresenceNormal && info.Schedule != ScheduleDelete && stat != nil {
 			continue
 		}
 		if !parents || info != nil {
-			return fmt.Errorf("%w: %s", svn.ErrWCPathNotFound, file)
+			return svn.NewError(svn.ErrWCPathNotFound, file)
 		}
 		if stat == nil {
 			if err := os.Mkdir(file, 0o755); err != nil { //nolint:gosec // working-copy directory respects user umask

@@ -393,9 +393,9 @@ func revertPathFilter(wcID int64, relpath string, depth svn.Depth) (string, []an
 	case svn.DepthInfinity:
 		return "(local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", []any{wcID, relpath, descendantPattern(relpath)}, nil
 	case svn.DepthUnknown, svn.DepthExclude:
-		return "", nil, fmt.Errorf("%w: invalid revert depth %s", svn.ErrIncorrectParams, depth)
+		return "", nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid revert depth %s", depth))
 	}
-	return "", nil, fmt.Errorf("%w: invalid revert depth %s", svn.ErrIncorrectParams, depth)
+	return "", nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid revert depth %s", depth))
 }
 
 // Resolve marks conflicts at targetPath as resolved using ConflictWorking.
@@ -455,11 +455,11 @@ func (database *Database) resolveTreeConflictChoice(ctx context.Context, info *I
 		}
 		return false, database.resolveTreeWithIncoming(ctx, info)
 	case ConflictBase:
-		return false, fmt.Errorf("%w: base is not a tree-conflict resolution choice", svn.ErrClientConflictOptionNotApplicable)
+		return false, svn.NewError(svn.ErrClientConflictOptionNotApplicable, "base is not a tree-conflict resolution choice")
 	case ConflictPostpone, ConflictTheirsConflict:
-		return false, fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
+		return false, svn.NewError(svn.ErrClientConflictOptionNotApplicable, "unsupported resolution choice")
 	}
-	return false, fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
+	return false, svn.NewError(svn.ErrClientConflictOptionNotApplicable, "unsupported resolution choice")
 }
 
 func (database *Database) validateConflictMarkers(info *Info, markers []string) error {
@@ -526,9 +526,9 @@ func resolveTextConflictChoice(targetPath string, info *Info, choice ConflictCho
 	case ConflictMineConflict, ConflictTheirsConflict:
 		return "", resolveTextConflictHunksInPlace(targetPath, info, choice == ConflictMineConflict)
 	case ConflictPostpone:
-		return "", fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
+		return "", svn.NewError(svn.ErrClientConflictOptionNotApplicable, "unsupported resolution choice")
 	}
-	return "", fmt.Errorf("%w: unsupported resolution choice", svn.ErrClientConflictOptionNotApplicable)
+	return "", svn.NewError(svn.ErrClientConflictOptionNotApplicable, "unsupported resolution choice")
 }
 
 func resolveTextConflictHunksInPlace(targetPath string, info *Info, chooseMine bool) error {

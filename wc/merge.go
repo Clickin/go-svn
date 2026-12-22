@@ -3,7 +3,6 @@ package wc
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -45,7 +44,7 @@ func (database *Database) RecordPropertyConflictWithSources(ctx context.Context,
 // an unrelated file or follow an existing symlink at a suggested name.
 func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, left, right ConflictVersion, kind string, names []string, contents [][]byte, details ...*skel.Node) (err error) {
 	if len(names) != len(contents) {
-		return fmt.Errorf("%w: conflict marker names and contents length mismatch", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "conflict marker names and contents length mismatch")
 	}
 	if left.Root == "" {
 		left.Root, left.UUID, left.Path, left.Kind = info.RepositoryRoot, info.RepositoryUUID, info.RepositoryPath, info.Kind

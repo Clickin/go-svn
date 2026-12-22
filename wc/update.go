@@ -30,7 +30,7 @@ func reparentRestore(ctx context.Context, session ra.Session, originalURL string
 
 func Checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options UpdateOptions) (*Database, error) {
 	if session == nil {
-		return nil, fmt.Errorf("%w: nil RA session", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil RA session")
 	}
 	if !revision.IsValid() {
 		var err error
@@ -49,7 +49,7 @@ func Checkout(ctx context.Context, session ra.Session, destination string, revis
 	}
 	reposPath, ok := svnpath.URISkipAncestor(root, session.URL())
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", svn.ErrRAIllegalURL, session.URL())
+		return nil, svn.NewError(svn.ErrRAIllegalURL, session.URL())
 	}
 	kind, err := session.CheckPath(ctx, "", revision)
 	if err != nil {
@@ -420,7 +420,7 @@ func (database *Database) checkDepthPrune(ctx context.Context, target string, de
 	return database.Status(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(target)), StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}, func(status *Status) error {
 		if (removed[status.RelativePath] || removed[svnpath.RelpathDirname(status.RelativePath)] || depth == svn.DepthExclude) && (status.FileExternal || status.NodeStatus != StatusNormal || status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted) {
 			if preserve == nil || status.FileExternal || status.Conflicted || status.NodeStatus == StatusObstructed || status.NodeStatus == StatusExternal {
-				return fmt.Errorf("%w: %s has local modifications", svn.ErrClientModified, status.Path)
+				return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", status.Path))
 			}
 			for name := status.RelativePath; name != "" && name != target; name = svnpath.RelpathDirname(name) {
 				preserve[name] = true

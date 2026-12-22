@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
@@ -13,7 +12,7 @@ import (
 
 func (database *Database) RecordLock(ctx context.Context, repositoryPath string, lock *svn.Lock) error {
 	if lock == nil || lock.Token == "" {
-		return fmt.Errorf("%w: lock token is required", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "lock token is required")
 	}
 	var date any
 	if !lock.CreationDate.IsZero() {

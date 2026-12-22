@@ -83,7 +83,7 @@ func FindRoot(ctx context.Context, targetPath string) (string, error) {
 			break
 		}
 	}
-	return "", fmt.Errorf("%w: %s", svn.ErrWCNotWorkingCopy, targetPath)
+	return "", svn.NewError(svn.ErrWCNotWorkingCopy, targetPath)
 }
 
 func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) error {
@@ -93,11 +93,11 @@ func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) e
 	}
 	var configured sql.NullString
 	if err := prepared.QueryRowContext(ctx).Scan(&database.wcID, &configured); err != nil {
-		return fmt.Errorf("%w: WCROOT: %w", svn.ErrWCCorrupt, err)
+		return svn.Wrap(svn.ErrWCCorrupt, "WCROOT: "+err.Error(), err)
 	}
 	if database.format == MaxFormat {
 		if err := database.sql.QueryRowContext(ctx, "SELECT store_pristine=0 FROM SETTINGS WHERE wc_id=?", database.wcID).Scan(&database.optional); err != nil {
-			return fmt.Errorf("%w: settings: %w", svn.ErrWCCorrupt, err)
+			return svn.Wrap(svn.ErrWCCorrupt, "settings: "+err.Error(), err)
 		}
 	}
 	database.wcRoot = discoveredRoot
@@ -109,7 +109,7 @@ func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) e
 		return err
 	}
 	if err := prepared.QueryRowContext(ctx, database.wcID).Scan(&database.repository.ID, &database.repository.Root, &database.repository.UUID); err != nil {
-		return fmt.Errorf("%w: repository metadata: %w", svn.ErrWCCorrupt, err)
+		return svn.Wrap(svn.ErrWCCorrupt, "repository metadata: "+err.Error(), err)
 	}
 	if parsedRoot, parseErr := url.Parse(database.repository.Root); parseErr == nil {
 		database.repositoryURL = parsedRoot
@@ -124,7 +124,7 @@ func (database *Database) Relocate(ctx context.Context, repositoryRoot string) e
 	repositoryRoot = strings.TrimSuffix(repositoryRoot, "/")
 	parsed, err := url.Parse(repositoryRoot)
 	if err != nil || parsed.Scheme == "" {
-		return fmt.Errorf("%w: %s", svn.ErrRAIllegalURL, repositoryRoot)
+		return svn.NewError(svn.ErrRAIllegalURL, repositoryRoot)
 	}
 	// File externals can already reference the destination repository row.
 	tx, err := database.sql.BeginTx(ctx, nil)
@@ -162,7 +162,7 @@ func (database *Database) localRelpath(targetPath string) (string, error) {
 	}
 	relative, err := filepath.Rel(database.wcRoot, absolute)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("%w: %s is outside %s", svn.ErrWCPathNotFound, targetPath, database.wcRoot)
+		return "", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("%s is outside %s", targetPath, database.wcRoot))
 	}
 	if relative == "." {
 		return "", nil

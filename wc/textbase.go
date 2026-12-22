@@ -22,10 +22,10 @@ func (database *Database) OpenTextBase(ctx context.Context, targetPath string) (
 
 func (database *Database) openTextBaseForInfo(ctx context.Context, targetPath string, info *Info) (io.ReadCloser, error) {
 	if info.Kind != svn.NodeFile && info.Kind != svn.NodeSymlink {
-		return nil, fmt.Errorf("%w: %s", svn.ErrWCNotFile, targetPath)
+		return nil, svn.NewError(svn.ErrWCNotFile, targetPath)
 	}
 	if info.Checksum == nil {
-		return nil, fmt.Errorf("%w: %s has no pristine text", svn.ErrWCPathNotFound, targetPath)
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("%s has no pristine text", targetPath))
 	}
 	return database.OpenPristine(ctx, *info.Checksum)
 }

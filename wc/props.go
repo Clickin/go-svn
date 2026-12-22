@@ -63,7 +63,7 @@ func (database *Database) InheritedPropList(ctx context.Context, targetPath stri
 	var data []byte
 	err = database.sql.QueryRowContext(ctx, `SELECT inherited_props FROM NODES_CURRENT WHERE wc_id = ? AND local_relpath = ?`, database.wcID, relpath).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, fmt.Errorf("%w: %s", svn.ErrWCPathNotFound, targetPath)
+		return nil, svn.NewError(svn.ErrWCPathNotFound, targetPath)
 	}
 	if err != nil {
 		return nil, err
@@ -110,15 +110,15 @@ func decodeInheritedProperties(data []byte) ([]InheritedProperties, error) {
 		return nil, svn.Wrap(svn.ErrWCCorrupt, fmt.Sprintf("%s: inherited properties skeleton: %s", svn.ErrWCCorrupt, err), err)
 	}
 	if !parsed.IsList() {
-		return nil, fmt.Errorf("%w: inherited properties are not a list", svn.ErrWCCorrupt)
+		return nil, svn.NewError(svn.ErrWCCorrupt, "inherited properties are not a list")
 	}
 	if len(parsed.Children)%2 != 0 {
-		return nil, fmt.Errorf("%w: invalid inherited property list", svn.ErrWCCorrupt)
+		return nil, svn.NewError(svn.ErrWCCorrupt, "invalid inherited property list")
 	}
 	result := make([]InheritedProperties, 0, len(parsed.Children)/2)
 	for index := 0; index < len(parsed.Children); index += 2 {
 		if !parsed.Children[index].IsAtom() {
-			return nil, fmt.Errorf("%w: invalid inherited property path", svn.ErrWCCorrupt)
+			return nil, svn.NewError(svn.ErrWCCorrupt, "invalid inherited property path")
 		}
 		properties, err := skel.ProplistToProps(parsed.Children[index+1])
 		if err != nil {

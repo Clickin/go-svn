@@ -1,6 +1,8 @@
 package wc
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -8,7 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,6 +33,10 @@ const (
 	workPrejInstall    = "prej-install"
 	workRecordFileInfo = "record-fileinfo"
 	workPostUpgrade    = "postupgrade"
+
+	// maxSpecialFileBytes caps in-memory decoding of svn:special symlink payloads;
+	// larger unknown-special payloads are streamed directly to disk.
+	maxSpecialFileBytes = 64 << 10
 )
 
 func WorkItem(operation string, arguments ...string) *skel.Node {
@@ -71,7 +77,7 @@ func PostUpgradeWork() *skel.Node                  { return WorkItem(workPostUpg
 
 func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, error) {
 	if !database.writable {
-		return 0, fmt.Errorf("%w: database is read-only", svn.ErrWCNotLocked)
+		return 0, svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
 	data, err := item.MarshalBinary()
 	if err != nil {
@@ -97,11 +103,11 @@ func (database *Database) RunWorkQueue(ctx context.Context) error {
 
 func (database *Database) runWorkQueue(ctx context.Context) error {
 	if !database.writable {
-		return fmt.Errorf("%w: database is read-only", svn.ErrWCNotLocked)
+		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("run work queue: %w", err)
+			return err
 		}
 		var id int64
 		var data []byte
@@ -393,37 +399,45 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 	special := len(info.WorkingProperties[props.Special]) != 0
 	var specialData []byte
 	if special {
-		specialData, err = io.ReadAll(source)
+		specialData, err = io.ReadAll(io.LimitReader(source, maxSpecialFileBytes+1))
 		if err == nil {
-			if target, decodeErr := props.DecodeSpecial(specialData); decodeErr == nil {
-				_ = source.Close()
-				_ = temporary.Close()
-				if removeErr := os.Remove(temporaryName); removeErr != nil {
-					return fmt.Errorf("remove temporary special file: %w", removeErr)
+			if len(specialData) <= maxSpecialFileBytes {
+				if target, decodeErr := props.DecodeSpecial(specialData); decodeErr == nil {
+					_ = source.Close()
+					_ = temporary.Close()
+					if removeErr := os.Remove(temporaryName); removeErr != nil {
+						return fmt.Errorf("remove temporary special file: %w", removeErr)
+					}
+					if symlinkErr := os.Symlink(target, temporaryName); symlinkErr != nil {
+						return fmt.Errorf("create special symlink: %w", symlinkErr)
+					}
+					if renameErr := svnio.Rename(temporaryName, info.Path); renameErr != nil {
+						return fmt.Errorf("install special symlink: %w", renameErr)
+					}
+					if err = database.syncFileFlags(ctx, relpath); err != nil {
+						return err
+					}
+					if record {
+						return database.recordFileInfo(ctx, relpath)
+					}
+					return nil
 				}
-				if symlinkErr := os.Symlink(target, temporaryName); symlinkErr != nil {
-					return fmt.Errorf("create special symlink: %w", symlinkErr)
-				}
-				if renameErr := svnio.Rename(temporaryName, info.Path); renameErr != nil {
-					return fmt.Errorf("install special symlink: %w", renameErr)
-				}
-				if err = database.syncFileFlags(ctx, relpath); err != nil {
-					return err
-				}
-				if record {
-					return database.recordFileInfo(ctx, relpath)
-				}
-				return nil
 			}
 			// subst.c: unknown special types retain their repository bytes.
-			_, err = temporary.Write(specialData)
+			if _, err = temporary.Write(specialData); err == nil && len(specialData) > maxSpecialFileBytes {
+				_, err = io.Copy(temporary, source)
+			}
 		}
 	} else {
 		keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
 			Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate,
 			Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
 		})
-		err = props.Translate(source, temporary, string(info.WorkingProperties[props.EOLStyle]), keywords, true, true)
+		bw := bufio.NewWriter(temporary)
+		err = props.Translate(bufio.NewReader(source), bw, string(info.WorkingProperties[props.EOLStyle]), keywords, true, true)
+		if flushErr := bw.Flush(); err == nil {
+			err = flushErr
+		}
 	}
 	// EOL retranslation reads the working file we are about to replace.
 	if closeErr := source.Close(); err == nil {
@@ -552,7 +566,7 @@ func (database *Database) Cleanup(ctx context.Context) error {
 
 func (database *Database) CleanupWithOptions(ctx context.Context, options CleanupOptions) (result error) {
 	if !database.writable {
-		return fmt.Errorf("%w: database is read-only", svn.ErrWCNotLocked)
+		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
 	target := options.Target
 	if target == "" {
@@ -616,7 +630,7 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 		if err != nil {
 			return err
 		}
-		sort.Slice(removals, func(left, right int) bool { return len(removals[left]) > len(removals[right]) })
+		slices.SortFunc(removals, func(left, right string) int { return cmp.Compare(len(right), len(left)) })
 		for _, name := range removals {
 			if err := os.RemoveAll(name); err != nil {
 				return fmt.Errorf("remove unversioned or ignored path: %w", err)

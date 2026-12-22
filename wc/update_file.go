@@ -79,7 +79,7 @@ func (file *updateFile) verifyBaseChecksum(ctx context.Context, base *svn.Checks
 		actual = pristine.Checksum
 	}
 	if !actual.Equal(*base) {
-		return fmt.Errorf("%w: base text", svn.ErrChecksumMismatch)
+		return svn.NewError(svn.ErrChecksumMismatch, "base text")
 	}
 	return nil
 }
@@ -237,7 +237,7 @@ func verifyExpectedChecksum(expected *svn.Checksum, sha1Value, md5Value svn.Chec
 		actual = sha1Value
 	}
 	if !actual.Equal(*expected) {
-		return fmt.Errorf("%w: result text", svn.ErrChecksumMismatch)
+		return svn.NewError(svn.ErrChecksumMismatch, "result text")
 	}
 	return nil
 }

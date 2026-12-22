@@ -58,7 +58,7 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 	}
 	stat, err := os.Lstat(targetPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w: '%s' not found", svn.ErrWCPathNotFound, targetPath)
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' not found", targetPath))
 	}
 	if err != nil {
 		return err
@@ -75,7 +75,7 @@ func (database *Database) Add(ctx context.Context, targetPath string, options Ad
 		parent, err = database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(parentRelpath)))
 	}
 	if err != nil || parent.Kind != svn.NodeDir {
-		return fmt.Errorf("%w: parent of %s is not versioned", svn.ErrWCPathNotFound, targetPath)
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("parent of %s is not versioned", targetPath))
 	}
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
@@ -163,7 +163,8 @@ func (database *Database) scheduleAdd(ctx context.Context, relpath string, stat 
 			if err != nil {
 				return err
 			}
-			data, readErr := io.ReadAll(io.LimitReader(file, 8192))
+			const binaryProbeBytes = 8192
+			data, readErr := io.ReadAll(io.LimitReader(file, binaryProbeBytes))
 			file.Close()
 			if readErr != nil {
 				return readErr
@@ -220,7 +221,7 @@ func (database *Database) addParents(ctx context.Context, parentRelpath string, 
 	for index := len(missing) - 1; index >= 0; index-- {
 		stat, err := os.Stat(filepath.Join(database.wcRoot, filepath.FromSlash(missing[index])))
 		if err != nil || !stat.IsDir() {
-			return fmt.Errorf("%w: missing parent %s", svn.ErrWCPathNotFound, missing[index])
+			return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("missing parent %s", missing[index]))
 		}
 		if err := database.addPath(ctx, missing[index], stat, svn.DepthEmpty, AddOptions{Notify: fn}); err != nil {
 			return err
@@ -835,7 +836,7 @@ func (database *Database) checkDeleteSafe(ctx context.Context, targetPath string
 			(status.NodeStatus == StatusAdded || status.NodeStatus == StatusReplaced) && !status.Copied && status.Kind != svn.NodeDir ||
 			status.NodeStatus == StatusObstructed || status.NodeStatus == StatusUnversioned || status.NodeStatus == StatusExternal || status.NodeStatus == StatusIgnored
 		if unsafe {
-			return fmt.Errorf("%w: %s has local modifications", svn.ErrClientModified, status.Path)
+			return svn.NewError(svn.ErrClientModified, fmt.Sprintf("%s has local modifications", status.Path))
 		}
 		return nil
 	})

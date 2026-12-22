@@ -30,10 +30,10 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 		return nil, err
 	}
 	if options.RepositoryRoot == "" || options.RepositoryUUID == "" || !options.Revision.IsValid() {
-		return nil, fmt.Errorf("%w: repository root, UUID, and revision are required", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "repository root, UUID, and revision are required")
 	}
 	if _, err := url.ParseRequestURI(options.RepositoryRoot); err != nil {
-		return nil, fmt.Errorf("%w: repository root: %w", svn.ErrRAIllegalURL, err)
+		return nil, svn.Wrap(svn.ErrRAIllegalURL, "repository root: "+err.Error(), err)
 	}
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
