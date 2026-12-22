@@ -1,6 +1,7 @@
 package radav
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -9,7 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -122,7 +123,7 @@ func (session *Session) repositoryRevisionURL(ctx context.Context, revision svn.
 
 func validateRelpath(name string) error {
 	if !svnpath.RelpathIsCanonical(name) {
-		return fmt.Errorf("%w: repository-relative path %q", svn.ErrBadFilename, name)
+		return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("repository-relative path %q", name))
 	}
 	return nil
 }
@@ -366,7 +367,7 @@ func maskDirent(entry svn.Dirent, fields svn.DirentFields) svn.Dirent {
 }
 
 func sortDirents(entries []svn.Dirent) {
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	slices.SortFunc(entries, func(a, b svn.Dirent) int { return cmp.Compare(a.Path, b.Path) })
 }
 
 func responsePath(href string) string {

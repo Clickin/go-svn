@@ -1,7 +1,6 @@
 package radav
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -53,7 +52,7 @@ func TestLockUnlockAndAtomicRevpropRequests(t *testing.T) {
 	session := openTestSession(t, server.URL+"/repo")
 
 	var locked *svn.Lock
-	if err := session.Lock(context.Background(), map[string]svn.Revnum{"file": 3}, "comment", false, func(path string, lock *svn.Lock, err error) error {
+	if err := session.Lock(t.Context(), map[string]svn.Revnum{"file": 3}, "comment", false, func(path string, lock *svn.Lock, err error) error {
 		if path != "file" || err != nil {
 			t.Fatalf("lock callback path=%q error=%v", path, err)
 		}
@@ -65,10 +64,10 @@ func TestLockUnlockAndAtomicRevpropRequests(t *testing.T) {
 	if locked == nil || locked.Token != "opaquelocktoken:one" || locked.Owner != "alice" || locked.Comment != "comment" {
 		t.Fatalf("lock=%#v", locked)
 	}
-	if err := session.Unlock(context.Background(), map[string]string{"file": locked.Token}, true, nil); err != nil {
+	if err := session.Unlock(t.Context(), map[string]string{"file": locked.Token}, true, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := session.ChangeRevProp(context.Background(), 3, "custom:prop", []byte("new"), []byte("old"), false); err != nil {
+	if err := session.ChangeRevProp(t.Context(), 3, "custom:prop", []byte("new"), []byte("old"), false); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(methods[1:], ","); got != "LOCK /repo/file,UNLOCK /repo/file,PROPPATCH /repo/!svn/rev/3" {
@@ -89,7 +88,7 @@ func TestLockCallbacksContinueAfterPathFailure(t *testing.T) {
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
 	var callbacks int
-	err := session.Lock(context.Background(), map[string]svn.Revnum{"a": 1, "b": 1}, "", false, func(_ string, _ *svn.Lock, pathErr error) error {
+	err := session.Lock(t.Context(), map[string]svn.Revnum{"a": 1, "b": 1}, "", false, func(_ string, _ *svn.Lock, pathErr error) error {
 		callbacks++
 		if pathErr == nil {
 			t.Fatal("missing per-path error")
@@ -116,7 +115,7 @@ func TestUnlockBreakMissingLockCallsBackWithoutUnlock(t *testing.T) {
 	session := openTestSession(t, server.URL+"/repo")
 	stop := errors.New("stop unlocking")
 	err := session.Unlock(t.Context(), map[string]string{"file": ""}, true, func(path string, lock *svn.Lock, pathErr error) error {
-		if path != "file" || lock != nil || !errors.Is(pathErr, svn.ErrRANotLocked) || pathErr.Error() != svn.ErrRANotLocked.Error()+": file" {
+		if path != "file" || lock != nil || !errors.Is(pathErr, svn.ErrRANotLocked) || pathErr.Error() != "file" {
 			t.Fatalf("unlock callback: path=%q lock=%v error=%v", path, lock, pathErr)
 		}
 		return stop

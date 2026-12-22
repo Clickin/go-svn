@@ -1,17 +1,18 @@
 package radav
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strconv"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -147,33 +148,32 @@ func deliverFileRevisionDelta(ctx context.Context, decoder *xml.Decoder, start x
 		}
 		return nil
 	}
-	file, err := os.CreateTemp("", "go-svn-file-rev-*.b64")
-	if err != nil {
-		return fmt.Errorf("create file revision %d delta spool: %w", revision.Revision, err)
-	}
+	spool := spillbuf.New("go-svn-file-rev-*.b64")
 	defer func() {
-		if closeErr := file.Close(); closeErr != nil && resultErr == nil {
+		if closeErr := spool.Close(); closeErr != nil && resultErr == nil {
 			resultErr = fmt.Errorf("close file revision %d delta spool: %w", revision.Revision, closeErr)
 		}
-		if removeErr := os.Remove(file.Name()); removeErr != nil && resultErr == nil {
-			resultErr = fmt.Errorf("remove file revision %d delta spool: %w", revision.Revision, removeErr)
-		}
 	}()
-	if err = spoolFileDelta(ctx, decoder, start.Name, file); err != nil {
+	if err := spoolFileDelta(ctx, decoder, start.Name, spool); err != nil {
 		return err
 	}
-	if _, err = file.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("rewind file revision %d delta: %w", revision.Revision, err)
-	}
-	windowReader, err := delta.NewSvndiffReader(base64.NewDecoder(base64.StdEncoding, file))
+	reader, err := spool.Reader()
 	if err != nil {
-		return fmt.Errorf("%w: %w", svn.ErrRADAVMalformedData, err)
+		return fmt.Errorf("open file revision %d delta spool: %w", revision.Revision, err)
+	}
+	var src io.Reader = reader
+	if spool.Spilled() {
+		src = bufio.NewReader(reader)
+	}
+	windowReader, err := delta.NewSvndiffReader(base64.NewDecoder(base64.StdEncoding, src))
+	if err != nil {
+		return svn.Wrap(svn.ErrRADAVMalformedData, "", err)
 	}
 	revision.Delta = windowReader
 	return handler(ctx, revision)
 }
 
-func spoolFileDelta(ctx context.Context, decoder *xml.Decoder, name xml.Name, file *os.File) error {
+func spoolFileDelta(ctx context.Context, decoder *xml.Decoder, name xml.Name, dst io.Writer) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -184,7 +184,7 @@ func spoolFileDelta(ctx context.Context, decoder *xml.Decoder, name xml.Name, fi
 		}
 		switch value := token.(type) {
 		case xml.CharData:
-			if _, err := file.Write(value); err != nil {
+			if _, err := dst.Write(value); err != nil {
 				return fmt.Errorf("spool file revision delta at byte %d: %w", decoder.InputOffset(), err)
 			}
 		case xml.EndElement:

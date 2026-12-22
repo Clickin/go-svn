@@ -2,7 +2,6 @@ package radav
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -55,7 +54,7 @@ func TestHTTPv1BaselineDiscovery(t *testing.T) {
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
-	ctx := context.Background()
+	ctx := t.Context()
 	root, err := session.RepositoryRoot(ctx)
 	if err != nil || root != server.URL+"/repo" {
 		t.Fatalf("root=%q error=%v", root, err)

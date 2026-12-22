@@ -17,7 +17,7 @@ import (
 // Ported from Apache Subversion 1.15.0 subversion/libsvn_ra_serf/replay.c: svn_ra_serf__replay.
 func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor) error {
 	if !revision.IsValid() || !lowWaterMark.IsValid() || editor == nil {
-		return fmt.Errorf("%w: invalid replay arguments", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid replay arguments")
 	}
 	return session.replay(ctx, revision, lowWaterMark, sendDeltas, editor, nil)
 }
@@ -27,7 +27,7 @@ func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.R
 // than pipelined. Begin only once the server opens a valid editor report.
 func (session *Session) ReplayRange(ctx context.Context, start, end, lowWaterMark svn.Revnum, sendDeltas bool, startRevision func(svn.Revnum, svn.Props) (delta.Editor, error), finishRevision func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	if !start.IsValid() || end < start || !lowWaterMark.IsValid() || startRevision == nil || finishRevision == nil {
-		return fmt.Errorf("%w: invalid replay range", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid replay range")
 	}
 	for revision := start; ; revision++ {
 		if err := ctx.Err(); err != nil {
@@ -96,7 +96,7 @@ func (session *Session) replay(ctx context.Context, revision, lowWaterMark svn.R
 				return beginErr
 			}
 			if opened == nil {
-				return fmt.Errorf("%w: nil replay editor", svn.ErrIncorrectParams)
+				return svn.NewError(svn.ErrIncorrectParams, "nil replay editor")
 			}
 			editor = opened
 		}

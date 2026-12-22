@@ -10,7 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -86,7 +86,7 @@ type mergeResponse struct {
 
 func (session *Session) startCommit(revprops svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
 	if session.info.MeResource == "" || session.info.TxnRootStub == "" || session.info.TxnStub == "" {
-		return nil, fmt.Errorf("%w: server does not advertise Subversion HTTPv2 transaction resources", svn.ErrUnsupportedFeature)
+		return nil, svn.NewError(svn.ErrUnsupportedFeature, "server does not advertise Subversion HTTPv2 transaction resources")
 	}
 	for name := range lockTokens {
 		if err := validateRelpath(name); err != nil {
@@ -122,7 +122,7 @@ func (editor *commitEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (
 		return nil, err
 	}
 	if editor.transaction {
-		return nil, fmt.Errorf("%w: commit root is already open", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "commit root is already open")
 	}
 	if err := editor.createTransaction(ctx); err != nil {
 		return nil, err
@@ -198,7 +198,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 		return err
 	}
 	if !editor.transaction || editor.openBatons != 0 {
-		return fmt.Errorf("%w: closing commit with %d open editor batons", svn.ErrFSIncorrectEditorCompletion, editor.openBatons)
+		return svn.NewError(svn.ErrFSIncorrectEditorCompletion, fmt.Sprintf("closing commit with %d open editor batons", editor.openBatons))
 	}
 	body := editor.mergeBody()
 	headers := http.Header{"Content-Type": []string{contentXML}}
@@ -262,7 +262,7 @@ func (editor *commitEditor) deleteTransaction(ctx context.Context) error {
 
 func (editor *commitEditor) ensureActive() error {
 	if editor.done {
-		return fmt.Errorf("%w: commit editor is already complete", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "commit editor is already complete")
 	}
 	return nil
 }
@@ -305,7 +305,7 @@ func (directory *commitDir) OpenDirectory(_ context.Context, name string, revisi
 
 func (directory *commitDir) ChangeProp(_ context.Context, name string, value []byte) error {
 	if directory.closed {
-		return fmt.Errorf("%w: directory is closed", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "directory is closed")
 	}
 	directory.properties[name] = append([]byte(nil), value...)
 	if value == nil {
@@ -334,7 +334,7 @@ func (directory *commitDir) AddFile(ctx context.Context, name string, source *de
 		}
 		defer drainAndClose(response)
 		if response.StatusCode >= 200 && response.StatusCode < 300 {
-			return nil, fmt.Errorf("%w: file %s already exists", svn.ErrFSAlreadyExists, name)
+			return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("file %s already exists", name))
 		}
 		if response.StatusCode != http.StatusNotFound {
 			return nil, responseError(response)
@@ -356,7 +356,7 @@ func (*commitDir) AbsentFile(context.Context, string) error { return nil }
 
 func (directory *commitDir) Close(ctx context.Context) error {
 	if directory.closed {
-		return fmt.Errorf("%w: directory is already closed", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "directory is already closed")
 	}
 	directory.closed = true
 	directory.editor.openBatons--
@@ -370,20 +370,20 @@ func (directory *commitDir) Close(ctx context.Context) error {
 
 func (directory *commitDir) validateChild(name string) error {
 	if directory.closed {
-		return fmt.Errorf("%w: directory is closed", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "directory is closed")
 	}
 	if err := validateRelpath(name); err != nil {
 		return err
 	}
 	if directory.name != "" && name != directory.name && !strings.HasPrefix(name, directory.name+"/") {
-		return fmt.Errorf("%w: %q is not below %q", svn.ErrBadFilename, name, directory.name)
+		return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("%q is not below %q", name, directory.name))
 	}
 	return directory.editor.ensureActive()
 }
 
 func (file *commitFile) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
 	if file.closed || file.deltaBuf != nil {
-		return nil, fmt.Errorf("%w: invalid text delta state", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid text delta state")
 	}
 	buf := spillbuf.New("go-svn-radav-delta-*")
 	file.deltaBuf = buf
@@ -419,7 +419,7 @@ func (stream *commitDelta) Close() error {
 
 func (file *commitFile) ChangeProp(_ context.Context, name string, value []byte) error {
 	if file.closed {
-		return fmt.Errorf("%w: file is closed", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "file is closed")
 	}
 	file.properties[name] = append([]byte(nil), value...)
 	if value == nil {
@@ -430,13 +430,13 @@ func (file *commitFile) ChangeProp(_ context.Context, name string, value []byte)
 
 func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error {
 	if file.closed {
-		return fmt.Errorf("%w: file is already closed", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "file is already closed")
 	}
 	file.closed = true
 	file.editor.openBatons--
 	defer file.cleanup()
 	if file.deltaBuf != nil && !file.deltaClosed {
-		return fmt.Errorf("%w: text delta is not closed", svn.ErrFSIncorrectEditorCompletion)
+		return svn.NewError(svn.ErrFSIncorrectEditorCompletion, "text delta is not closed")
 	}
 	if file.deltaBuf != nil || file.added && !file.copied {
 		if err := file.put(ctx, checksum); err != nil {
@@ -485,7 +485,7 @@ func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
 		return responseError(response)
 	}
 	if remote := response.Header.Get("X-SVN-Result-Fulltext-MD5"); remote != "" && checksum != nil && remote != checksum.Hex() {
-		return fmt.Errorf("%w: result checksum mismatch for %s", svn.ErrChecksumMismatch, file.name)
+		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("result checksum mismatch for %s", file.name))
 	}
 	return nil
 }
@@ -532,7 +532,7 @@ func (editor *commitEditor) copy(ctx context.Context, name string, source *delta
 
 func (editor *commitEditor) copySourceURL(ctx context.Context, source *delta.CopySource) (string, error) {
 	if source == nil || !source.Rev.IsValid() {
-		return "", fmt.Errorf("%w: invalid copy source", svn.ErrIncorrectParams)
+		return "", svn.NewError(svn.ErrIncorrectParams, "invalid copy source")
 	}
 	root, err := url.Parse(editor.session.info.RepositoryRoot)
 	if err != nil {
@@ -543,11 +543,11 @@ func (editor *commitEditor) copySourceURL(ctx context.Context, source *delta.Cop
 		return "", fmt.Errorf("parse copy source URL: %w", err)
 	}
 	if canonicalOrigin(candidate) == "" || canonicalOrigin(candidate) != canonicalOrigin(root) {
-		return "", fmt.Errorf("%w: copy source is outside repository", svn.ErrRAIllegalURL)
+		return "", svn.NewError(svn.ErrRAIllegalURL, "copy source is outside repository")
 	}
 	rootPath := strings.TrimSuffix(root.Path, "/")
 	if candidate.Path != rootPath && !strings.HasPrefix(candidate.Path, rootPath+"/") {
-		return "", fmt.Errorf("%w: copy source is outside repository", svn.ErrRAIllegalURL)
+		return "", svn.NewError(svn.ErrRAIllegalURL, "copy source is outside repository")
 	}
 	name := strings.TrimPrefix(strings.TrimPrefix(candidate.Path, rootPath), "/")
 	resource, _, err := editor.session.repositoryRevisionURL(ctx, source.Rev, name)
@@ -579,7 +579,7 @@ func (editor *commitEditor) recursiveLockHeaders(name string) http.Header {
 			conditions = append(conditions, "<"+appendURLPath(editor.session.url, lockedPath)+"> (<"+token+">)")
 		}
 	}
-	sort.Strings(conditions)
+	slices.Sort(conditions)
 	if len(conditions) > 0 {
 		headers.Set("If", strings.Join(conditions, " "))
 	}
@@ -786,7 +786,7 @@ func propertyElement(name string, value []byte, old *[]byte, hasOld bool) (strin
 		prefix = "S"
 	}
 	if local == "" || strings.ContainsAny(local, "<>\"' \t\r\n") {
-		return "", fmt.Errorf("%w: invalid property name %q", svn.ErrBadPropertyValue, name)
+		return "", svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
 	}
 	var output strings.Builder
 	output.WriteByte('<')
@@ -833,7 +833,7 @@ func sortedDAVKeys[T any](values map[string]T) []string {
 	for key := range values {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return keys
 }
 

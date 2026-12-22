@@ -171,7 +171,7 @@ func decodeLogPaths(values []logPathXML) ([]svn.ChangedPath, error) {
 		if value.NodeKind != "" {
 			parsed, err := svn.ParseNodeKind(value.NodeKind)
 			if err != nil {
-				return nil, fmt.Errorf("%w: %w", svn.ErrRADAVMalformedData, err)
+				return nil, svn.Wrap(svn.ErrRADAVMalformedData, "", err)
 			}
 			kind = parsed
 		}

@@ -119,12 +119,12 @@ func (session *Session) Reparent(_ context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	root, rootErr := url.Parse(session.info.RepositoryRoot)
 	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil {
-		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
 	}
 	rootPath := strings.TrimSuffix(path.Clean(root.Path), "/")
 	parsedPath := path.Clean(parsed.Path)
 	if parsedPath != rootPath && !strings.HasPrefix(parsedPath, rootPath+"/") {
-		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
 	}
 	session.url = rawURL
 	return nil
@@ -251,7 +251,7 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 		return nil, svn.InvalidRevnum, nil, err
 	}
 	if len(responses) == 0 {
-		return nil, svn.InvalidRevnum, nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
+		return nil, svn.InvalidRevnum, nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
 	resourcePath := responsePath(resource)
 	var entries []svn.Dirent
@@ -329,5 +329,10 @@ func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string
 	return session.unlock(ctx, pathTokens, breakLock, callback)
 }
 
-// Close is a no-op; HTTP connection lifetimes are managed by the transport.
-func (*Session) Close() error { return nil }
+// Close releases idle HTTP connections on a transport owned by this session.
+func (session *Session) Close() error {
+	if session.transport != nil && session.transport.owned != nil {
+		session.transport.owned.CloseIdleConnections()
+	}
+	return nil
+}

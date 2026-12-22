@@ -42,7 +42,7 @@ func (transport *transport) pinOrigin(rawURL string) error {
 	}
 	origin := canonicalOrigin(parsed)
 	if origin == "" {
-		return fmt.Errorf("%w: invalid session origin %q", svn.ErrRAIllegalURL, rawURL)
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", rawURL))
 	}
 	transport.pinnedOrigin.Store(&origin)
 	return nil
@@ -94,21 +94,21 @@ func parseTransportConfig(servers *config.Config, host string) (parsedTransportC
 	if raw := servers.ServerOption(host, "http-timeout", ""); raw != "" {
 		seconds, err := strconv.Atoi(raw)
 		if err != nil || seconds < 0 {
-			return parsed, fmt.Errorf("%w: invalid http-timeout %q", svn.ErrRADAVInvalidConfigValue, raw)
+			return parsed, svn.NewError(svn.ErrRADAVInvalidConfigValue, fmt.Sprintf("invalid http-timeout %q", raw))
 		}
 		parsed.timeout = time.Duration(seconds) * time.Second
 	}
 	if raw := servers.ServerOption(host, "http-max-connections", ""); raw != "" {
 		count, err := strconv.Atoi(raw)
 		if err != nil || count < 1 {
-			return parsed, fmt.Errorf("%w: invalid http-max-connections %q", svn.ErrRADAVInvalidConfigValue, raw)
+			return parsed, svn.NewError(svn.ErrRADAVInvalidConfigValue, fmt.Sprintf("invalid http-max-connections %q", raw))
 		}
 		parsed.maxConnections = count
 	}
 	var err error
 	parsed.trustDefault, err = parseConfigBool(servers.ServerOption(host, "ssl-trust-default-ca", "yes"))
 	if err != nil {
-		return parsed, fmt.Errorf("%w: %w", svn.ErrRADAVInvalidConfigValue, err)
+		return parsed, svn.Wrap(svn.ErrRADAVInvalidConfigValue, "", err)
 	}
 	parsed.authorityFiles = splitAuthorityFiles(servers.ServerOption(host, "ssl-authority-files", ""))
 	return parsed, nil
@@ -132,7 +132,7 @@ func loadCertRoots(parsed parsedTransportConfig) (*x509.CertPool, error) {
 			return nil, fmt.Errorf("read ssl authority file %s: %w", filename, err)
 		}
 		if !roots.AppendCertsFromPEM(data) {
-			return nil, fmt.Errorf("%w: no certificates in %s", svn.ErrRADAVInvalidConfigValue, filename)
+			return nil, svn.NewError(svn.ErrRADAVInvalidConfigValue, fmt.Sprintf("no certificates in %s", filename))
 		}
 	}
 	return roots, nil
@@ -191,7 +191,7 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 
 func newCustomDefaultTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 	if http.DefaultTransport == nil {
-		return nil, fmt.Errorf("%w: http.DefaultTransport is nil; supply an HTTP client via ra.Callbacks.HTTP", svn.ErrRADAVInvalidConfigValue)
+		return nil, svn.NewError(svn.ErrRADAVInvalidConfigValue, "http.DefaultTransport is nil; supply an HTTP client via ra.Callbacks.HTTP")
 	}
 	client := &http.Client{Transport: http.DefaultTransport}
 	t := &transport{client: client}
@@ -205,7 +205,7 @@ func newCustomDefaultTransport(callbacks *ra.Callbacks, host string) (*transport
 	}
 	client.Timeout = parsed.timeout
 	if parsed.requiresHTTPTransport(callbacks) {
-		return nil, fmt.Errorf("%w: custom http.DefaultTransport (%T) does not support per-host HTTP/TLS settings; supply an HTTP client via ra.Callbacks.HTTP", svn.ErrRADAVInvalidConfigValue, http.DefaultTransport)
+		return nil, svn.NewError(svn.ErrRADAVInvalidConfigValue, fmt.Sprintf("custom http.DefaultTransport (%T) does not support per-host HTTP/TLS settings; supply an HTTP client via ra.Callbacks.HTTP", http.DefaultTransport))
 	}
 	if hasHTTPAuthProvider(callbacks) {
 		client.Transport = newAuthRoundTripper(client.Transport, &callbacks.Auth)
@@ -310,7 +310,7 @@ func (roundTripper *trustRoundTripper) RoundTrip(request *http.Request) (*http.R
 	realm := serverRealm(request.URL)
 	credentials, credentialErr := roundTripper.credentials(request.Context(), realm, certificate, trustErr.failures)
 	if credentialErr != nil || credentials == nil || credentials.Failures&trustErr.failures != trustErr.failures {
-		return nil, fmt.Errorf("%w: %w", svn.ErrRASerfSSLCertUntrusted, err)
+		return nil, svn.Wrap(svn.ErrRASerfSSLCertUntrusted, "", err)
 	}
 	key := certificateKey(trustErr.host, trustErr.certificate)
 	roundTripper.verifier.mutex.Lock()
@@ -464,11 +464,11 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	request, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
 		_ = body.Close()
-		return nil, fmt.Errorf("%w: %w", svn.ErrRADAVCreatingRequest, err)
+		return nil, svn.Wrap(svn.ErrRADAVCreatingRequest, "", err)
 	}
 	if pinned := transport.origin(); pinned != "" && canonicalOrigin(request.URL) != pinned {
 		_ = body.Close()
-		return nil, fmt.Errorf("%w: cross-origin DAV request %q (session pinned to %s)", svn.ErrRAIllegalURL, rawURL, pinned)
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV request %q (session pinned to %s)", rawURL, pinned))
 	}
 	request.ContentLength = length
 	request.GetBody = getBody
@@ -488,7 +488,7 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 		if errors.As(err, &redirect) {
 			return nil, redirect
 		}
-		return nil, fmt.Errorf("%w: %w", svn.ErrRADAVRequestFailed, err)
+		return nil, svn.Wrap(svn.ErrRADAVRequestFailed, "", err)
 	}
 	return response, nil
 }

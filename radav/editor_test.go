@@ -54,7 +54,7 @@ func TestUpdateAndReplayDriveEditors(t *testing.T) {
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
-	ctx := context.Background()
+	ctx := t.Context()
 
 	updateEditor := &recordingDAVEditor{}
 	reporter, err := session.DoUpdate(ctx, 3, "", svn.DepthInfinity, false, false, updateEditor)
@@ -113,14 +113,14 @@ func TestSkeltaUpdateFetchesFulltext(t *testing.T) {
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
 	editor := &recordingDAVEditor{}
-	reporter, err := session.DoUpdate(context.Background(), 2, "", svn.DepthInfinity, false, false, editor)
+	reporter, err := session.DoUpdate(t.Context(), 2, "", svn.DepthInfinity, false, false, editor)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = reporter.SetPath(context.Background(), "", 1, svn.DepthInfinity, false, ""); err != nil {
+	if err = reporter.SetPath(t.Context(), "", 1, svn.DepthInfinity, false, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err = reporter.FinishReport(context.Background()); err != nil {
+	if err = reporter.FinishReport(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(editor.calls, ","); got != "root:1,add-file:file,delta:8,delta-close,close-file,delete,close-dir,close-edit" {

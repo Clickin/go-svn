@@ -94,12 +94,12 @@ func TestTLSTrustPromptIsCachedForSession(t *testing.T) {
 		}
 		return &auth.Credentials{Failures: failures}, nil
 	}
-	value, _, err := openSession(context.Background(), mustURL(t, server.URL+"/repo"), callbacks)
+	value, _, err := openSession(t.Context(), mustURL(t, server.URL+"/repo"), callbacks)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
-	if _, _, err := value.GetFile(context.Background(), "file", 1, &output, false); err != nil {
+	if _, _, err := value.GetFile(t.Context(), "file", 1, &output, false); err != nil {
 		t.Fatal(err)
 	}
 	if output.String() != "trusted" || prompts.Load() != 1 {

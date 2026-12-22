@@ -63,7 +63,7 @@ func TestReadReports(t *testing.T) {
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
-	ctx := context.Background()
+	ctx := t.Context()
 
 	locations, err := session.GetLocations(ctx, "trunk/file", 7, []svn.Revnum{7, 3})
 	if err != nil || locations[7] != "/trunk/file" || locations[3] != "/old/file" {

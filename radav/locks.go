@@ -131,12 +131,12 @@ func (session *Session) unlockPath(ctx context.Context, name, token string, brea
 			return err
 		}
 		if lock == nil {
-			return fmt.Errorf("%w: %s", svn.ErrRANotLocked, name)
+			return svn.NewError(svn.ErrRANotLocked, name)
 		}
 		token = lock.Token
 	}
 	if token == "" {
-		return fmt.Errorf("%w: empty lock token for %s", svn.ErrRANotLocked, name)
+		return svn.NewError(svn.ErrRANotLocked, "empty lock token for "+name)
 	}
 	headers := http.Header{"Lock-Token": []string{"<" + strings.Trim(token, "<>") + ">"}}
 	if breakLock {
@@ -176,11 +176,11 @@ func lockStatusError(response *http.Response, name string) error {
 
 func (session *Session) changeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	if !revision.IsValid() || name == "" {
-		return fmt.Errorf("%w: invalid revision property change", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid revision property change")
 	}
 	atomic := session.info.Capabilities[ra.CapabilityAtomicRevprops]
 	if !dontCare && !atomic {
-		return fmt.Errorf("%w: server does not support atomic revision property changes", svn.ErrRANotImplemented)
+		return svn.NewError(svn.ErrRANotImplemented, "server does not support atomic revision property changes")
 	}
 	if value == nil && dontCare && atomic {
 		current, found, err := session.RevProp(ctx, revision, name)
@@ -207,7 +207,7 @@ func (session *Session) changeRevProp(ctx context.Context, revision svn.Revnum, 
 	if response.StatusCode == http.StatusPreconditionFailed {
 		defer drainAndClose(response)
 		_ = responseError(response)
-		return fmt.Errorf("%w: revision property %s", svn.ErrFSPropBasevalueMismatch, name)
+		return svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("revision property %s", name))
 	}
 	return checkProppatchResponse(response)
 }

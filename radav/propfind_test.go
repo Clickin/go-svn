@@ -2,7 +2,6 @@ package radav
 
 import (
 	"bytes"
-	"context"
 	"crypto/md5"
 	"encoding/base64"
 	"errors"
@@ -85,7 +84,7 @@ func TestPropfindAndGetReads(t *testing.T) {
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
 
-	entries, revision, props, err := session.GetDir(context.Background(), "trunk", 3, svn.DirentAll)
+	entries, revision, props, err := session.GetDir(t.Context(), "trunk", 3, svn.DirentAll)
 	if err != nil || revision != 3 || len(entries) != 1 || entries[0].Path != "file.txt" || entries[0].Kind != svn.NodeFile || entries[0].Size != 10 || entries[0].CreatedRev != 2 || entries[0].LastAuthor != "bob" || string(props["project"]) != "yes" {
 		t.Fatalf("entries=%#v revision=%d props=%v error=%v", entries, revision, props, err)
 	}
@@ -96,11 +95,11 @@ func TestPropfindAndGetReads(t *testing.T) {
 		t.Fatalf("discard: GETs=%d err=%v", gets.Load(), getFileErr)
 	}
 	var output bytes.Buffer
-	fileRevision, fileProps, err := session.GetFile(context.Background(), "trunk/file.txt", 3, &output, true)
+	fileRevision, fileProps, err := session.GetFile(t.Context(), "trunk/file.txt", 3, &output, true)
 	if err != nil || fileRevision != 3 || !bytes.Equal(output.Bytes(), content) || string(fileProps["svn:eol-style"]) != "LF" {
 		t.Fatalf("revision=%d content=%q props=%v error=%v", fileRevision, output.Bytes(), fileProps, err)
 	}
-	revisionProps, err := session.RevProps(context.Background(), 3)
+	revisionProps, err := session.RevProps(t.Context(), 3)
 	if err != nil || len(revisionProps) != 3 || string(revisionProps["svn:author"]) != "alice" || string(revisionProps["svn:log"]) != "message" || string(revisionProps["svn:custom"]) != "value" {
 		t.Fatalf("revision props=%v error=%v", revisionProps, err)
 	}
@@ -108,7 +107,7 @@ func TestPropfindAndGetReads(t *testing.T) {
 
 func openTestSession(t *testing.T, rawURL string) *Session {
 	t.Helper()
-	value, _, err := openSession(context.Background(), mustURL(t, rawURL), nil)
+	value, _, err := openSession(t.Context(), mustURL(t, rawURL), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

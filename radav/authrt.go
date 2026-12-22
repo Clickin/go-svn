@@ -1,6 +1,7 @@
 package radav
 
 import (
+	"cmp"
 	"context"
 	"crypto/md5"
 	"crypto/rand"
@@ -15,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 
@@ -95,7 +95,7 @@ func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.R
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("%w: too many HTTP authentication attempts", svn.ErrRANotAuthorized)
+	return nil, svn.NewError(svn.ErrRANotAuthorized, "too many HTTP authentication attempts")
 }
 
 func (roundTripper *authRoundTripper) prepareRequest(original *http.Request, originKey, proxyKey string, originState, proxyState *authState) (*http.Request, error) {
@@ -213,7 +213,7 @@ func (roundTripper *authRoundTripper) resolveChallengeState(
 	credentials, err := roundTripper.credentials(request.Context(), request, challenge, proxy, rejected[proxy])
 	if err != nil {
 		if errors.Is(err, svn.ErrAuthnProvidersExhausted) || errors.Is(err, svn.ErrAuthnNoProvider) || errors.Is(err, svn.ErrAuthnCredsUnavailable) {
-			return nil, fmt.Errorf("%w: HTTP credentials exhausted for %s", svn.ErrRANotAuthorized, request.URL.Host)
+			return nil, svn.NewError(svn.ErrRANotAuthorized, fmt.Sprintf("HTTP credentials exhausted for %s", request.URL.Host))
 		}
 		return nil, err
 	}
@@ -274,7 +274,7 @@ func (roundTripper *authRoundTripper) authorize(request *http.Request, state *au
 		}
 		request.Header.Set(header, value)
 	default:
-		return fmt.Errorf("%w: unsupported HTTP authentication scheme %q", svn.ErrRANotAuthorized, state.challenge.scheme)
+		return svn.NewError(svn.ErrRANotAuthorized, fmt.Sprintf("unsupported HTTP authentication scheme %q", state.challenge.scheme))
 	}
 	return nil
 }
@@ -325,7 +325,7 @@ func cloneAuthRequest(request *http.Request) (*http.Request, error) {
 	clone.Header = request.Header.Clone()
 	if request.Body != nil {
 		if request.GetBody == nil {
-			return nil, fmt.Errorf("%w: authenticated request body is not replayable", svn.ErrRADAVCreatingRequest)
+			return nil, svn.NewError(svn.ErrRADAVCreatingRequest, "authenticated request body is not replayable")
 		}
 		if err := replayRequestBody(clone, request.GetBody); err != nil {
 			return nil, err
@@ -450,8 +450,8 @@ func splitAuthParameters(value string) []string {
 }
 
 func selectAuthChallenge(challenges []authChallenge) (authChallenge, bool) {
-	sort.SliceStable(challenges, func(first, second int) bool {
-		return challengeRank(challenges[first]) > challengeRank(challenges[second])
+	slices.SortStableFunc(challenges, func(first, second authChallenge) int {
+		return cmp.Compare(challengeRank(second), challengeRank(first))
 	})
 	for _, challenge := range challenges {
 		if challenge.parameters["realm"] == "" {
@@ -517,7 +517,7 @@ func digestAuthorization(challenge authChallenge, credentials *auth.Credentials,
 	}
 	realm, nonce := challenge.parameters["realm"], challenge.parameters["nonce"]
 	if nonce == "" {
-		return "", fmt.Errorf("%w: Digest challenge has no nonce", svn.ErrRANotAuthorized)
+		return "", svn.NewError(svn.ErrRANotAuthorized, "Digest challenge has no nonce")
 	}
 	ha1 := hash(credentials.Username + ":" + realm + ":" + credentials.Password)
 	if strings.HasSuffix(algorithm, "-SESS") {

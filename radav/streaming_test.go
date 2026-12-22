@@ -46,7 +46,7 @@ func TestFileRevsStreamsLargeDelta(t *testing.T) {
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
 	var output bytes.Buffer
-	err := session.GetFileRevs(context.Background(), "large", 1, 1, false, func(_ context.Context, revision ra.FileRevision) error {
+	err := session.GetFileRevs(t.Context(), "large", 1, 1, false, func(_ context.Context, revision ra.FileRevision) error {
 		if revision.Delta == nil {
 			t.Fatal("missing delta")
 		}
@@ -116,7 +116,7 @@ func TestReportRejectsExcessiveXMLNesting(t *testing.T) {
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
-	if _, err := session.DatedRevision(context.Background(), time.Now()); err == nil {
+	if _, err := session.DatedRevision(t.Context(), time.Now()); err == nil {
 		t.Fatal("deeply nested response was accepted")
 	}
 }

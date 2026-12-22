@@ -63,7 +63,7 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 	if raw := response.Header.Get(davxml.YoungestRev); raw != "" {
 		number, parseErr := strconv.ParseInt(raw, 10, 64)
 		if parseErr != nil || number < 0 {
-			return ServerInfo{}, corrected, fmt.Errorf("%w: invalid youngest revision %q", svn.ErrRADAVResponseHeaderBadness, raw)
+			return ServerInfo{}, corrected, svn.NewError(svn.ErrRADAVResponseHeaderBadness, fmt.Sprintf("invalid youngest revision %q", raw))
 		}
 		info.Youngest = svn.Revnum(number)
 	}
@@ -125,13 +125,13 @@ func resolveURL(base, reference string) (string, error) {
 		return "", fmt.Errorf("parse reference url: %w", err)
 	}
 	if referenceURL.Opaque != "" || referenceURL.Fragment != "" {
-		return "", fmt.Errorf("%w: invalid DAV reference %q", svn.ErrRAIllegalURL, reference)
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid DAV reference %q", reference))
 	}
 	referenceURL.User = nil
 	resolved := baseURL.ResolveReference(referenceURL)
 	baseOrigin := canonicalOrigin(baseURL)
 	if baseOrigin == "" || canonicalOrigin(resolved) != baseOrigin {
-		return "", fmt.Errorf("%w: cross-origin DAV reference %q", svn.ErrRAIllegalURL, reference)
+		return "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV reference %q", reference))
 	}
 	return resolved.String(), nil
 }

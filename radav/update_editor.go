@@ -114,7 +114,7 @@ func (session *Session) startReport(ctx context.Context, r *updateReporter) (ra.
 		return nil, fmt.Errorf("start %s report: %w", r.operation, err)
 	}
 	if r.editor == nil {
-		return nil, fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil editor")
 	}
 	if err := validateRelpath(r.target); err != nil {
 		return nil, err
@@ -134,7 +134,7 @@ func (reporter *updateReporter) checkActive(ctx context.Context) error {
 		return fmt.Errorf("report canceled: %w", err)
 	}
 	if reporter.done {
-		return fmt.Errorf("%w: report complete", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "report complete")
 	}
 	return nil
 }

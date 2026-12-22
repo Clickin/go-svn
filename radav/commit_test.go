@@ -1,7 +1,6 @@
 package radav
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -68,28 +67,28 @@ func TestHTTPv2CommitEditorRequestSequence(t *testing.T) {
 
 	session := openTestSession(t, server.URL+"/repo")
 	var committed int64
-	editor, err := session.GetCommitEditor(context.Background(), svn.Props{"svn:log": []byte("message"), "custom:rev": []byte("value")}, nil, false, func(info *ra.CommitInfo) error { committed = int64(info.Revision); return nil })
+	editor, err := session.GetCommitEditor(t.Context(), svn.Props{"svn:log": []byte("message"), "custom:rev": []byte("value")}, nil, false, func(info *ra.CommitInfo) error { committed = int64(info.Revision); return nil })
 	_ = editor
 	_ = committed
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := editor.OpenRoot(context.Background(), 0)
+	root, err := editor.OpenRoot(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	directory, err := root.AddDirectory(context.Background(), "project", nil)
+	directory, err := root.AddDirectory(t.Context(), "project", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = directory.ChangeProp(context.Background(), "custom:directory", []byte("set")); err != nil {
+	if err = directory.ChangeProp(t.Context(), "custom:directory", []byte("set")); err != nil {
 		t.Fatal(err)
 	}
-	file, err := directory.AddFile(context.Background(), "project/data.txt", nil)
+	file, err := directory.AddFile(t.Context(), "project/data.txt", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	windows, err := file.ApplyTextDelta(context.Background(), nil)
+	windows, err := file.ApplyTextDelta(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,16 +99,16 @@ func TestHTTPv2CommitEditorRequestSequence(t *testing.T) {
 		t.Fatal(err)
 	}
 	checksum := svn.Sum(svn.ChecksumMD5, []byte("data"))
-	if err := file.Close(context.Background(), &checksum); err != nil {
+	if err := file.Close(t.Context(), &checksum); err != nil {
 		t.Fatal(err)
 	}
-	if err := directory.Close(context.Background()); err != nil {
+	if err := directory.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.Close(context.Background()); err != nil {
+	if err := root.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := editor.CloseEdit(context.Background()); err != nil {
+	if err := editor.CloseEdit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if committed != 1 {
@@ -152,7 +151,7 @@ func TestHTTPv1CommitRejectedBeforeMutation(t *testing.T) {
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
-	_, err := session.GetCommitEditor(context.Background(), nil, nil, false, nil)
+	_, err := session.GetCommitEditor(t.Context(), nil, nil, false, nil)
 	if !errors.Is(err, svn.ErrUnsupportedFeature) {
 		t.Fatalf("error=%v", err)
 	}
@@ -179,19 +178,19 @@ func TestCommitAbortCleansDeltaAndTransaction(t *testing.T) {
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
-	editor, err := session.GetCommitEditor(context.Background(), nil, nil, false, nil)
+	editor, err := session.GetCommitEditor(t.Context(), nil, nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := editor.OpenRoot(context.Background(), 0)
+	root, err := editor.OpenRoot(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fileEditor, err := root.AddFile(context.Background(), "open.txt", nil)
+	fileEditor, err := root.AddFile(t.Context(), "open.txt", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wh, err := fileEditor.ApplyTextDelta(context.Background(), nil)
+	wh, err := fileEditor.ApplyTextDelta(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +211,7 @@ func TestCommitAbortCleansDeltaAndTransaction(t *testing.T) {
 	if temporary == "" {
 		t.Fatal("expected oversized delta to spill to temporary file")
 	}
-	if err := editor.AbortEdit(context.Background()); err != nil {
+	if err := editor.AbortEdit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if !deleted.Load() {
@@ -245,11 +244,11 @@ func TestCommitRollsBackTransactionWhenRevpropsFail(t *testing.T) {
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
-	editor, err := session.GetCommitEditor(context.Background(), svn.Props{"svn:log": []byte("")}, nil, false, nil)
+	editor, err := session.GetCommitEditor(t.Context(), svn.Props{"svn:log": []byte("")}, nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := editor.OpenRoot(context.Background(), 0); err == nil {
+	if _, err := editor.OpenRoot(t.Context(), 0); err == nil {
 		t.Fatal("OpenRoot unexpectedly succeeded")
 	}
 	if !deleted.Load() {
@@ -271,15 +270,15 @@ func TestCommitRejectsAddOfExistingFile(t *testing.T) {
 	}))
 	defer server.Close()
 	session := openTestSession(t, server.URL+"/repo")
-	editor, err := session.GetCommitEditor(context.Background(), nil, nil, false, nil)
+	editor, err := session.GetCommitEditor(t.Context(), nil, nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := editor.OpenRoot(context.Background(), 0)
+	root, err := editor.OpenRoot(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := root.AddFile(context.Background(), "existing.txt", nil); !errors.Is(err, svn.ErrFSAlreadyExists) {
+	if _, err := root.AddFile(t.Context(), "existing.txt", nil); !errors.Is(err, svn.ErrFSAlreadyExists) {
 		t.Fatalf("error=%v", err)
 	}
 }

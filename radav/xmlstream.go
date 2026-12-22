@@ -53,5 +53,5 @@ func statusCode(status int) svn.Code {
 }
 
 func malformed(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", svn.ErrRADAVMalformedData, fmt.Sprintf(format, args...))
+	return svn.NewError(svn.ErrRADAVMalformedData, fmt.Sprintf(format, args...))
 }

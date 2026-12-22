@@ -217,7 +217,7 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	}
 	inheritanceName := []string{"explicit", "inherited", "nearest-ancestor"}
 	if int(inheritance) >= len(inheritanceName) {
-		return nil, fmt.Errorf("%w: invalid mergeinfo inheritance", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid mergeinfo inheritance")
 	}
 	var body strings.Builder
 	body.WriteString(`<S:mergeinfo-report xmlns:S="svn:">`)

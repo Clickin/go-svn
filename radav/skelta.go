@@ -83,7 +83,7 @@ func (session *Session) openDeltaResponse(ctx context.Context, href, deltaBase s
 	}
 	if returnedBase := response.Header.Get(headerDeltaBase); returnedBase != "" && returnedBase != deltaBase {
 		defer drainAndClose(response)
-		return nil, fmt.Errorf("%w: unexpected delta base %q", svn.ErrRADAVRequestFailed, returnedBase)
+		return nil, svn.NewError(svn.ErrRADAVRequestFailed, fmt.Sprintf("unexpected delta base %q", returnedBase))
 	}
 	return response, nil
 }
@@ -206,7 +206,7 @@ func (p *prefetchedSkelta) prefetch(ctx context.Context, session *Session, href,
 
 	if readErr := p.buf.ReadFromLimit(response.Body, response.ContentLength, maxSkeltaFileBytes); readErr != nil {
 		if errors.Is(readErr, spillbuf.ErrMaxBytesExceeded) {
-			p.err = fmt.Errorf("%w: skelta response exceeds %d bytes", svn.ErrRADAVMalformedData, int64(maxSkeltaFileBytes))
+			p.err = svn.NewError(svn.ErrRADAVMalformedData, fmt.Sprintf("skelta response exceeds %d bytes", int64(maxSkeltaFileBytes)))
 			return
 		}
 		p.err = readErr

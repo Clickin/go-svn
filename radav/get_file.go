@@ -6,7 +6,6 @@ import (
 	"crypto/md5"
 	"encoding/base64"
 	"encoding/hex"
-	"fmt"
 	"io"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -44,7 +43,7 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 		return svn.InvalidRevnum, nil, err
 	}
 	if expected := response.Header.Get("Content-MD5"); expected != "" && !matchesContentMD5(expected, digest.Sum(nil)) {
-		return svn.InvalidRevnum, nil, fmt.Errorf("%w: GET %s", svn.ErrChecksumMismatch, name)
+		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrChecksumMismatch, "GET "+name)
 	}
 	return resolved, props, nil
 }

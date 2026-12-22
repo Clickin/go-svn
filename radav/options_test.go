@@ -1,7 +1,6 @@
 package radav
 
 import (
-	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -50,29 +49,29 @@ func TestOpenDiscoversRedirectedRepository(t *testing.T) {
 	}))
 	defer server.Close()
 
-	session, corrected, err := openSession(context.Background(), mustURL(t, server.URL+"/repo"), &ra.Callbacks{})
+	session, corrected, err := openSession(t.Context(), mustURL(t, server.URL+"/repo"), &ra.Callbacks{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if corrected != server.URL+"/repo/" || session.URL() != corrected {
 		t.Fatalf("corrected=%q session=%q", corrected, session.URL())
 	}
-	if root, _ := session.RepositoryRoot(context.Background()); root != server.URL+"/repo/" {
+	if root, _ := session.RepositoryRoot(t.Context()); root != server.URL+"/repo/" {
 		t.Fatalf("root=%q", root)
 	}
-	if uuid, _ := session.UUID(context.Background()); uuid != "uuid" {
+	if uuid, _ := session.UUID(t.Context()); uuid != "uuid" {
 		t.Fatalf("uuid=%q", uuid)
 	}
-	if revision, _ := session.LatestRevision(context.Background()); revision != 12 {
+	if revision, _ := session.LatestRevision(t.Context()); revision != 12 {
 		t.Fatalf("revision=%d", revision)
 	}
 	if capable, _ := session.HasCapability(t.Context(), ra.CapabilityCommitRevprops); !capable {
 		t.Fatal("missing commit-revprops")
 	}
-	if capable, _ := session.HasCapability(context.Background(), ra.CapabilityDepth); !capable {
+	if capable, _ := session.HasCapability(t.Context(), ra.CapabilityDepth); !capable {
 		t.Fatal("depth capability not discovered")
 	}
-	if capable, _ := session.HasCapability(context.Background(), ra.CapabilitySvndiff2); !capable {
+	if capable, _ := session.HasCapability(t.Context(), ra.CapabilitySvndiff2); !capable {
 		t.Fatal("svndiff2 capability not discovered")
 	}
 }
@@ -117,7 +116,7 @@ func TestDiscoveryRejectsMalformedYoungestRevision(t *testing.T) {
 		writer.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
-	_, _, err := openSession(context.Background(), mustURL(t, server.URL), &ra.Callbacks{})
+	_, _, err := openSession(t.Context(), mustURL(t, server.URL), &ra.Callbacks{})
 	if !errors.Is(err, svn.ErrRADAVResponseHeaderBadness) {
 		t.Fatalf("error=%v", err)
 	}
@@ -133,7 +132,7 @@ func TestResponseErrorUsesSVNCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := transport.request(context.Background(), "GET", server.URL, nil, nil)
+	response, err := transport.request(t.Context(), "GET", server.URL, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

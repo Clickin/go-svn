@@ -67,7 +67,7 @@ func TestSessionAgainstHTTPD(t *testing.T) {
 					}
 					open := func(rawURL string) func(*testing.T) ra.Session {
 						return func(t *testing.T) ra.Session {
-							session, _, err := ra.Open(context.Background(), rawURL, callbacks)
+							session, _, err := ra.Open(t.Context(), rawURL, callbacks)
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -77,7 +77,7 @@ func TestSessionAgainstHTTPD(t *testing.T) {
 					readURL := strings.TrimSuffix(server.URL, "/") + "/read"
 					openRead := open(readURL)
 					session := openRead(t)
-					uuid, err := session.UUID(context.Background())
+					uuid, err := session.UUID(t.Context())
 					if err != nil {
 						t.Fatal(err)
 					}
