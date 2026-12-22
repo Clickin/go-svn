@@ -47,7 +47,7 @@ func TestExternalPack(t *testing.T) {
 			t.Fatal(txnErr)
 		}
 	}
-	before, err := f.openRevision(1)
+	before, err := f.openRevision(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestExternalPack(t *testing.T) {
 	if out, packErr := pack.CombinedOutput(); packErr != nil {
 		t.Fatalf("%v: %s", packErr, out)
 	}
-	if _, readRangeErr := before.readRange(0, 1); readRangeErr != nil {
+	if _, readRangeErr := before.readRange(ctx, 0, 1); readRangeErr != nil {
 		t.Errorf("in-flight read: %v", readRangeErr)
 	}
 	if _, e = f.RevisionRoot(ctx, 1); e != nil {

@@ -30,7 +30,7 @@ type l2pHeader struct {
 
 type l2pPage struct{ offset, size, entries int64 }
 
-func (filesystem *FS) readIndex(file *revisionFile, path string, info os.FileInfo) error {
+func (filesystem *FS) readIndex(ctx context.Context, file *revisionFile, path string, info os.FileInfo) error {
 	if cached, ok := filesystem.headers.get(path); ok {
 		if cached.info.Size() == info.Size() && cached.info.ModTime().Equal(info.ModTime()) && os.SameFile(cached.info, info) {
 			file.index = cached
@@ -39,16 +39,16 @@ func (filesystem *FS) readIndex(file *revisionFile, path string, info os.FileInf
 		}
 		filesystem.headers.remove(path)
 	}
-	h, err := filesystem.headers.getOrLoad(context.Background(), path, func(context.Context) (*l2pHeader, int, error) {
+	h, err := filesystem.headers.getOrLoad(ctx, path, func(context.Context) (*l2pHeader, int, error) {
 		loaded, loadErr := readHeader(file.reader, info.Size(), file.first, file.count)
 		if loadErr != nil {
 			return nil, 0, loadErr
 		}
 		loaded.info = info
 		loaded.generation = new(byte)
-		cost := 512 + len(path) + 24*len(loaded.revisions)
+		cost := l2pHeaderBaseCost + len(path) + l2pHeaderSliceEntryCost*len(loaded.revisions)
 		for _, pages := range loaded.revisions {
-			cost += 24 * cap(pages)
+			cost += l2pHeaderSliceEntryCost * cap(pages)
 		}
 		return loaded, cost, nil
 	})
@@ -157,18 +157,18 @@ func (h *l2pHeader) readPage(reader io.ReaderAt, p l2pPage) ([]int64, error) {
 	for range p.entries {
 		delta, err := binary.ReadVarint(r)
 		if err != nil || delta < -offset || delta > h.footer.l2pOffset-offset {
-			return nil, fmt.Errorf("%w: invalid L2P offset", svn.ErrFSCorrupt)
+			return nil, corruptIndex("invalid L2P offset")
 		}
 		offset += delta
 		offsets = append(offsets, offset-1)
 	}
 	if _, err := r.ReadByte(); err != io.EOF {
-		return nil, fmt.Errorf("%w: L2P page size mismatch", svn.ErrFSCorrupt)
+		return nil, corruptIndex("L2P page size mismatch")
 	}
 	return offsets, nil
 }
 
-func (file *revisionFile) itemOffset(revision svn.Revnum, item int64) (int64, error) {
+func (file *revisionFile) itemOffset(ctx context.Context, revision svn.Revnum, item int64) (int64, error) {
 	h := file.index
 	if h == nil {
 		return file.start + item, nil
@@ -184,12 +184,12 @@ func (file *revisionFile) itemOffset(revision svn.Revnum, item int64) (int64, er
 	if page < uint64(len(h.revisions[rev])) {
 		p := h.revisions[rev][page]
 		key := pageKey{h.generation, p.offset}
-		offsets, err := file.pages.getOrLoad(context.Background(), key, func(context.Context) ([]int64, int, error) {
+		offsets, err := file.pages.getOrLoad(ctx, key, func(context.Context) ([]int64, int, error) {
 			loaded, readErr := h.readPage(file.reader, p)
 			if readErr != nil {
 				return nil, 0, readErr
 			}
-			return loaded, 192 + 8*cap(loaded), nil
+			return loaded, cachedSliceEntryOverhead + manifestOffsetCost*cap(loaded), nil
 		})
 		if err != nil {
 			return 0, err

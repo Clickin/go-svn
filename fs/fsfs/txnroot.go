@@ -471,18 +471,18 @@ func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*
 		if current == nil {
 			return nil, ancestors, nil
 		}
-		if err := current.loadBaseNode(); err != nil {
+		if err := current.loadBaseNode(ctx); err != nil {
 			return nil, nil, err
 		}
 	}
 	return current, ancestors, nil
 }
 
-func (node *txnNode) loadBaseNode() error {
+func (node *txnNode) loadBaseNode(ctx context.Context) error {
 	if !node.lazy {
 		return nil
 	}
-	child, err := node.base.filesystem.readNode(node.baseNode.ID)
+	child, err := node.base.filesystem.readNode(ctx, node.baseNode.ID)
 	if err != nil {
 		return err
 	}

@@ -28,7 +28,7 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		file, _, err := filesystem.openRevisionData(rev)
+		file, _, err := filesystem.openRevisionData(ctx, rev)
 		if err != nil {
 			return err
 		}

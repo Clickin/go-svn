@@ -2,7 +2,6 @@ package fsfs
 
 import (
 	"bytes"
-	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
@@ -24,7 +23,7 @@ func TestOpenMetadataAndConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repository, "db", "fsfs.conf"), configuration, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	filesystem, err := Open(context.Background(), repository)
+	filesystem, err := Open(t.Context(), repository)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +36,7 @@ func TestOpenMetadataAndConfig(t *testing.T) {
 	if filesystem.MinUnpackedRevision() != 4 {
 		t.Fatalf("min unpacked revision = %d", filesystem.MinUnpackedRevision())
 	}
-	opened, err := fsapi.Open(context.Background(), repository)
+	opened, err := fsapi.Open(t.Context(), repository)
 	if err != nil || opened.Path() != repository {
 		t.Fatalf("fs.Open path = %v, error = %v", opened, err)
 	}
@@ -65,7 +64,7 @@ func TestOpenRejectsMalformedMetadata(t *testing.T) {
 			if err := os.WriteFile(name, []byte(test.data), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			_, err := Open(context.Background(), repository)
+			_, err := Open(t.Context(), repository)
 			if !errors.Is(err, test.code) {
 				t.Fatalf("error = %v, want %v", err, test.code)
 			}
@@ -74,11 +73,11 @@ func TestOpenRejectsMalformedMetadata(t *testing.T) {
 }
 
 func TestLogicalIndexCorruption(t *testing.T) {
-	filesystem, err := Open(context.Background(), extractFixture(t, 8))
+	filesystem, err := Open(t.Context(), extractFixture(t, 8))
 	if err != nil {
 		t.Fatal(err)
 	}
-	name, _, _, err := filesystem.revisionPath(4)
+	name, _, _, err := filesystem.revisionPath(t.Context(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,11 +101,11 @@ func TestLogicalIndexCorruption(t *testing.T) {
 func TestLogicalIndexesForEveryFixtureRevision(t *testing.T) {
 	for _, format := range []int{7, 8} {
 		t.Run(fmt.Sprint(format), func(t *testing.T) {
-			filesystem, err := Open(context.Background(), extractFixture(t, format))
+			filesystem, err := Open(t.Context(), extractFixture(t, format))
 			if err != nil {
 				t.Fatal(err)
 			}
-			youngest, err := filesystem.YoungestRevision(context.Background())
+			youngest, err := filesystem.YoungestRevision(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -114,7 +113,7 @@ func TestLogicalIndexesForEveryFixtureRevision(t *testing.T) {
 				t.Fatal(err)
 			}
 			for revision := svn.Revnum(0); revision <= youngest; revision++ {
-				file, err := filesystem.openRevision(revision)
+				file, err := filesystem.openRevision(t.Context(), revision)
 				if err != nil {
 					t.Fatalf("r%d: %v", revision, err)
 				}
@@ -133,7 +132,7 @@ func TestMissingFSFSFormatMeansFormatOne(t *testing.T) {
 	if err := os.Remove(name); err != nil {
 		t.Fatal(err)
 	}
-	filesystem, err := Open(context.Background(), repository)
+	filesystem, err := Open(t.Context(), repository)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,19 +145,19 @@ func TestMissingFSFSFormatMeansFormatOne(t *testing.T) {
 }
 
 func TestNodeOriginMatchesOldestHistory(t *testing.T) {
-	filesystem, err := Open(context.Background(), extractFixture(t, 8))
+	filesystem, err := Open(t.Context(), extractFixture(t, 8))
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := filesystem.RevisionRoot(context.Background(), 4)
+	root, err := filesystem.RevisionRoot(t.Context(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	history, err := root.NodeHistory(context.Background(), "/trunk/README.txt", true)
+	history, err := root.NodeHistory(t.Context(), "/trunk/README.txt", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	origin, err := root.NodeOrigin(context.Background(), "/trunk/README.txt")
+	origin, err := root.NodeOrigin(t.Context(), "/trunk/README.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,16 +168,16 @@ func TestNodeOriginMatchesOldestHistory(t *testing.T) {
 
 func TestReadLocks(t *testing.T) {
 	repository := extractFixture(t, 8)
-	filesystem, err := Open(context.Background(), repository)
+	filesystem, err := Open(t.Context(), repository)
 	if err != nil {
 		t.Fatal(err)
 	}
 	writeTestLock(t, filesystem, svn.Lock{Path: "/trunk/README.txt", Token: "opaquelocktoken:test", Owner: "alice", Comment: "editing", IsDAVComment: true, CreationDate: time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)}) //nolint:gosec // Synthetic SVN lock token in a temporary repository.
-	lock, err := filesystem.GetLock(context.Background(), "trunk/README.txt")
+	lock, err := filesystem.GetLock(t.Context(), "trunk/README.txt")
 	if err != nil || lock == nil || lock.Owner != "alice" || !lock.IsDAVComment {
 		t.Fatalf("lock = %+v, error = %v", lock, err)
 	}
-	locks, err := filesystem.GetLocks(context.Background(), "/trunk", svn.DepthFiles)
+	locks, err := filesystem.GetLocks(t.Context(), "/trunk", svn.DepthFiles)
 	if err != nil || len(locks) != 1 || locks["/trunk/README.txt"] == nil {
 		t.Fatalf("locks = %v, error = %v", locks, err)
 	}

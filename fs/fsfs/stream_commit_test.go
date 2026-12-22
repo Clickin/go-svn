@@ -108,7 +108,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 	}
 	cacheCommit(t, f, data, "/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h")
 	txnOK(t, f.Verify(ctx, 0, 1))
-	file, err := f.openRevision(1)
+	file, err := f.openRevision(ctx, 1)
 	txnOK(t, err)
 	defer file.reader.Close()
 	pages := file.index.revisions[0]
@@ -120,7 +120,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 		total += p.entries
 	}
 	footer := file.index.footer
-	raw, err := file.readRange(footer.p2lOffset, footer.p2lOffset+32)
+	raw, err := file.readRange(ctx, footer.p2lOffset, footer.p2lOffset+32)
 	txnOK(t, err)
 	v := varintReader{data: raw[len("P2L-INDEX\n"):]}
 	_, err = v.unsigned()

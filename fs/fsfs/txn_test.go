@@ -2,7 +2,6 @@ package fsfs
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -42,11 +41,11 @@ func TestTransactionLifecycleWithSVNAdmin(t *testing.T) {
 	if output, combinedOutputErr := svnCommand(t, svnadmin, "create", repositoryPath).CombinedOutput(); combinedOutputErr != nil {
 		t.Fatalf("svnadmin create: %v\n%s", combinedOutputErr, output)
 	}
-	filesystem, err := Open(context.Background(), repositoryPath)
+	filesystem, err := Open(t.Context(), repositoryPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	transactionValue, err := filesystem.BeginTxn(context.Background(), 0)
+	transactionValue, err := filesystem.BeginTxn(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,14 +54,14 @@ func TestTransactionLifecycleWithSVNAdmin(t *testing.T) {
 	if err != nil || strings.TrimSpace(string(output)) != transaction.Name() {
 		t.Fatalf("svnadmin lstxns: %v, output %q", err, output)
 	}
-	if changePropertyErr := transaction.ChangeProperty(context.Background(), "svn:log", []byte("transaction lifecycle")); changePropertyErr != nil {
+	if changePropertyErr := transaction.ChangeProperty(t.Context(), "svn:log", []byte("transaction lifecycle")); changePropertyErr != nil {
 		t.Fatal(changePropertyErr)
 	}
-	properties, err := transaction.Properties(context.Background())
+	properties, err := transaction.Properties(t.Context())
 	if err != nil || string(properties["svn:log"]) != "transaction lifecycle" || len(properties["svn:date"]) == 0 {
 		t.Fatalf("properties = %v, error = %v", properties, err)
 	}
-	if abortErr := transaction.Abort(context.Background()); abortErr != nil {
+	if abortErr := transaction.Abort(t.Context()); abortErr != nil {
 		t.Fatal(abortErr)
 	}
 	output, err = svnCommand(t, svnadmin, "lstxns", repositoryPath).CombinedOutput()
@@ -84,29 +83,29 @@ func TestLiveTransactionWithSVNLook(t *testing.T) {
 	for _, format := range []int{6, 8} {
 		t.Run(strconv.Itoa(format), func(t *testing.T) {
 			repositoryPath := filepath.Join(t.TempDir(), "repository")
-			filesystem, err := Create(context.Background(), repositoryPath, CreateOptions{Format: format})
+			filesystem, err := Create(t.Context(), repositoryPath, CreateOptions{Format: format})
 			if err != nil {
 				t.Fatal(err)
 			}
-			transactionValue, err := filesystem.BeginTxn(context.Background(), 0)
+			transactionValue, err := filesystem.BeginTxn(t.Context(), 0)
 			if err != nil {
 				t.Fatal(err)
 			}
 			transaction := transactionValue.(*Transaction)
 			defer abortTestTxn(t, transaction)
-			rootValue, err := transaction.Root(context.Background())
+			rootValue, err := transaction.Root(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
 			root := rootValue.(*TxnRoot)
-			if err := root.MakeDir(context.Background(), "/project"); err != nil {
+			if err := root.MakeDir(t.Context(), "/project"); err != nil {
 				t.Fatal(err)
 			}
-			if err := root.MakeFile(context.Background(), "/project/readme"); err != nil {
+			if err := root.MakeFile(t.Context(), "/project/readme"); err != nil {
 				t.Fatal(err)
 			}
 			content := []byte("live transaction\n")
-			if err := root.ApplyText(context.Background(), "/project/readme", bytes.NewReader(content)); err != nil {
+			if err := root.ApplyText(t.Context(), "/project/readme", bytes.NewReader(content)); err != nil {
 				t.Fatal(err)
 			}
 			if output, err := svnCommand(t, svnlook, "tree", "-t", transaction.Name(), repositoryPath).CombinedOutput(); err != nil || !strings.Contains(string(output), "readme") {
@@ -121,88 +120,88 @@ func TestLiveTransactionWithSVNLook(t *testing.T) {
 
 func TestConcurrentTransactionMergeAndConflict(t *testing.T) {
 	repositoryPath := filepath.Join(t.TempDir(), "repository")
-	filesystem, err := Create(context.Background(), repositoryPath, CreateOptions{Format: 8})
+	filesystem, err := Create(t.Context(), repositoryPath, CreateOptions{Format: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
 	beginWithFile := func(name string, base svn.Revnum) *Transaction {
-		transactionValue, beginTxnErr := filesystem.BeginTxn(context.Background(), base)
+		transactionValue, beginTxnErr := filesystem.BeginTxn(t.Context(), base)
 		if beginTxnErr != nil {
 			t.Fatal(beginTxnErr)
 		}
 		transaction := transactionValue.(*Transaction)
-		rootValue, beginTxnErr := transaction.Root(context.Background())
+		rootValue, beginTxnErr := transaction.Root(t.Context())
 		if beginTxnErr != nil {
 			t.Fatal(beginTxnErr)
 		}
-		if makeFileErr := rootValue.MakeFile(context.Background(), name); makeFileErr != nil {
+		if makeFileErr := rootValue.MakeFile(t.Context(), name); makeFileErr != nil {
 			t.Fatal(makeFileErr)
 		}
 		return transaction
 	}
 	left := beginWithFile("/left", 0)
 	right := beginWithFile("/right", 0)
-	if _, commitErr := left.Commit(context.Background(), nil, false); commitErr != nil {
+	if _, commitErr := left.Commit(t.Context(), nil, false); commitErr != nil {
 		t.Fatal(commitErr)
 	}
-	if revision, commitErr := right.Commit(context.Background(), nil, false); commitErr != nil || revision != 2 {
+	if revision, commitErr := right.Commit(t.Context(), nil, false); commitErr != nil || revision != 2 {
 		t.Fatalf("merged commit = r%d, error = %v", revision, commitErr)
 	}
-	root, err := filesystem.RevisionRoot(context.Background(), 2)
+	root, err := filesystem.RevisionRoot(t.Context(), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"/left", "/right"} {
-		if kind, checkPathErr := root.CheckPath(context.Background(), name); checkPathErr != nil || kind != svn.NodeFile {
+		if kind, checkPathErr := root.CheckPath(t.Context(), name); checkPathErr != nil || kind != svn.NodeFile {
 			t.Fatalf("%s kind = %s, error = %v", name, kind, checkPathErr)
 		}
 	}
 	first := beginWithFile("/same", 2)
 	second := beginWithFile("/same", 2)
-	if _, commitErr := first.Commit(context.Background(), nil, false); commitErr != nil {
+	if _, commitErr := first.Commit(t.Context(), nil, false); commitErr != nil {
 		t.Fatal(commitErr)
 	}
-	if _, commitErr := second.Commit(context.Background(), nil, false); !errors.Is(commitErr, svn.ErrFSConflict) {
+	if _, commitErr := second.Commit(t.Context(), nil, false); !errors.Is(commitErr, svn.ErrFSConflict) {
 		t.Fatalf("overlapping commit error = %v", commitErr)
 	}
-	if abortErr := second.Abort(context.Background()); abortErr != nil {
+	if abortErr := second.Abort(t.Context()); abortErr != nil {
 		t.Fatal(abortErr)
 	}
 	seed := beginWithFile("/orthogonal", 3)
-	seedRoot, _ := seed.Root(context.Background())
-	if applyTextErr := seedRoot.ApplyText(context.Background(), "/orthogonal", bytes.NewBufferString("base\n")); applyTextErr != nil {
+	seedRoot, _ := seed.Root(t.Context())
+	if applyTextErr := seedRoot.ApplyText(t.Context(), "/orthogonal", bytes.NewBufferString("base\n")); applyTextErr != nil {
 		t.Fatal(applyTextErr)
 	}
-	if _, commitErr := seed.Commit(context.Background(), nil, false); commitErr != nil {
+	if _, commitErr := seed.Commit(t.Context(), nil, false); commitErr != nil {
 		t.Fatal(commitErr)
 	}
-	textTxnValue, _ := filesystem.BeginTxn(context.Background(), 4)
-	propTxnValue, _ := filesystem.BeginTxn(context.Background(), 4)
+	textTxnValue, _ := filesystem.BeginTxn(t.Context(), 4)
+	propTxnValue, _ := filesystem.BeginTxn(t.Context(), 4)
 	textTxn, propTxn := textTxnValue.(*Transaction), propTxnValue.(*Transaction)
-	textRoot, _ := textTxn.Root(context.Background())
-	propRoot, _ := propTxn.Root(context.Background())
-	if applyTextErr := textRoot.ApplyText(context.Background(), "/orthogonal", bytes.NewBufferString("changed\n")); applyTextErr != nil {
+	textRoot, _ := textTxn.Root(t.Context())
+	propRoot, _ := propTxn.Root(t.Context())
+	if applyTextErr := textRoot.ApplyText(t.Context(), "/orthogonal", bytes.NewBufferString("changed\n")); applyTextErr != nil {
 		t.Fatal(applyTextErr)
 	}
-	if changeNodePropErr := propRoot.ChangeNodeProp(context.Background(), "/orthogonal", "custom", []byte("value")); changeNodePropErr != nil {
+	if changeNodePropErr := propRoot.ChangeNodeProp(t.Context(), "/orthogonal", "custom", []byte("value")); changeNodePropErr != nil {
 		t.Fatal(changeNodePropErr)
 	}
-	if _, commitErr := propTxn.Commit(context.Background(), nil, false); commitErr != nil {
+	if _, commitErr := propTxn.Commit(t.Context(), nil, false); commitErr != nil {
 		t.Fatal(commitErr)
 	}
-	if _, commitErr := textTxn.Commit(context.Background(), nil, false); commitErr != nil {
+	if _, commitErr := textTxn.Commit(t.Context(), nil, false); commitErr != nil {
 		t.Fatalf("orthogonal commit: %v", commitErr)
 	}
-	mergedRoot, err := filesystem.RevisionRoot(context.Background(), 6)
+	mergedRoot, err := filesystem.RevisionRoot(t.Context(), 6)
 	if err != nil {
 		t.Fatal(err)
 	}
-	properties, err := mergedRoot.NodeProps(context.Background(), "/orthogonal")
+	properties, err := mergedRoot.NodeProps(t.Context(), "/orthogonal")
 	if err != nil || string(properties["custom"]) != "value" {
 		t.Fatalf("merged properties = %v, error = %v", properties, err)
 	}
 	var content bytes.Buffer
-	if err := mergedRoot.FileContents(context.Background(), "/orthogonal", &content); err != nil || content.String() != "changed\n" {
+	if err := mergedRoot.FileContents(t.Context(), "/orthogonal", &content); err != nil || content.String() != "changed\n" {
 		t.Fatalf("merged content = %q, error = %v", content.String(), err)
 	}
 }
@@ -216,72 +215,72 @@ func TestCommitLogicalRevisionWithSVNAdmin(t *testing.T) {
 	if output, combinedOutputErr := svnCommand(t, svnadmin, "create", repositoryPath).CombinedOutput(); combinedOutputErr != nil {
 		t.Fatalf("svnadmin create: %v\n%s", combinedOutputErr, output)
 	}
-	filesystem, err := Open(context.Background(), repositoryPath)
+	filesystem, err := Open(t.Context(), repositoryPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	transactionValue, err := filesystem.BeginTxn(context.Background(), 0)
+	transactionValue, err := filesystem.BeginTxn(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	transaction := transactionValue.(*Transaction)
-	if changePropertyErr := transaction.ChangeProperty(context.Background(), "svn:log", []byte("go-svn logical commit")); changePropertyErr != nil {
+	if changePropertyErr := transaction.ChangeProperty(t.Context(), "svn:log", []byte("go-svn logical commit")); changePropertyErr != nil {
 		t.Fatal(changePropertyErr)
 	}
-	rootValue, err := transaction.Root(context.Background())
+	rootValue, err := transaction.Root(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	root := rootValue.(*TxnRoot)
-	if makeDirErr := root.MakeDir(context.Background(), "/project"); makeDirErr != nil {
+	if makeDirErr := root.MakeDir(t.Context(), "/project"); makeDirErr != nil {
 		t.Fatal(makeDirErr)
 	}
-	if makeFileErr := root.MakeFile(context.Background(), "/project/hello.txt"); makeFileErr != nil {
+	if makeFileErr := root.MakeFile(t.Context(), "/project/hello.txt"); makeFileErr != nil {
 		t.Fatal(makeFileErr)
 	}
 	content := []byte("hello from go-svn\n")
-	if applyTextErr := root.ApplyText(context.Background(), "/project/hello.txt", bytes.NewReader(content)); applyTextErr != nil {
+	if applyTextErr := root.ApplyText(t.Context(), "/project/hello.txt", bytes.NewReader(content)); applyTextErr != nil {
 		t.Fatal(applyTextErr)
 	}
-	if changeNodePropErr := root.ChangeNodeProp(context.Background(), "/project/hello.txt", "custom:property", []byte("value")); changeNodePropErr != nil {
+	if changeNodePropErr := root.ChangeNodeProp(t.Context(), "/project/hello.txt", "custom:property", []byte("value")); changeNodePropErr != nil {
 		t.Fatal(changeNodePropErr)
 	}
-	revision, err := transaction.Commit(context.Background(), nil, false)
+	revision, err := transaction.Commit(t.Context(), nil, false)
 	if err != nil || revision != 1 {
 		t.Fatalf("commit revision = %d, error = %v", revision, err)
 	}
-	revisionRoot, err := filesystem.RevisionRoot(context.Background(), revision)
+	revisionRoot, err := filesystem.RevisionRoot(t.Context(), revision)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var actual bytes.Buffer
-	if fileContentsErr := revisionRoot.FileContents(context.Background(), "/project/hello.txt", &actual); fileContentsErr != nil || !bytes.Equal(actual.Bytes(), content) {
+	if fileContentsErr := revisionRoot.FileContents(t.Context(), "/project/hello.txt", &actual); fileContentsErr != nil || !bytes.Equal(actual.Bytes(), content) {
 		t.Fatalf("content = %q, error = %v", actual.Bytes(), fileContentsErr)
 	}
-	properties, err := revisionRoot.NodeProps(context.Background(), "/project/hello.txt")
+	properties, err := revisionRoot.NodeProps(t.Context(), "/project/hello.txt")
 	if err != nil || string(properties["custom:property"]) != "value" {
 		t.Fatalf("properties = %v, error = %v", properties, err)
 	}
-	secondValue, err := filesystem.BeginTxn(context.Background(), 1)
+	secondValue, err := filesystem.BeginTxn(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	second := secondValue.(*Transaction)
-	secondRootValue, err := second.Root(context.Background())
+	secondRootValue, err := second.Root(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	secondRoot := secondRootValue.(*TxnRoot)
-	if copyErr := secondRoot.Copy(context.Background(), 1, "/project/hello.txt", "/project/copied.txt"); copyErr != nil {
+	if copyErr := secondRoot.Copy(t.Context(), 1, "/project/hello.txt", "/project/copied.txt"); copyErr != nil {
 		t.Fatal(copyErr)
 	}
-	if deleteErr := secondRoot.Delete(context.Background(), "/project/hello.txt"); deleteErr != nil {
+	if deleteErr := secondRoot.Delete(t.Context(), "/project/hello.txt"); deleteErr != nil {
 		t.Fatal(deleteErr)
 	}
-	if makeFileErr := secondRoot.MakeFile(context.Background(), "/project/hello.txt"); makeFileErr != nil {
+	if makeFileErr := secondRoot.MakeFile(t.Context(), "/project/hello.txt"); makeFileErr != nil {
 		t.Fatal(makeFileErr)
 	}
-	windows, err := secondRoot.ApplyTextDelta(context.Background(), "/project/hello.txt", nil)
+	windows, err := secondRoot.ApplyTextDelta(t.Context(), "/project/hello.txt", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,19 +291,19 @@ func TestCommitLogicalRevisionWithSVNAdmin(t *testing.T) {
 	if closeErr := windows.Close(); closeErr != nil {
 		t.Fatal(closeErr)
 	}
-	if revision, err = second.Commit(context.Background(), nil, false); err != nil || revision != 2 {
+	if revision, err = second.Commit(t.Context(), nil, false); err != nil || revision != 2 {
 		t.Fatalf("second commit revision = %d, error = %v", revision, err)
 	}
-	secondRevisionRoot, err := filesystem.RevisionRoot(context.Background(), 2)
+	secondRevisionRoot, err := filesystem.RevisionRoot(t.Context(), 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	actual.Reset()
-	if err := secondRevisionRoot.FileContents(context.Background(), "/project/copied.txt", &actual); err != nil || !bytes.Equal(actual.Bytes(), content) {
+	if err := secondRevisionRoot.FileContents(t.Context(), "/project/copied.txt", &actual); err != nil || !bytes.Equal(actual.Bytes(), content) {
 		t.Fatalf("copied content = %q, error = %v", actual.Bytes(), err)
 	}
 	actual.Reset()
-	if err := secondRevisionRoot.FileContents(context.Background(), "/project/hello.txt", &actual); err != nil || !bytes.Equal(actual.Bytes(), replacement) {
+	if err := secondRevisionRoot.FileContents(t.Context(), "/project/hello.txt", &actual); err != nil || !bytes.Equal(actual.Bytes(), replacement) {
 		t.Fatalf("replacement content = %q, error = %v", actual.Bytes(), err)
 	}
 	if output, err := svnCommand(t, svnadmin, "verify", repositoryPath).CombinedOutput(); err != nil {
@@ -325,36 +324,36 @@ func TestCommitPhysicalRevisionWithSVNAdmin(t *testing.T) {
 	if output, combinedOutputErr := svnCommand(t, svnadmin, "create", "--compatible-version", "1.8", repositoryPath).CombinedOutput(); combinedOutputErr != nil {
 		t.Fatalf("svnadmin create: %v\n%s", combinedOutputErr, output)
 	}
-	filesystem, err := Open(context.Background(), repositoryPath)
+	filesystem, err := Open(t.Context(), repositoryPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	transactionValue, err := filesystem.BeginTxn(context.Background(), 0)
+	transactionValue, err := filesystem.BeginTxn(t.Context(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	transaction := transactionValue.(*Transaction)
-	rootValue, err := transaction.Root(context.Background())
+	rootValue, err := transaction.Root(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	root := rootValue.(*TxnRoot)
-	if makeFileErr := root.MakeFile(context.Background(), "/physical.txt"); makeFileErr != nil {
+	if makeFileErr := root.MakeFile(t.Context(), "/physical.txt"); makeFileErr != nil {
 		t.Fatal(makeFileErr)
 	}
 	content := []byte("physical addressing\n")
-	if applyTextErr := root.ApplyText(context.Background(), "/physical.txt", bytes.NewReader(content)); applyTextErr != nil {
+	if applyTextErr := root.ApplyText(t.Context(), "/physical.txt", bytes.NewReader(content)); applyTextErr != nil {
 		t.Fatal(applyTextErr)
 	}
-	if revision, commitErr := transaction.Commit(context.Background(), nil, false); commitErr != nil || revision != 1 {
+	if revision, commitErr := transaction.Commit(t.Context(), nil, false); commitErr != nil || revision != 1 {
 		t.Fatalf("commit revision = %d, error = %v", revision, commitErr)
 	}
-	revisionRoot, err := filesystem.RevisionRoot(context.Background(), 1)
+	revisionRoot, err := filesystem.RevisionRoot(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var actual bytes.Buffer
-	if err := revisionRoot.FileContents(context.Background(), "/physical.txt", &actual); err != nil || !bytes.Equal(actual.Bytes(), content) {
+	if err := revisionRoot.FileContents(t.Context(), "/physical.txt", &actual); err != nil || !bytes.Equal(actual.Bytes(), content) {
 		t.Fatalf("content = %q, error = %v", actual.Bytes(), err)
 	}
 	if output, err := svnCommand(t, svnadmin, "verify", repositoryPath).CombinedOutput(); err != nil {

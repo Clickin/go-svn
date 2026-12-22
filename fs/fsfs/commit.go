@@ -223,7 +223,7 @@ func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revn
 	if err := writeHashAtomic(revpropPath, properties); err != nil {
 		return err
 	}
-	if err := transaction.finalize(revisionPath, revisionData, next-1); err != nil {
+	if err := transaction.finalize(ctx, revisionPath, revisionData, next-1); err != nil {
 		_ = os.Remove(revpropPath)
 		return err
 	}
@@ -250,9 +250,9 @@ func (transaction *Transaction) finishCommit(currentPath string, locked map[stri
 
 // transaction.c: write_final_rev. Append only metadata and publish the
 // synced protorev before advancing current.
-func (transaction *Transaction) finalize(dest string, suffix []byte, previous svn.Revnum) error {
+func (transaction *Transaction) finalize(ctx context.Context, dest string, suffix []byte, previous svn.Revnum) error {
 	// libsvn_fs_fs/transaction.c:3890-3895, util.c:631: inherit the previous revision (possibly packed).
-	ref, _, _, err := transaction.filesystem.revisionPath(previous)
+	ref, _, _, err := transaction.filesystem.revisionPath(ctx, previous)
 	if err != nil {
 		return err
 	}

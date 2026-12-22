@@ -24,7 +24,14 @@ func DefaultCacheConfig() CacheConfig {
 	return CacheConfig{Size: 16, TxDeltas: true, Fulltexts: true, NodeProps: true}
 }
 
-const repoMetaCacheBudget = 64 << 10
+const (
+	repoMetaCacheBudget      = 64 << 10
+	l2pHeaderBaseCost        = 512
+	l2pHeaderSliceEntryCost  = 24
+	cachedSliceEntryOverhead = 192
+	manifestBaseCost         = 128
+	manifestOffsetCost       = 8
+)
 
 // Cache is a bounded, concurrency-safe set of FSFS read caches that may be
 // shared across multiple *FS handles opened with OpenWithCache.

@@ -278,7 +278,7 @@ func (t *Transaction) repReader(ctx context.Context, c repCandidate) (io.Reader,
 	var h representationHeader
 	var err error
 	if c.rep.Revision.IsValid() {
-		h, err = t.filesystem.readRepresentation(c.rep)
+		h, err = t.filesystem.readRepresentation(ctx, c.rep)
 	} else {
 		f, errOpen := os.Open(t.protorevPath())
 		if errOpen != nil {

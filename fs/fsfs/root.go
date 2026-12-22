@@ -31,24 +31,24 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 	if revision < 0 || revision > youngest {
 		return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
 	}
-	file, err := filesystem.openRevision(revision)
+	file, err := filesystem.openRevision(ctx, revision)
 	if err != nil {
 		return nil, err
 	}
 	defer file.reader.Close()
 	var offset int64
 	if filesystem.format.Addressing == AddressingLogical {
-		offset, err = file.itemOffset(revision, 2)
+		offset, err = file.itemOffset(ctx, revision, 2)
 	} else {
-		offset, _, err = file.physicalTrailer()
+		offset, _, err = file.physicalTrailer(ctx)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if offset < 0 || offset >= file.size {
-		return nil, fmt.Errorf("%w: invalid root node offset", svn.ErrFSCorrupt)
+		return nil, corruptIndex("invalid root node offset")
 	}
-	data, err := file.recordData(offset)
+	data, err := file.recordData(ctx, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +57,7 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 		return nil, err
 	}
 	if node.Kind != svn.NodeDir || node.ID.Revision != revision {
-		return nil, fmt.Errorf("%w: revision root is invalid", svn.ErrFSCorrupt)
+		return nil, corruptIndex("revision root is invalid")
 	}
 	return &Root{filesystem: filesystem, revision: revision, root: node}, nil
 }

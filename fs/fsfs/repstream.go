@@ -34,7 +34,7 @@ func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, e
 	if rep == nil {
 		return nil, nil
 	}
-	h, err := fs.readRepresentation(rep)
+	h, err := fs.readRepresentation(ctx, rep)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +52,7 @@ func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStre
 		if depth >= maxRepresentationDepth {
 			_ = h.close()
 			top.close()
-			return nil, fmt.Errorf("%w: excessive delta depth", svn.ErrFSCorrupt)
+			return nil, corruptIndex("excessive delta depth")
 		}
 		r := &baseStream{ctx: ctx, header: h}
 		if last == nil {
@@ -71,7 +71,7 @@ func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStre
 		if h.base == nil {
 			break
 		}
-		h, err = fs.readRepresentation(h.base)
+		h, err = fs.readRepresentation(ctx, h.base)
 		if err != nil {
 			top.close()
 			return nil, err

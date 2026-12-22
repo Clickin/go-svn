@@ -62,7 +62,7 @@ func (filesystem *FS) writeRepresentation(ctx context.Context, representation *R
 	if representation == nil {
 		return nil
 	}
-	header, err := filesystem.readRepresentation(representation)
+	header, err := filesystem.readRepresentation(ctx, representation)
 	if err != nil {
 		return err
 	}
@@ -92,7 +92,7 @@ func (filesystem *FS) recordRepBase(rep *Representation, base *Representation) {
 	filesystem.repBases.put(key, entry, repBaseCacheEntryOverhead+len(filesystem.cachePrefix))
 }
 
-func (filesystem *FS) representationBase(rep *Representation) (*Representation, error) {
+func (filesystem *FS) representationBase(ctx context.Context, rep *Representation) (*Representation, error) {
 	if rep != nil && rep.Revision.IsValid() && filesystem.repBases.budget > 0 {
 		key := repBaseKey{repo: filesystem.cachePrefix, rev: rep.Revision, item: rep.Item, length: rep.Length}
 		if entry, ok := filesystem.repBases.get(key); ok {
@@ -103,7 +103,7 @@ func (filesystem *FS) representationBase(rep *Representation) (*Representation, 
 			return &copied, nil
 		}
 	}
-	h, err := filesystem.readRepresentation(rep)
+	h, err := filesystem.readRepresentation(ctx, rep)
 	if err != nil {
 		return nil, err
 	}
@@ -111,13 +111,13 @@ func (filesystem *FS) representationBase(rep *Representation) (*Representation, 
 	return h.base, nil
 }
 
-func (filesystem *FS) readRepresentation(representation *Representation) (representationHeader, error) {
-	file, err := filesystem.openRevision(representation.Revision)
+func (filesystem *FS) readRepresentation(ctx context.Context, representation *Representation) (representationHeader, error) {
+	file, err := filesystem.openRevision(ctx, representation.Revision)
 	if err != nil {
 		return representationHeader{}, err
 	}
 	reader := file.reader
-	offset, err := file.itemOffset(representation.Revision, representation.Item)
+	offset, err := file.itemOffset(ctx, representation.Revision, representation.Item)
 	if err != nil {
 		_ = reader.Close()
 		return representationHeader{}, err
@@ -125,7 +125,7 @@ func (filesystem *FS) readRepresentation(representation *Representation) (repres
 	end := file.end
 	if file.index != nil {
 		end = file.index.footer.l2pOffset
-		if h, ok, deltaErr := filesystem.tryReadCachedDelta(file, offset, end, representation); deltaErr != nil {
+		if h, ok, deltaErr := filesystem.tryReadCachedDelta(ctx, file, offset, end, representation); deltaErr != nil {
 			_ = reader.Close()
 			return representationHeader{}, deltaErr
 		} else if ok {
@@ -141,7 +141,7 @@ func (filesystem *FS) readRepresentation(representation *Representation) (repres
 	return h, err
 }
 
-func (filesystem *FS) tryReadCachedDelta(file *revisionFile, offset, end int64, representation *Representation) (representationHeader, bool, error) {
+func (filesystem *FS) tryReadCachedDelta(ctx context.Context, file *revisionFile, offset, end int64, representation *Representation) (representationHeader, bool, error) {
 	cache := &filesystem.deltas
 	n := representation.Length
 	if cache.budget <= 0 || n < 0 || n > maxCachedDeltaBytes || offset < 0 || offset >= end {
@@ -149,7 +149,7 @@ func (filesystem *FS) tryReadCachedDelta(file *revisionFile, offset, end int64, 
 	}
 	key := pageKey{file.index.generation, offset}
 	readEnd := offset + min(end-offset, n+cachedDeltaHeaderSlack)
-	raw, err := loadCachedDeltaBytes(file, cache, key, offset, readEnd, int(n))
+	raw, err := loadCachedDeltaBytes(ctx, file, cache, key, offset, readEnd, int(n))
 	if err != nil {
 		return representationHeader{}, false, err
 	}
@@ -157,22 +157,22 @@ func (filesystem *FS) tryReadCachedDelta(file *revisionFile, offset, end int64, 
 	return h, ok, nil
 }
 
-func loadCachedDeltaBytes(file *revisionFile, cache *readCache[pageKey, []byte], key pageKey, offset, readEnd int64, length int) ([]byte, error) {
+func loadCachedDeltaBytes(ctx context.Context, file *revisionFile, cache *readCache[pageKey, []byte], key pageKey, offset, readEnd int64, length int) ([]byte, error) {
 	if file.blocks != nil {
 		if raw, hit := cache.get(key); hit {
 			return raw, nil
 		}
-		return file.readRange(offset, readEnd)
+		return file.readRange(ctx, offset, readEnd)
 	}
-	return cache.getOrLoad(context.Background(), key, func(context.Context) ([]byte, int, error) {
-		loaded, readErr := file.readRange(offset, readEnd)
+	return cache.getOrLoad(ctx, key, func(loadCtx context.Context) ([]byte, int, error) {
+		loaded, readErr := file.readRange(loadCtx, offset, readEnd)
 		if readErr != nil {
 			return nil, 0, readErr
 		}
 		if _, valid := cachedDelta(loaded, length); !valid {
 			return loaded, 0, nil
 		}
-		return loaded, 192 + len(loaded), nil
+		return loaded, cachedSliceEntryOverhead + len(loaded), nil
 	})
 }
 
@@ -191,7 +191,7 @@ func cachedDelta(raw []byte, n int) (representationHeader, bool) {
 	h.close = func() error { return nil }
 	h.finish = func() error {
 		if r.Len() != 0 {
-			return fmt.Errorf("%w: representation payload was not fully consumed", svn.ErrFSCorrupt)
+			return corruptIndex("representation payload was not fully consumed")
 		}
 		return nil
 	}
@@ -201,7 +201,7 @@ func cachedDelta(raw []byte, n int) (representationHeader, bool) {
 func headerAt(reader *os.File, offset, size int64, representation *Representation) (representationHeader, error) {
 	if offset < 0 || offset >= size {
 		_ = reader.Close()
-		return representationHeader{}, fmt.Errorf("%w: representation offset is outside revision file", svn.ErrFSCorrupt)
+		return representationHeader{}, corruptIndex("representation offset is outside revision file")
 	}
 	section := io.NewSectionReader(reader, offset, size-offset)
 	buffered := acquireRepBufReader(section)
@@ -217,12 +217,12 @@ func headerAt(reader *os.File, offset, size int64, representation *Representatio
 	if err != nil {
 		releaseRepBufReader(buffered)
 		_ = reader.Close()
-		return representationHeader{}, fmt.Errorf("%w: representation header is incomplete", svn.ErrFSCorrupt)
+		return representationHeader{}, corruptIndex("representation header is incomplete")
 	}
 	if representation.Length < 0 || offset+int64(len(line)) > size || representation.Length > size-offset-int64(len(line)) {
 		releaseRepBufReader(buffered)
 		_ = reader.Close()
-		return representationHeader{}, fmt.Errorf("%w: representation data is truncated", svn.ErrFSCorrupt)
+		return representationHeader{}, corruptIndex("representation data is truncated")
 	}
 	parsed, err := parseRepresentationHeader(bytes.TrimSuffix(line, []byte("\n")))
 	if err != nil {
@@ -238,11 +238,11 @@ func headerAt(reader *os.File, offset, size int64, representation *Representatio
 	})
 	parsed.finish = func() error {
 		if payload.N != 0 {
-			return fmt.Errorf("%w: representation payload was not fully consumed", svn.ErrFSCorrupt)
+			return corruptIndex("representation payload was not fully consumed")
 		}
 		var trailer [len("ENDREP\n")]byte
 		if _, err := io.ReadFull(buffered, trailer[:]); err != nil || !bytes.Equal(trailer[:], []byte("ENDREP\n")) {
-			return fmt.Errorf("%w: representation trailer is missing", svn.ErrFSCorrupt)
+			return corruptIndex("representation trailer is missing")
 		}
 		return nil
 	}
@@ -264,15 +264,15 @@ func parseRepresentationHeader(data []byte) (representationHeader, error) {
 	}
 	revision, err := strconv.ParseInt(fields[1], 10, 64)
 	if err != nil || revision < 0 {
-		return representationHeader{}, fmt.Errorf("%w: invalid delta base revision", svn.ErrFSCorrupt)
+		return representationHeader{}, corruptIndex("invalid delta base revision")
 	}
 	item, err := strconv.ParseInt(fields[2], 10, 64)
 	if err != nil || item < 0 {
-		return representationHeader{}, fmt.Errorf("%w: invalid delta base item", svn.ErrFSCorrupt)
+		return representationHeader{}, corruptIndex("invalid delta base item")
 	}
 	length, err := strconv.ParseInt(fields[3], 10, 64)
 	if err != nil || length < 0 {
-		return representationHeader{}, fmt.Errorf("%w: invalid delta base length", svn.ErrFSCorrupt)
+		return representationHeader{}, corruptIndex("invalid delta base length")
 	}
 	header.base = &Representation{Revision: svn.Revnum(revision), Item: item, Length: length, ExpandedSize: -1}
 	return header, nil

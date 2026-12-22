@@ -272,23 +272,23 @@ func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathCh
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	file, err := root.filesystem.openRevision(root.revision)
+	file, err := root.filesystem.openRevision(ctx, root.revision)
 	if err != nil {
 		return nil, err
 	}
 	defer file.reader.Close()
 	if root.filesystem.format.Addressing == AddressingLogical {
-		offset, err := file.itemOffset(root.revision, 1)
+		offset, err := file.itemOffset(ctx, root.revision, 1)
 		if err != nil {
 			return nil, err
 		}
 		return scanChanges(io.NewSectionReader(file.reader, offset, file.index.footer.l2pOffset-offset), nil)
 	}
-	_, offset, trailerErr := file.physicalTrailer()
+	_, offset, trailerErr := file.physicalTrailer(ctx)
 	if trailerErr != nil {
 		return nil, trailerErr
 	}
-	remaining, readErr := file.readRange(offset, file.end)
+	remaining, readErr := file.readRange(ctx, offset, file.end)
 	if readErr != nil {
 		return nil, readErr
 	}
@@ -338,7 +338,7 @@ func (root *Root) NodeOrigin(ctx context.Context, nodePath string) (svn.Revnum, 
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return svn.InvalidRevnum, ctxErr
 		}
-		node, err = root.filesystem.readPredecessor(*node.Predecessor, seen)
+		node, err = root.filesystem.readPredecessor(ctx, *node.Predecessor, seen)
 		if err != nil {
 			return svn.InvalidRevnum, err
 		}
@@ -346,12 +346,12 @@ func (root *Root) NodeOrigin(ctx context.Context, nodePath string) (svn.Revnum, 
 	return node.ID.Revision, nil
 }
 
-func (filesystem *FS) readPredecessor(id ID, seen map[ID]struct{}) (NodeRevision, error) {
+func (filesystem *FS) readPredecessor(ctx context.Context, id ID, seen map[ID]struct{}) (NodeRevision, error) {
 	if _, duplicate := seen[id]; duplicate {
 		return NodeRevision{}, svn.NewError(svn.ErrFSCorrupt, "cyclic node predecessor chain")
 	}
 	seen[id] = struct{}{}
-	return filesystem.readNode(id)
+	return filesystem.readNode(ctx, id)
 }
 
 // ClosestCopy returns the youngest copy affecting nodePath, or svn.InvalidRevnum if none exists.
@@ -473,7 +473,7 @@ func (root *Root) historySinceCopy(ctx context.Context, node NodeRevision, copyR
 			break
 		}
 		var err error
-		node, err = root.filesystem.readPredecessor(*node.Predecessor, seen)
+		node, err = root.filesystem.readPredecessor(ctx, *node.Predecessor, seen)
 		if err != nil {
 			return nil, err
 		}
@@ -680,7 +680,7 @@ func (root *Root) findNode(ctx context.Context, nodePath string) (NodeRevision, 
 		if !ok {
 			return NodeRevision{}, false, nil
 		}
-		node, err = root.filesystem.readNode(entry.id)
+		node, err = root.filesystem.readNode(ctx, entry.id)
 		if err != nil {
 			return NodeRevision{}, false, err
 		}
@@ -739,18 +739,18 @@ func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, e
 	return entries, nil
 }
 
-func (filesystem *FS) readNode(id ID) (NodeRevision, error) {
-	file, err := filesystem.openRevision(id.Revision)
+func (filesystem *FS) readNode(ctx context.Context, id ID) (NodeRevision, error) {
+	file, err := filesystem.openRevision(ctx, id.Revision)
 	if err != nil {
 		return NodeRevision{}, err
 	}
 	defer file.reader.Close()
-	offset, err := file.itemOffset(id.Revision, id.Item)
+	offset, err := file.itemOffset(ctx, id.Revision, id.Item)
 	if err != nil {
 		return NodeRevision{}, err
 	}
 	if offset < 0 || offset >= file.size {
-		return NodeRevision{}, fmt.Errorf("%w: invalid node-revision offset", svn.ErrFSCorrupt)
+		return NodeRevision{}, corruptIndex("invalid node-revision offset")
 	}
 	var key pageKey
 	if file.index != nil {
@@ -759,7 +759,7 @@ func (filesystem *FS) readNode(id ID) (NodeRevision, error) {
 			return cloneNode(node), nil
 		}
 	}
-	data, err := file.recordData(offset)
+	data, err := file.recordData(ctx, offset)
 	if err != nil {
 		return NodeRevision{}, err
 	}
@@ -768,7 +768,7 @@ func (filesystem *FS) readNode(id ID) (NodeRevision, error) {
 		return NodeRevision{}, err
 	}
 	if node.ID != id {
-		return NodeRevision{}, fmt.Errorf("%w: node-revision ID mismatch", svn.ErrFSCorrupt)
+		return NodeRevision{}, corruptIndex("node-revision ID mismatch")
 	}
 	if file.index != nil {
 		filesystem.nodes.put(key, cloneNode(node), 640+len(data))

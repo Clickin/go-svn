@@ -40,7 +40,7 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 	if rep == nil || rep.ExpandedSize < 64 {
 		return nil, nil
 	}
-	return fs.checkDeltaChain(rep, shardSize)
+	return fs.checkDeltaChain(ctx, rep, shardSize)
 }
 
 func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, walk int64, shardSize svn.Revnum) (NodeRevision, int, error) {
@@ -55,7 +55,7 @@ func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, w
 				return NodeRevision{}, 0, svn.NewError(svn.ErrFSCorrupt, "missing predecessor for "+base.ID.String())
 			}
 			var err error
-			base, err = t.filesystem.readNode(*base.Predecessor)
+			base, err = t.filesystem.readNode(ctx, *base.Predecessor)
 			if err != nil {
 				return NodeRevision{}, 0, err
 			}
@@ -69,7 +69,7 @@ func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, w
 }
 
 // Shared representations can have a different chain than the noderev.
-func (fs *FS) checkDeltaChain(rep *Representation, shardSize svn.Revnum) (*Representation, error) {
+func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation, shardSize svn.Revnum) (*Representation, error) {
 	shards := 1
 	last := rep.Revision / shardSize
 	for r, n := rep, int64(1); r != nil; n++ {
@@ -83,7 +83,7 @@ func (fs *FS) checkDeltaChain(rep *Representation, shardSize svn.Revnum) (*Repre
 				return nil, nil
 			}
 		}
-		nextBase, err := fs.representationBase(r)
+		nextBase, err := fs.representationBase(ctx, r)
 		if err != nil {
 			return nil, err
 		}

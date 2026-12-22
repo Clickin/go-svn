@@ -1,7 +1,6 @@
 package fsfs
 
 import (
-	"bufio"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -164,7 +163,7 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 	var pred NodeRevision
 	var err error
 	if r.Predecessor != nil {
-		pred, err = t.filesystem.readNode(*r.Predecessor)
+		pred, err = t.filesystem.readNode(ctx, *r.Predecessor)
 		if err != nil {
 			return nil, err
 		}
@@ -305,7 +304,8 @@ func (t *Transaction) readChildren(n *txnNode) (map[string]directoryEntry, error
 	}
 	defer f.Close()
 	// cached_data.c:2603-2634. The initial hash ends at END; incremental K/D records end at EOF.
-	reader := bufio.NewReader(f)
+	reader := acquireRepBufReader(f)
+	defer releaseRepBufReader(reader)
 	values, err := hashfile.Read(reader)
 	if err != nil {
 		return nil, err

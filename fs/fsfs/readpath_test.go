@@ -159,12 +159,12 @@ func TestCheckoutReusesIndex(t *testing.T) {
 	f := checkoutRepo(t, 48)
 	// This revision fits in one L2P page. Both header and decoded offsets
 	// must survive the entire walk, including independent RevisionRoots.
-	file, err := f.openRevision(1)
+	file, err := f.openRevision(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer file.reader.Close()
-	if _, err := file.itemOffset(1, 2); err != nil {
+	if _, err := file.itemOffset(t.Context(), 1, 2); err != nil {
 		t.Fatal(err)
 	}
 	key := pageKey{file.index.generation, file.index.revisions[0][0].offset}
@@ -193,14 +193,14 @@ func TestCheckoutReusesIndex(t *testing.T) {
 
 func TestReadRangeTruncatedRevision(t *testing.T) {
 	f := checkoutRepo(t, 1)
-	file, _, err := f.openRevisionData(1)
+	file, _, err := f.openRevisionData(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer file.reader.Close()
 	file.size++ // Simulate a file shortened by one byte after Stat.
 	start := file.size - 2
-	_, err = file.readRange(start, file.size)
+	_, err = file.readRange(t.Context(), start, file.size)
 	if !errors.Is(err, io.EOF) || !strings.Contains(err.Error(), fmt.Sprintf("offset %d", start)) {
 		t.Fatalf("readRange at %d: %v", start, err)
 	}

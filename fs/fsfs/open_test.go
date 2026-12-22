@@ -4,7 +4,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
-	"context"
 	"errors"
 	"io"
 	"os"
@@ -33,7 +32,7 @@ func TestOpenFixtureFormats(t *testing.T) {
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
 			repository := extractFixture(t, number)
-			filesystem, err := Open(context.Background(), repository)
+			filesystem, err := Open(t.Context(), repository)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -47,7 +46,7 @@ func TestOpenFixtureFormats(t *testing.T) {
 			if filesystem.Format().Addressing != wantAddressing {
 				t.Fatalf("addressing=%s", filesystem.Format().Addressing)
 			}
-			if revision, err := filesystem.YoungestRevision(context.Background()); err != nil || revision != 4 {
+			if revision, err := filesystem.YoungestRevision(t.Context()); err != nil || revision != 4 {
 				t.Fatalf("youngest=%d error=%v", revision, err)
 			}
 		})
@@ -57,16 +56,16 @@ func TestOpenFixtureFormats(t *testing.T) {
 func TestRevisionRootsInFixtureFormats(t *testing.T) {
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
-			filesystem, err := Open(context.Background(), extractFixture(t, number))
+			filesystem, err := Open(t.Context(), extractFixture(t, number))
 			if err != nil {
 				t.Fatal(err)
 			}
 			for revision := int64(0); revision <= 4; revision++ {
-				root, err := filesystem.RevisionRoot(context.Background(), svn.Revnum(revision))
+				root, err := filesystem.RevisionRoot(t.Context(), svn.Revnum(revision))
 				if err != nil {
 					t.Fatalf("r%d: %v", revision, err)
 				}
-				kind, err := root.CheckPath(context.Background(), "/")
+				kind, err := root.CheckPath(t.Context(), "/")
 				if err != nil || kind != svn.NodeDir || root.Revision() != svn.Revnum(revision) {
 					t.Fatalf("r%d: kind=%s revision=%d error=%v", revision, kind, root.Revision(), err)
 				}
@@ -79,15 +78,15 @@ func TestReadTreesInFixtureFormats(t *testing.T) {
 	wantReadme := []byte("go-svn fixture\nsecond line\n")
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
-			filesystem, err := Open(context.Background(), extractFixture(t, number))
+			filesystem, err := Open(t.Context(), extractFixture(t, number))
 			if err != nil {
 				t.Fatal(err)
 			}
-			root, err := filesystem.RevisionRoot(context.Background(), 3)
+			root, err := filesystem.RevisionRoot(t.Context(), 3)
 			if err != nil {
 				t.Fatal(err)
 			}
-			entries, err := root.DirEntries(context.Background(), "trunk")
+			entries, err := root.DirEntries(t.Context(), "trunk")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -95,35 +94,35 @@ func TestReadTreesInFixtureFormats(t *testing.T) {
 				t.Fatalf("entries=%v", entries)
 			}
 			var contents bytes.Buffer
-			if err = root.FileContents(context.Background(), "/trunk/README.txt", &contents); err != nil {
+			if err = root.FileContents(t.Context(), "/trunk/README.txt", &contents); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(contents.Bytes(), wantReadme) {
 				t.Fatalf("README=%q", contents.Bytes())
 			}
-			properties, err := root.NodeProps(context.Background(), "trunk/README.txt")
+			properties, err := root.NodeProps(t.Context(), "trunk/README.txt")
 			if err != nil {
 				t.Fatal(err)
 			}
 			if string(properties["svn:eol-style"]) != "LF" {
 				t.Fatalf("properties=%v", properties)
 			}
-			root4, err := filesystem.RevisionRoot(context.Background(), 4)
+			root4, err := filesystem.RevisionRoot(t.Context(), 4)
 			if err != nil {
 				t.Fatal(err)
 			}
-			entries, err = root4.DirEntries(context.Background(), "trunk")
+			entries, err = root4.DirEntries(t.Context(), "trunk")
 			if err != nil {
 				t.Fatal(err)
 			}
 			if len(entries) != 1 || entries[0].Name != "README.txt" {
 				t.Fatalf("r4 entries=%v", entries)
 			}
-			kind, err := root4.CheckPath(context.Background(), "trunk/run.sh")
+			kind, err := root4.CheckPath(t.Context(), "trunk/run.sh")
 			if err != nil || kind != svn.NodeNone {
 				t.Fatalf("deleted kind=%s error=%v", kind, err)
 			}
-			changes, err := root4.PathsChanged(context.Background())
+			changes, err := root4.PathsChanged(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -154,12 +153,12 @@ func TestRevisionPropsErrorChain(t *testing.T) {
 func TestRevisionPropsInFixtureFormats(t *testing.T) {
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
-			filesystem, err := Open(context.Background(), extractFixture(t, number))
+			filesystem, err := Open(t.Context(), extractFixture(t, number))
 			if err != nil {
 				t.Fatal(err)
 			}
 			for revision := svn.Revnum(0); revision <= 4; revision++ {
-				properties, propsErr := filesystem.RevisionProps(context.Background(), revision)
+				properties, propsErr := filesystem.RevisionProps(t.Context(), revision)
 				if propsErr != nil {
 					t.Fatalf("r%d: %v", revision, propsErr)
 				}
@@ -167,7 +166,7 @@ func TestRevisionPropsInFixtureFormats(t *testing.T) {
 					t.Fatalf("r%d properties=%v", revision, properties)
 				}
 			}
-			properties, err := filesystem.RevisionProps(context.Background(), 4)
+			properties, err := filesystem.RevisionProps(t.Context(), 4)
 			if err != nil || strings.TrimSpace(string(properties["svn:log"])) != "delete executable" {
 				t.Fatalf("r4 properties=%v error=%v", properties, err)
 			}

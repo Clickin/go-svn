@@ -49,19 +49,19 @@ type p2lEntry struct {
 	item     int64
 }
 
-func (file *revisionFile) readRange(start, end int64) ([]byte, error) {
+func (file *revisionFile) readRange(ctx context.Context, start, end int64) ([]byte, error) {
 	if start < 0 || end < start || end > file.size || end-start > int64(^uint(0)>>1) {
-		return nil, fmt.Errorf("%w: invalid revision file range", svn.ErrFSCorrupt)
+		return nil, corruptIndex("invalid revision file range")
 	}
 	if size := file.blockSize; size > 0 && start < end && start/size == (end-1)/size {
 		base := start / size * size
 		key := pageKey{file.index.generation, base}
-		block, err := file.blocks.getOrLoad(context.Background(), key, func(context.Context) ([]byte, int, error) {
+		block, err := file.blocks.getOrLoad(ctx, key, func(context.Context) ([]byte, int, error) {
 			loaded := make([]byte, min(size, file.size-base))
 			if _, readErr := file.reader.ReadAt(loaded, base); readErr != nil {
 				return nil, 0, fmt.Errorf("read revision block: %w", readErr)
 			}
-			return loaded, 192 + len(loaded), nil
+			return loaded, cachedSliceEntryOverhead + len(loaded), nil
 		})
 		if err != nil {
 			return nil, err
@@ -75,7 +75,7 @@ func (file *revisionFile) readRange(start, end int64) ([]byte, error) {
 	return data, nil
 }
 
-func (file *revisionFile) recordData(offset int64) ([]byte, error) {
+func (file *revisionFile) recordData(ctx context.Context, offset int64) ([]byte, error) {
 	const maxRecordSize = 16 * 1024 * 1024
 	end := file.end
 	if file.index != nil {
@@ -83,7 +83,7 @@ func (file *revisionFile) recordData(offset int64) ([]byte, error) {
 	}
 	// cached_data.c:487 reads a single node record, not the rest of the revision.
 	for size := int64(512); size <= maxRecordSize; size *= 2 {
-		data, err := file.readRange(offset, min(end, offset+size))
+		data, err := file.readRange(ctx, offset, min(end, offset+size))
 		if err != nil {
 			return nil, err
 		}
@@ -94,20 +94,20 @@ func (file *revisionFile) recordData(offset int64) ([]byte, error) {
 			break
 		}
 	}
-	return nil, fmt.Errorf("%w: node-revision record is too large or incomplete", svn.ErrFSCorrupt)
+	return nil, corruptIndex("node-revision record is too large or incomplete")
 }
 
-func (filesystem *FS) openRevision(revision svn.Revnum) (*revisionFile, error) {
-	file, info, err := filesystem.openRevisionData(revision)
+func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*revisionFile, error) {
+	file, info, err := filesystem.openRevisionData(ctx, revision)
 	if err != nil {
 		return nil, err
 	}
 	if filesystem.format.Addressing == AddressingLogical {
-		if size := filesystem.config.BlockSize; size > 0 && size <= int64(filesystem.blocks.budget)-192 {
+		if size := filesystem.config.BlockSize; size > 0 && size <= int64(filesystem.blocks.budget)-cachedSliceEntryOverhead {
 			file.blocks = &filesystem.blocks
 			file.blockSize = size
 		}
-		if err := filesystem.readIndex(file, file.reader.Name(), info); err != nil {
+		if err := filesystem.readIndex(ctx, file, file.reader.Name(), info); err != nil {
 			_ = file.reader.Close()
 			return nil, err
 		}
@@ -115,13 +115,13 @@ func (filesystem *FS) openRevision(revision svn.Revnum) (*revisionFile, error) {
 	return file, nil
 }
 
-func (filesystem *FS) openRevisionData(revision svn.Revnum) (*revisionFile, os.FileInfo, error) {
+func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum) (*revisionFile, os.FileInfo, error) {
 	if revision < 0 {
 		return nil, nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
 	}
 	for attempt := range 2 {
 		minimum := filesystem.MinUnpackedRevision()
-		path, start, end, err := filesystem.revisionPath(revision)
+		path, start, end, err := filesystem.revisionPath(ctx, revision)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -178,7 +178,7 @@ func (filesystem *FS) advanceMinUnpackedRev(next int64) {
 	}
 }
 
-func (filesystem *FS) revisionPath(revision svn.Revnum) (string, int64, int64, error) {
+func (filesystem *FS) revisionPath(ctx context.Context, revision svn.Revnum) (string, int64, int64, error) {
 	base := filepath.Join(filesystem.path, "db", "revs")
 	if filesystem.format.Layout == LayoutLinear {
 		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), 0, 0, nil
@@ -193,7 +193,7 @@ func (filesystem *FS) revisionPath(revision svn.Revnum) (string, int64, int64, e
 	if filesystem.format.Addressing == AddressingLogical {
 		return pack, 0, 0, nil
 	}
-	offsets, err := filesystem.loadPackManifest(shardText, filepath.Join(packDir, "manifest"))
+	offsets, err := filesystem.loadPackManifest(ctx, shardText, filepath.Join(packDir, "manifest"))
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -208,9 +208,9 @@ func (filesystem *FS) revisionPath(revision svn.Revnum) (string, int64, int64, e
 	return pack, offsets[index], end, nil
 }
 
-func (filesystem *FS) loadPackManifest(shardText, manifestPath string) ([]int64, error) {
+func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, manifestPath string) ([]int64, error) {
 	key := filesystem.cachePrefix + ":" + shardText
-	return filesystem.manifests.getOrLoad(context.Background(), key, func(context.Context) ([]int64, int, error) {
+	return filesystem.manifests.getOrLoad(ctx, key, func(context.Context) ([]int64, int, error) {
 		manifest, err := os.ReadFile(manifestPath) //nolint:gosec // repository-internal pack manifest path
 		if err != nil {
 			return nil, 0, fmt.Errorf("read pack manifest: %w", err)
@@ -220,16 +220,16 @@ func (filesystem *FS) loadPackManifest(shardText, manifestPath string) ([]int64,
 		for i, field := range fields {
 			parsed, parseErr := strconv.ParseInt(field, 10, 64)
 			if parseErr != nil || parsed < 0 {
-				return nil, 0, fmt.Errorf("%w: invalid pack manifest", svn.ErrFSCorrupt)
+				return nil, 0, corruptIndex("invalid pack manifest")
 			}
 			offsets[i] = parsed
 		}
-		return offsets, 128 + len(key) + 8*cap(offsets), nil
+		return offsets, manifestBaseCost + len(key) + manifestOffsetCost*cap(offsets), nil
 	})
 }
 
-func (file *revisionFile) physicalTrailer() (int64, int64, error) {
-	data, err := file.readRange(max(file.start, file.end-4096), file.end)
+func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, error) {
+	data, err := file.readRange(ctx, max(file.start, file.end-4096), file.end)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -237,22 +237,22 @@ func (file *revisionFile) physicalTrailer() (int64, int64, error) {
 	lineStart := bytes.LastIndexByte(data, '\n') + 1
 	fields := strings.Fields(string(data[lineStart:]))
 	if len(fields) != 2 {
-		return 0, 0, fmt.Errorf("%w: invalid physical revision trailer", svn.ErrFSCorrupt)
+		return 0, 0, corruptIndex("invalid physical revision trailer")
 	}
 	root, err := strconv.ParseInt(fields[0], 10, 64)
 	if err != nil {
-		return 0, 0, fmt.Errorf("%w: invalid root offset", svn.ErrFSCorrupt)
+		return 0, 0, corruptIndex("invalid root offset")
 	}
 	changes, err := strconv.ParseInt(fields[1], 10, 64)
 	if err != nil {
-		return 0, 0, fmt.Errorf("%w: invalid changes offset", svn.ErrFSCorrupt)
+		return 0, 0, corruptIndex("invalid changes offset")
 	}
 	return file.start + root, file.start + changes, nil
 }
 
 func readFooter(reader io.ReaderAt, size int64) (logicalFooter, error) {
 	if size < 2 {
-		return logicalFooter{}, fmt.Errorf("%w: empty logical revision file", svn.ErrFSCorrupt)
+		return logicalFooter{}, corruptIndex("empty logical revision file")
 	}
 	last := []byte{0}
 	if _, err := reader.ReadAt(last, size-1); err != nil {
@@ -260,7 +260,7 @@ func readFooter(reader io.ReaderAt, size int64) (logicalFooter, error) {
 	}
 	footerLength := int64(last[0])
 	if footerLength == 0 || footerLength+1 > size {
-		return logicalFooter{}, fmt.Errorf("%w: invalid logical revision footer", svn.ErrFSCorrupt)
+		return logicalFooter{}, corruptIndex("invalid logical revision footer")
 	}
 	footerData := make([]byte, footerLength+1)
 	if _, err := reader.ReadAt(footerData, size-footerLength-1); err != nil {
@@ -405,32 +405,32 @@ func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint3
 func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
 	fields := strings.Fields(string(data[:len(data)-1]))
 	if len(fields) != 4 || len(fields[1]) != md5.Size*2 || len(fields[3]) != md5.Size*2 {
-		return logicalFooter{}, fmt.Errorf("%w: invalid logical revision footer", svn.ErrFSCorrupt)
+		return logicalFooter{}, corruptIndex("invalid logical revision footer")
 	}
 	l2pOffset, err := strconv.ParseInt(fields[0], 10, 64)
 	if err != nil || l2pOffset < 0 || l2pOffset >= base {
-		return logicalFooter{}, fmt.Errorf("%w: invalid L2P offset", svn.ErrFSCorrupt)
+		return logicalFooter{}, corruptIndex("invalid L2P offset")
 	}
 	p2lOffset, err := strconv.ParseInt(fields[2], 10, 64)
 	if err != nil || p2lOffset <= l2pOffset || p2lOffset >= base {
-		return logicalFooter{}, fmt.Errorf("%w: invalid P2L offset", svn.ErrFSCorrupt)
+		return logicalFooter{}, corruptIndex("invalid P2L offset")
 	}
 	if _, err := hex.DecodeString(fields[1]); err != nil {
-		return logicalFooter{}, fmt.Errorf("%w: invalid L2P checksum", svn.ErrFSCorrupt)
+		return logicalFooter{}, corruptIndex("invalid L2P checksum")
 	}
 	if _, err := hex.DecodeString(fields[3]); err != nil {
-		return logicalFooter{}, fmt.Errorf("%w: invalid P2L checksum", svn.ErrFSCorrupt)
+		return logicalFooter{}, corruptIndex("invalid P2L checksum")
 	}
 	return logicalFooter{l2pOffset: l2pOffset, p2lOffset: p2lOffset, endOffset: base, l2pDigest: fields[1], p2lDigest: fields[3]}, nil
 }
 
 func parseLogicalFooter(data []byte) (logicalFooter, error) {
 	if len(data) == 0 {
-		return logicalFooter{}, fmt.Errorf("%w: empty logical revision file", svn.ErrFSCorrupt)
+		return logicalFooter{}, corruptIndex("empty logical revision file")
 	}
 	footerLength := int(data[len(data)-1])
 	if footerLength == 0 || footerLength+1 > len(data) {
-		return logicalFooter{}, fmt.Errorf("%w: invalid logical revision footer", svn.ErrFSCorrupt)
+		return logicalFooter{}, corruptIndex("invalid logical revision footer")
 	}
 	return parseLogicalFooterAt(data[len(data)-footerLength-1:], int64(len(data)-footerLength-1))
 }
@@ -628,7 +628,7 @@ func (reader *varintReader) unsigned() (uint64, error) {
 	var value uint64
 	for shift := uint(0); shift < 64; shift += 7 {
 		if reader.index >= len(reader.data) {
-			return 0, fmt.Errorf("%w: truncated index integer", svn.ErrFSCorrupt)
+			return 0, corruptIndex("truncated index integer")
 		}
 		current := reader.data[reader.index]
 		reader.index++
@@ -640,7 +640,7 @@ func (reader *varintReader) unsigned() (uint64, error) {
 			return value, nil
 		}
 	}
-	return 0, fmt.Errorf("%w: overflowing index integer", svn.ErrFSCorrupt)
+	return 0, corruptIndex("overflowing index integer")
 }
 
 func (reader *varintReader) signed() (int64, error) {
