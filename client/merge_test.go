@@ -19,6 +19,7 @@ import (
 )
 
 func TestSpecialMerge(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -59,6 +60,7 @@ func TestSpecialMerge(t *testing.T) {
 }
 
 func TestMergeRangeAppliesChangesAndRecordsMergeinfo(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -147,6 +149,7 @@ func checkMergeSources(t *testing.T, c *client.Client, file string) {
 }
 
 func TestMergeRecordsAndResolvesTextConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -210,6 +213,7 @@ func TestMergeRecordsAndResolvesTextConflict(t *testing.T) {
 }
 
 func TestMergeRecordOnlyDryRunAndReverse(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -276,6 +280,7 @@ func TestMergeRecordOnlyDryRunAndReverse(t *testing.T) {
 }
 
 func TestMergeRecordOnlyIncoming(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -324,6 +329,7 @@ func TestMergeRecordOnlyIncoming(t *testing.T) {
 }
 
 func TestMergeTwoSources(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -367,6 +373,7 @@ func TestMergeTwoSources(t *testing.T) {
 }
 
 func TestCopyInheritedMergeinfo(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -393,6 +400,7 @@ func TestCopyInheritedMergeinfo(t *testing.T) {
 }
 
 func TestUpdateConflictReplay(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -534,6 +542,7 @@ func TestUpdateConflictReplay(t *testing.T) {
 }
 
 func TestMergeEditor(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -1012,6 +1021,7 @@ func TestMergeEditor(t *testing.T) {
 }
 
 func TestMergeAcrossCopyGap(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -1097,6 +1107,7 @@ func TestMergeAcrossCopyGap(t *testing.T) {
 }
 
 func TestMergeEmitsNotifications(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -1127,6 +1138,7 @@ func TestMergeEmitsNotifications(t *testing.T) {
 }
 
 func TestAutomaticMergeUsesCommonHistoryAndEligibleRevisions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -1192,6 +1204,7 @@ func TestAutomaticMergeUsesCommonHistoryAndEligibleRevisions(t *testing.T) {
 }
 
 func TestAutomaticMergeDirection(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -1251,6 +1264,7 @@ func TestAutomaticMergeDirection(t *testing.T) {
 }
 
 func TestMergeRecordsPropertyConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -1304,6 +1318,7 @@ func TestMergeRecordsPropertyConflict(t *testing.T) {
 }
 
 func TestMergeRecordsTreeConflictForIncomingDelete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {

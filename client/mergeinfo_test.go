@@ -14,6 +14,7 @@ import (
 )
 
 func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {

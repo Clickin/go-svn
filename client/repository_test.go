@@ -20,6 +20,7 @@ import (
 )
 
 func TestCrossWorkingCopy(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -58,6 +59,7 @@ func TestCrossWorkingCopy(t *testing.T) {
 }
 
 func TestCommitRepositoryRoot(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -87,6 +89,7 @@ func commitRepositoryRoot(t *testing.T, c *client.Client, rootURL string) {
 }
 
 func TestCopyFromRepository(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -160,6 +163,7 @@ func TestCopyFromRepository(t *testing.T) {
 }
 
 func TestCommitTargets(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -211,6 +215,7 @@ func TestCommitTargets(t *testing.T) {
 }
 
 func TestCopyURLPinsExternals(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -252,6 +257,7 @@ func TestCopyURLPinsExternals(t *testing.T) {
 }
 
 func TestRepositoryReadAndMutationSequence(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -496,6 +502,7 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 }
 
 func TestImportMergesDirectoriesWithoutOverwritingFiles(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {

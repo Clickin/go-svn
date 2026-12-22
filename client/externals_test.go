@@ -18,6 +18,7 @@ import (
 )
 
 func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -152,6 +153,7 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 }
 
 func TestUpdateAmbientDepth(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
@@ -174,6 +176,7 @@ func TestUpdateAmbientDepth(t *testing.T) {
 }
 
 func TestExportProcessesAndIgnoresExternals(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -210,6 +213,7 @@ func TestExportProcessesAndIgnoresExternals(t *testing.T) {
 }
 
 func TestCommitIncludesDirectoryExternal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -258,6 +262,7 @@ func TestCommitIncludesDirectoryExternal(t *testing.T) {
 }
 
 func TestExportBlocksSymlinkEscapeAndSpillsLargeKeywordFile(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {

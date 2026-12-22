@@ -32,6 +32,15 @@ jobs:
           go-version: "1.26.x"
           check-latest: true
           cache: true
+      - name: Exclude temp and workspace directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($dir in @($env:RUNNER_TEMP, $env:TEMP, $env:GITHUB_WORKSPACE)) {
+            if ($dir) {
+              try { Add-MpPreference -ExclusionPath $dir -ErrorAction SilentlyContinue } catch {}
+            }
+          }
       - run: go build ./...
       - run: go test -timeout 20m ./...
       - run: go build -tags gosvn_no_modernc ./...

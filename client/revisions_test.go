@@ -15,6 +15,7 @@ import (
 )
 
 func TestInfoResolvesURLAndWorkingCopyRevisions(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -69,6 +70,7 @@ func TestInfoResolvesURLAndWorkingCopyRevisions(t *testing.T) {
 }
 
 func TestInfoTreatsWindowsDrivePathAsWorkingCopy(t *testing.T) {
+	t.Parallel()
 	if runtime.GOOS != "windows" {
 		t.Skip("requires Windows path semantics")
 	}
@@ -80,6 +82,7 @@ func TestInfoTreatsWindowsDrivePathAsWorkingCopy(t *testing.T) {
 }
 
 func TestInfoTracesImplicitPegAcrossMove(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {

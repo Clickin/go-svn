@@ -14,6 +14,7 @@ import (
 )
 
 func TestPatchWorkingCopy(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	d := t.TempDir()
 	repo, err := repos.Create(ctx, filepath.Join(d, "repo"), repos.CreateOptions{})

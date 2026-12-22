@@ -17,6 +17,7 @@ import (
 )
 
 func TestUpgradeRejectsIncompleteSchema(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	admin := filepath.Join(root, ".svn")
 	if err := mkdirAll(admin); err != nil {
@@ -38,6 +39,7 @@ func TestUpgradeRejectsIncompleteSchema(t *testing.T) {
 }
 
 func TestUpgradeEntries(t *testing.T) {
+	t.Parallel()
 	for _, format := range []string{"xml", "flat"} {
 		t.Run(format, func(t *testing.T) {
 			ctx := t.Context()
@@ -93,6 +95,7 @@ func TestUpgradeEntries(t *testing.T) {
 }
 
 func TestUpgradeSQLite(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	root := t.TempDir()
 	db, err := wc.Create(ctx, root, wc.CreateOptions{RepositoryRoot: "file:///repo", RepositoryUUID: "uuid", Revision: 1})

@@ -11,6 +11,7 @@ import (
 )
 
 func TestMergedLogMarkers(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
