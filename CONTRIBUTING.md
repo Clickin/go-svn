@@ -72,6 +72,7 @@ Additional rules:
 
 ## Pull Requests
 
+- **Start with the objective:** Every pull request must open with a clear statement of the objective it is trying to achieve. It can be as short or as detailed as appropriate, as long as reviewers can verify the code changes against that stated objective.
 - Keep pull requests scoped to a single feature, bug fix, or refactor.
 - Prefer fewer than 100 touched files and fewer than 500 changed lines per pull request. Large feature or cleanup work should be split into reviewable stages that can pass CI independently.
 - GitHub limits the patch API used by diff-only lint and review automation to about 300 changed files. Keeping PRs below 100 files avoids this limit with substantial margin. A larger patch can prevent the pull-request diff from being fetched for lint or security review and is therefore slower and harder to validate. This is a platform constraint for automation, not a merge-size rule.
