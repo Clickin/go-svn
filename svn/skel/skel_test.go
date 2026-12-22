@@ -166,6 +166,30 @@ func TestRejectsMalformedSkeletons(t *testing.T) {
 	}
 }
 
+func BenchmarkParseMarshal(b *testing.B) {
+	input := []byte("(prop (10 svn:author 5 alice 8 svn:date 27 2026-09-05T16:48:12.273626Z))")
+	node, err := Parse(input)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("Parse", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := Parse(input); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("MarshalBinary", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := node.MarshalBinary(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add([]byte("()"))
 	f.Add([]byte("(foo (3 bar 0 ))"))

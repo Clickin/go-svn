@@ -129,7 +129,7 @@ func (node *Node) Write(writer io.Writer) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(writer, bytes.NewReader(data))
+	_, err = writer.Write(data)
 	return err
 }
 
@@ -157,8 +157,9 @@ func (node *Node) write(output *bytes.Buffer, depth int) error {
 		output.Write(node.Atom)
 		return nil
 	}
-	output.WriteString(strconv.Itoa(len(node.Atom)))
-	output.WriteByte(' ')
+	prefix := strconv.AppendInt(output.AvailableBuffer(), int64(len(node.Atom)), 10)
+	prefix = append(prefix, ' ')
+	output.Write(prefix)
 	output.Write(node.Atom)
 	return nil
 }
@@ -220,14 +221,21 @@ func (parser *parser) parseImplicit() *Node {
 
 func (parser *parser) parseExplicit() (*Node, error) {
 	start := parser.position
-	for parser.position < len(parser.data) && parser.data[parser.position] >= '0' && parser.data[parser.position] <= '9' {
+	var length uint64
+	for parser.position < len(parser.data) {
+		b := parser.data[parser.position]
+		if b < '0' || b > '9' {
+			break
+		}
 		parser.position++
+		if length <= maxSize {
+			length = length*10 + uint64(b-'0')
+		}
 	}
 	if parser.position == start || parser.position >= len(parser.data) || !isSpace(parser.data[parser.position]) {
 		return nil, malformed("invalid explicit atom at byte %d", start)
 	}
-	length, err := strconv.ParseUint(string(parser.data[start:parser.position]), 10, 64)
-	if err != nil || length > maxSize {
+	if length > maxSize {
 		return nil, malformed("invalid atom length at byte %d", start)
 	}
 	parser.position++

@@ -71,7 +71,7 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 	if e != nil {
 		return e
 	}
-	defer rp.AbortReport(ctx)
+	defer func() { _ = rp.AbortReport(context.WithoutCancel(ctx)) }()
 	// BeginReport captured the source. Checked-in URLs refer to repository paths.
 	if e = q.Reparent(ctx, base); e != nil {
 		return e
@@ -150,8 +150,8 @@ type (
 )
 
 func (ed *updateEditor) SetTargetRevision(_ context.Context, n svn.Revnum) error {
-	fmt.Fprintf(ed.b, `<S:target-revision rev="%d"/>`, n)
-	return nil
+	_, err := fmt.Fprintf(ed.b, `<S:target-revision rev="%d"/>`, n)
+	return err
 }
 
 func (ed *updateEditor) OpenRoot(_ context.Context, n svn.Revnum) (delta.DirEditor, error) {
@@ -160,6 +160,29 @@ func (ed *updateEditor) OpenRoot(_ context.Context, n svn.Revnum) (delta.DirEdit
 }
 func (*updateEditor) CloseEdit(context.Context) error { return nil }
 func (*updateEditor) AbortEdit(context.Context) error { return nil }
+
+func (ed *updateEditor) writeOpenHeader(p, tag string, added bool, n svn.Revnum, copyfrom *delta.CopySource) error {
+	if _, err := fmt.Fprintf(ed.b, "<S:%s", tag); err != nil {
+		return err
+	}
+	if p != "" {
+		if _, err := fmt.Fprintf(ed.b, ` name="%s"`, escape(path.Base(p))); err != nil {
+			return err
+		}
+	}
+	if !added {
+		if _, err := fmt.Fprintf(ed.b, ` rev="%d"`, n); err != nil {
+			return err
+		}
+	}
+	if copyfrom != nil {
+		if _, err := fmt.Fprintf(ed.b, ` copyfrom-path="%s" copyfrom-rev="%d"`, escape(copyfrom.Path), copyfrom.Rev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopySource) (*item, error) {
 	q := ed.q
 	full := path.Join(ed.src, p)
@@ -185,15 +208,8 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 	if i.added {
 		i.tag = "add-" + kind
 	}
-	fmt.Fprintf(ed.b, "<S:%s", i.tag)
-	if p != "" {
-		fmt.Fprintf(ed.b, ` name="%s"`, escape(path.Base(p)))
-	}
-	if !i.added {
-		fmt.Fprintf(ed.b, ` rev="%d"`, n)
-	}
-	if copyfrom != nil {
-		fmt.Fprintf(ed.b, ` copyfrom-path="%s" copyfrom-rev="%d"`, escape(copyfrom.Path), copyfrom.Rev)
+	if err := ed.writeOpenHeader(p, i.tag, i.added, n, copyfrom); err != nil {
+		return nil, err
 	}
 	_, created, e := q.NodeMetadata(q.ctx, full, ed.rev)
 	// util.c:197-230: an update anchor can itself have been deleted.
@@ -216,13 +232,17 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 			}
 		}
 	} else if i.added {
-		fmt.Fprintf(ed.b, ` bc-url="%s/!svn/bc/%d/%s"`, escape(q.root), created, escape(uri(full)))
+		if _, err := fmt.Fprintf(ed.b, ` bc-url="%s/!svn/bc/%d/%s"`, escape(q.root), created, escape(uri(full))); err != nil {
+			return nil, err
+		}
 	}
 	stub := "ver"
 	if q.kind == "me" && q.v2 {
 		stub = "rvr"
 	}
-	fmt.Fprintf(ed.b, "><D:checked-in>%s</D:checked-in>", href(fmt.Sprintf("%s/!svn/%s/%d/%s", q.root, stub, created, uri(full))))
+	if _, err := fmt.Fprintf(ed.b, "><D:checked-in>%s</D:checked-in>", href(fmt.Sprintf("%s/!svn/%s/%d/%s", q.root, stub, created, uri(full)))); err != nil {
+		return nil, err
+	}
 	return i, nil
 }
 
@@ -234,18 +254,18 @@ func (i *item) ChangeProp(_ context.Context, k string, v []byte) error {
 }
 
 func (d directory) DeleteEntry(_ context.Context, p string, n svn.Revnum) error {
-	fmt.Fprintf(d.b, `<S:delete-entry name="%s" rev="%d"/>`, escape(path.Base(p)), n)
-	return nil
+	_, err := fmt.Fprintf(d.b, `<S:delete-entry name="%s" rev="%d"/>`, escape(path.Base(p)), n)
+	return err
 }
 
 func (d directory) AbsentDirectory(_ context.Context, p string) error {
-	fmt.Fprintf(d.b, `<S:absent-directory name="%s"/>`, escape(path.Base(p)))
-	return nil
+	_, err := fmt.Fprintf(d.b, `<S:absent-directory name="%s"/>`, escape(path.Base(p)))
+	return err
 }
 
 func (d directory) AbsentFile(_ context.Context, p string) error {
-	fmt.Fprintf(d.b, `<S:absent-file name="%s"/>`, escape(path.Base(p)))
-	return nil
+	_, err := fmt.Fprintf(d.b, `<S:absent-file name="%s"/>`, escape(path.Base(p)))
+	return err
 }
 
 func (d directory) AddDirectory(_ context.Context, p string, c *delta.CopySource) (delta.DirEditor, error) {
@@ -267,7 +287,12 @@ func (d directory) OpenFile(_ context.Context, p string, n svn.Revnum) (delta.Fi
 	i, e := d.open(p, "file", n, nil)
 	return file{i}, e
 }
-func (d directory) Close(context.Context) error { fmt.Fprintf(d.b, "</S:%s>", d.tag); return nil }
+
+func (d directory) Close(context.Context) error {
+	_, err := fmt.Fprintf(d.b, "</S:%s>", d.tag)
+	return err
+}
+
 func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
 	f.changed = true
 	if base != nil {
@@ -302,11 +327,15 @@ func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
 
 func (f file) Close(_ context.Context, sum *svn.Checksum) error {
 	if !f.bulk && !f.added && f.changed {
-		fmt.Fprintf(f.b, "<S:fetch-file%s%s/>", f.base, f.sha)
+		if _, err := fmt.Fprintf(f.b, "<S:fetch-file%s%s/>", f.base, f.sha); err != nil {
+			return err
+		}
 	}
 	if sum != nil {
-		fmt.Fprintf(f.b, "<S:prop><V:md5-checksum>%s</V:md5-checksum></S:prop>", sum.Hex())
+		if _, err := fmt.Fprintf(f.b, "<S:prop><V:md5-checksum>%s</V:md5-checksum></S:prop>", sum.Hex()); err != nil {
+			return err
+		}
 	}
-	fmt.Fprintf(f.b, "</S:%s>", f.tag)
-	return nil
+	_, err := fmt.Fprintf(f.b, "</S:%s>", f.tag)
+	return err
 }

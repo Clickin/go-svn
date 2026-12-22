@@ -9,10 +9,13 @@ import (
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+const revPropAuthor = "svn:author"
 
 // Streaming commands terminate the item list even on a repository failure.
 func (c *connection) done(err error) error {
@@ -86,10 +89,10 @@ func stringsFrom(items []rasvn.Item, paths bool) ([]string, error) {
 // serve.c: log_cmd. Omitted, all and empty revprops are distinct requests.
 func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
 	var o ra.LogOptions
-	var paths, props []rasvn.Item
+	var paths, revPropItems []rasvn.Item
 	var limit uint64
 	var mode string
-	err := rasvn.ParseTuple(params, "l(?r)(?r)bb?nbwl", &paths, &o.Start, &o.End, &o.DiscoverChangedPaths, &o.StrictNodeHistory, &limit, &o.IncludeMerged, &mode, &props)
+	err := rasvn.ParseTuple(params, "l(?r)(?r)bb?nbwl", &paths, &o.Start, &o.End, &o.DiscoverChangedPaths, &o.StrictNodeHistory, &limit, &o.IncludeMerged, &mode, &revPropItems)
 	if err != nil {
 		return o, err
 	}
@@ -102,13 +105,13 @@ func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
 	}
 	switch mode {
 	case "":
-		o.RevProps = []string{"svn:author", "svn:date", "svn:log"}
+		o.RevProps = []string{revPropAuthor, props.Date, props.Log}
 	case "all-revprops":
 	case "revprops":
 		if len(params) < 9 {
 			return o, svn.ErrRASvnMalformedData
 		}
-		o.RevProps, err = stringsFrom(props, false)
+		o.RevProps, err = stringsFrom(revPropItems, false)
 	default:
 		return o, svn.ErrRASvnMalformedData
 	}
@@ -135,7 +138,7 @@ func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
 		return err
 	}
 	err = c.session.Log(ctx, o, func(entry *svn.LogEntry) error {
-		var changes []rasvn.Item
+		changes := make([]rasvn.Item, 0, len(entry.ChangedPaths))
 		for _, ch := range entry.ChangedPaths {
 			from := rasvn.List()
 			if ch.CopyfromPath != "" {
@@ -144,14 +147,14 @@ func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
 			flags := rasvn.List(str(ch.NodeKind.String()), boolean(ch.TextModified == svn.TristateTrue), boolean(ch.PropsModified == svn.TristateTrue))
 			changes = append(changes, rasvn.List(str(ch.Path), rasvn.Word(string(ch.Action)), from, flags))
 		}
-		props := entry.RevProps
-		author, date, msg := props["svn:author"], props["svn:date"], props["svn:log"]
-		delete(props, "svn:author")
-		delete(props, "svn:date")
-		delete(props, "svn:log")
+		revProps := entry.RevProps
+		author, date, msg := revProps[revPropAuthor], revProps[props.Date], revProps[props.Log]
+		delete(revProps, revPropAuthor)
+		delete(revProps, props.Date)
+		delete(revProps, props.Log)
 		return c.writer.Encode(rasvn.List(rasvn.List(changes...), rasvn.Number(uint64(max(entry.Revision, 0))),
 			optionalValue(author), optionalValue(date), optionalValue(msg), boolean(entry.HasChildren), boolean(!entry.Revision.IsValid()),
-			rasvn.Number(uint64(len(props))), rasvn.List(propItems(props)...), boolean(entry.SubtractiveMerge)))
+			rasvn.Number(uint64(len(revProps))), rasvn.List(propItems(revProps)...), boolean(entry.SubtractiveMerge)))
 	})
 	return c.done(c.historyError(ctx, err, o.Start, o.End, ""))
 }
@@ -189,6 +192,10 @@ func (c *connection) getLocations(ctx context.Context, params []rasvn.Item) erro
 	locations, err := c.session.GetLocations(ctx, name, peg, revs)
 	if err == nil {
 		for rev, path := range locations {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+				break
+			}
 			if e := c.writer.WriteTuple("rc", rev, path); e != nil {
 				return e
 			}

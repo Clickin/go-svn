@@ -9,11 +9,71 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const maxRecordSize = 64 << 20
+const (
+	maxRecordSize = 64 << 20
+	// maxRecordHeaderBytes bounds a single "K <len>\r\n" header line via
+	// bufio.Reader.ReadSlice so oversized headers fail with bufio.ErrBufferFull.
+	maxRecordHeaderBytes = 128
+)
+
+//nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled bufio.Reader references
+var emptyReader = bytes.NewReader(nil)
+
+//nolint:gochecknoglobals // process-wide sync.Pool for 128-byte hashfile header readers
+var hashReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(emptyReader, maxRecordHeaderBytes) },
+}
+
+//nolint:gochecknoglobals // process-wide sync.Pool for hashfile buffered writers
+var hashWriterPool = sync.Pool{
+	New: func() any { return bufio.NewWriter(io.Discard) },
+}
+
+func acquireHashReader(r io.Reader) (*bufio.Reader, bool) {
+	// Preserve caller stream position when r is already a sufficiently sized
+	// *bufio.Reader (matching stdlib bufio.NewReaderSize, e.g. FSFS txn props
+	// where incremental records immediately follow END\n on the same reader).
+	if br, ok := r.(*bufio.Reader); ok && br.Size() >= maxRecordHeaderBytes {
+		return br, false
+	}
+	if br, ok := hashReaderPool.Get().(*bufio.Reader); ok && br != nil {
+		br.Reset(r)
+		return br, true
+	}
+	return bufio.NewReaderSize(r, maxRecordHeaderBytes), true
+}
+
+func releaseHashReader(br *bufio.Reader, pooled bool) {
+	if !pooled || br == nil {
+		return
+	}
+	br.Reset(emptyReader)
+	hashReaderPool.Put(br)
+}
+
+func acquireHashWriter(w io.Writer) (*bufio.Writer, bool) {
+	if bw, ok := w.(*bufio.Writer); ok {
+		return bw, false
+	}
+	if bw, ok := hashWriterPool.Get().(*bufio.Writer); ok && bw != nil {
+		bw.Reset(w)
+		return bw, true
+	}
+	return bufio.NewWriter(w), true
+}
+
+func releaseHashWriter(bw *bufio.Writer, pooled bool) {
+	if !pooled || bw == nil {
+		return
+	}
+	bw.Reset(io.Discard)
+	hashWriterPool.Put(bw)
+}
 
 // Read decodes a complete property hash terminated by END.
 func Read(reader io.Reader) (svn.Props, error) {
@@ -27,7 +87,8 @@ func ReadIncremental(reader io.Reader, base svn.Props) (svn.Props, error) {
 
 // Write emits properties in key order followed by an END record.
 func Write(writer io.Writer, properties svn.Props) error {
-	buffered := bufio.NewWriter(writer)
+	buffered, pooled := acquireHashWriter(writer)
+	defer releaseHashWriter(buffered, pooled)
 	keys := make([]string, 0, len(properties))
 	for key := range properties {
 		keys = append(keys, key)
@@ -38,7 +99,7 @@ func Write(writer io.Writer, properties svn.Props) error {
 		if len(key) > maxRecordSize || len(value) > maxRecordSize {
 			return malformed("record exceeds %d bytes", maxRecordSize)
 		}
-		if err := writeRecord(buffered, 'K', []byte(key)); err != nil {
+		if err := writeKeyRecord(buffered, key); err != nil {
 			return err
 		}
 		if err := writeRecord(buffered, 'V', value); err != nil {
@@ -56,7 +117,8 @@ func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error)
 	if properties == nil {
 		properties = make(svn.Props)
 	}
-	buffered := bufio.NewReaderSize(reader, 128)
+	buffered, pooled := acquireHashReader(reader)
+	defer releaseHashReader(buffered, pooled)
 	for {
 		kind, payload, err := readRecord(buffered)
 		if err != nil {
@@ -133,19 +195,41 @@ func parseRecordHeader(header []byte) (byte, int, error) {
 	if kind != 'K' && kind != 'V' && kind != 'D' {
 		return 0, 0, malformed("invalid record type %q", kind)
 	}
-	lengthText := string(header[2:])
-	if lengthText == "" || lengthText[0] == '+' || lengthText[0] == '-' {
-		return 0, 0, malformed("invalid record length %q", lengthText)
-	}
-	length, err := strconv.ParseUint(lengthText, 10, 64)
-	if err != nil || length > maxRecordSize {
-		return 0, 0, malformed("invalid record length %q", lengthText)
+	digits := header[2:]
+	var length uint64
+	for _, b := range digits {
+		if b < '0' || b > '9' {
+			return 0, 0, malformed("invalid record length %q", digits)
+		}
+		length = length*10 + uint64(b-'0')
+		if length > maxRecordSize {
+			return 0, 0, malformed("invalid record length %q", digits)
+		}
 	}
 	return kind, int(length), nil
 }
 
+func writeRecordHeader(writer *bufio.Writer, kind byte, length int) error {
+	hdr := writer.AvailableBuffer()
+	hdr = append(hdr, kind, ' ')
+	hdr = strconv.AppendInt(hdr, int64(length), 10)
+	hdr = append(hdr, '\n')
+	_, err := writer.Write(hdr)
+	return err
+}
+
+func writeKeyRecord(writer *bufio.Writer, key string) error {
+	if err := writeRecordHeader(writer, 'K', len(key)); err != nil {
+		return err
+	}
+	if _, err := writer.WriteString(key); err != nil {
+		return err
+	}
+	return writer.WriteByte('\n')
+}
+
 func writeRecord(writer *bufio.Writer, kind byte, value []byte) error {
-	if _, err := fmt.Fprintf(writer, "%c %d\n", kind, len(value)); err != nil {
+	if err := writeRecordHeader(writer, kind, len(value)); err != nil {
 		return err
 	}
 	if _, err := writer.Write(value); err != nil {

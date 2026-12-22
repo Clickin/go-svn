@@ -1,6 +1,7 @@
 package hashfile
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
 	"io"
@@ -104,6 +105,7 @@ func TestReadRejectsMalformedInput(t *testing.T) {
 		{"value first", "V 1\na\nEND\n", svn.ErrMalformedFile},
 		{"delete in full", "D 1\na\nEND\n", svn.ErrMalformedFile},
 		{"oversize", "K 67108865\n", svn.ErrMalformedFile},
+		{"oversize header", "K " + strings.Repeat("0", 130) + "1\n", svn.ErrMalformedFile},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -115,11 +117,57 @@ func TestReadRejectsMalformedInput(t *testing.T) {
 	}
 }
 
+func TestReadPreservesBufferedReaderPosition(t *testing.T) {
+	stream := bufio.NewReader(strings.NewReader("K 1\na\nV 1\n1\nEND\nK 1\nb\nV 1\n2\nEND\n"))
+	first, err := Read(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := ReadIncremental(stream, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(second["a"]) != "1" || string(second["b"]) != "2" {
+		t.Fatalf("combined props = %#v", second)
+	}
+}
+
 func FuzzRead(f *testing.F) {
 	f.Add([]byte("END\n"))
 	f.Add([]byte("K 1\na\nV 1\nb\nEND\n"))
 	f.Fuzz(func(_ *testing.T, input []byte) {
 		_, _ = Read(bytes.NewReader(input))
+	})
+}
+
+func BenchmarkReadWrite(b *testing.B) {
+	props := svn.Props{
+		"svn:author": []byte("alice"),
+		"svn:date":   []byte("2026-09-05T16:48:12.273626Z"),
+		"svn:log":    []byte("Implement zero-alloc hashfile header codec and pooling"),
+	}
+	var wire bytes.Buffer
+	if err := Write(&wire, props); err != nil {
+		b.Fatal(err)
+	}
+	encoded := wire.Bytes()
+	b.Run("Read", func(b *testing.B) {
+		b.ReportAllocs()
+		var r bytes.Reader
+		for b.Loop() {
+			r.Reset(encoded)
+			if _, err := Read(&r); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Write", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := Write(io.Discard, props); err != nil {
+				b.Fatal(err)
+			}
+		}
 	})
 }
 
