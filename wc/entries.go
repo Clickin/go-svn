@@ -453,7 +453,7 @@ func (u *entriesUpgrade) treeConflicts(ctx context.Context, rel, raw string) err
 		return err
 	}
 	for _, tree := range trees.Children {
-		if len(tree.Children) != 8 || !entryName(string(tree.Children[1].Atom)) {
+		if tree == nil || len(tree.Children) != 8 || tree.Children[1] == nil || !entryName(string(tree.Children[1].Atom)) {
 			return svn.ErrWCCorrupt
 		}
 		child := svnpath.RelpathJoin(rel, string(tree.Children[1].Atom))
@@ -618,15 +618,20 @@ func (e oldEntry) properties(admin *os.Root) (svn.Props, svn.Props, svn.Props, e
 
 func (n *entryNode) datesAndLock(ctx context.Context) error {
 	e, db := n.entry, n.upgrade.db
-	var locked any
-	for k, dst := range map[string]*any{"committed-date": &n.changed, "lock-creation-date": &locked} {
-		if v := e[k]; v != "" {
-			t, err := svn.ParseDate(v)
-			if err != nil {
-				return err
-			}
-			*dst = t.UnixMicro()
+	if v := e["committed-date"]; v != "" {
+		t, err := svn.ParseDate(v)
+		if err != nil {
+			return err
 		}
+		n.changed = t.UnixMicro()
+	}
+	var locked any
+	if v := e["lock-creation-date"]; v != "" {
+		t, err := svn.ParseDate(v)
+		if err != nil {
+			return err
+		}
+		locked = t.UnixMicro()
 	}
 	if e["lock-token"] != "" {
 		if _, err := db.sql.ExecContext(ctx, "INSERT INTO LOCK VALUES(?,?,?,?,?,?)", db.repository.ID, n.path, e["lock-token"], e["lock-owner"], e["lock-comment"], locked); err != nil {

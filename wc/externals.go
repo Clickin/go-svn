@@ -2,7 +2,6 @@ package wc
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -141,11 +140,7 @@ func (database *Database) externalRepositoryID(ctx context.Context, root, uuid s
 		return 0, sqlTargetError("register external repository for", database.wcRoot, err)
 	}
 	var id int64
-	err := database.sql.QueryRowContext(ctx, `SELECT id FROM REPOSITORY WHERE root=?`, root).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, sql.ErrNoRows
-	}
-	if err != nil {
+	if err := database.sql.QueryRowContext(ctx, `SELECT id FROM REPOSITORY WHERE root=?`, root).Scan(&id); err != nil {
 		return 0, sqlTargetError("look up external repository for", database.wcRoot, err)
 	}
 	return id, nil
@@ -352,7 +347,7 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 		}
 		result = append(result, external)
 	}
-	return result, rows.Err()
+	return result, sqlTargetError("iterate externals in", database.wcRoot, rows.Err())
 }
 
 func storedExternalRevision(value string) (svn.Revision, svn.Revnum, error) {

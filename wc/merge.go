@@ -117,7 +117,7 @@ func (database *Database) writeMergeMarkers(info *Info, names []string, contents
 func createMergeMarker(candidate string) (*os.File, error) {
 	name := candidate
 	for n := 1; ; n++ {
-		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // Working-copy conflict markers respect the user umask.
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, workingFileMode) //nolint:gosec // Working-copy conflict markers respect the user umask.
 		if err == nil {
 			return f, nil
 		}
