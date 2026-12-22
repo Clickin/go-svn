@@ -2,7 +2,6 @@ package repos
 
 import (
 	"context"
-	"fmt"
 	"path"
 	"strings"
 
@@ -162,7 +161,7 @@ func (b *replay) drive(ctx context.Context, parent delta.DirEditor, name string)
 		}
 	}
 	if c.NodeKind != svn.NodeDir && c.NodeKind != svn.NodeFile {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, to)
+		return nil, svn.NewError(svn.ErrFSNotFound, to)
 	}
 	return b.editNode(ctx, parent, name, to, c, src)
 }

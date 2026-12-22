@@ -102,5 +102,5 @@ func (format *Format) parseLayout(line string, fields []string) error {
 }
 
 func formatError(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", svn.ErrFSUnsupportedFormat, fmt.Sprintf(format, args...))
+	return svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf(format, args...))
 }

@@ -18,7 +18,7 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 		return err
 	}
 	if start < 0 || end < start || end > youngest {
-		return fmt.Errorf("%w: revision range %d:%d", svn.ErrFSNoSuchRevision, start, end)
+		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision range %d:%d", start, end))
 	}
 	if filesystem.format.Addressing != AddressingLogical {
 		return nil
@@ -56,7 +56,7 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 	const maxVerifyP2LBytes = 256 << 20
 	p2lLen := f.endOffset - f.p2lOffset
 	if p2lLen < 0 || p2lLen > maxVerifyP2LBytes {
-		return fmt.Errorf("%w: invalid P2L index section size %d", svn.ErrFSCorrupt, p2lLen)
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid P2L index section size %d", p2lLen))
 	}
 	p2l := make([]byte, int(p2lLen))
 	if _, readErr := io.ReadFull(io.NewSectionReader(reader, f.p2lOffset, p2lLen), p2l); readErr != nil {

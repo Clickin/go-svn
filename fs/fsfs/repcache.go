@@ -47,7 +47,7 @@ func resolveRepCacheDriver(name string) (string, error) {
 		name = "sqlite"
 	}
 	if !slices.Contains(sql.Drivers(), name) {
-		return "", fmt.Errorf("%w: SQLite driver %q for rep-cache.db is not registered", svn.ErrSQLiteError, name)
+		return "", svn.NewError(svn.ErrSQLiteError, fmt.Sprintf("SQLite driver %q for rep-cache.db is not registered", name))
 	}
 	return name, nil
 }

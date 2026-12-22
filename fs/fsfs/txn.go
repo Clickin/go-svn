@@ -67,7 +67,7 @@ func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn,
 		return nil, err
 	}
 	if base < 0 || base > youngest {
-		return nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, base)
+		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", base))
 	}
 	if filesystem.format.Number < legacyTxnFormatCutoff {
 		t := &Transaction{filesystem: filesystem, base: base}
@@ -89,7 +89,7 @@ func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*
 		}
 		sequence, parseErr := strconv.ParseInt(string(bytes.Trim(data, " \n\r\t")), txnSequenceBase, 64)
 		if parseErr != nil || sequence < 0 {
-			return fmt.Errorf("%w: invalid transaction sequence", svn.ErrFSCorrupt)
+			return svn.NewError(svn.ErrFSCorrupt, "invalid transaction sequence")
 		}
 		name := strconv.FormatInt(int64(base), 10) + "-" + strconv.FormatInt(sequence, txnSequenceBase)
 		transaction = &Transaction{filesystem: filesystem, name: name, base: base, batchReps: true}
@@ -154,7 +154,7 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("Attempt to modify internal transaction property '%s'", name))
 	}
 	if name == "" {
-		return fmt.Errorf("%w: empty transaction property name", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "empty transaction property name")
 	}
 	return transaction.withLock(ctx, func() error {
 		properties, err := transaction.Properties(ctx)

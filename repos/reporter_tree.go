@@ -127,7 +127,7 @@ func (b *Report) applyPathInfo(ctx context.Context, e *reportEntry, info *pathIn
 
 func (b *Report) compareEntry(ctx context.Context, e *reportEntry, empty bool, token string) (bool, bool, error) {
 	if e.from != "" && e.sourceKind == svn.NodeNone {
-		return false, false, fmt.Errorf("%w: working copy path %q does not exist in repository", svn.ErrFSNotFound, e.name)
+		return false, false, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("working copy path %q does not exist in repository", e.name))
 	}
 	if e.sourceKind == svn.NodeNone || e.sourceKind != e.targetKind {
 		return false, false, nil

@@ -226,14 +226,14 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 func readFSFSFormat(absolute string) (Format, error) {
 	repositoryFormat, err := readNumber(filepath.Join(absolute, "format"))
 	if err != nil {
-		return Format{}, fmt.Errorf("%w: repository format: %w", svn.ErrFSNotFound, err)
+		return Format{}, svn.Wrap(svn.ErrFSNotFound, "repository format: "+err.Error(), err)
 	}
 	if repositoryFormat != 5 && repositoryFormat != 3 {
 		return Format{}, formatError("unsupported repository format %d", repositoryFormat)
 	}
 	fsType, err := os.ReadFile(filepath.Join(absolute, "db", "fs-type")) //nolint:gosec // Fixed metadata path under the caller-selected repository.
 	if err != nil {
-		return Format{}, fmt.Errorf("%w: read fs-type: %w", svn.ErrFSNotFound, err)
+		return Format{}, svn.Wrap(svn.ErrFSNotFound, "read fs-type: "+err.Error(), err)
 	}
 	if strings.TrimSpace(string(fsType)) != "fsfs" {
 		return Format{}, formatError("filesystem type is not fsfs")
@@ -243,7 +243,7 @@ func readFSFSFormat(absolute string) (Format, error) {
 		data, err = []byte("1\n"), nil
 	}
 	if err != nil {
-		return Format{}, fmt.Errorf("%w: read FSFS format: %w", svn.ErrFSNotFound, err)
+		return Format{}, svn.Wrap(svn.ErrFSNotFound, "read FSFS format: "+err.Error(), err)
 	}
 	return parseFormat(data)
 }
@@ -257,7 +257,7 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 		return 0, nil
 	}
 	if err != nil || minimum < 0 || minimum%format.ShardSize != 0 {
-		return 0, fmt.Errorf("%w: invalid min-unpacked-rev", svn.ErrFSCorrupt)
+		return 0, svn.NewError(svn.ErrFSCorrupt, "invalid min-unpacked-rev")
 	}
 	return minimum, nil
 }
@@ -265,11 +265,11 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 func readUUIDLines(absolute string) ([]byte, []string, error) {
 	uuidData, err := os.ReadFile(filepath.Join(absolute, "db", "uuid")) //nolint:gosec // Fixed metadata path under the caller-selected repository.
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: read UUID: %w", svn.ErrFSCorrupt, err)
+		return nil, nil, svn.Wrap(svn.ErrFSCorrupt, "read UUID: "+err.Error(), err)
 	}
 	uuidLines := strings.Fields(string(uuidData))
 	if len(uuidLines) == 0 {
-		return nil, nil, fmt.Errorf("%w: repository UUID is missing", svn.ErrFSCorrupt)
+		return nil, nil, svn.NewError(svn.ErrFSCorrupt, "repository UUID is missing")
 	}
 	return uuidData, uuidLines, nil
 }
@@ -311,7 +311,7 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 		return err
 	}
 	if strings.TrimSpace(uuid) == "" || strings.ContainsAny(uuid, "\r\n") {
-		return fmt.Errorf("%w: invalid repository UUID", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid repository UUID")
 	}
 	return filesystem.withDBLock(ctx, "write-lock", func() error {
 		data := uuid + "\n"
@@ -347,7 +347,7 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 	if filesystem.format.Number >= 3 {
 		number, err := readNumber(path)
 		if err != nil || number < 0 {
-			return svn.InvalidRevnum, 0, 0, fmt.Errorf("%w: invalid current revision", svn.ErrFSCorrupt)
+			return svn.InvalidRevnum, 0, 0, svn.NewError(svn.ErrFSCorrupt, "invalid current revision")
 		}
 		return svn.Revnum(number), 0, 0, nil
 	}

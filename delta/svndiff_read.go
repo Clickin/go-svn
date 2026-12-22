@@ -45,10 +45,10 @@ func NewDecoder(input io.Reader) (*Decoder, error) {
 	reader := bufio.NewReaderSize(input, 512)
 	header := make([]byte, 4)
 	if _, err := io.ReadFull(reader, header); err != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidHeader, normalizeEOF(err))
+		return nil, svn.Wrap(svn.ErrSvndiffInvalidHeader, "", normalizeEOF(err))
 	}
 	if !bytes.Equal(header[:3], []byte("SVN")) || header[3] > 2 {
-		return nil, fmt.Errorf("%w: %q", svn.ErrSvndiffInvalidHeader, header)
+		return nil, svn.NewError(svn.ErrSvndiffInvalidHeader, fmt.Sprintf("%q", header))
 	}
 	return &Decoder{reader: reader, version: header[3]}, nil
 }
@@ -72,16 +72,16 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 	for index := range header {
 		value, err := readVarint(decoder.reader)
 		if err != nil {
-			return nil, fmt.Errorf("%w: window header: %w", svn.ErrSvndiffUnexpectedEnd, normalizeEOF(err))
+			return nil, svn.Wrap(svn.ErrSvndiffUnexpectedEnd, "window header", normalizeEOF(err))
 		}
 		header[index] = value
 	}
 	if header[0] > math.MaxInt64 || header[1] > MaxWindowSize || header[2] > MaxWindowSize || header[3] > maxInstructionSectionSize || header[4] > MaxWindowSize+maxEncodedVarintLen {
-		return nil, fmt.Errorf("%w: window sizes exceed limits", svn.ErrSvndiffCorruptWindow)
+		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, "window sizes exceed limits")
 	}
 	sourceOffset := int64(header[0]) //nolint:gosec // bounded by math.MaxInt64 check above
 	if decoder.started && sourceOffset < decoder.lastSourceOffset {
-		return nil, fmt.Errorf("%w: source view moved from %d to %d", svn.ErrSvndiffBackwardView, decoder.lastSourceOffset, sourceOffset)
+		return nil, svn.NewError(svn.ErrSvndiffBackwardView, fmt.Sprintf("source view moved from %d to %d", decoder.lastSourceOffset, sourceOffset))
 	}
 	decoder.started = true
 	decoder.lastSourceOffset = sourceOffset
@@ -114,7 +114,7 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 func readSection(reader io.Reader, encodedLength int, version byte, limit int) ([]byte, error) {
 	encoded := make([]byte, encodedLength)
 	if _, err := io.ReadFull(reader, encoded); err != nil {
-		return nil, fmt.Errorf("%w: section: %w", svn.ErrSvndiffUnexpectedEnd, normalizeEOF(err))
+		return nil, svn.Wrap(svn.ErrSvndiffUnexpectedEnd, "section", normalizeEOF(err))
 	}
 	if version == 0 {
 		return encoded, nil
@@ -122,7 +122,7 @@ func readSection(reader io.Reader, encodedLength int, version byte, limit int) (
 	position := 0
 	originalLength, err := consumeVarint(encoded, &position)
 	if err != nil || limit < 0 || originalLength > uint64(limit) {
-		return nil, fmt.Errorf("%w: invalid original section size", svn.ErrSvndiffInvalidCompressedData)
+		return nil, svn.NewError(svn.ErrSvndiffInvalidCompressedData, "invalid original section size")
 	}
 	origLen := int(originalLength) //nolint:gosec // bounded by limit check above
 	payload := encoded[position:]
@@ -132,7 +132,7 @@ func readSection(reader io.Reader, encodedLength int, version byte, limit int) (
 	if version == 2 {
 		decoded, err := lz4.DecodeBlock(payload, origLen)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, err)
+			return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", err)
 		}
 		return decoded, nil
 	}
@@ -143,7 +143,7 @@ func decodeZlibPayload(payload []byte, origLen int) ([]byte, error) {
 	payloadReader := bytes.NewReader(payload)
 	zlibReader, err := acquireZlibReader(payloadReader)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, normalizeEOF(err))
+		return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", normalizeEOF(err))
 	}
 	decoded := make([]byte, origLen)
 	_, readErr := io.ReadFull(zlibReader, decoded)
@@ -153,19 +153,19 @@ func decodeZlibPayload(payload []byte, origLen int) ([]byte, error) {
 	zlibReaderPool.Put(zlibReader)
 
 	if readErr != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, normalizeEOF(readErr))
+		return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", normalizeEOF(readErr))
 	}
 	if extraN > 0 || (extraErr != nil && !errors.Is(extraErr, io.EOF)) {
 		if extraN > 0 {
-			return nil, fmt.Errorf("%w: decoded section exceeds %d bytes", svn.ErrSvndiffInvalidCompressedData, origLen)
+			return nil, svn.NewError(svn.ErrSvndiffInvalidCompressedData, fmt.Sprintf("decoded section exceeds %d bytes", origLen))
 		}
-		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, normalizeEOF(extraErr))
+		return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", normalizeEOF(extraErr))
 	}
 	if closeErr != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrSvndiffInvalidCompressedData, normalizeEOF(closeErr))
+		return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", normalizeEOF(closeErr))
 	}
 	if payloadReader.Len() != 0 {
-		return nil, fmt.Errorf("%w: trailing compressed data", svn.ErrSvndiffInvalidCompressedData)
+		return nil, svn.NewError(svn.ErrSvndiffInvalidCompressedData, "trailing compressed data")
 	}
 	return decoded, nil
 }

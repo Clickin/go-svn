@@ -8,7 +8,6 @@ import (
 	"io"
 	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -323,7 +322,7 @@ func canonicalEOL(style string) ([]byte, error) {
 	case "cr":
 		return []byte("\r"), nil
 	default:
-		return nil, fmt.Errorf("%w: %q", svn.ErrIOUnknownEol, style)
+		return nil, svn.NewError(svn.ErrIOUnknownEol, fmt.Sprintf("%q", style))
 	}
 }
 
@@ -359,6 +358,6 @@ func KeywordNames(values KeywordValues) []string {
 	for name := range values {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }

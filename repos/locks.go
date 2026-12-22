@@ -18,11 +18,11 @@ import (
 // libsvn_fs/fs-loader.c: svn_fs_lock_many. Printable ASCII is XML-safe.
 func validateLockToken(token string) error {
 	if !strings.HasPrefix(token, "opaquelocktoken:") {
-		return fmt.Errorf("%w: lock token URI '%s' has bad scheme; expected 'opaquelocktoken'", svn.ErrFSBadLockToken, token)
+		return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("lock token URI '%s' has bad scheme; expected 'opaquelocktoken'", token))
 	}
 	for i := 0; i < len(token); i++ {
 		if token[i] < 32 || token[i] >= 127 {
-			return fmt.Errorf("%w: lock token '%s' is not ASCII or is a control character at byte %d", svn.ErrFSBadLockToken, token, i)
+			return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("lock token '%s' is not ASCII or is a control character at byte %d", token, i))
 		}
 	}
 	return nil
@@ -204,7 +204,7 @@ func (repository *Repository) checkLockTarget(ctx context.Context, target lockTa
 		return err
 	}
 	if kind != svn.NodeFile {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotFile, target.name)
+		return svn.NewError(svn.ErrFSNotFile, target.name)
 	}
 	if target.revision.IsValid() {
 		created, err := root.NodeCreatedRevision(ctx, target.path)
@@ -212,7 +212,7 @@ func (repository *Repository) checkLockTarget(ctx context.Context, target lockTa
 			return err
 		}
 		if created > target.revision {
-			return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, target.name)
+			return svn.NewError(svn.ErrFSOutOfDate, target.name)
 		}
 	}
 	return nil

@@ -106,7 +106,7 @@ func (b *Report) writePathInfo(ctx context.Context, p pathInfo) error {
 		return svn.ErrIncorrectParams
 	}
 	if p.depth < svn.DepthExclude || p.depth > svn.DepthInfinity {
-		return fmt.Errorf("%w: unsupported report depth %s", svn.ErrReposBadArgs, p.depth)
+		return svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("unsupported report depth %s", p.depth))
 	}
 	if clean(p.name) != p.name || strings.ContainsRune(p.name, 0) {
 		return svn.ErrFSPathSyntax
@@ -286,7 +286,7 @@ func (b *Report) validateRoot(sk, tk svn.NodeKind) error {
 		return nil
 	}
 	if tk == svn.NodeNone {
-		return fmt.Errorf("%w: target %q does not exist", svn.ErrFSPathSyntax, b.dest)
+		return svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("target %q does not exist", b.dest))
 	}
 	if sk != svn.NodeDir || tk != svn.NodeDir {
 		return svn.NewError(svn.ErrFSPathSyntax, "cannot replace a directory from within")

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -44,7 +44,7 @@ func (repository *Repository) Dump(ctx context.Context, writer io.Writer, option
 		end = youngest
 	}
 	if start > end || end > youngest {
-		return fmt.Errorf("%w: invalid dump revision range %d:%d", svn.ErrIncorrectParams, start, end)
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid dump revision range %d:%d", start, end))
 	}
 	version := 2
 	if options.UseDeltas {
@@ -99,7 +99,7 @@ func (repository *Repository) dumpRevision(ctx context.Context, writer io.Writer
 	for nodePath := range changes {
 		paths = append(paths, nodePath)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	for _, nodePath := range paths {
 		if err := repository.dumpNode(ctx, writer, revision, root, changes[nodePath], useDeltas); err != nil {
 			return err
@@ -352,7 +352,7 @@ func encodeDumpProperties(properties svn.Props) []byte {
 	for name := range properties {
 		keys = append(keys, name)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, name := range keys {
 		value := properties[name]
 		fmt.Fprintf(&data, "K %d\n%s\nV %d\n", len(name), name, len(value))

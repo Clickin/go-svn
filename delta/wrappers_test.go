@@ -83,7 +83,7 @@ func TestEditorWrappersPreserveSVNError(t *testing.T) {
 	}
 	wrong := svn.Sum(svn.ChecksumMD5, []byte("wrong"))
 	_, err = file.ApplyTextDelta(ctx, &wrong)
-	if !errors.Is(err, svn.ErrChecksumMismatch) || err.Error() != svn.ErrChecksumMismatch.Error()+": base checksum" {
+	if !errors.Is(err, svn.ErrChecksumMismatch) || err.Error() != "base checksum" {
 		t.Fatalf("unexpected base checksum error: %+v", err)
 	}
 }

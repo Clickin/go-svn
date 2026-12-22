@@ -124,7 +124,7 @@ func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.D
 		return nil, err
 	}
 	if node.kind != svn.NodeDir {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, nodePath)
+		return nil, svn.NewError(svn.ErrFSNotDirectory, nodePath)
 	}
 	if err := node.loadChildren(ctx); err != nil {
 		return nil, err
@@ -146,7 +146,7 @@ func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer i
 		return err
 	}
 	if node.kind != svn.NodeFile {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
+		return svn.NewError(svn.ErrFSNotFile, nodePath)
 	}
 	return root.transaction.fileContents(ctx, node, writer)
 }
@@ -171,7 +171,7 @@ func (root *TxnRoot) addParent(ctx context.Context, cleaned, parentPath, name st
 		return nil, nil, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("File not found: transaction '%s', path '%s'", root.transaction.name, cleaned))
 	}
 	if parent.kind != svn.NodeDir {
-		return nil, nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, parentPath)
+		return nil, nil, svn.NewError(svn.ErrFSNotDirectory, parentPath)
 	}
 	if err := parent.loadChildren(ctx); err != nil {
 		return nil, nil, err
@@ -216,14 +216,14 @@ func (root *TxnRoot) Delete(ctx context.Context, nodePath string) error {
 			return err
 		}
 		if parent.kind != svn.NodeDir {
-			return fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, parentPath)
+			return svn.NewError(svn.ErrFSNotDirectory, parentPath)
 		}
 		if err := parent.loadChildren(ctx); err != nil {
 			return err
 		}
 		child := parent.children[name]
 		if child == nil {
-			return fmt.Errorf("%w: %s", svn.ErrFSNotFound, cleaned)
+			return svn.NewError(svn.ErrFSNotFound, cleaned)
 		}
 		delete(parent.children, name)
 		return root.persist(ctx, append(ancestors, parent), child, fsapi.ChangeDelete, false, false)
@@ -297,7 +297,7 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 			return err
 		}
 		if node.kind != svn.NodeFile {
-			return fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
+			return svn.NewError(svn.ErrFSNotFile, nodePath)
 		}
 		if err = t.appendText(ctx, node, reader); err != nil {
 			return err
@@ -317,7 +317,7 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 		return nil, err
 	}
 	if node.kind != svn.NodeFile {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
+		return nil, svn.NewError(svn.ErrFSNotFile, nodePath)
 	}
 	h := &txnWindowHandler{root: root, ctx: ctx, path: nodePath, target: t.path("delta-" + randomUUID())}
 	base, err := os.CreateTemp(t.directory(), "source-")
@@ -486,7 +486,7 @@ func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*
 			return nil, nil, err
 		}
 		if current.kind != svn.NodeDir {
-			return nil, nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, current.createdPath)
+			return nil, nil, svn.NewError(svn.ErrFSNotDirectory, current.createdPath)
 		}
 		if err := current.loadChildren(ctx); err != nil {
 			return nil, nil, err
@@ -521,7 +521,7 @@ func (node *txnNode) loadBaseNode(ctx context.Context) error {
 func (root *TxnRoot) require(ctx context.Context, nodePath string) (*txnNode, []*txnNode, error) {
 	node, ancestors, err := root.lookup(ctx, nodePath)
 	if err == nil && node == nil {
-		err = fmt.Errorf("%w: %s", svn.ErrFSNotFound, nodePath)
+		err = svn.NewError(svn.ErrFSNotFound, nodePath)
 	}
 	return node, ancestors, err
 }
@@ -531,7 +531,7 @@ func (node *txnNode) loadChildren(ctx context.Context) error {
 		return nil
 	}
 	if node.kind != svn.NodeDir {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, node.createdPath)
+		return svn.NewError(svn.ErrFSNotDirectory, node.createdPath)
 	}
 	entries, err := node.base.directoryEntries(ctx, node.baseNode)
 	if err != nil {

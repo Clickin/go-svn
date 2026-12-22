@@ -65,7 +65,7 @@ func (repository *Repository) validateLoadOptions(ctx context.Context, options *
 		options.UUID = UUIDDefault
 	}
 	if options.UUID != UUIDDefault && options.UUID != UUIDIgnore && options.UUID != UUIDForce {
-		return "", svn.InvalidRevnum, fmt.Errorf("%w: invalid UUID action %q", svn.ErrIncorrectParams, options.UUID)
+		return "", svn.InvalidRevnum, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid UUID action %q", options.UUID))
 	}
 	youngest, err := repository.Youngest(ctx)
 	if err != nil {
@@ -83,7 +83,7 @@ func (repository *Repository) validateLoadOptions(ctx context.Context, options *
 		return "", svn.InvalidRevnum, fmt.Errorf("check load parent %s: %w", parentDir, err)
 	}
 	if kind != svn.NodeDir {
-		return "", svn.InvalidRevnum, fmt.Errorf("%w: load parent %s", svn.ErrFSNotDirectory, parentDir)
+		return "", svn.InvalidRevnum, svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("load parent %s", parentDir))
 	}
 	return parentDir, youngest, nil
 }
@@ -139,7 +139,7 @@ func (s *loadState) handleRecord(ctx context.Context, record dumpRecord) error {
 		value := record.headers["SVN-fs-dump-format-version"]
 		version, err := strconv.Atoi(value)
 		if err != nil || version < 2 || version > 3 {
-			return fmt.Errorf("%w: unsupported dump format %q", svn.ErrMalformedFile, value)
+			return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("unsupported dump format %q", value))
 		}
 		s.version = version
 		return nil
@@ -170,7 +170,7 @@ func (s *loadState) beginRevision(ctx context.Context, record dumpRecord) error 
 	value := record.headers["Revision-number"]
 	number, parseErr := strconv.ParseInt(value, 10, 64)
 	if parseErr != nil || number < 0 {
-		return fmt.Errorf("%w: invalid revision number %q", svn.ErrMalformedFile, value)
+		return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid revision number %q", value))
 	}
 	properties, err := parseDumpProperties(record.content, false, nil)
 	if err != nil {
@@ -284,7 +284,7 @@ func applyLoadAction(ctx context.Context, revision *loadRevision, nodePath, acti
 	case "add":
 		return applyLoadAdd(ctx, revision, nodePath, headers, parentDir, revisions)
 	default:
-		return fmt.Errorf("%w: invalid node action %q", svn.ErrMalformedFile, action)
+		return svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid node action %q", action))
 	}
 }
 
@@ -332,7 +332,7 @@ func parseCopyFromHeaders(headers map[string]string, revisions map[svn.Revnum]sv
 	}
 	parsed, err := strconv.ParseInt(revValue, 10, 64)
 	if err != nil || parsed < 0 {
-		return svn.InvalidRevnum, "", fmt.Errorf("%w: invalid copyfrom revision %q", svn.ErrMalformedFile, revValue)
+		return svn.InvalidRevnum, "", svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid copyfrom revision %q", revValue))
 	}
 	copyRevision := svn.Revnum(parsed)
 	if mapped, found := revisions[copyRevision]; found {
@@ -438,7 +438,7 @@ func verifyLoadChecksums(ctx context.Context, root fs.TxnRoot, nodePath string, 
 		kind svn.ChecksumKind
 	}{{"Text-content-md5", svn.ChecksumMD5}, {"Text-content-sha1", svn.ChecksumSHA1}} {
 		if expected := headers[candidate.name]; expected != "" && svn.Sum(candidate.kind, actual.Bytes()).Hex() != expected {
-			return fmt.Errorf("%w: text content for %s", svn.ErrChecksumMismatch, nodePath)
+			return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("text content for %s", nodePath))
 		}
 	}
 	return nil
@@ -482,7 +482,7 @@ func readDumpHeader(reader *bufio.Reader, headers map[string]string) (bool, erro
 	}
 	name, value, found := strings.Cut(line, ": ")
 	if _, duplicate := headers[name]; !found || duplicate {
-		return false, fmt.Errorf("%w: invalid dump header %q", svn.ErrMalformedFile, line)
+		return false, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid dump header %q", line))
 	}
 	if len(headers) >= maxDumpHeaders {
 		return false, svn.NewError(svn.ErrMalformedFile, "too many dump headers")
@@ -510,7 +510,7 @@ func readDumpRecord(reader *bufio.Reader) (dumpRecord, error) {
 		return dumpRecord{}, err
 	}
 	if length > maxDumpRecordBytes {
-		return dumpRecord{}, fmt.Errorf("%w: dump record exceeds %d bytes", svn.ErrMalformedFile, maxDumpRecordBytes)
+		return dumpRecord{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("dump record exceeds %d bytes", maxDumpRecordBytes))
 	}
 	content := make([]byte, length)
 	if _, err := io.ReadFull(reader, content); err != nil {
@@ -521,7 +521,7 @@ func readDumpRecord(reader *bufio.Reader) (dumpRecord, error) {
 
 func joinLoadPath(parentDir, value string) (string, error) {
 	if value == "" || strings.HasPrefix(value, "/") || path.Clean(value) != value || value == "." || value == ".." || strings.HasPrefix(value, "../") {
-		return "", fmt.Errorf("%w: non-canonical node path %q", svn.ErrMalformedFile, value)
+		return "", svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("non-canonical node path %q", value))
 	}
 	joined := path.Join(parentDir, value)
 	if parentDir != "/" && joined != parentDir && !strings.HasPrefix(joined, strings.TrimSuffix(parentDir, "/")+"/") {
@@ -537,7 +537,7 @@ func dumpLength(headers map[string]string, name string) (int, error) {
 	}
 	length, err := strconv.ParseUint(value, 10, 31)
 	if err != nil {
-		return 0, fmt.Errorf("%w: invalid %s %q", svn.ErrMalformedFile, name, value)
+		return 0, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid %s %q", name, value))
 	}
 	return int(length), nil
 }

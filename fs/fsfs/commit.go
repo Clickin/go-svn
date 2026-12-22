@@ -10,7 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -456,7 +456,7 @@ func (builder *commitBuilder) buildChanges(ctx context.Context) []byte {
 	for nodePath := range builder.transaction.changes {
 		paths = append(paths, nodePath)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	var data bytes.Buffer
 	for _, nodePath := range paths {
 		change := builder.transaction.changes[nodePath]
@@ -600,7 +600,7 @@ func sortedTxnChildren(children map[string]*txnNode) []string {
 	for name := range children {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	return names
 }
 

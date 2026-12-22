@@ -71,7 +71,7 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 
 	actual := svn.Checksum{Kind: svn.ChecksumMD5, Digest: digest.Sum(nil)}
 	if expectedMD5 != nil && !actual.Equal(*expectedMD5) {
-		return actual, fmt.Errorf("%w: expected %s, got %s", svn.ErrChecksumMismatch, expectedMD5.Hex(), actual.Hex())
+		return actual, svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("expected %s, got %s", expectedMD5.Hex(), actual.Hex()))
 	}
 	return actual, nil
 }

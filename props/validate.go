@@ -55,7 +55,7 @@ func KnownNodeProperty(name string) bool {
 // Canonicalize validates a property and returns its canonical Subversion value.
 func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) {
 	if !ValidPropertyName(name) {
-		return nil, fmt.Errorf("%w: invalid property name %q", svn.ErrClientPropertyName, name)
+		return nil, svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("invalid property name %q", name))
 	}
 	if !svn.IsSVNProp(name) {
 		return bytes.Clone(value), nil
@@ -74,7 +74,7 @@ func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) 
 			return nil, wrongKind(name, kind)
 		}
 	case name != Mergeinfo:
-		return nil, fmt.Errorf("%w: reserved property %q", svn.ErrClientPropertyName, name)
+		return nil, svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("reserved property %q", name))
 	}
 	switch name {
 	case Date:
@@ -111,7 +111,7 @@ func canonicalEOLStyle(value []byte) ([]byte, error) {
 	case "cr":
 		return []byte("CR"), nil
 	default:
-		return nil, fmt.Errorf("%w: unknown EOL style %q", svn.ErrIOUnknownEol, style)
+		return nil, svn.NewError(svn.ErrIOUnknownEol, fmt.Sprintf("unknown EOL style %q", style))
 	}
 }
 
@@ -191,11 +191,11 @@ func DetectMIMEType(name string, data []byte) string {
 func canonicalMIME(value []byte) ([]byte, error) {
 	text := strings.TrimSpace(string(value))
 	if !utf8.ValidString(text) || strings.ContainsAny(text, "\x00\r\n") {
-		return nil, fmt.Errorf("%w: %q", svn.ErrBadMimeType, text)
+		return nil, svn.NewError(svn.ErrBadMimeType, fmt.Sprintf("%q", text))
 	}
 	mediaType, params, err := mime.ParseMediaType(text)
 	if err != nil || !strings.Contains(mediaType, "/") {
-		return nil, fmt.Errorf("%w: %q", svn.ErrBadMimeType, text)
+		return nil, svn.NewError(svn.ErrBadMimeType, fmt.Sprintf("%q", text))
 	}
 	return []byte(mime.FormatMediaType(strings.ToLower(mediaType), params)), nil
 }
@@ -217,7 +217,7 @@ func validateAutoProps(value string) error {
 		}
 		pattern, assignments, ok := strings.Cut(line, "=")
 		if !ok || strings.TrimSpace(pattern) == "" || strings.TrimSpace(assignments) == "" {
-			return fmt.Errorf("%w: invalid auto-props line %q", svn.ErrBadPropertyValue, line)
+			return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid auto-props line %q", line))
 		}
 		for assignment := range strings.SplitSeq(assignments, ";") {
 			if err := validateAutoPropAssignment(strings.TrimSpace(assignment)); err != nil {
@@ -235,7 +235,7 @@ func validateAutoPropAssignment(assignment string) error {
 	name, rawValue, hasValue := strings.Cut(assignment, "=")
 	name = strings.TrimSpace(name)
 	if name == "" || strings.ContainsAny(name, " \t\r\n") {
-		return fmt.Errorf("%w: invalid auto-props assignment %q", svn.ErrBadPropertyValue, assignment)
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid auto-props assignment %q", assignment))
 	}
 	if hasValue && name == MIMEType {
 		_, err := canonicalMIME([]byte(strings.TrimSpace(rawValue)))
@@ -260,7 +260,7 @@ func validateExternals(value string) error {
 func validateExternal(line string) error {
 	fields := strings.Fields(line)
 	if len(fields) < 2 {
-		return fmt.Errorf("%w: invalid external %q", svn.ErrBadPropertyValue, line)
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external %q", line))
 	}
 	for len(fields) > 0 && strings.HasPrefix(fields[0], "-r") {
 		if fields[0] == "-r" {
@@ -271,12 +271,12 @@ func validateExternal(line string) error {
 		}
 		revision := strings.TrimPrefix(fields[0], "-r")
 		if _, err := strconv.ParseInt(revision, 10, 64); err != nil {
-			return fmt.Errorf("%w: invalid external revision %q", svn.ErrBadPropertyValue, revision)
+			return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external revision %q", revision))
 		}
 		fields = fields[1:]
 	}
 	if len(fields) != 2 {
-		return fmt.Errorf("%w: invalid external %q", svn.ErrBadPropertyValue, line)
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external %q", line))
 	}
 	return validateExternalURL(fields[1])
 }
@@ -285,11 +285,11 @@ func validateExternalURL(value string) error {
 	base, peg, _ := strings.Cut(value, "@")
 	if base != "" && peg != "" {
 		if _, err := strconv.ParseInt(peg, 10, 64); err != nil {
-			return fmt.Errorf("%w: invalid peg revision %q", svn.ErrBadPropertyValue, peg)
+			return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid peg revision %q", peg))
 		}
 	}
 	if parsed, err := url.Parse(value); err != nil || parsed.Scheme != "" && parsed.Host == "" {
-		return fmt.Errorf("%w: invalid external URL %q", svn.ErrBadPropertyValue, value)
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external URL %q", value))
 	}
 	return nil
 }
@@ -316,5 +316,5 @@ func hasBinaryControls(data []byte) bool {
 }
 
 func wrongKind(name string, kind svn.NodeKind) error {
-	return fmt.Errorf("%w: property %q cannot be set on %s", svn.ErrBadPropKind, name, kind)
+	return svn.NewError(svn.ErrBadPropKind, fmt.Sprintf("property %q cannot be set on %s", name, kind))
 }

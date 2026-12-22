@@ -260,7 +260,7 @@ func parseRepresentationHeader(data []byte) (representationHeader, error) {
 		return header, nil
 	}
 	if len(fields) != 4 || fields[0] != "DELTA" {
-		return representationHeader{}, fmt.Errorf("%w: invalid representation header %q", svn.ErrFSCorrupt, data)
+		return representationHeader{}, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid representation header %q", data))
 	}
 	revision, err := strconv.ParseInt(fields[1], 10, 64)
 	if err != nil || revision < 0 {

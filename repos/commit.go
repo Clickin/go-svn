@@ -342,7 +342,7 @@ func (directory *commitDir) DeleteEntry(ctx context.Context, name string, revisi
 		return err
 	}
 	if kind == svn.NodeNone {
-		return fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, nodePath)
+		return svn.NewError(svn.ErrFSOutOfDate, nodePath)
 	}
 	if err := directory.editor.checkOutOfDate(ctx, nodePath, revision); err != nil {
 		return err
@@ -441,7 +441,7 @@ func (directory *commitDir) OpenDirectory(ctx context.Context, name string, revi
 		return nil, svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("Path '%s' not present", name))
 	}
 	if kind != svn.NodeDir {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, nodePath)
+		return nil, svn.NewError(svn.ErrFSNotDirectory, nodePath)
 	}
 	return &commitDir{editor: directory.editor, nodePath: nodePath, base: revision}, nil
 }
@@ -491,7 +491,7 @@ func (directory *commitDir) OpenFile(ctx context.Context, name string, revision 
 		return nil, err
 	}
 	if kind != svn.NodeFile {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFile, nodePath)
+		return nil, svn.NewError(svn.ErrFSNotFile, nodePath)
 	}
 	return &commitFile{editor: directory.editor, nodePath: nodePath}, nil
 }

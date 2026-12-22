@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -32,7 +32,7 @@ func Write(writer io.Writer, properties svn.Props) error {
 	for key := range properties {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	for _, key := range keys {
 		value := properties[key]
 		if len(key) > maxRecordSize || len(value) > maxRecordSize {

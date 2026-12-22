@@ -111,13 +111,13 @@ func (r *baseStream) finish() error {
 	}
 	if rep := r.rep; rep != nil {
 		if rep.ExpandedSize >= 0 && r.count != rep.ExpandedSize {
-			return fmt.Errorf("%w: representation expanded to %d bytes, want %d", svn.ErrFSCorrupt, r.count, rep.ExpandedSize)
+			return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, rep.ExpandedSize))
 		}
 		if rep.MD5 != "" && !strings.EqualFold(hex.EncodeToString(r.md.Sum(nil)), rep.MD5) {
-			return fmt.Errorf("%w: representation MD5 mismatch", svn.ErrChecksumMismatch)
+			return svn.NewError(svn.ErrChecksumMismatch, "representation MD5 mismatch")
 		}
 		if rep.SHA1 != "" && !strings.EqualFold(hex.EncodeToString(r.sha.Sum(nil)), rep.SHA1) {
-			return fmt.Errorf("%w: representation SHA1 mismatch", svn.ErrChecksumMismatch)
+			return svn.NewError(svn.ErrChecksumMismatch, "representation SHA1 mismatch")
 		}
 	}
 	return io.EOF

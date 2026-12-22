@@ -2,7 +2,6 @@ package fs
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -36,7 +35,7 @@ func Open(ctx context.Context, path string) (FS, error) {
 	registered := append([]Opener(nil), registry.openers...)
 	registry.mu.RUnlock()
 	if len(registered) == 0 {
-		return nil, fmt.Errorf("%w: no filesystem backend registered", svn.ErrFSUnsupportedFormat)
+		return nil, svn.NewError(svn.ErrFSUnsupportedFormat, "no filesystem backend registered")
 	}
 	var firstErr error
 	for _, opener := range registered {

@@ -14,7 +14,6 @@ import (
 	"io"
 	"path"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -73,7 +72,7 @@ func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirE
 		return nil, err
 	}
 	if node.Kind != svn.NodeDir {
-		return nil, fmt.Errorf("%w: %s is not a directory", svn.ErrFSNotDirectory, nodePath)
+		return nil, svn.NewError(svn.ErrFSNotDirectory, fmt.Sprintf("%s is not a directory", nodePath))
 	}
 	entries, err := root.directoryEntries(ctx, node)
 	if err != nil {
@@ -83,7 +82,7 @@ func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirE
 	for name, entry := range entries {
 		result = append(result, fsapi.DirEntry{Name: name, Kind: entry.kind})
 	}
-	sort.Slice(result, func(left, right int) bool { return result[left].Name < result[right].Name })
+	slices.SortFunc(result, func(left, right fsapi.DirEntry) int { return cmp.Compare(left.Name, right.Name) })
 	return result, nil
 }
 
@@ -155,7 +154,7 @@ func (root *Root) fileRep(ctx context.Context, nodePath string) (*Representation
 		return nil, err
 	}
 	if node.Kind != svn.NodeFile {
-		return nil, fmt.Errorf("%w: %s is not a file", svn.ErrFSNotFile, nodePath)
+		return nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("%s is not a file", nodePath))
 	}
 	return node.Text, nil
 }
@@ -167,7 +166,7 @@ func (root *Root) FileLength(ctx context.Context, nodePath string) (int64, error
 		return 0, err
 	}
 	if node.Kind != svn.NodeFile {
-		return 0, fmt.Errorf("%w: %s is not a file", svn.ErrFSNotFile, nodePath)
+		return 0, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("%s is not a file", nodePath))
 	}
 	if node.Text == nil {
 		return 0, nil
@@ -182,7 +181,7 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 		return nil, err
 	}
 	if node.Kind != svn.NodeFile {
-		return nil, fmt.Errorf("%w: %s is not a file", svn.ErrFSNotFile, nodePath)
+		return nil, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("%s is not a file", nodePath))
 	}
 	if node.Text == nil {
 		checksum := svn.Sum(kind, nil)
@@ -207,7 +206,7 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 	if kind == svn.ChecksumFNV1a32 {
 		h32, ok := digest.(hash.Hash32)
 		if !ok {
-			return nil, fmt.Errorf("%w: unexpected FNV-1a hash type %T", svn.ErrFSGeneral, digest)
+			return nil, svn.NewError(svn.ErrFSGeneral, fmt.Sprintf("unexpected FNV-1a hash type %T", digest))
 		}
 		valueBytes = make([]byte, 4)
 		binary.BigEndian.PutUint32(valueBytes, h32.Sum32())
@@ -225,7 +224,7 @@ func checksumHash(kind svn.ChecksumKind) (hash.Hash, error) {
 	case svn.ChecksumFNV1a32:
 		return fnv.New32a(), nil
 	default:
-		return nil, fmt.Errorf("%w: %s", svn.ErrBadChecksumKind, kind)
+		return nil, svn.NewError(svn.ErrBadChecksumKind, kind.String())
 	}
 }
 
@@ -444,7 +443,7 @@ func (root *Root) nodeHistory(ctx context.Context, nodePath string, crossCopies 
 		change, found = changes[strings.TrimPrefix(copyPath, "/")]
 	}
 	if !found || !change.CopyFromRev.IsValid() || change.CopyFromPath == "" {
-		return nil, fmt.Errorf("%w: copyroot %s@%d has no copy source", svn.ErrFSCorrupt, copyPath, copyRevision)
+		return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("copyroot %s@%d has no copy source", copyPath, copyRevision))
 	}
 	suffix := strings.TrimPrefix(strings.TrimPrefix(nodePath, copyPath), "/")
 	sourcePath := path.Join(change.CopyFromPath, suffix)
@@ -670,7 +669,7 @@ func (root *Root) findNode(ctx context.Context, nodePath string) (NodeRevision, 
 			return NodeRevision{}, false, err
 		}
 		if node.Kind != svn.NodeDir {
-			return NodeRevision{}, false, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, nodePath)
+			return NodeRevision{}, false, svn.NewError(svn.ErrFSNotDirectory, nodePath)
 		}
 		entries, err := root.directoryEntries(ctx, node)
 		if err != nil {
@@ -690,7 +689,7 @@ func (root *Root) findNode(ctx context.Context, nodePath string) (NodeRevision, 
 
 func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[string]directoryEntry, error) {
 	if node.Kind != svn.NodeDir {
-		return nil, fmt.Errorf("%w: node is not a directory", svn.ErrFSNotDirectory)
+		return nil, svn.NewError(svn.ErrFSNotDirectory, "node is not a directory")
 	}
 	if node.Text == nil {
 		return nil, nil
@@ -724,11 +723,11 @@ func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, e
 	for name, value := range values {
 		kindText, idText, ok := strings.Cut(string(value), " ")
 		if !ok {
-			return nil, fmt.Errorf("%w: invalid directory entry %q", svn.ErrFSCorrupt, value)
+			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry %q", value))
 		}
 		kind, err := svn.ParseNodeKind(kindText)
 		if err != nil || kind != svn.NodeFile && kind != svn.NodeDir {
-			return nil, fmt.Errorf("%w: invalid directory entry kind %q", svn.ErrFSCorrupt, kindText)
+			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry kind %q", kindText))
 		}
 		id, err := parseNodeID(idText, txn)
 		if err != nil {
@@ -795,11 +794,11 @@ func cloneNode(n NodeRevision) NodeRevision {
 
 func cleanPath(value string) (string, error) {
 	if strings.ContainsRune(value, '\x00') || strings.Contains(value, "\\") {
-		return "", fmt.Errorf("%w: invalid filesystem path %q", svn.ErrFSPathSyntax, value)
+		return "", svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("invalid filesystem path %q", value))
 	}
 	cleaned := path.Clean("/" + strings.TrimPrefix(value, "/"))
 	if cleaned == "/.." || strings.HasPrefix(cleaned, "/../") {
-		return "", fmt.Errorf("%w: invalid filesystem path %q", svn.ErrFSPathSyntax, value)
+		return "", svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("invalid filesystem path %q", value))
 	}
 	return cleaned, nil
 }

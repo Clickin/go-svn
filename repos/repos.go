@@ -254,7 +254,7 @@ func (repository *Repository) ResolveRevision(ctx context.Context, revision svn.
 			return svn.InvalidRevnum, err
 		}
 		if revision > youngest {
-			return svn.InvalidRevnum, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+			return svn.InvalidRevnum, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
 		}
 		return revision, nil
 	}
@@ -641,7 +641,7 @@ func (repository *Repository) copyLocation(ctx context.Context, name, copyPath s
 		change = changes[clean(copyPath)]
 	}
 	if change.CopyFromPath == "" || !change.CopyFromRev.IsValid() || change.CopyFromRev >= appeared {
-		return svn.InvalidRevnum, fs.HistoryEntry{}, fmt.Errorf("%w: invalid copy source for %s@%d", svn.ErrFSCorrupt, copyPath, appeared)
+		return svn.InvalidRevnum, fs.HistoryEntry{}, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid copy source for %s@%d", copyPath, appeared))
 	}
 	source := path.Join("/", change.CopyFromPath, strings.TrimPrefix(name, copyPath))
 	return appeared, fs.HistoryEntry{Path: source, Revision: change.CopyFromRev}, nil
@@ -775,7 +775,7 @@ func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath 
 	}
 	start, end = resolve(start, peg), resolve(end, 0)
 	if start > peg || end > start {
-		return fmt.Errorf("%w: range %d:%d at peg %d", svn.ErrFSNoSuchRevision, start, end, peg)
+		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("range %d:%d at peg %d", start, end, peg))
 	}
 	send := func(name string, lo, hi svn.Revnum) error {
 		lo, hi = max(lo, end), min(hi, start)

@@ -2,6 +2,7 @@ package fsfs
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"encoding/binary"
@@ -12,7 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -117,7 +118,7 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 
 func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum) (*revisionFile, os.FileInfo, error) {
 	if revision < 0 {
-		return nil, nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+		return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
 	}
 	for attempt := range 2 {
 		minimum := filesystem.MinUnpackedRevision()
@@ -149,7 +150,7 @@ func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum)
 		}
 		return file, info, nil
 	}
-	return nil, nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+	return nil, nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
 }
 
 func (filesystem *FS) shouldRetryPackedOpen(revision, minimum svn.Revnum, attempt int, openErr error) (bool, error) {
@@ -159,14 +160,14 @@ func (filesystem *FS) shouldRetryPackedOpen(revision, minimum svn.Revnum, attemp
 	if attempt == 0 && revision >= minimum && filesystem.format.Layout == LayoutSharded && filesystem.format.Number >= 4 {
 		n, readErr := readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
 		if readErr != nil || n < 0 || n%filesystem.format.ShardSize != 0 {
-			return false, fmt.Errorf("%w: invalid min-unpacked-rev", svn.ErrFSCorrupt)
+			return false, svn.NewError(svn.ErrFSCorrupt, "invalid min-unpacked-rev")
 		}
 		if int64(revision) < n {
 			filesystem.advanceMinUnpackedRev(n)
 			return true, nil
 		}
 	}
-	return false, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+	return false, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
 }
 
 func (filesystem *FS) advanceMinUnpackedRev(next int64) {
@@ -199,7 +200,7 @@ func (filesystem *FS) revisionPath(ctx context.Context, revision svn.Revnum) (st
 	}
 	index := int64(revision) % filesystem.format.ShardSize
 	if index < 0 || index >= int64(len(offsets)) {
-		return "", 0, 0, fmt.Errorf("%w: revision %d missing from pack manifest", svn.ErrFSCorrupt, revision)
+		return "", 0, 0, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("revision %d missing from pack manifest", revision))
 	}
 	var end int64
 	if index+1 < int64(len(offsets)) {
@@ -441,7 +442,7 @@ func checkMD5(reader io.Reader, want, name string) error {
 		return err
 	}
 	if !strings.EqualFold(hex.EncodeToString(digest.Sum(nil)), want) {
-		return fmt.Errorf("%w: %s checksum mismatch", svn.ErrFSCorrupt, name)
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s checksum mismatch", name))
 	}
 	return nil
 }
@@ -477,7 +478,7 @@ func parseP2L(index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error
 	for _, entry := range byOffset {
 		result = append(result, entry)
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].offset < result[j].offset })
+	slices.SortFunc(result, func(i, j p2lEntry) int { return cmp.Compare(i.offset, j.offset) })
 	if len(result) == 0 || result[len(result)-1].offset+result[len(result)-1].size != indexedSize {
 		return nil, corruptIndex("incomplete P2L page coverage")
 	}

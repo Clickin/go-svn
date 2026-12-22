@@ -166,11 +166,11 @@ func (file *treeFile) SetCopyBase(contents []byte, props svn.Props) {
 func (file *treeFile) ApplyTextDelta(_ context.Context, base *svn.Checksum) (WindowHandler, error) {
 	if base != nil {
 		if !supportedChecksumKind(base.Kind) {
-			return nil, fmt.Errorf("%w: %s", svn.ErrBadChecksumKind, base.Kind)
+			return nil, svn.NewError(svn.ErrBadChecksumKind, base.Kind.String())
 		}
 		actual := svn.Sum(base.Kind, file.node.Content)
 		if !actual.Equal(*base) {
-			return nil, fmt.Errorf("%w: base checksum", svn.ErrChecksumMismatch)
+			return nil, svn.NewError(svn.ErrChecksumMismatch, "base checksum")
 		}
 	}
 	file.source = append([]byte(nil), file.node.Content...)
@@ -186,11 +186,11 @@ func (file *treeFile) ChangeProp(_ context.Context, name string, value []byte) e
 func (file *treeFile) Close(_ context.Context, result *svn.Checksum) error {
 	if result != nil {
 		if !supportedChecksumKind(result.Kind) {
-			return fmt.Errorf("%w: %s", svn.ErrBadChecksumKind, result.Kind)
+			return svn.NewError(svn.ErrBadChecksumKind, result.Kind.String())
 		}
 		actual := svn.Sum(result.Kind, file.node.Content)
 		if !actual.Equal(*result) {
-			return fmt.Errorf("%w: result checksum", svn.ErrChecksumMismatch)
+			return svn.NewError(svn.ErrChecksumMismatch, "result checksum")
 		}
 	}
 	return nil

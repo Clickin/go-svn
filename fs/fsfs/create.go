@@ -33,13 +33,13 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 		options.Format = 8
 	}
 	if options.Format < 1 || options.Format == 5 || options.Format > 8 {
-		return nil, fmt.Errorf("%w: writable FSFS format %d", svn.ErrFSUnsupportedFormat, options.Format)
+		return nil, svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("writable FSFS format %d", options.Format))
 	}
 	if options.ShardSize == 0 {
 		options.ShardSize = 1000
 	}
 	if options.ShardSize < 1 {
-		return nil, fmt.Errorf("%w: invalid shard size", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid shard size")
 	}
 	absolute, err := filepath.Abs(repositoryPath)
 	if err != nil {

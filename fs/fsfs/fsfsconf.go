@@ -74,7 +74,7 @@ func readConfig(path string, format int) (Config, error) {
 	document, parseErr := config.Parse(file)
 	closeErr := file.Close()
 	if parseErr != nil {
-		return Config{}, fmt.Errorf("%w: parse fsfs.conf: %w", svn.ErrFSCorrupt, parseErr)
+		return Config{}, svn.Wrap(svn.ErrFSCorrupt, "parse fsfs.conf: "+parseErr.Error(), parseErr)
 	}
 	if closeErr != nil {
 		return Config{}, fmt.Errorf("close fsfs.conf: %w", closeErr)
@@ -104,7 +104,7 @@ func readConfig(path string, format int) (Config, error) {
 	}
 	result.P2LPageSize *= 1024
 	if !powerOfTwo(result.BlockSize) || !powerOfTwo(result.L2PPageSize) || !powerOfTwo(result.P2LPageSize) {
-		return Config{}, fmt.Errorf("%w: FSFS page sizes must be powers of two", svn.ErrFSCorrupt)
+		return Config{}, svn.NewError(svn.ErrFSCorrupt, "FSFS page sizes must be powers of two")
 	}
 	if result.VerifyBeforeCommit, err = configBool(document, "debug", "verify-before-commit", result.VerifyBeforeCommit); err != nil {
 		return Config{}, err
@@ -146,7 +146,7 @@ func configBool(document *config.Document, section, option string, fallback bool
 	case "no", "false", "off", "0":
 		return false, nil
 	default:
-		return fallback, fmt.Errorf("%w: invalid boolean %q for [%s] %s", svn.ErrFSCorrupt, value, section, option)
+		return fallback, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid boolean %q for [%s] %s", value, section, option))
 	}
 }
 
@@ -157,7 +157,7 @@ func configInt(document *config.Document, section, option string, fallback, mini
 	}
 	parsed, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || parsed < minimum || parsed > math.MaxInt32 {
-		return fallback, fmt.Errorf("%w: invalid integer %q for [%s] %s", svn.ErrFSCorrupt, value, section, option)
+		return fallback, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid integer %q for [%s] %s", value, section, option))
 	}
 	return parsed, nil
 }
@@ -167,7 +167,7 @@ func parseCompression(document *config.Document, format int, result *Config) err
 	// libsvn_fs_fs/fs_fs.c:864-927. The legacy setting always selects svndiff1.
 	if document.Get("deltification", "compression-level", "") != "" {
 		if value != "" {
-			return fmt.Errorf("%w: compression and compression-level are mutually exclusive", svn.ErrFSCorrupt)
+			return svn.NewError(svn.ErrFSCorrupt, "compression and compression-level are mutually exclusive")
 		}
 		level, err := configInt(document, "deltification", "compression-level", 5, math.MinInt32)
 		result.Compression, result.CompressionLevel = CompressionZlib, int(max(0, min(9, level)))
@@ -183,7 +183,7 @@ func parseCompression(document *config.Document, format int, result *Config) err
 		result.Compression, result.CompressionLevel = CompressionZlib, 5
 	case "lz4":
 		if format < 8 {
-			return fmt.Errorf("%w: lz4 compression requires FSFS format 8", svn.ErrFSUnsupportedFormat)
+			return svn.NewError(svn.ErrFSUnsupportedFormat, "lz4 compression requires FSFS format 8")
 		}
 		result.Compression, result.CompressionLevel = CompressionLZ4, 0
 	default:
@@ -194,7 +194,7 @@ func parseCompression(document *config.Document, format int, result *Config) err
 				return nil
 			}
 		}
-		return fmt.Errorf("%w: invalid compression %q", svn.ErrFSCorrupt, value)
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid compression %q", value))
 	}
 	return nil
 }

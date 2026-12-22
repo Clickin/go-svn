@@ -5,7 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"sort"
+	"slices"
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -62,7 +62,7 @@ func PropsToProplist(properties svn.Props) *Node {
 	for key := range properties {
 		keys = append(keys, key)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	children := make([]*Node, 0, len(keys)*2)
 	for _, key := range keys {
 		children = append(children, NewString(key), NewAtom(properties[key]))

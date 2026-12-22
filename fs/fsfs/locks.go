@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -198,7 +198,7 @@ func updateLockIndex(name, childDigest string, add bool) error {
 	for child := range set {
 		children = append(children, child)
 	}
-	sort.Strings(children)
+	slices.Sort(children)
 	if len(children) == 0 {
 		return removeLockFile(name)
 	}
