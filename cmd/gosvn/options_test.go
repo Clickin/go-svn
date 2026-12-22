@@ -268,6 +268,7 @@ func TestWorkingCopyVersions(t *testing.T) {
 }
 
 func TestTargetPreflight(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		args []string
 		want string
@@ -291,6 +292,7 @@ func TestTargetPreflight(t *testing.T) {
 }
 
 func TestLogMessagePresence(t *testing.T) {
+	t.Parallel()
 	entry := &svn.LogEntry{RevProps: svn.Props{}}
 	if makeLogXMLEntry(entry, false, false).Message != nil {
 		t.Fatal("absent message emitted")
@@ -302,6 +304,7 @@ func TestLogMessagePresence(t *testing.T) {
 }
 
 func TestDisplayNotifications(t *testing.T) {
+	t.Parallel()
 	cwd, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -630,6 +633,7 @@ func TestCheckoutAndDiffEdges(t *testing.T) {
 }
 
 func TestLogControls(t *testing.T) {
+	t.Parallel()
 	entry := makeLogXMLEntry(&svn.LogEntry{Message: "ok\x15\x16\x11\n"}, false, false)
 	if *entry.Message != "ok?\\021?\\022?\\017\n" {
 		t.Error(*entry.Message)
@@ -1848,6 +1852,7 @@ func TestRemoteStatus(t *testing.T) {
 }
 
 func TestInterleavedOptions(t *testing.T) {
+	t.Parallel()
 	repo, err := repos.Create(context.Background(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -1902,6 +1907,7 @@ func TestQuiet(t *testing.T) {
 }
 
 func TestOptionBoundaries(t *testing.T) {
+	t.Parallel()
 	options, args, err := parseGlobalOptions([]string{"add", "--", "--username", "-rPREV"})
 	if err != nil || options.username != "" || strings.Join(args, " ") != "add -- --username -rPREV" {
 		t.Errorf("%v %v %v", options, args, err)

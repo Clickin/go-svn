@@ -14,6 +14,7 @@ import (
 )
 
 func TestAdditionalOptions(t *testing.T) {
+	t.Parallel()
 	for command, names := range map[string]string{
 		"auth":     "remove show-passwords",
 		"cleanup":  "diff3-cmd",
@@ -50,6 +51,7 @@ func TestAdditionalOptions(t *testing.T) {
 }
 
 func TestPasswordAndTrust(t *testing.T) {
+	t.Parallel()
 	opts, _, err := parseGlobalOptions([]string{"auth", "--config-dir", t.TempDir(), "--password-from-stdin", "--non-interactive", "--trust-server-cert"})
 	if err != nil {
 		t.Fatal(err)
@@ -163,6 +165,7 @@ func TestOptionBehaviour(t *testing.T) {
 }
 
 func TestInputOptions(t *testing.T) {
+	t.Parallel()
 	for _, args := range [][]string{{"auth", "--force-interactive", "--trust-server-cert"}, {"auth", "--password-from-stdin", "--force-interactive"}, {"commit", "--password-from-stdin", "-F-"}, {"commit", "--password-from-stdin", "--targets=-"}, {"status", "--incremental"}, {"list", "--incremental"}, {"propset", "--encoding", "ASCII", "custom", "value", "."}} {
 		var err bytes.Buffer
 		if run(t.Context(), args, strings.NewReader("pw\n"), &bytes.Buffer{}, &err) == 0 || strings.Contains(err.String(), "doesn't accept") || strings.Contains(err.String(), "flag provided") {

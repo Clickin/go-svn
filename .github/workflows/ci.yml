@@ -42,7 +42,22 @@ jobs:
             }
           }
       - run: go build ./...
-      - run: go test -timeout 20m ./...
+      - name: Run unit tests (Linux with coverage summary)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          go test -timeout 20m -coverprofile=coverage.out ./...
+          {
+            echo "### Unit Test Coverage (Pure Go, Linux)"
+            echo ""
+            echo '```text'
+            go tool cover -func=coverage.out | tail -n 1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f coverage.out
+      - name: Run unit tests (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: go test -timeout 20m ./...
       - run: go build -tags gosvn_no_modernc ./...
       - run: go test -tags gosvn_no_modernc -run '^TestRepCache(MissingDefaultDriver|DefaultNameRoutesFileURL)$' ./ra/ralocal
       - run: go build -tags gosvn_no_ssh ./...
@@ -88,6 +103,10 @@ jobs:
         with:
           version: "~> v2"
           args: check
+      - name: Lint GitHub Actions workflows (actionlint)
+        run: |
+          go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          actionlint
       - run: go vet ./...
       - run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
       - run: staticcheck ./...
@@ -197,3 +216,11 @@ jobs:
           check-latest: true
           cache: true
       - run: go test '${{ matrix.package }}' -run '^$' -fuzz='^${{ matrix.target }}$' -fuzztime=10m -timeout=15m
+      - name: Upload fuzz crashers on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-crashers-${{ matrix.target }}
+          path: "**/testdata/fuzz/**"
+          if-no-files-found: ignore
+          retention-days: 30

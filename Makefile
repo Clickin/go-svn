@@ -4,6 +4,7 @@ BASE_REF ?= origin/main
 GOLANGCI_LINT_VERSION ?= v2.15.0
 STATICCHECK_VERSION ?= v0.8.1
 GOVULNCHECK_VERSION ?= v1.7.0
+ACTIONLINT_VERSION ?= v1.7.12
 
 .PHONY: all build check test race fmt format-check lint lint-pr lint-report golangci-lint vet tools fuzz integration benchmark fixtures fixtures-check transcripts
 
@@ -13,6 +14,7 @@ tools:
 	CGO_ENABLED=0 $(GO) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 	CGO_ENABLED=0 $(GO) install honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION)
 	CGO_ENABLED=0 $(GO) install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
+	CGO_ENABLED=0 $(GO) install github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
 
 build:
 	@packages="$$(CGO_ENABLED=0 $(GO) list ./...)"; \

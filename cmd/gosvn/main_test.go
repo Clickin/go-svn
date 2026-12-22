@@ -63,6 +63,7 @@ func TestHelpAndVersion(t *testing.T) {
 }
 
 func TestHelpTable(t *testing.T) {
+	t.Parallel()
 	for name, options := range acceptedOptions {
 		if commandHelp[name] == "" {
 			t.Errorf("missing help for %s", name)
@@ -76,6 +77,7 @@ func TestHelpTable(t *testing.T) {
 }
 
 func TestConfigOptionWarnings(t *testing.T) {
+	t.Parallel()
 	for arg, want := range map[string]string{
 		"config:miscellanous:diff-extensions=-u -p":       "Ignoring unknown value 'miscellanous'; did you mean 'miscellany'?",
 		"config:helpers:diff-cm=":                         "Ignoring unknown value 'diff-cm'; did you mean 'diff-cmd'?",
@@ -97,6 +99,7 @@ func TestConfigOptionWarnings(t *testing.T) {
 }
 
 func TestCommandHelp(t *testing.T) {
+	t.Parallel()
 	var stdout, stderr bytes.Buffer
 	if code := run(context.Background(), []string{"help", "co"}, strings.NewReader(""), &stdout, &stderr); code != 0 {
 		t.Fatalf("code=%d stderr=%q", code, stderr.String())
@@ -112,6 +115,7 @@ func TestCommandHelp(t *testing.T) {
 }
 
 func TestUnknownSubcommand(t *testing.T) {
+	t.Parallel()
 	var stdout, stderr bytes.Buffer
 	if code := run(context.Background(), []string{"unknown"}, strings.NewReader(""), &stdout, &stderr); code != 1 {
 		t.Fatalf("code=%d", code)
@@ -122,6 +126,7 @@ func TestUnknownSubcommand(t *testing.T) {
 }
 
 func TestParseRevisionRanges(t *testing.T) {
+	t.Parallel()
 	ranges, err := parseRevisionRanges("5:2,9")
 	if err != nil {
 		t.Fatal(err)
@@ -132,6 +137,7 @@ func TestParseRevisionRanges(t *testing.T) {
 }
 
 func TestWriteXMLEscapesValues(t *testing.T) {
+	t.Parallel()
 	var output bytes.Buffer
 	value := "<value>"
 	if err := writeXML(&output, propertiesXML{Targets: []propertiesXMLTarget{{Path: "a&b", Properties: []propertyXML{{Name: "x", Value: &value}}}}}); err != nil {
@@ -143,6 +149,7 @@ func TestWriteXMLEscapesValues(t *testing.T) {
 }
 
 func TestListXMLLayout(t *testing.T) {
+	t.Parallel()
 	var out bytes.Buffer
 	list := listXMLList{Path: "a&b", Entries: []listXMLEntry{{Kind: "file", Name: "a><b"}}}
 	if err := writeListXML(&out, listXML{Lists: []listXMLList{list}}, false); err != nil {
@@ -154,6 +161,7 @@ func TestListXMLLayout(t *testing.T) {
 }
 
 func TestParseGlobalOptions(t *testing.T) {
+	t.Parallel()
 	options, args, err := parseGlobalOptions([]string{"status", "--username", "alice", "--config-option=config:miscellany:global-ignores=*.tmp", "--non-interactive", "."})
 	if err != nil {
 		t.Fatal(err)
@@ -167,6 +175,7 @@ func TestParseGlobalOptions(t *testing.T) {
 }
 
 func TestAuthListing(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	cb, err := makeCallbacks(globalOptions{configDir: dir, forceInteractive: true}, strings.NewReader("alice\nprivate\nyes\n"), io.Discard, io.Discard)
 	if err != nil {
@@ -215,6 +224,7 @@ func TestAuthListing(t *testing.T) {
 }
 
 func TestCredentialDefaults(t *testing.T) {
+	t.Parallel()
 	cb, err := makeCallbacks(globalOptions{configDir: t.TempDir(), username: "alice", password: "secret", nonInteractive: true}, nil, io.Discard, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -238,6 +248,7 @@ func TestCredentialDefaults(t *testing.T) {
 }
 
 func TestParseTrustFailures(t *testing.T) {
+	t.Parallel()
 	failures, err := parseTrustFailures("unknown-ca,cn-mismatch")
 	if err != nil {
 		t.Fatal(err)
@@ -251,6 +262,7 @@ func TestParseTrustFailures(t *testing.T) {
 }
 
 func TestParseAcceptAndRevnum(t *testing.T) {
+	t.Parallel()
 	if choice, err := parseAccept("theirs-conflict"); err != nil || choice != 6 {
 		t.Fatalf("choice=%v error=%v", choice, err)
 	}
@@ -263,6 +275,7 @@ func TestParseAcceptAndRevnum(t *testing.T) {
 }
 
 func TestParseChangeRanges(t *testing.T) {
+	t.Parallel()
 	ranges, err := parseChangeRanges([]string{"5,-7", "9"})
 	if err != nil {
 		t.Fatal(err)
@@ -282,6 +295,7 @@ func TestParseChangeRanges(t *testing.T) {
 }
 
 func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
@@ -386,6 +400,7 @@ func TestCLIReadAndWorkingCopyMatrix(t *testing.T) {
 }
 
 func TestCLIMergedLog(t *testing.T) {
+	t.Parallel()
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -924,6 +939,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 }
 
 func TestCLIURLMutationMatrix(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {

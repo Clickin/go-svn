@@ -13,6 +13,7 @@ import (
 )
 
 func TestParityDepthAndChanges(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ command, flag, depth string }{
 		{"st", "-N", "immediates"}, {"co", "-N", "files"}, {"add", "--non-recursive", "empty"}, {"ci", "-N", "empty"}, {"revert", "-R", "infinity"}, {"pg", "--recursive", "infinity"},
 	} {
@@ -38,6 +39,7 @@ func TestParityDepthAndChanges(t *testing.T) {
 }
 
 func TestParityValidation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		args []string
 		code string
@@ -58,6 +60,7 @@ func TestParityValidation(t *testing.T) {
 }
 
 func TestParityBranches(t *testing.T) {
+	t.Parallel()
 	repo, err := repos.Create(context.Background(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -91,6 +94,7 @@ func TestParityBranches(t *testing.T) {
 }
 
 func TestParityPropertyDepth(t *testing.T) {
+	t.Parallel()
 	repo, err := repos.Create(context.Background(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)

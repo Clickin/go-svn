@@ -20,14 +20,15 @@ findings.
 
 | Job | Purpose |
 | --- | --- |
-| Pure Go | Build and test on Linux, macOS, and Windows with `CGO_ENABLED=0`; also verify selected compile/tag combinations. |
+| Pure Go | Build and test on Linux, macOS, and Windows with `CGO_ENABLED=0` (with a Linux coverage total written to `$GITHUB_STEP_SUMMARY`); also verify selected compile/tag combinations. |
 | Race detector | Run the full unit suite with the race detector on Linux and cgo enabled. |
-| Static analysis | Check formatting, GoReleaser configuration, `go vet`, `staticcheck`, and diff-based `golangci-lint`. |
+| Static analysis | Check formatting (`gofmt`, `gofumpt`, `gci`), `go.mod`/`go.sum` integrity, GoReleaser configuration, GitHub Actions workflows (`actionlint`), `go vet`, `staticcheck`, and diff-based `golangci-lint`. |
 | Vulnerability scan | Run `govulncheck` across the module. |
 | Cross-compile | Build on Linux for `windows/arm64`. |
 | Integration | Install Apache Subversion and `mod_dav_svn`, then run the server integration harness. |
-| Fuzz | Run 14 scheduled fuzz targets for 10 minutes per target. |
+| Fuzz | Run 14 scheduled fuzz targets for 10 minutes per target and upload `**/testdata/fuzz/**` crashers on failure. |
 | CodeQL | Analyze Go code for supported security and data-flow findings. |
+| OpenSSF Scorecard | Weekly supply-chain posture scan uploaded to GitHub Code Scanning. |
 
 ## Build Tags and SQLite Backends
 
