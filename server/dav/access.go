@@ -2,6 +2,7 @@ package dav
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"net/http"
 
@@ -38,7 +39,7 @@ func IsWriteMethod(method string) bool {
 func (h *Handler) login(w http.ResponseWriter, r *http.Request, anonOK bool) (string, bool) {
 	a := h.Access
 	if a.Header != "" {
-		match := r.Header.Get(a.Header) == a.Value
+		match := subtle.ConstantTimeCompare([]byte(r.Header.Get(a.Header)), []byte(a.Value)) == 1
 		if a.RequireAll && !match {
 			h.sendHTML(w, r, http.StatusForbidden, "")
 			return "", false

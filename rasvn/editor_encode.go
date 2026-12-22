@@ -4,7 +4,7 @@ import (
 	"compress/zlib"
 	"context"
 	"errors"
-	"fmt"
+	"strconv"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -88,12 +88,12 @@ func (editor *wireEditor) writeCommand(command string, parameters ...Item) error
 
 type wireDir struct {
 	editor *wireEditor
-	token  string
+	token  []byte
 }
 
 type wireFile struct {
 	editor *wireEditor
-	token  string
+	token  []byte
 }
 
 type wireDelta struct {
@@ -116,23 +116,25 @@ func (editor *wireEditor) SetTargetRevision(ctx context.Context, revision svn.Re
 }
 
 func (editor *wireEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (delta.DirEditor, error) {
-	token := editor.token("d")
-	if err := editor.send(ctx, "open-root", optionalRevision(revision), String([]byte(token))); err != nil {
+	token := editor.token('d')
+	if err := editor.send(ctx, "open-root", optionalRevision(revision), String(token)); err != nil {
 		return nil, err
 	}
 	return &wireDir{editor: editor, token: token}, nil
 }
 
-func (editor *wireEditor) token(prefix string) string {
+func (editor *wireEditor) token(prefix byte) []byte {
 	editor.mu.Lock()
-	defer editor.mu.Unlock()
-	token := fmt.Sprintf("%s%d", prefix, editor.nextToken)
+	id := editor.nextToken
 	editor.nextToken++
-	return token
+	editor.mu.Unlock()
+	buf := make([]byte, 1, 21)
+	buf[0] = prefix
+	return strconv.AppendUint(buf, id, 10)
 }
 
 func (directory *wireDir) DeleteEntry(ctx context.Context, path string, revision svn.Revnum) error {
-	return directory.editor.send(ctx, "delete-entry", String([]byte(path)), optionalRevision(revision), String([]byte(directory.token)))
+	return directory.editor.send(ctx, "delete-entry", String([]byte(path)), optionalRevision(revision), String(directory.token))
 }
 
 func (directory *wireDir) AddDirectory(ctx context.Context, path string, source *delta.CopySource) (delta.DirEditor, error) {
@@ -140,27 +142,27 @@ func (directory *wireDir) AddDirectory(ctx context.Context, path string, source 
 	if err != nil {
 		return nil, err
 	}
-	token := directory.editor.token("d")
-	if err = directory.editor.send(ctx, "add-dir", String([]byte(path)), String([]byte(directory.token)), String([]byte(token)), copySource); err != nil {
+	token := directory.editor.token('d')
+	if err = directory.editor.send(ctx, "add-dir", String([]byte(path)), String(directory.token), String(token), copySource); err != nil {
 		return nil, err
 	}
 	return &wireDir{editor: directory.editor, token: token}, nil
 }
 
 func (directory *wireDir) OpenDirectory(ctx context.Context, path string, revision svn.Revnum) (delta.DirEditor, error) {
-	token := directory.editor.token("d")
-	if err := directory.editor.send(ctx, "open-dir", String([]byte(path)), String([]byte(directory.token)), String([]byte(token)), optionalRevision(revision)); err != nil {
+	token := directory.editor.token('d')
+	if err := directory.editor.send(ctx, "open-dir", String([]byte(path)), String(directory.token), String(token), optionalRevision(revision)); err != nil {
 		return nil, err
 	}
 	return &wireDir{editor: directory.editor, token: token}, nil
 }
 
 func (directory *wireDir) ChangeProp(ctx context.Context, name string, value []byte) error {
-	return directory.editor.send(ctx, "change-dir-prop", String([]byte(directory.token)), String([]byte(name)), optionalBytes(value))
+	return directory.editor.send(ctx, "change-dir-prop", String(directory.token), String([]byte(name)), optionalBytes(value))
 }
 
 func (directory *wireDir) AbsentDirectory(ctx context.Context, path string) error {
-	return directory.editor.send(ctx, "absent-dir", String([]byte(path)), String([]byte(directory.token)))
+	return directory.editor.send(ctx, "absent-dir", String([]byte(path)), String(directory.token))
 }
 
 func (directory *wireDir) AddFile(ctx context.Context, path string, source *delta.CopySource) (delta.FileEditor, error) {
@@ -168,31 +170,31 @@ func (directory *wireDir) AddFile(ctx context.Context, path string, source *delt
 	if err != nil {
 		return nil, err
 	}
-	token := directory.editor.token("c")
-	if err = directory.editor.send(ctx, "add-file", String([]byte(path)), String([]byte(directory.token)), String([]byte(token)), copySource); err != nil {
+	token := directory.editor.token('c')
+	if err = directory.editor.send(ctx, "add-file", String([]byte(path)), String(directory.token), String(token), copySource); err != nil {
 		return nil, err
 	}
 	return &wireFile{editor: directory.editor, token: token}, nil
 }
 
 func (directory *wireDir) OpenFile(ctx context.Context, path string, revision svn.Revnum) (delta.FileEditor, error) {
-	token := directory.editor.token("c")
-	if err := directory.editor.send(ctx, "open-file", String([]byte(path)), String([]byte(directory.token)), String([]byte(token)), optionalRevision(revision)); err != nil {
+	token := directory.editor.token('c')
+	if err := directory.editor.send(ctx, "open-file", String([]byte(path)), String(directory.token), String(token), optionalRevision(revision)); err != nil {
 		return nil, err
 	}
 	return &wireFile{editor: directory.editor, token: token}, nil
 }
 
 func (directory *wireDir) AbsentFile(ctx context.Context, path string) error {
-	return directory.editor.send(ctx, "absent-file", String([]byte(path)), String([]byte(directory.token)))
+	return directory.editor.send(ctx, "absent-file", String([]byte(path)), String(directory.token))
 }
 
 func (directory *wireDir) Close(ctx context.Context) error {
-	return directory.editor.send(ctx, "close-dir", String([]byte(directory.token)))
+	return directory.editor.send(ctx, "close-dir", String(directory.token))
 }
 
 func (file *wireFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
-	if err := file.editor.send(ctx, "apply-textdelta", String([]byte(file.token)), optionalChecksumItem(base)); err != nil {
+	if err := file.editor.send(ctx, "apply-textdelta", String(file.token), optionalChecksumItem(base)); err != nil {
 		return nil, err
 	}
 	handler := delta.NewSvndiffWriter(deltaChunkWriter{ctx: ctx, file: file}, file.editor.svndiffVersion, file.editor.compression)
@@ -200,15 +202,15 @@ func (file *wireFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (d
 }
 
 func (file *wireFile) ChangeProp(ctx context.Context, name string, value []byte) error {
-	return file.editor.send(ctx, "change-file-prop", String([]byte(file.token)), String([]byte(name)), optionalBytes(value))
+	return file.editor.send(ctx, "change-file-prop", String(file.token), String([]byte(name)), optionalBytes(value))
 }
 
 func (file *wireFile) Close(ctx context.Context, checksum *svn.Checksum) error {
-	return file.editor.send(ctx, "close-file", String([]byte(file.token)), optionalChecksumItem(checksum))
+	return file.editor.send(ctx, "close-file", String(file.token), optionalChecksumItem(checksum))
 }
 
 func (writer deltaChunkWriter) Write(data []byte) (int, error) {
-	if err := writer.file.editor.send(writer.ctx, "textdelta-chunk", String([]byte(writer.file.token)), String(data)); err != nil {
+	if err := writer.file.editor.send(writer.ctx, "textdelta-chunk", String(writer.file.token), String(data)); err != nil {
 		return 0, err
 	}
 	return len(data), nil
@@ -243,7 +245,7 @@ func (deltaStream *wireDelta) Close() error {
 	if err := deltaStream.handler.Close(); err != nil {
 		return deltaError(err)
 	}
-	return deltaStream.file.editor.send(deltaStream.ctx, "textdelta-end", String([]byte(deltaStream.file.token)))
+	return deltaStream.file.editor.send(deltaStream.ctx, "textdelta-end", String(deltaStream.file.token))
 }
 
 func copySourceItem(source *delta.CopySource) (Item, error) {

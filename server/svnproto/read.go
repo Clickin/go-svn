@@ -215,7 +215,11 @@ func (c *connection) stat(ctx context.Context, params []rasvn.Item) error {
 }
 
 func direntItems(entry svn.Dirent, named bool) []rasvn.Item {
-	var items, date, author []rasvn.Item
+	capHint := 6
+	if named {
+		capHint = 7
+	}
+	items := make([]rasvn.Item, 0, capHint)
 	if named {
 		items = append(items, str(entry.Path))
 		if entry.Kind == svn.NodeUnknown {
@@ -228,11 +232,12 @@ func direntItems(entry svn.Dirent, named bool) []rasvn.Item {
 			entry.Time = time.Unix(0, 0)
 		}
 	}
+	var date, author []rasvn.Item
 	if !entry.Time.IsZero() {
-		date = append(date, str(svn.FormatDate(entry.Time)))
+		date = []rasvn.Item{str(svn.FormatDate(entry.Time))}
 	}
 	if entry.LastAuthor != "" {
-		author = append(author, str(entry.LastAuthor))
+		author = []rasvn.Item{str(entry.LastAuthor)}
 	}
 	return append(items, rasvn.Word(entry.Kind.String()), rasvn.Number(uint64(entry.Size)),
 		rasvn.Word(strconv.FormatBool(entry.HasProps)), rasvn.Number(uint64(entry.CreatedRev)), rasvn.List(date...), rasvn.List(author...))
@@ -300,7 +305,7 @@ func (c *connection) get(ctx context.Context, params []rasvn.Item, kind svn.Node
 	}
 	reply = append(reply, rasvn.Number(uint64(rev)), rasvn.List(propItems(props)...))
 	if !file {
-		var children []rasvn.Item
+		children := make([]rasvn.Item, 0, len(entries))
 		for _, entry := range entries {
 			children = append(children, rasvn.List(direntItems(entry, true)...))
 		}

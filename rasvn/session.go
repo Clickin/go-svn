@@ -1,12 +1,14 @@
 package rasvn
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"maps"
 	"math"
@@ -248,15 +250,20 @@ func (session *Session) GetFile(ctx context.Context, path string, revision svn.R
 		if err != nil || !wantContents {
 			return err
 		}
-		return session.conn.readFileContents(destination, expectedChecksum)
+		return session.conn.readFileContents(ctx, destination, expectedChecksum)
 	}, String([]byte(path)), optionalRevision(revision), Word(boolWord(wantProps)), Word(boolWord(wantContents)))
 	return resultRevision, resultProps, err
 }
 
-func (conn *connection) readFileContents(destination io.Writer, expectedChecksum string) error {
-	checksum := md5.New()
-	destination = io.MultiWriter(destination, checksum)
+func (conn *connection) readFileContents(ctx context.Context, destination io.Writer, expectedChecksum string) error {
+	var checksum hash.Hash
+	if expectedChecksum != "" {
+		checksum = md5.New()
+	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		chunk, err := conn.reader.Decode()
 		if err != nil {
 			return err
@@ -270,12 +277,24 @@ func (conn *connection) readFileContents(destination io.Writer, expectedChecksum
 		if _, err := destination.Write(chunk.String); err != nil {
 			return err
 		}
+		if checksum != nil {
+			_, _ = checksum.Write(chunk.String)
+		}
 	}
 	if _, err := conn.readResponse(); err != nil {
 		return err
 	}
-	if expectedChecksum != "" && !equalHex(expectedChecksum, checksum.Sum(nil)) {
-		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("expected MD5 %s, got %x", expectedChecksum, checksum.Sum(nil)))
+	return verifyFileMD5(expectedChecksum, checksum)
+}
+
+func verifyFileMD5(expected string, checksum hash.Hash) error {
+	if checksum == nil {
+		return nil
+	}
+	var sumBuf [md5.Size]byte
+	got := checksum.Sum(sumBuf[:0])
+	if !equalHex(expected, got) {
+		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("expected MD5 %s, got %x", expected, got))
 	}
 	return nil
 }
@@ -430,6 +449,9 @@ func (session *Session) GetInheritedProps(ctx context.Context, path string, revi
 func (conn *connection) streamItems(ctx context.Context, name string, visit func(Item) error, parameters ...Item) error {
 	return conn.streamCommand(ctx, name, func() error {
 		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			item, err := conn.reader.Decode()
 			if err != nil {
 				return err
@@ -748,6 +770,9 @@ func parseLogEntry(item Item) (*svn.LogEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	if n := len(item.List[0].List); n > 0 {
+		entry.ChangedPaths = make([]svn.ChangedPath, 0, n)
+	}
 	for _, changed := range item.List[0].List {
 		parsed, err := parseChangedPath(changed)
 		if err != nil {
@@ -780,6 +805,9 @@ func parseChangedPath(item Item) (svn.ChangedPath, error) {
 	}
 	changed := svn.ChangedPath{Path: string(item.List[0].String), Action: svn.LogChangeAction(item.List[1].Word[0]), CopyfromRev: svn.InvalidRevnum}
 	if len(item.List) > 2 && item.List[2].Kind == ListKind && len(item.List[2].List) == 2 {
+		if item.List[2].List[0].Kind != StringKind {
+			return svn.ChangedPath{}, malformed("invalid changed path copy source")
+		}
 		copyRev, copyErr := parseItemRevnum(item.List[2].List[1])
 		if copyErr != nil {
 			return svn.ChangedPath{}, copyErr
@@ -853,6 +881,9 @@ func parsePropDiffs(items []Item) (svn.Props, error) {
 		}
 		var value []byte
 		if len(item.List[1].List) == 1 {
+			if item.List[1].List[0].Kind != StringKind {
+				return nil, malformed("invalid property delta")
+			}
 			value = append([]byte{}, item.List[1].List[0].String...)
 		}
 		props[string(item.List[0].String)] = value
@@ -895,15 +926,18 @@ func direntFieldItems(fields svn.DirentFields) []Item {
 }
 
 func equalHex(value string, digest []byte) bool {
-	decoded, err := hex.DecodeString(value)
-	if err != nil || len(decoded) != len(digest) {
+	if len(value) != hex.EncodedLen(len(digest)) {
 		return false
 	}
-	var difference byte
-	for index := range decoded {
-		difference |= decoded[index] ^ digest[index]
+	var stackBuf [md5.Size]byte
+	var decoded []byte
+	if len(digest) <= len(stackBuf) {
+		decoded = stackBuf[:len(digest)]
+	} else {
+		decoded = make([]byte, len(digest))
 	}
-	return difference == 0
+	n, err := hex.Decode(decoded, []byte(value))
+	return err == nil && bytes.Equal(decoded[:n], digest)
 }
 
 func parseOptional(items []Item) ([]Item, error) {
@@ -963,17 +997,22 @@ func parseDirent(items []Item, path string) (*svn.Dirent, error) {
 	if len(items) <= 4 {
 		return dirent, nil
 	}
-	if items[4].Kind != ListKind || len(items[4].List) > 1 {
+	rawDate, dateErr := optionalItemString(items[4])
+	if dateErr != nil {
 		return nil, malformed("invalid directory entry date")
 	}
 	if len(items[4].List) == 1 {
-		dirent.Time, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(string(items[4].List[0].String)))
+		dirent.Time, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(rawDate))
 		if err != nil {
 			return nil, malformedCause(err, "invalid directory entry date")
 		}
 	}
-	if len(items) > 5 && len(items[5].List) == 1 {
-		dirent.LastAuthor = string(items[5].List[0].String)
+	if len(items) > 5 {
+		author, authorErr := optionalItemString(items[5])
+		if authorErr != nil {
+			return nil, malformed("invalid directory entry author")
+		}
+		dirent.LastAuthor = author
 	}
 	return dirent, nil
 }

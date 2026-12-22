@@ -5,7 +5,6 @@ package flightlru
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 )
 
@@ -144,7 +143,7 @@ func waitInflight[V any](ctx context.Context, call *inflightCall[V]) (V, error) 
 		return call.val, call.err
 	case <-ctx.Done():
 		var zero V
-		return zero, fmt.Errorf("wait inflight cache load: %w", ctx.Err())
+		return zero, ctx.Err()
 	}
 }
 

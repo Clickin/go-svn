@@ -177,6 +177,31 @@ func (s httpError) Error() string { return http.StatusText(int(s)) }
 
 var validRepoSegment = regexp.MustCompile(`^[^\x00-\x1f\x7f/\\]+$`)
 
+func htmlStatusDetail(status int, method, escapedExtra string) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "Your browser sent a request that this server could not understand.<br />\n" + escapedExtra
+	case http.StatusUnauthorized:
+		return "This server could not verify that you\nare authorized to access the document\nrequested.  Either you supplied the wrong\ncredentials (e.g., bad password), or your\nbrowser doesn't understand how to supply\nthe credentials required."
+	case http.StatusForbidden:
+		return "You don't have permission to access this resource."
+	case http.StatusNotFound:
+		return "The requested URL was not found on this server."
+	case http.StatusMethodNotAllowed:
+		return "The requested method " + method + " is not allowed for this URL."
+	case http.StatusPreconditionFailed:
+		return "The precondition on the request for this URL evaluated to false."
+	case http.StatusLocked:
+		return "The requested resource is currently locked.\nThe lock must be released or proper identification\ngiven before the method can be applied."
+	case http.StatusInternalServerError:
+		return "The server encountered an internal error or\nmisconfiguration and was unable to complete\nyour request.</p>\n<p>Please contact the server administrator at \n [no address given] to inform them of the time this error occurred,\n and the actions you performed just before this error.</p>\n<p>More information about this error may be available\nin the server error log."
+	case http.StatusNotImplemented:
+		return method + " not supported for current URL.<br />\n"
+	default:
+		return ""
+	}
+}
+
 func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, extra string) {
 	if rt, ok := w.(*responseTracker); ok {
 		rt.committed = true
@@ -191,17 +216,7 @@ func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, e
 	escapedExtra := html.EscapeString(extra)
 	escapedMsg := html.EscapeString(http.StatusText(status))
 	escapedStatus := html.EscapeString(strconv.Itoa(status))
-	detail := map[int]string{
-		401: "This server could not verify that you\nare authorized to access the document\nrequested.  Either you supplied the wrong\ncredentials (e.g., bad password), or your\nbrowser doesn't understand how to supply\nthe credentials required.",
-		400: "Your browser sent a request that this server could not understand.<br />\n" + escapedExtra,
-		403: "You don't have permission to access this resource.",
-		404: "The requested URL was not found on this server.",
-		405: "The requested method " + method + " is not allowed for this URL.",
-		412: "The precondition on the request for this URL evaluated to false.",
-		423: "The requested resource is currently locked.\nThe lock must be released or proper identification\ngiven before the method can be applied.",
-		500: "The server encountered an internal error or\nmisconfiguration and was unable to complete\nyour request.</p>\n<p>Please contact the server administrator at \n [no address given] to inform them of the time this error occurred,\n and the actions you performed just before this error.</p>\n<p>More information about this error may be available\nin the server error log.",
-		501: method + " not supported for current URL.<br />\n",
-	}[status]
+	detail := htmlStatusDetail(status, method, escapedExtra)
 	separator := "<hr>\n"
 	if h.HideSignature {
 		separator = ""

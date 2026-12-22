@@ -187,6 +187,15 @@ func TestTupleGroupErrors(t *testing.T) {
 			t.Errorf("ParseTuple(%q) error = %v", pattern, err)
 		}
 	}
+	for pattern, message := range map[string]string{
+		"?(":   "unterminated tuple group",
+		"?(!)": "invalid ! in tuple pattern",
+	} {
+		err := ParseTuple(nil, pattern)
+		if err == nil || err.Error() != "ra_svn: "+message || !errors.Is(err, svn.ErrRASvnMalformedData) {
+			t.Errorf("ParseTuple(nil, %q) error = %v", pattern, err)
+		}
+	}
 }
 
 func TestTupleBangSuppressesOuterList(t *testing.T) {

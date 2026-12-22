@@ -621,11 +621,16 @@ func (cursor *tupleCursor) setMissing(code byte) error {
 				depth--
 			case '?':
 				continue
+			case '!':
+				return malformed("invalid ! in tuple pattern")
 			default:
 				if err := cursor.setMissing(nestedCode); err != nil {
 					return err
 				}
 			}
+		}
+		if depth > 0 {
+			return malformed("unterminated tuple group")
 		}
 		return nil
 	}
