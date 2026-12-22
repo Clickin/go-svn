@@ -158,6 +158,9 @@ make integration        # Run integration tests (requires Apache svn / mod_dav_s
 
 Nightly CI runs each decoder fuzz target for at least ten minutes.
 
+For the trigger matrix, analysis jobs, and security checks, see [docs/ci-pipeline.md](docs/ci-pipeline.md).
+For implemented and proposed compile-time feature tags, see [docs/build-tags.md](docs/build-tags.md).
+
 ## Contributing & Security
 
 - Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md).

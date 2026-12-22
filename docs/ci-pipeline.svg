@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="720" viewBox="0 0 1440 720">
+  <defs>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="110%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.2" flood-color="#1E293B" flood-opacity="0.09"/>
+    </filter>
+    <marker id="arr-steel" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#41638F"/>
+    </marker>
+    <marker id="arr-sage" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#3F7A5A"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 1.2 L 9.5 5 L 0 8.8 z" fill="#4B5282"/>
+    </marker>
+  </defs>
+
+  <rect width="1440" height="720" fill="#F8FAFC"/>
+  <rect width="1440" height="72" fill="#243447"/>
+  <text x="28" y="33" fill="#F8FAFC" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="20" font-weight="bold">Go-SVN CI &amp; Security Pipeline</text>
+  <text x="28" y="55" fill="#CBD5E1" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12.5">GitHub Actions validation, dependency analysis, and CodeQL security analysis</text>
+
+  <rect x="28" y="104" width="220" height="502" rx="12" fill="#EFF4F9" stroke="#93B3D4" stroke-width="1.3" stroke-dasharray="6,4"/>
+  <text x="48" y="132" fill="#355178" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="bold" letter-spacing="0.4">TRIGGERS</text>
+
+  <rect x="48" y="158" width="180" height="80" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="48" y="158" width="180" height="32" rx="8" fill="#41638F"/>
+  <text x="60" y="179" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Pull Request</text>
+  <text x="60" y="211" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Changed code and diff lint</text>
+  <text x="60" y="226" fill="#475569" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Target: main</text>
+
+  <rect x="48" y="258" width="180" height="80" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="48" y="258" width="180" height="32" rx="8" fill="#41638F"/>
+  <text x="60" y="279" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Push</text>
+  <text x="60" y="311" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Pushes to main</text>
+  <text x="60" y="326" fill="#475569" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Normal + static checks</text>
+
+  <rect x="48" y="358" width="180" height="80" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="48" y="358" width="180" height="32" rx="8" fill="#526070"/>
+  <text x="60" y="379" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Scheduled</text>
+  <text x="60" y="411" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Nightly fuzz jobs</text>
+  <text x="60" y="426" fill="#475569" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Weekly CodeQL scan</text>
+
+  <rect x="48" y="458" width="180" height="80" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="48" y="458" width="180" height="32" rx="8" fill="#526070"/>
+  <text x="60" y="479" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Manual</text>
+  <text x="60" y="511" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">workflow_dispatch</text>
+  <text x="60" y="526" fill="#475569" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Run on demand</text>
+
+  <rect x="278" y="104" width="760" height="502" rx="12" fill="#EFF4F9" stroke="#93B3D4" stroke-width="1.3" stroke-dasharray="6,4"/>
+  <text x="298" y="132" fill="#355178" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="bold" letter-spacing="0.4">GITHUB ACTIONS · CI WORKFLOW</text>
+
+  <rect x="298" y="158" width="220" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="298" y="158" width="220" height="32" rx="8" fill="#41638F"/>
+  <text x="310" y="179" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Pure Go Matrix</text>
+  <text x="310" y="211" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Linux · macOS · Windows</text>
+  <text x="310" y="229" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Build + unit tests</text>
+  <text x="310" y="247" fill="#475569" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Selected build-tag checks</text>
+
+  <rect x="548" y="158" width="220" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="548" y="158" width="220" height="32" rx="8" fill="#41638F"/>
+  <text x="560" y="179" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Race Detector</text>
+  <text x="560" y="211" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Linux · cgo enabled</text>
+  <text x="560" y="229" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Full race test suite</text>
+
+  <rect x="798" y="158" width="220" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="798" y="158" width="220" height="32" rx="8" fill="#526070"/>
+  <text x="810" y="179" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Static Analysis</text>
+  <text x="810" y="211" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">gofmt · GoReleaser · go vet</text>
+  <text x="810" y="229" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">staticcheck · golangci-lint</text>
+
+  <rect x="298" y="306" width="220" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="298" y="306" width="220" height="32" rx="8" fill="#526070"/>
+  <text x="310" y="327" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Vulnerability Scan</text>
+  <text x="310" y="359" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">govulncheck</text>
+  <text x="310" y="377" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Module dependency reachability</text>
+
+  <rect x="548" y="306" width="220" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="548" y="306" width="220" height="32" rx="8" fill="#8C6230"/>
+  <text x="560" y="327" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Cross-Compile</text>
+  <text x="560" y="359" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Linux host</text>
+  <text x="560" y="377" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">windows/arm64 build</text>
+
+  <rect x="798" y="306" width="220" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="798" y="306" width="220" height="32" rx="8" fill="#41638F"/>
+  <text x="810" y="327" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Integration Harness</text>
+  <text x="810" y="359" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Apache Subversion</text>
+  <text x="810" y="377" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">mod_dav_svn server tests</text>
+
+  <rect x="548" y="454" width="220" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="548" y="454" width="220" height="32" rx="8" fill="#526070"/>
+  <text x="560" y="475" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Fuzz Matrix</text>
+  <text x="560" y="507" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Scheduled · 14 targets</text>
+  <text x="560" y="525" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">10 minutes per target</text>
+  <text x="560" y="543" fill="#475569" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Nightly CI schedule</text>
+
+  <rect x="1068" y="104" width="344" height="502" rx="12" fill="#F1F2F8" stroke="#B8BCE0" stroke-width="1.3" stroke-dasharray="6,4"/>
+  <text x="1088" y="132" fill="#3F4570" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="bold" letter-spacing="0.4">GITHUB CODEQL</text>
+
+  <rect x="1088" y="158" width="304" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="1088" y="158" width="304" height="32" rx="8" fill="#4B5282"/>
+  <text x="1100" y="179" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">CodeQL Initialization</text>
+  <text x="1100" y="211" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Language: Go</text>
+  <text x="1100" y="229" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Trigger: push, PR, weekly schedule</text>
+
+  <rect x="1088" y="306" width="304" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="1088" y="306" width="304" height="32" rx="8" fill="#4B5282"/>
+  <text x="1100" y="327" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Build &amp; Database</text>
+  <text x="1100" y="359" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">actions/setup-go with newest patch</text>
+  <text x="1100" y="377" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">CodeQL autobuild extracts Go data flow</text>
+
+  <rect x="1088" y="454" width="304" height="118" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.2" filter="url(#sh)"/>
+  <rect x="1088" y="454" width="304" height="32" rx="8" fill="#3F7A5A"/>
+  <text x="1100" y="475" fill="#FFFFFF" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="12" font-weight="bold">Security Results</text>
+  <text x="1100" y="507" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Upload SARIF to GitHub</text>
+  <text x="1100" y="525" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Code scanning alerts and checks</text>
+
+  <path d="M 228 198 C 252 198, 252 198, 278 198" fill="none" stroke="#41638F" stroke-width="2.3" marker-end="url(#arr-steel)"/>
+  <rect x="232" y="188" width="44" height="20" rx="9" fill="#FFFFFF" stroke="#93B3D4" stroke-width="0.9"/>
+  <text x="254" y="201" text-anchor="middle" fill="#355178" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="9.5" font-weight="bold">run</text>
+
+  <path d="M 228 298 C 252 298, 252 198, 278 198" fill="none" stroke="#41638F" stroke-width="2.3" marker-end="url(#arr-steel)"/>
+  <path d="M 228 398 C 260 398, 260 513, 278 513" fill="none" stroke="#64748B" stroke-width="2.3" stroke-dasharray="6,4" marker-end="url(#arr-steel)"/>
+  <path d="M 228 498 C 252 498, 252 513, 278 513" fill="none" stroke="#64748B" stroke-width="2.3" stroke-dasharray="6,4" marker-end="url(#arr-steel)"/>
+
+  <path d="M 1038 198 C 1054 198, 1054 198, 1068 198" fill="none" stroke="#4B5282" stroke-width="2.3" marker-end="url(#arr-indigo)"/>
+  <rect x="1038" y="188" width="38" height="20" rx="9" fill="#FFFFFF" stroke="#B8BCE0" stroke-width="0.9"/>
+  <text x="1057" y="201" text-anchor="middle" fill="#3F4570" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="9.5" font-weight="bold">also</text>
+
+  <rect x="278" y="625" width="760" height="52" rx="10" fill="#FFFDF9" stroke="#D4BA98" stroke-width="1.2"/>
+  <text x="298" y="648" fill="#785326" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="bold">GO TOOLCHAIN POLICY</text>
+  <text x="298" y="666" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Newest patch of one minor below latest stable · PRs preferably under 100 touched files · GitHub patch API ceiling about 300 files</text>
+
+  <rect x="1068" y="625" width="344" height="52" rx="10" fill="#F1F2F8" stroke="#B8BCE0" stroke-width="1.2"/>
+  <text x="1088" y="648" fill="#3F4570" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="11.5" font-weight="bold">RESULT</text>
+  <text x="1088" y="666" fill="#334155" font-family="DejaVu Sans, Arial, Helvetica, sans-serif" font-size="10.8">Build, test, lint, dependency, integration, and security checks</text>
+</svg>

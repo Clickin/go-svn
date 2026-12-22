@@ -4,9 +4,12 @@ Thank you for your interest in contributing to `go-svn`.
 
 ## Prerequisites
 
-- **Go 1.26 or newer** (pure Go, `CGO_ENABLED=0` for normal builds and tests).
+- **Go toolchain**: Use the newest patch release of one minor Go version below the latest stable Go release. For example, when Go 1.27 is the latest stable release, use Go 1.26 with the newest available 1.26 patch. This policy keeps CI, development, and releases on the most recently patched supported toolchain while retaining compatibility with the preceding minor release.
+- **Minimum project Go version**: Keep `go` in `go.mod` and the CI build matrix compatible with the policy above. Contributors do not need to install every supported patch; `make check` must pass with the newest patch of the selected minor release.
 - **Optional for integration tests**: Apache Subversion (`svn`, `svnadmin`, `svnserve`) and Apache HTTP Server with `mod_dav_svn`.
 - **Optional for full linting**: `staticcheck`, `govulncheck`, and `golangci-lint` (v2).
+
+When a newer Go release becomes stable, update the toolchain policy and CI references in the same change. Prefer the newest patch for the selected minor release; do not upgrade only the patch of an older unsupported minor.
 
 ## Development Workflow
 
@@ -54,7 +57,8 @@ make benchmark
 ## Pull Requests
 
 - Keep pull requests scoped to a single feature, bug fix, or refactor.
-- Keep pull-request diffs small enough to remain well below GitHub's 300-file patch limit. GitHub limits the patch API used by the configured diff-only lint and review automation, so a patch spanning more than 300 files can trigger fallback to a full-tree lint or prevent lint from comparing the PR correctly. Splitting repository-wide cleanup into focused PRs is preferred because this has historically been the least disruptive way to separate lint-only changes, behavior fixes, tests, and refactors for review.
+- Prefer fewer than 100 touched files and fewer than 500 changed lines per pull request. Large feature or cleanup work should be split into reviewable stages that can pass CI independently.
+- GitHub limits the patch API used by diff-only lint and review automation to about 300 changed files. Keeping PRs below 100 files avoids this limit with substantial margin. A larger patch can prevent the pull-request diff from being fetched for lint or security review and is therefore slower and harder to validate. This is a platform constraint for automation, not a merge-size rule.
 - Include tests that would fail without your change, and verify `make check` passes.
 - Document user-facing or embedder-facing changes in `README.md`, `docs/`, and `CHANGELOG.md`.
 
