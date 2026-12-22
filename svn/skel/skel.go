@@ -8,7 +8,6 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -131,7 +130,7 @@ func (node *Node) Write(writer io.Writer) error {
 		return err
 	}
 	_, err = io.Copy(writer, bytes.NewReader(data))
-	return errctx.Wrap("write skeleton", err)
+	return err
 }
 
 func (node *Node) write(output *bytes.Buffer, depth int) error {

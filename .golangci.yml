@@ -73,6 +73,32 @@ linters:
       disable:
         - fieldalignment # Avoid premature struct-layout micro-optimization
 
+    wrapcheck:
+      # Only require wrapping at real external/stdlib failure boundaries (e.g.
+      # os, net, sql, third-party modules) where adding context helps callers.
+      # Do not force heap-allocating wrappers between internal go-svn layers,
+      # on zero-alloc context sentinels, or on caller-owned streaming I/O and
+      # editor callbacks.
+      ignore-package-globs:
+        - github.com/otuschhoff/go-svn/*
+        - io
+        - bufio
+      ignore-sigs:
+        - .Errorf(
+        - errors.New(
+        - errors.Unwrap(
+        - errors.Join(
+        - .Err()
+        - fmt.Fprint(
+        - fmt.Fprintf(
+        - fmt.Fprintln(
+        - svn.NewError(
+        - svn.Wrap(
+        - svn.Trace(
+      ignore-interface-regexps:
+        - ^(Reader|Writer|ByteReader|Closer|ReadCloser|WriteCloser|ReadSeeker)$
+        - ^(Editor|DirEditor|FileEditor|WindowHandler|WindowReader)$
+
     errcheck:
       exclude-functions:
         # Formatted output to caller-supplied writers in CLI usage/diagnostic text.

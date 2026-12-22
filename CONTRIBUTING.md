@@ -50,9 +50,18 @@ make benchmark
 
 - Keep runtime dependencies minimal and pure Go (`CGO_ENABLED=0`).
 - Accept `context.Context` on I/O and repository operations; stream large payloads via `io.Reader`/`io.Writer` and `delta.Editor` rather than buffering whole files in memory.
-- Wrap errors with `%w` and sentinel errors from the `svn` package so callers can use `errors.Is` and `errors.As`.
 - Follow the formatting and linter rules in [`.golangci.yml`](.golangci.yml) (`gofumpt`, `gci`, `errorlint`, `wrapcheck`, etc.).
 - When citing Apache Subversion behavior, include the version and source reference (e.g. `Apache Subversion 1.15.0 subversion/libsvn_repos/fs-wrap.c`).
+
+### Error Handling
+
+Our goal is clean, idiomatic Go errors with minimal heap overhead and accurate Subversion diagnostics:
+
+- **Propagate internal and sentinel errors directly (zero allocations):** Return errors from other `go-svn` packages (`svn`, `fs`, `wc`, `ra`, `repos`, `delta`, etc.), `ctx.Err()`, `io.EOF`, and caller-supplied `io.Reader`/`io.Writer`/`delta.Editor` callbacks directly when you have no new context to add. Avoid redundant re-wrapping across internal layers.
+- **Wrap at real external boundaries:** Use standard `fmt.Errorf("<operation>: %w", err)` when crossing OS, filesystem, network, SQL, or third-party boundaries where the added context helps operators or callers diagnose the failure.
+- **Use `svn.Error` and `svn.Wrap` for Subversion protocol/CLI diagnostics:** When a failure maps to an Apache Subversion error code, use `svn.Code`, `svn.NewError`, or `svn.Wrap(code, msg, err)` so callers can inspect codes via `errors.Is`/`errors.As` and `svn.ErrorCode` without altering wire or CLI messages.
+- **Avoid custom `fmt.Formatter` (`%+v`) error wrappers:** Production paths (`slog`, CLI output, and DAV/`svn://` encoders) use `.Error()` / `%v`, not `%+v`. Do not introduce wrapper types that only hide context behind `%+v` or exist solely to satisfy `wrapcheck`.
+- **Linter alignment:** `.golangci.yml` configures `wrapcheck` to ignore internal `github.com/otuschhoff/go-svn/*` packages, `.Err()`, streaming `io`/`bufio` helpers, and pass-through editor/I/O interfaces so you never need boilerplate wrappers or `//nolint:wrapcheck` comments on clean pass-through code.
 
 ## Pull Requests
 

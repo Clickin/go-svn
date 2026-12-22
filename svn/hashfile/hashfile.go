@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/otuschhoff/go-svn/internal/errctx"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -47,9 +46,9 @@ func Write(writer io.Writer, properties svn.Props) error {
 		}
 	}
 	if _, err := buffered.WriteString("END\n"); err != nil {
-		return errctx.Wrap("write hash terminator", err)
+		return err
 	}
-	return errctx.Wrap("flush hash file", buffered.Flush())
+	return buffered.Flush()
 }
 
 func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error) {
@@ -147,12 +146,12 @@ func parseRecordHeader(header []byte) (byte, int, error) {
 
 func writeRecord(writer *bufio.Writer, kind byte, value []byte) error {
 	if _, err := fmt.Fprintf(writer, "%c %d\n", kind, len(value)); err != nil {
-		return errctx.Wrap("write hash record header", err)
+		return err
 	}
 	if _, err := writer.Write(value); err != nil {
-		return errctx.Wrap("write hash record payload", err)
+		return err
 	}
-	return errctx.Wrap("write hash record terminator", writer.WriteByte('\n'))
+	return writer.WriteByte('\n')
 }
 
 func malformed(format string, arguments ...any) error {

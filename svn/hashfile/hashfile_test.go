@@ -3,7 +3,6 @@ package hashfile
 import (
 	"bytes"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -20,9 +19,6 @@ func TestWriteFlushError(t *testing.T) {
 	err := Write(writer, nil)
 	if !errors.Is(err, io.ErrClosedPipe) || err.Error() != io.ErrClosedPipe.Error() {
 		t.Fatalf("unexpected write error: %v", err)
-	}
-	if got := fmt.Sprintf("%+v", err); !strings.HasPrefix(got, "flush hash file: ") {
-		t.Fatalf("missing flush context: %s", got)
 	}
 }
 
