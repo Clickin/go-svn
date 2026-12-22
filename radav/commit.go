@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -107,7 +108,7 @@ func (session *Session) startCommit(revprops svn.Props, lockTokens map[string]st
 		version, compression = 1, zlib.DefaultCompression
 	}
 	return &commitEditor{
-		session: session, revprops: properties, lockTokens: cloneStrings(lockTokens), keepLocks: keepLocks, callback: callback,
+		session: session, revprops: properties, lockTokens: maps.Clone(lockTokens), keepLocks: keepLocks, callback: callback,
 		temporaries: make(map[*commitFile]struct{}), deleted: make(map[string]bool), svndiffVersion: version, compressionLevel: compression,
 	}, nil
 }
@@ -844,14 +845,6 @@ func cloneDAVProps(properties svn.Props) svn.Props {
 	for name, value := range properties {
 		// A new transaction sets every supplied revprop; nil means remove in PROPPATCH.
 		cloned[name] = append([]byte{}, value...)
-	}
-	return cloned
-}
-
-func cloneStrings(values map[string]string) map[string]string {
-	cloned := make(map[string]string, len(values))
-	for name, value := range values {
-		cloned[name] = value
 	}
 	return cloned
 }

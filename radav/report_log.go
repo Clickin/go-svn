@@ -152,7 +152,7 @@ func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 }
 
 func decodeLogPaths(values []logPathXML) ([]svn.ChangedPath, error) {
-	var paths []svn.ChangedPath
+	paths := make([]svn.ChangedPath, 0, len(values))
 	for _, value := range values {
 		var action svn.LogChangeAction
 		switch value.XMLName.Local {

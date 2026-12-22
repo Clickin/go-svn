@@ -41,6 +41,9 @@ func (session *Session) GetFileRevs(ctx context.Context, name string, startRevis
 
 func decodeFileRevisions(ctx context.Context, decoder *xml.Decoder, handler ra.FileRevHandler) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		token, err := decoder.Token()
 		if errors.Is(err, io.EOF) {
 			return nil
@@ -156,7 +159,7 @@ func deliverFileRevisionDelta(ctx context.Context, decoder *xml.Decoder, start x
 			resultErr = fmt.Errorf("remove file revision %d delta spool: %w", revision.Revision, removeErr)
 		}
 	}()
-	if err = spoolFileDelta(decoder, start.Name, file); err != nil {
+	if err = spoolFileDelta(ctx, decoder, start.Name, file); err != nil {
 		return err
 	}
 	if _, err = file.Seek(0, io.SeekStart); err != nil {
@@ -170,8 +173,11 @@ func deliverFileRevisionDelta(ctx context.Context, decoder *xml.Decoder, start x
 	return handler(ctx, revision)
 }
 
-func spoolFileDelta(decoder *xml.Decoder, name xml.Name, file *os.File) error {
+func spoolFileDelta(ctx context.Context, decoder *xml.Decoder, name xml.Name, file *os.File) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		token, err := decoder.Token()
 		if err != nil {
 			return fmt.Errorf("read file revision delta at byte %d: %w", decoder.InputOffset(), err)

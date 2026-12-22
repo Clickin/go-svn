@@ -283,7 +283,7 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 	recurse := depth == svn.DepthInfinity || depth == svn.DepthUnknown
 	visit := func(current string, entry svn.Dirent) error {
 		relative := strings.TrimPrefix(path.Join(strings.TrimPrefix(current, name), entry.Path), "/")
-		if !svnutf.Matches(patterns, relative) {
+		if handler == nil || !svnutf.Matches(patterns, relative) {
 			return nil
 		}
 		masked := maskDirent(entry, fields)

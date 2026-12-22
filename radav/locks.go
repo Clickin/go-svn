@@ -29,6 +29,9 @@ func (session *Session) lock(ctx context.Context, pathRevisions map[string]svn.R
 	paths := sortedDAVKeys(pathRevisions)
 	var result error
 	for _, name := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := validateRelpath(name); err != nil {
 			return err
 		}
@@ -103,6 +106,9 @@ func (session *Session) unlock(ctx context.Context, pathTokens map[string]string
 	paths := sortedDAVKeys(pathTokens)
 	var result error
 	for _, name := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := validateRelpath(name); err != nil {
 			return err
 		}

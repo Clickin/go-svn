@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -286,7 +287,7 @@ func (roundTripper *authRoundTripper) state(key string) *authState {
 		return nil
 	}
 	snapshot := *stored
-	snapshot.challenge.parameters = cloneStrings(stored.challenge.parameters)
+	snapshot.challenge.parameters = maps.Clone(stored.challenge.parameters)
 	return &snapshot
 }
 
@@ -294,7 +295,7 @@ func (roundTripper *authRoundTripper) remember(key string, state *authState) {
 	roundTripper.mutex.Lock()
 	defer roundTripper.mutex.Unlock()
 	cloned := *state
-	cloned.challenge.parameters = cloneStrings(state.challenge.parameters)
+	cloned.challenge.parameters = maps.Clone(state.challenge.parameters)
 	if _, exists := roundTripper.states[key]; !exists {
 		if len(roundTripper.states) >= maxAuthStates && len(roundTripper.stateOrder) > 0 {
 			evict := roundTripper.stateOrder[0]
