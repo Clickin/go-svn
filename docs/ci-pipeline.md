@@ -12,8 +12,9 @@ findings.
 - Pull requests and pushes to `main` run the normal build and test jobs.
 - Pushes to `main` run the full scheduled-style static analysis set.
 - Scheduled runs execute the 14 configured fuzz targets.
-- CodeQL runs for pushes and pull requests to `main`, and on the weekly
-  security schedule.
+- CodeQL runs via GitHub's managed Default setup (configured in repository Code
+  Security settings, without a custom workflow file) for pushes, pull requests,
+  and scheduled scans.
 
 ## Test Jobs
 
