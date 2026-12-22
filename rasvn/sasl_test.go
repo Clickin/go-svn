@@ -6,6 +6,7 @@ import (
 )
 
 func TestMalformedSASLChallengeStopsExchange(t *testing.T) {
+	t.Parallel()
 	for _, reply := range []string{"( step ) ", "( failure ( bad ) ) ", "( failure ( 1:a 1:b ) ) "} {
 		conn := newConnection(&bufferStream{new(bytes.Buffer)}, nil, "", "", true)
 		conn.reader = NewReader(bytes.NewBufferString(reply))

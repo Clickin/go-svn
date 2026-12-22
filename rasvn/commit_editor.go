@@ -3,6 +3,7 @@ package rasvn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -85,8 +86,8 @@ func (session *Session) startCommit(ctx context.Context, revprops svn.Props, loc
 	go func() {
 		var err error
 		defer func() {
-			if recover() != nil {
-				err = errors.New("rasvn: commit response panic")
+			if r := recover(); r != nil {
+				err = fmt.Errorf("rasvn: commit response panic: %v", r)
 			}
 			editor.response <- err
 		}()
@@ -164,8 +165,8 @@ func (editor *commitEditor) finish(ctx context.Context, command string) error {
 	go func() {
 		var writeCmdErr error
 		defer func() {
-			if recover() != nil {
-				writeCmdErr = errors.New("rasvn: commit write panic")
+			if r := recover(); r != nil {
+				writeCmdErr = fmt.Errorf("rasvn: commit write panic: %v", r)
 			}
 			written <- writeCmdErr
 		}()

@@ -12,6 +12,7 @@ import (
 )
 
 func TestGetFileRevsDrainsDeltaAndReadsFinalFailure(t *testing.T) {
+	t.Parallel()
 	stream := &bufferStream{new(bytes.Buffer)}
 	writer := NewWriter(stream)
 	for _, item := range []Item{

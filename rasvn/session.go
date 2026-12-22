@@ -593,15 +593,15 @@ func (conn *connection) readRevisionChunk() ([]byte, error) {
 
 func (session *Session) streamFileRevisionDelta(ctx context.Context, revision ra.FileRevision, first []byte, handler ra.FileRevHandler) error {
 	if handler == nil {
-		return session.conn.pipeRevisionChunks(nil, first)
+		return session.conn.pipeRevisionChunks(ctx, nil, first)
 	}
 	pipeReader, pipeWriter := io.Pipe()
 	result := make(chan error, 1)
 	go func() {
 		var err error
 		defer func() {
-			if recover() != nil {
-				err = errors.New("rasvn: file revision handler panic")
+			if r := recover(); r != nil {
+				err = fmt.Errorf("rasvn: file revision handler panic: %v", r)
 			}
 			_ = pipeReader.CloseWithError(err)
 			result <- err
@@ -613,15 +613,23 @@ func (session *Session) streamFileRevisionDelta(ctx context.Context, revision ra
 			err = handler(ctx, revision)
 		}
 	}()
-	if err := session.conn.pipeRevisionChunks(pipeWriter, first); err != nil {
+	if err := session.conn.pipeRevisionChunks(ctx, pipeWriter, first); err != nil {
 		return errors.Join(err, <-result)
 	}
 	return <-result
 }
 
 // Drain through the empty chunk even when the handler stops reading early.
-func (conn *connection) pipeRevisionChunks(writer *io.PipeWriter, chunk []byte) error {
+func (conn *connection) pipeRevisionChunks(ctx context.Context, writer *io.PipeWriter, chunk []byte) (resultErr error) {
+	defer func() {
+		if writer != nil {
+			_ = writer.CloseWithError(resultErr)
+		}
+	}()
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if writer != nil {
 			if _, err := writer.Write(chunk); err != nil {
 				_ = writer.Close()
@@ -631,9 +639,6 @@ func (conn *connection) pipeRevisionChunks(writer *io.PipeWriter, chunk []byte) 
 		var err error
 		chunk, err = conn.readRevisionChunk()
 		if err != nil || len(chunk) == 0 {
-			if writer != nil {
-				_ = writer.CloseWithError(err)
-			}
 			return err
 		}
 	}

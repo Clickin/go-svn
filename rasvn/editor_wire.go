@@ -327,8 +327,8 @@ func (driver *editorDriver) applyTextDelta(ctx context.Context, params []Item) e
 func (stream *deltaStream) apply(reader *io.PipeReader, handler delta.WindowHandler) {
 	var err error
 	defer func() {
-		if recover() != nil {
-			err = errors.New("rasvn: textdelta handler panic")
+		if r := recover(); r != nil {
+			err = fmt.Errorf("rasvn: textdelta handler panic: %v", r)
 		}
 		_ = reader.CloseWithError(err)
 		stream.done <- err

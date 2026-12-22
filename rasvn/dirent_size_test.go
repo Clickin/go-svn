@@ -8,6 +8,7 @@ import (
 )
 
 func TestDirectorySizeSentinel(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		kind  string
 		size  uint64
