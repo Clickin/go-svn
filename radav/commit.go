@@ -5,6 +5,7 @@ import (
 	"compress/zlib"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -388,16 +389,21 @@ func (file *commitFile) ApplyTextDelta(_ context.Context, base *svn.Checksum) (d
 	return &commitDelta{file: file, handler: handler}, nil
 }
 
+var (
+	errTextDeltaClosed        = errors.New("text delta is closed")
+	errTextDeltaAlreadyClosed = errors.New("text delta is already closed")
+)
+
 func (stream *commitDelta) Window(window *delta.Window) error {
 	if stream.closed {
-		return fmt.Errorf("text delta is closed")
+		return errTextDeltaClosed
 	}
 	return stream.handler.Window(window)
 }
 
 func (stream *commitDelta) Close() error {
 	if stream.closed {
-		return fmt.Errorf("text delta is already closed")
+		return errTextDeltaAlreadyClosed
 	}
 	stream.closed = true
 	if err := stream.handler.Close(); err != nil {

@@ -1,11 +1,14 @@
 package path
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
 	"strings"
 )
+
+var errDriveRelativePath = errors.New("drive-relative paths require operating-system drive state")
 
 // DirentCanonicalize converts a local path to slash-separated internal form without resolving .. components.
 func DirentCanonicalize(value string) string {
@@ -192,7 +195,7 @@ func DirentAbsolute(value string) (string, error) {
 		return DirentCanonicalize(value), nil
 	}
 	if runtime.GOOS == "windows" && isDrive(value) {
-		return "", fmt.Errorf("drive-relative paths require operating-system drive state")
+		return "", errDriveRelativePath
 	}
 	workingDirectory, err := os.Getwd()
 	if err != nil {

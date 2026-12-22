@@ -202,9 +202,14 @@ func (writer deltaChunkWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+var (
+	errTextDeltaClosed        = errors.New("text delta is closed")
+	errTextDeltaAlreadyClosed = errors.New("text delta is already closed")
+)
+
 func (deltaStream *wireDelta) Window(window *delta.Window) error {
 	if deltaStream.closed {
-		return fmt.Errorf("text delta is closed")
+		return errTextDeltaClosed
 	}
 	return deltaError(deltaStream.handler.Window(window))
 }
@@ -220,7 +225,7 @@ func deltaError(err error) error {
 
 func (deltaStream *wireDelta) Close() error {
 	if deltaStream.closed {
-		return fmt.Errorf("text delta is already closed")
+		return errTextDeltaAlreadyClosed
 	}
 	deltaStream.closed = true
 	if err := deltaStream.handler.Close(); err != nil {

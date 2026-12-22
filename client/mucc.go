@@ -57,6 +57,8 @@ type muccNode struct {
 	kind    svn.NodeKind
 }
 
+var errCommitMissingRevInfo = errors.New("commit completed without revision information")
+
 func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []Action, options MuccOptions) (*ra.CommitInfo, error) {
 	return client.mucc(ctx, repositoryURL, actions, options, nil)
 }
@@ -157,7 +159,7 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 		return nil, err
 	}
 	if committed == nil {
-		return nil, fmt.Errorf("commit completed without revision information")
+		return nil, errCommitMissingRevInfo
 	}
 	for i, action := range actions {
 		if local, ok := localPaths[action.Path]; ok {

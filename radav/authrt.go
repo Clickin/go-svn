@@ -502,7 +502,7 @@ func challengeRank(challenge authChallenge) int {
 }
 
 func containsAuthToken(value, want string) bool {
-	for _, token := range strings.Split(value, ",") {
+	for token := range strings.SplitSeq(value, ",") {
 		if strings.EqualFold(strings.TrimSpace(token), want) {
 			return true
 		}

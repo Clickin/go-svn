@@ -87,7 +87,7 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 		info.SupportedPosts[token] = true
 	}
 	for _, value := range response.Header.Values(davxml.DAVHeader) {
-		for _, token := range strings.Split(value, ",") {
+		for token := range strings.SplitSeq(value, ",") {
 			token = strings.TrimSpace(token)
 			for suffix, capability := range capabilityURIs {
 				if strings.HasSuffix(token, "/"+suffix) {

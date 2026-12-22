@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha1"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path"
@@ -86,6 +85,8 @@ type Status struct {
 	RepositoryLock           *svn.Lock
 }
 
+var errShowUpdatesRequiresSession = errors.New("show updates requires an RA session")
+
 func (database *Database) Status(ctx context.Context, targetPath string, options StatusOptions, callback func(*Status) error) error {
 	reportDepth := options.Depth
 	if options.Depth == svn.DepthUnknown {
@@ -146,7 +147,7 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	}
 	if options.ShowUpdates {
 		if options.Session == nil {
-			return fmt.Errorf("show updates requires an RA session")
+			return errShowUpdatesRequiresSession
 		}
 		options.Depth = reportDepth
 		if err := database.remoteStatus(ctx, targetPath, targetRelpath, options, statuses); err != nil {

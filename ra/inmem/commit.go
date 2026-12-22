@@ -3,6 +3,7 @@ package inmem
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"time"
@@ -221,9 +222,14 @@ func (file *commitFile) Close(_ context.Context, checksum *svn.Checksum) error {
 	return nil
 }
 
+var (
+	errTextDeltaClosed        = errors.New("text delta is closed")
+	errTextDeltaAlreadyClosed = errors.New("text delta is already closed")
+)
+
 func (windows *commitWindows) Window(window *delta.Window) error {
 	if windows.closed {
-		return fmt.Errorf("text delta is closed")
+		return errTextDeltaClosed
 	}
 	if window == nil {
 		return windows.Close()
@@ -242,7 +248,7 @@ func (windows *commitWindows) Window(window *delta.Window) error {
 
 func (windows *commitWindows) Close() error {
 	if windows.closed {
-		return fmt.Errorf("text delta is already closed")
+		return errTextDeltaAlreadyClosed
 	}
 	windows.closed = true
 	return nil

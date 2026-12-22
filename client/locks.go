@@ -19,6 +19,8 @@ type LockOptions struct {
 	Force   bool
 }
 
+var errLockReturnedNone = errors.New("lock operation returned no lock")
+
 func (client *Client) Lock(ctx context.Context, targetValue string, options LockOptions) (*svn.Lock, error) {
 	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})
 	if err != nil {
@@ -44,7 +46,7 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 		return nil, err
 	}
 	if result == nil {
-		return nil, fmt.Errorf("lock operation returned no lock")
+		return nil, errLockReturnedNone
 	}
 	if target.workingCopy != nil {
 		if err := target.workingCopy.RecordLock(ctx, target.workingInfo.RepositoryPath, result); err != nil {

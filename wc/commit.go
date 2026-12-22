@@ -55,6 +55,8 @@ func (node *commitNode) notify(fn notify.Func, action notify.Action) {
 	}
 }
 
+var errCommitMissingRevInfo = errors.New("commit completed without revision information")
+
 func (database *Database) Commit(ctx context.Context, session ra.Session, targetPath string, options CommitOptions) (*ra.CommitInfo, error) {
 	return database.CommitTargets(ctx, session, []string{targetPath}, options)
 }
@@ -229,7 +231,7 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 		return nil, err
 	}
 	if committed == nil {
-		return nil, fmt.Errorf("commit completed without revision information")
+		return nil, errCommitMissingRevInfo
 	}
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionCommitCompleted, Path: targetPath, Revision: committed.Revision})

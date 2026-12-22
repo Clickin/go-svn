@@ -3,6 +3,7 @@ package rasvn
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -19,6 +20,11 @@ import (
 )
 
 const maxTunnelStderrBytes = 8 << 10
+
+var (
+	errEmptyTunnelEnvVar = errors.New("empty tunnel environment variable")
+	errTunnelWaitPanic   = errors.New("tunnel wait panic")
+)
 
 func tunnelConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (*connection, error) {
 	tunnelName := strings.TrimPrefix(parsed.Scheme, "svn+")
@@ -151,7 +157,7 @@ func resolveTunnelCommand(commandLine string) (string, error) {
 		fallback = strings.TrimSpace(commandLine[separator:])
 	}
 	if variable == "" {
-		return "", fmt.Errorf("empty tunnel environment variable")
+		return "", errEmptyTunnelEnvVar
 	}
 	if override := os.Getenv(variable); override != "" {
 		return override, nil
@@ -207,7 +213,7 @@ func (stream *processStream) Close() error {
 		go func() {
 			defer func() {
 				if rec := recover(); rec != nil {
-					done <- fmt.Errorf("tunnel wait panic")
+					done <- errTunnelWaitPanic
 				}
 			}()
 			done <- stream.command.Wait()

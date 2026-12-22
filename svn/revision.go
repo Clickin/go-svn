@@ -1,11 +1,14 @@
 package svn
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 )
+
+var errUnsupportedDateFormat = errors.New("unsupported date format")
 
 type Revnum int64
 
@@ -110,7 +113,7 @@ func parseRevisionDate(value string) (time.Time, error) {
 			return parsed, nil
 		}
 	}
-	return time.Time{}, fmt.Errorf("unsupported date format")
+	return time.Time{}, errUnsupportedDateFormat
 }
 
 func (r Revision) String() string {

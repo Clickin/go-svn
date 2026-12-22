@@ -154,6 +154,12 @@ func parseExternals(value, defining string) ([]ExternalDefinition, error) {
 	return definitions, nil
 }
 
+var (
+	errExternalMissingRevision  = errors.New("-r requires a revision")
+	errExternalExpectedURLLocal = errors.New("expected URL and local path")
+	errExternalUnterminated     = errors.New("unterminated quote or escape")
+)
+
 func parseExternalLine(line string) (ExternalDefinition, error) {
 	fields, err := splitExternalFields(line)
 	if err != nil {
@@ -164,7 +170,7 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 	for index := 0; index < len(fields) && index < 2; index++ {
 		if fields[index] == "-r" {
 			if index+1 >= len(fields) {
-				return ExternalDefinition{}, fmt.Errorf("-r requires a revision")
+				return ExternalDefinition{}, errExternalMissingRevision
 			}
 			revIndex = index
 			operative, err = svn.ParseRevision(fields[index+1])
@@ -182,7 +188,7 @@ func parseExternalLine(line string) (ExternalDefinition, error) {
 		return ExternalDefinition{}, err
 	}
 	if len(fields) != 2 {
-		return ExternalDefinition{}, fmt.Errorf("expected URL and local path")
+		return ExternalDefinition{}, errExternalExpectedURLLocal
 	}
 	remote, local := fields[0], fields[1]
 	// libsvn_wc/externals.c: -r position disambiguates legacy DIR URL.
@@ -258,7 +264,7 @@ func splitExternalFields(line string) ([]string, error) {
 		field.WriteRune(character)
 	}
 	if escaped || quote != 0 {
-		return nil, fmt.Errorf("unterminated quote or escape")
+		return nil, errExternalUnterminated
 	}
 	flush()
 	return fields, nil

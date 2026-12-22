@@ -126,9 +126,19 @@ func (database *Database) runWorkQueue(ctx context.Context) error {
 	}
 }
 
+var (
+	errInvalidWorkItem          = errors.New("invalid work item")
+	errInvalidWorkItemOperation = errors.New("invalid work item operation")
+	errInvalidFileCommit        = errors.New("invalid file-commit")
+	errInvalidFileInstall       = errors.New("invalid file-install")
+	errInvalidDirRemove         = errors.New("invalid dir-remove")
+	errInvalidFileMove          = errors.New("invalid file-move")
+	errInvalidRecordFileInfo    = errors.New("invalid record-fileinfo")
+)
+
 func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) error {
 	if !item.IsList() || len(item.Children) == 0 {
-		return fmt.Errorf("invalid work item")
+		return errInvalidWorkItem
 	}
 	if item.Children[0].IsList() {
 		for _, child := range item.Children {
@@ -139,19 +149,19 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 		return nil
 	}
 	if !item.Children[0].IsAtom() {
-		return fmt.Errorf("invalid work item operation")
+		return errInvalidWorkItemOperation
 	}
 	arguments := item.Children[1:]
 	operation := string(item.Children[0].Atom)
 	switch operation {
 	case workFileCommit:
 		if len(arguments) != 1 {
-			return fmt.Errorf("invalid file-commit")
+			return errInvalidFileCommit
 		}
 		return database.commitFile(ctx, string(arguments[0].Atom))
 	case workFileInstall:
 		if len(arguments) < 3 || len(arguments) > 4 {
-			return fmt.Errorf("invalid file-install")
+			return errInvalidFileInstall
 		}
 		useCommitTimes, err := workBool(arguments[1])
 		if err != nil {
@@ -170,7 +180,7 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 		return removeFile(database.workPath(arguments, 1, 0))
 	case workDirRemove:
 		if len(arguments) < 1 || len(arguments) > 2 {
-			return fmt.Errorf("invalid dir-remove")
+			return errInvalidDirRemove
 		}
 		recursive := false
 		var err error
@@ -187,7 +197,7 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 		return removeDirectory(name, recursive)
 	case workFileMove:
 		if len(arguments) != 2 {
-			return fmt.Errorf("invalid file-move")
+			return errInvalidFileMove
 		}
 		return movePath(database.workPath(arguments, 2, 0), database.workPath(arguments, 2, 1))
 	case workDirInstall:
@@ -201,7 +211,7 @@ func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) erro
 		return database.installPropertyReject(ctx, string(arguments[0].Atom))
 	case workRecordFileInfo:
 		if len(arguments) < 1 || len(arguments) > 2 {
-			return fmt.Errorf("invalid record-fileinfo")
+			return errInvalidRecordFileInfo
 		}
 		if len(arguments) == 2 {
 			microseconds, err := strconv.ParseInt(string(arguments[1].Atom), 10, 64)
