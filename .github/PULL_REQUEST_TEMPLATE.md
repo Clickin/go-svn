@@ -1,6 +1,6 @@
 ## Objective
 
-<!-- Required: State the objective this PR tries to achieve (as short or long as needed) so the code changes can be verified against it. -->
+<!-- Required: State the objective this PR tries to achieve (as short or long as needed) so the code changes can be verified against it — e.g. bug fix, feature, maintainability, code quality, testability, performance (CPU/RSS/heap/GC), scalability (concurrency/coalescing/caching), modernization, security, or cleaner lifecycle (context/cleanup). -->
 
 ## Summary
 

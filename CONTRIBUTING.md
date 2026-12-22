@@ -72,7 +72,15 @@ Additional rules:
 
 ## Pull Requests
 
-- **Start with the objective:** Every pull request must open with a clear statement of the objective it is trying to achieve. It can be as short or as detailed as appropriate, as long as reviewers can verify the code changes against that stated objective.
+- **Start with the objective:** Every pull request must open with a clear statement of the objective it is trying to achieve. It can be as short or as detailed as appropriate, as long as reviewers can verify the code changes against that stated objective. Examples include:
+  - **Maintainability:** structural improvements and clearer separation of responsibilities.
+  - **Code quality:** eliminating duplication, improving naming, formatting/syntax, replacing magic numbers or strings, and avoiding small functions with little or no value-add.
+  - **Testability:** making behavior easier to isolate, test, and verify deterministically.
+  - **Performance:** reducing CPU usage, RSS, heap allocations, GC pressure, or adding targeted caching/pooling.
+  - **Scalability:** improving concurrency, request coalescing, caching, or bounded queueing.
+  - **Modernization:** adopting current Go language and standard-library idioms.
+  - **Security:** hardening input validation, boundaries, auth, or dependency posture.
+  - **Cleaner lifecycle:** better `context.Context` propagation, cancellation, timeouts, and resource cleanup.
 - Keep pull requests scoped to a single feature, bug fix, or refactor.
 - Prefer fewer than 100 touched files and fewer than 500 changed lines per pull request. Large feature or cleanup work should be split into reviewable stages that can pass CI independently.
 - GitHub limits the patch API used by diff-only lint and review automation to about 300 changed files. Keeping PRs below 100 files avoids this limit with substantial margin. A larger patch can prevent the pull-request diff from being fetched for lint or security review and is therefore slower and harder to validate. This is a platform constraint for automation, not a merge-size rule.
