@@ -53,7 +53,7 @@ func (client *Client) Export(ctx context.Context, source, destination string, op
 		return svn.InvalidRevnum, err
 	}
 	if kind == svn.NodeNone {
-		return svn.InvalidRevnum, fmt.Errorf("%w: %s", svn.ErrFSNotFound, source)
+		return svn.InvalidRevnum, svn.NewError(svn.ErrFSNotFound, source)
 	}
 	if kind == svn.NodeFile {
 		u, parseErr := url.Parse(target.url)
@@ -152,7 +152,7 @@ func (client *Client) exportSingleExternal(ctx context.Context, repositoryRoot, 
 		externalURL += "@" + peg.String()
 	}
 	if visited[externalURL] {
-		return fmt.Errorf("%w: recursive external %s", svn.ErrClientCycleDetected, externalURL)
+		return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external %s", externalURL))
 	}
 	visited[externalURL] = true
 	defer delete(visited, externalURL)
@@ -296,7 +296,7 @@ func exportKeywordValues(ctx context.Context, target *resolvedTarget, repository
 		return nil, fmt.Errorf("stat export file %s: %w", repositoryPath, err)
 	}
 	if entry == nil {
-		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, repositoryPath)
+		return nil, svn.NewError(svn.ErrFSNotFound, repositoryPath)
 	}
 	return props.ParseKeywords(spec, props.KeywordContext{
 		Author: entry.LastAuthor, Basename: path.Base(nodeURL), Date: entry.Time, Revision: entry.CreatedRev,

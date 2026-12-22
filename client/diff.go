@@ -90,7 +90,7 @@ type diffNode struct {
 // Diff writes incrementally. On error the caller must discard any partial output.
 func (client *Client) Diff(ctx context.Context, left, right DiffTarget, output io.Writer, options DiffOptions) error {
 	if output == nil {
-		return fmt.Errorf("%w: nil diff output", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil diff output")
 	}
 	return client.runDiff(ctx, left, right, output, options, nil)
 }
@@ -98,7 +98,7 @@ func (client *Client) Diff(ctx context.Context, left, right DiffTarget, output i
 // DiffSummarize stops on callback error. Earlier callbacks are not rolled back.
 func (client *Client) DiffSummarize(ctx context.Context, left, right DiffTarget, options DiffOptions, callback func(DiffSummary) error) error {
 	if callback == nil {
-		return fmt.Errorf("%w: nil diff summary callback", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil diff summary callback")
 	}
 	return client.runDiff(ctx, left, right, io.Discard, options, callback)
 }
@@ -567,7 +567,7 @@ func safeExternalDiffPath(p string) string {
 // libsvn_subr/io.c: svn_io_run_diff2. Status 1 means differences.
 func (o DiffOptions) externalDiff(ctx context.Context, out io.Writer, left, right string, a, b diffNode) error {
 	if len(o.ExternalDiff) == 0 || o.ExternalDiff[0] == "" {
-		return fmt.Errorf("%w: empty external diff command", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "empty external diff command")
 	}
 	args := slices.Clone(o.ExternalDiff[1:])
 	if len(args) == 0 {
@@ -604,7 +604,7 @@ func (o DiffOptions) externalDiff(ctx context.Context, out io.Writer, left, righ
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("%w: %w", svn.ErrExternalProgram, err)
+		return svn.Wrap(svn.ErrExternalProgram, err.Error(), err)
 	}
 	return nil
 }

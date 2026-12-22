@@ -2,7 +2,6 @@ package client
 
 import (
 	"bytes"
-	"context"
 	"testing"
 )
 
@@ -24,7 +23,7 @@ func TestPatchHunks(t *testing.T) {
 func TestPatchBinary(t *testing.T) {
 	var b bytes.Buffer
 	b.WriteString("diff --git a/x b/x\n")
-	if err := writeBinaryPatch(context.Background(), &b, []byte("old"), []byte("new")); err != nil {
+	if err := writeBinaryPatch(t.Context(), &b, []byte("old"), []byte("new")); err != nil {
 		t.Fatal(err)
 	}
 	p, err := parsePatch(b.String(), PatchOptions{ReverseDiff: true})

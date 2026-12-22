@@ -525,8 +525,8 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 		}
 		// Keep delete markers for children present only in the old tree.
 		var movedTo sql.NullString
-		if err := transaction.QueryRowContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted' RETURNING moved_to`, dst.wcID, relpath, depth).Scan(&movedTo); err != nil && err != sql.ErrNoRows {
-			return err
+		if delErr := transaction.QueryRowContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND presence='base-deleted' RETURNING moved_to`, dst.wcID, relpath, depth).Scan(&movedTo); delErr != nil && !errors.Is(delErr, sql.ErrNoRows) {
+			return fmt.Errorf("delete base-deleted node %q: %w", relpath, delErr)
 		}
 		// Move the source of nested moves too, even when the destination stays outside.
 		if moving && node.relpath != sourceRelpath && node.movedTo != "" {
@@ -773,7 +773,7 @@ func (database *Database) DeleteWithNotify(ctx context.Context, targetPath strin
 		if err == nil {
 			return svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("Cannot delete '%s' as '%s' is excluded by server", info.Path, filepath.Join(database.wcRoot, filepath.FromSlash(hidden))))
 		}
-		if err != sql.ErrNoRows {
+		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 	}

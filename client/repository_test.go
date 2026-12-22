@@ -2,7 +2,6 @@ package client_test
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -216,7 +215,7 @@ func TestCommitTargets(t *testing.T) {
 
 func TestCopyURLPinsExternals(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -258,7 +257,7 @@ func TestCopyURLPinsExternals(t *testing.T) {
 
 func TestRepositoryReadAndMutationSequence(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -503,7 +502,7 @@ func TestRepositoryReadAndMutationSequence(t *testing.T) {
 
 func TestImportMergesDirectoriesWithoutOverwritingFiles(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)

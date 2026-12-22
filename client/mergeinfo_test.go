@@ -1,7 +1,6 @@
 package client_test
 
 import (
-	"context"
 	"path/filepath"
 	"testing"
 
@@ -15,7 +14,7 @@ import (
 
 func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)

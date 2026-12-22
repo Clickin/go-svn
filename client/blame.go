@@ -44,7 +44,7 @@ type blameRevision struct {
 
 func (client *Client) Blame(ctx context.Context, targetValue string, options BlameOptions, callback func(BlameLine) error) error {
 	if callback == nil {
-		return fmt.Errorf("%w: nil blame callback", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil blame callback")
 	}
 	_, peg, err := SplitPegTarget(targetValue)
 	if err != nil {
@@ -171,7 +171,7 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 		properties = target.workingInfo.WorkingProperties
 	}
 	if !options.Force && props.IsBinaryMIMEType(string(properties[props.MIMEType])) {
-		return fmt.Errorf("%w: %s", svn.ErrClientIsBinaryFile, targetValue)
+		return svn.NewError(svn.ErrClientIsBinaryFile, targetValue)
 	}
 	if working {
 		next, err := canonicalDiffWorking(target.workingInfo)

@@ -4,7 +4,6 @@ package client_test
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -61,7 +60,7 @@ var diffCases = []struct {
 }
 
 func TestDiffMatchesReference(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -190,7 +189,7 @@ func TestURLWorkingDiff(t *testing.T) {
 }
 
 func TestWorkingCopyDiffMatchesReference(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)

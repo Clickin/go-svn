@@ -1,7 +1,6 @@
 package client_test
 
 import (
-	"context"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -16,7 +15,7 @@ import (
 
 func TestInfoResolvesURLAndWorkingCopyRevisions(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +74,7 @@ func TestInfoTreatsWindowsDrivePathAsWorkingCopy(t *testing.T) {
 		t.Skip("requires Windows path semantics")
 	}
 	instance := client.New(nil)
-	_, err := instance.Info(context.Background(), `C:\working\file`, client.InfoOptions{})
+	_, err := instance.Info(t.Context(), `C:\working\file`, client.InfoOptions{})
 	if err != nil && strings.Contains(err.Error(), `scheme "c"`) {
 		t.Fatalf("Windows path was treated as a repository URL: %v", err)
 	}
@@ -83,7 +82,7 @@ func TestInfoTreatsWindowsDrivePathAsWorkingCopy(t *testing.T) {
 
 func TestInfoTracesImplicitPegAcrossMove(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)

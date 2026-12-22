@@ -86,7 +86,7 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 			return err
 		}
 		if lock == nil {
-			return fmt.Errorf("%w: %s", svn.ErrRANotLocked, targetValue)
+			return svn.NewError(svn.ErrRANotLocked, targetValue)
 		}
 		token = lock.Token
 	}
@@ -217,7 +217,7 @@ func (client *Client) Relocate(ctx context.Context, targetPath, repositoryRoot s
 		return svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("'%s' is not the root of the repository", repositoryRoot))
 	}
 	if uuid != database.RepositoryUUID() {
-		return fmt.Errorf("%w: repository UUID %s does not match working copy UUID %s", svn.ErrClientInvalidRelocation, uuid, database.RepositoryUUID())
+		return svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("repository UUID %s does not match working copy UUID %s", uuid, database.RepositoryUUID()))
 	}
 	return database.Relocate(ctx, repositoryRoot)
 }

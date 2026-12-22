@@ -390,7 +390,7 @@ func (editor *updateEditor) replayMovedAdds(ctx context.Context, name string) er
 			var hidden int
 			var next string
 			err := db.sql.QueryRowContext(ctx, `SELECT op_depth,COALESCE(moved_to,'') FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>? ORDER BY op_depth LIMIT 1`, db.wcID, parent, layer).Scan(&hidden, &next)
-			if err != nil && err != sql.ErrNoRows {
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 			adds = append(adds, add{change.Path, target, layer, hidden, change.Kind})

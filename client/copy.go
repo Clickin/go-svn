@@ -134,7 +134,7 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 			return nil, err
 		}
 		if kind == svn.NodeNone {
-			return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, src)
+			return nil, svn.NewError(svn.ErrFSNotFound, src)
 		}
 		if target.repositoryRoot != root {
 			return nil, svn.ErrRAReposRootURLMismatch
@@ -189,7 +189,7 @@ func workingCopyActions(ctx context.Context, session ra.Session, root, src, dst 
 		case wc.StatusUnversioned, wc.StatusIgnored, wc.StatusExternal:
 			return nil
 		case wc.StatusMissing, wc.StatusIncomplete, wc.StatusObstructed:
-			return fmt.Errorf("%w: %s", svn.ErrWCPathNotFound, st.Path)
+			return svn.NewError(svn.ErrWCPathNotFound, st.Path)
 		}
 		if st.Conflicted {
 			return svn.ErrWCFoundConflict

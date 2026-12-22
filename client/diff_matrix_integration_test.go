@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,7 +24,7 @@ var pathAttrs = regexp.MustCompile(`<path(\n   [a-z]+="[^"]*")+>`)
 func orderedAttrs(data []byte) []byte {
 	return pathAttrs.ReplaceAllFunc(data, func(tag []byte) []byte {
 		attrs := strings.Split(string(tag[6:len(tag)-1]), "\n")
-		sort.Strings(attrs)
+		slices.Sort(attrs)
 		return []byte("<path\n" + strings.Join(attrs, "\n") + ">")
 	})
 }

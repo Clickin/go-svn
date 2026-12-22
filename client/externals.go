@@ -50,7 +50,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 		}
 		key := repositoryURL
 		if visited[key] {
-			return fmt.Errorf("%w: recursive external %s", svn.ErrClientCycleDetected, destination)
+			return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external %s", destination))
 		}
 		visited[key] = true
 		if err := client.updateExternal(ctx, database, external, repositoryURL, destination, options, visited, dirsOnly); err != nil {
@@ -155,7 +155,7 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 			return err
 		}
 		if entry == nil {
-			return fmt.Errorf("%w: %s", svn.ErrFSNotFound, repositoryURL)
+			return svn.NewError(svn.ErrFSNotFound, repositoryURL)
 		}
 		uuid, err := target.session.UUID(ctx)
 		if err != nil {
@@ -200,7 +200,7 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 		return nil
 	}
 	if kind != svn.NodeDir {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotFound, repositoryURL)
+		return svn.NewError(svn.ErrFSNotFound, repositoryURL)
 	}
 	if info, err := parent.Info(ctx, destination); err == nil {
 		if info.Presence == wc.PresenceNormal && info.Schedule != wc.ScheduleDelete {

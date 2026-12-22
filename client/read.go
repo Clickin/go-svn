@@ -215,7 +215,7 @@ type CatOptions struct {
 
 func (client *Client) Cat(ctx context.Context, targetValue string, destination io.Writer, options CatOptions) error {
 	if destination == nil {
-		return fmt.Errorf("%w: nil cat destination", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil cat destination")
 	}
 	name, peg, err := SplitPegTarget(targetValue)
 	if err != nil {
@@ -277,7 +277,7 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 			return err
 		}
 		if entry == nil {
-			return fmt.Errorf("%w: %s", svn.ErrFSNotFound, targetValue)
+			return svn.NewError(svn.ErrFSNotFound, targetValue)
 		}
 		keywords = props.ParseKeywords(string(properties[props.Keywords]), props.KeywordContext{
 			Author: entry.LastAuthor, Basename: path.Base(target.url), Date: entry.Time, Revision: entry.CreatedRev,
@@ -315,7 +315,7 @@ func (client *Client) List(ctx context.Context, targetValue string, options List
 
 func (client *Client) list(ctx context.Context, targetValue string, options ListOptions, callback func(ListEntry) error, visiting map[string]bool) error {
 	if callback == nil {
-		return fmt.Errorf("%w: nil list callback", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil list callback")
 	}
 	if options.Revision.Kind == svn.RevisionUnspecified {
 		_, peg, err := SplitPegTarget(targetValue)
@@ -344,7 +344,7 @@ func (client *Client) list(ctx context.Context, targetValue string, options List
 		for i, pattern := range options.Patterns {
 			key, ok := svnutf.SearchKey(pattern)
 			if !ok {
-				return fmt.Errorf("%w: invalid UTF-8 in search pattern", svn.ErrUtf8procError)
+				return svn.NewError(svn.ErrUtf8procError, "invalid UTF-8 in search pattern")
 			}
 			patterns[i] = key
 		}
@@ -487,7 +487,7 @@ type LogOptions struct {
 
 func (client *Client) Log(ctx context.Context, targetValue string, options LogOptions, callback func(*svn.LogEntry) error) error {
 	if callback == nil {
-		return fmt.Errorf("%w: nil log callback", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil log callback")
 	}
 	if options.Revision.Kind == svn.RevisionUnspecified {
 		_, peg, err := SplitPegTarget(targetValue)
@@ -883,7 +883,7 @@ func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targe
 		return nil, err
 	}
 	if sourceUUID != targetUUID {
-		return nil, fmt.Errorf("%w: mergeinfo sources belong to different repositories", svn.ErrClientUnrelatedResources)
+		return nil, svn.NewError(svn.ErrClientUnrelatedResources, "mergeinfo sources belong to different repositories")
 	}
 	if !end.IsValid() {
 		end = source.revision
@@ -1053,7 +1053,7 @@ func (client *Client) MergeinfoLogDepth(ctx context.Context, sourceValue, target
 		return svn.ErrIncorrectParams
 	}
 	if callback == nil {
-		return fmt.Errorf("%w: nil mergeinfo log callback", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil mergeinfo log callback")
 	}
 	partial := make(map[svn.Revnum]bool)
 	revisions, err := client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, depth == svn.DepthInfinity, partial)

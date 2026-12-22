@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"errors"
@@ -10,7 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -408,14 +409,19 @@ func (f *diffFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delt
 	if err != nil {
 		return nil, err
 	}
+	var view []byte
 	return delta.WindowHandlerFunc(func(w *delta.Window) error {
 		if w == nil || ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if w.SourceOffset < 0 || w.SourceLength < 0 || w.SourceOffset > size-int64(w.SourceLength) {
+		if w.SourceOffset < 0 || w.SourceLength < 0 || w.SourceLength > delta.MaxWindowSize || w.SourceOffset > size-int64(w.SourceLength) {
 			return svn.ErrSvndiffCorruptWindow
 		}
-		view := make([]byte, w.SourceLength)
+		if cap(view) < w.SourceLength {
+			view = make([]byte, w.SourceLength)
+		} else {
+			view = view[:w.SourceLength]
+		}
 		if _, err := f.source.ReadAt(view, w.SourceOffset); err != nil {
 			return err
 		}
@@ -516,7 +522,7 @@ func (e *diffEditor) deleted(ctx context.Context, name string, kind svn.NodeKind
 			return err
 		}
 		node.properties = regularProps(p)
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+		slices.SortFunc(entries, func(i, j svn.Dirent) int { return cmp.Compare(i.Path, j.Path) })
 		if depth > svn.DepthEmpty {
 			for _, entry := range entries {
 				if depth == svn.DepthFiles && entry.Kind != svn.NodeFile {

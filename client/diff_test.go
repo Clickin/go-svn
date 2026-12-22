@@ -65,7 +65,7 @@ func TestBinaryPatch(t *testing.T) {
 	old := []byte("This is the file 'iota'.\n")
 	next := append(bytes.Clone(old), []byte("\x00\x82\x83\x84\x85\x86\x87nsomething\nelse\xff")...)
 	var out bytes.Buffer
-	if err := writeBinaryPatch(context.Background(), &out, old, next); err != nil {
+	if err := writeBinaryPatch(t.Context(), &out, old, next); err != nil {
 		t.Fatal(err)
 	}
 	const want = "GIT binary patch\nliteral 48\nzc$^E#$ShU>qLPeMg|y6^R0Z|S{E|d<JuZf(=9bpB_PpZ!+|-hc%)E52)STkf{{Wp*\nB5)uFa\n\nliteral 25\nec$^E#$ShU>qLPeMg|y6^R0Z|S{E|d<JuU!m{s;*G\n"
@@ -74,7 +74,7 @@ func TestBinaryPatch(t *testing.T) {
 	}
 	for i := range len(want) {
 		w := &failingDiffWriter{remaining: i}
-		if err := writeBinaryPatch(context.Background(), w, old, next); !errors.Is(err, io.ErrUnexpectedEOF) || w.retried {
+		if err := writeBinaryPatch(t.Context(), w, old, next); !errors.Is(err, io.ErrUnexpectedEOF) || w.retried {
 			t.Fatalf("offset %d: %v", i, err)
 		}
 	}

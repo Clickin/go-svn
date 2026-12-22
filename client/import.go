@@ -177,7 +177,7 @@ func importFileActions(filename, destination, basename string, options ImportOpt
 		if options.Force {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("%w: unsupported filesystem node %s", svn.ErrNodeUnexpectedKind, filename)
+		return nil, svn.NewError(svn.ErrNodeUnexpectedKind, fmt.Sprintf("unsupported filesystem node %s", filename))
 	}
 	properties := make(svn.Props)
 	if info.Mode()&os.ModeSymlink != 0 {

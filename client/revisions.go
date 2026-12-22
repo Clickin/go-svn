@@ -131,7 +131,7 @@ func resolveRARevision(ctx context.Context, session ra.Session, revision svn.Rev
 	case svn.RevisionCommitted, svn.RevisionPrevious, svn.RevisionBase, svn.RevisionWorking:
 		fallthrough
 	default:
-		return svn.InvalidRevnum, fmt.Errorf("%w: revision %s requires a working copy", svn.ErrClientBadRevision, revision.String())
+		return svn.InvalidRevnum, svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("revision %s requires a working copy", revision.String()))
 	}
 }
 
@@ -147,7 +147,7 @@ func resolveWCRevision(ctx context.Context, session ra.Session, info *wc.Info, r
 			return info.ChangedRevision, nil
 		}
 		if info.ChangedRevision <= 0 {
-			return svn.InvalidRevnum, fmt.Errorf("%w: no previous revision for %s", svn.ErrClientBadRevision, info.Path)
+			return svn.InvalidRevnum, svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("no previous revision for %s", info.Path))
 		}
 		return info.ChangedRevision - 1, nil
 	case svn.RevisionNumber, svn.RevisionDate, svn.RevisionHead:

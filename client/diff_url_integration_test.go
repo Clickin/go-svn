@@ -72,7 +72,7 @@ func diffServer(t *testing.T, repo *repos.Repository, transport, authz string) (
 }
 
 func TestURLDiff(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)

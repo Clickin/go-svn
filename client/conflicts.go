@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -67,7 +66,7 @@ func (client *Client) DescribeConflicts(ctx context.Context, targetPath string, 
 
 func (client *Client) ResolveConflict(ctx context.Context, targetPath string, resolver ConflictResolver) error {
 	if resolver == nil {
-		return fmt.Errorf("%w: nil conflict resolver", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil conflict resolver")
 	}
 	description, err := client.DescribeConflict(ctx, targetPath)
 	if err != nil || description == nil {
@@ -85,7 +84,7 @@ func (client *Client) ResolveConflict(ctx context.Context, targetPath string, re
 
 func (client *Client) ResolveConflicts(ctx context.Context, targetPath string, depth svn.Depth, resolver ConflictResolver) error {
 	if resolver == nil {
-		return fmt.Errorf("%w: nil conflict resolver", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil conflict resolver")
 	}
 	descriptions, err := client.DescribeConflicts(ctx, targetPath, depth)
 	if err != nil {

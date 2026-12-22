@@ -4,12 +4,11 @@ package client_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/xml"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -23,7 +22,7 @@ import (
 )
 
 func TestReadAndExportMatchReference(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -148,8 +147,8 @@ func TestReadAndExportMatchReference(t *testing.T) {
 				expected = append(expected, entry.Name+":"+entry.Kind)
 			}
 		}
-		sort.Strings(actual)
-		sort.Strings(expected)
+		slices.Sort(actual)
+		slices.Sort(expected)
 		if !equalStrings(actual, expected) {
 			t.Fatalf("go-svn list=%v reference=%v", actual, expected)
 		}
@@ -176,7 +175,7 @@ func TestReadAndExportMatchReference(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				sort.Strings(got)
+				slices.Sort(got)
 				if !equalStrings(got, want) {
 					t.Errorf("%s: got %v, want %v", target, got, want)
 				}

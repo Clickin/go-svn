@@ -94,10 +94,10 @@ func (client *Client) automaticMerge(ctx context.Context, source, target string,
 		return err
 	}
 	if switched {
-		return fmt.Errorf("%w: Cannot merge into a working copy with a switched subtree", svn.ErrClientNotReadyToMerge)
+		return svn.NewError(svn.ErrClientNotReadyToMerge, "Cannot merge into a working copy with a switched subtree")
 	}
 	if modified {
-		return fmt.Errorf("%w: Cannot merge into a working copy that has local modifications", svn.ErrClientNotReadyToMerge)
+		return svn.NewError(svn.ErrClientNotReadyToMerge, "Cannot merge into a working copy that has local modifications")
 	}
 	if options.RecordOnly || options.Force || options.IgnoreAncestry || options.Depth > svn.DepthUnknown && options.Depth != svn.DepthInfinity {
 		return svn.ErrIncorrectParams
@@ -374,7 +374,7 @@ func requireSingleRevision(ctx context.Context, database *wc.Database, targetPat
 		if !revision.IsValid() {
 			revision = status.Revision
 		} else if revision != status.Revision {
-			return fmt.Errorf("%w: Cannot merge into mixed-revision working copy; try updating first", svn.ErrClientMergeUpdateRequired)
+			return svn.NewError(svn.ErrClientMergeUpdateRequired, "Cannot merge into mixed-revision working copy; try updating first")
 		}
 		return nil
 	})

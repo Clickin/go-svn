@@ -86,6 +86,7 @@ func (b binaryBlock) apply(src string) (string, error) {
 		return "", errPatchBinary
 	}
 	var out strings.Builder
+	out.Grow(int(size))
 	for r.Len() > 0 {
 		op, _ := r.ReadByte()
 		if op == 0 {

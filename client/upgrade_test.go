@@ -1,7 +1,6 @@
 package client_test
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -33,7 +32,7 @@ func TestUpgradeRejectsIncompleteSchema(t *testing.T) {
 	if err := handle.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := client.New(nil).Upgrade(context.Background(), root); !errors.Is(err, svn.ErrWCUpgradeRequired) {
+	if err := client.New(nil).Upgrade(t.Context(), root); !errors.Is(err, svn.ErrWCUpgradeRequired) {
 		t.Fatalf("Upgrade error = %v", err)
 	}
 }

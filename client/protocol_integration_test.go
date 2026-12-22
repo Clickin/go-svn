@@ -24,7 +24,7 @@ func TestProtocolClientOperations(t *testing.T) {
 	testutil.SkipUnlessIntegration(t)
 	t.Run("svn", func(t *testing.T) {
 		repositoryPath := filepath.Join(t.TempDir(), "repository")
-		if _, err := repos.Create(context.Background(), repositoryPath, repos.CreateOptions{}); err != nil {
+		if _, err := repos.Create(t.Context(), repositoryPath, repos.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		server := servers.StartSvnserve(t, repositoryPath, servers.SvnserveOptions{AnonymousAccess: servers.AccessWrite})
@@ -33,7 +33,7 @@ func TestProtocolClientOperations(t *testing.T) {
 	})
 	t.Run("dav", func(t *testing.T) {
 		root := t.TempDir()
-		if _, err := repos.Create(context.Background(), filepath.Join(root, "repository"), repos.CreateOptions{}); err != nil {
+		if _, err := repos.Create(t.Context(), filepath.Join(root, "repository"), repos.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 		server := servers.StartDockerServers(t, root, servers.DockerOptions{})
@@ -48,7 +48,7 @@ func TestProtocolClientOperations(t *testing.T) {
 
 func runProtocolClientOperations(t *testing.T, rootURL string, callbacks *ra.Callbacks) {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 	instance := client.New(callbacks)
 	revprops := func(message string) svn.Props {
 		return svn.Props{"svn:log": []byte(message)}

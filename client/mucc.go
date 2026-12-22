@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -65,7 +65,7 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 
 func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []Action, options MuccOptions, localPaths map[string]string) (*ra.CommitInfo, error) {
 	if len(actions) == 0 {
-		return nil, fmt.Errorf("%w: no repository actions", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "no repository actions")
 	}
 	session, err := client.openEditorSession(ctx, repositoryURL, actions[0].Path)
 	if err != nil {
@@ -92,7 +92,7 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 		action.Path = name
 		if action.Kind == ActionCopy {
 			if action.Source == "" || !action.Revision.IsValid() {
-				return nil, fmt.Errorf("%w: copy requires source and revision", svn.ErrIncorrectParams)
+				return nil, svn.NewError(svn.ErrIncorrectParams, "copy requires source and revision")
 			}
 		}
 		if grouped[name] == nil {
@@ -132,7 +132,7 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 		if rootNode := grouped[""]; rootNode != nil {
 			for _, action := range rootNode.actions {
 				if action.Kind != ActionSetProperty {
-					err = fmt.Errorf("%w: unsupported repository-root action %d", svn.ErrIncorrectParams, action.Kind)
+					err = svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unsupported repository-root action %d", action.Kind))
 					break
 				}
 				if err = directory.ChangeProp(ctx, action.PropertyName, action.PropertyValue); err != nil {
@@ -213,11 +213,11 @@ func repositoryActionPath(root, value string) (string, error) {
 	}
 	repository, err := url.Parse(root)
 	if err != nil || parsed.Scheme != repository.Scheme || parsed.Host != repository.Host {
-		return "", fmt.Errorf("%w: %s", svn.ErrRAIllegalURL, value)
+		return "", svn.NewError(svn.ErrRAIllegalURL, value)
 	}
 	rootPath := strings.TrimSuffix(repository.Path, "/")
 	if parsed.Path != rootPath && !strings.HasPrefix(parsed.Path, rootPath+"/") {
-		return "", fmt.Errorf("%w: %s", svn.ErrRAIllegalURL, value)
+		return "", svn.NewError(svn.ErrRAIllegalURL, value)
 	}
 	return strings.TrimPrefix(strings.TrimPrefix(parsed.Path, rootPath), "/"), nil
 }
@@ -227,7 +227,7 @@ func sortedMuccPaths(nodes map[string]*muccNode) []string {
 	for name := range nodes {
 		paths = append(paths, name)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	return paths
 }
 
@@ -241,7 +241,7 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 		switch action.Kind {
 		case ActionMkdir:
 			if directory != nil || file != nil {
-				return nil, fmt.Errorf("%w: duplicate add for %s", svn.ErrIncorrectParams, name)
+				return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("duplicate add for %s", name))
 			}
 			var err error
 			switch {
@@ -259,7 +259,7 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 			if file == nil {
 				var err error
 				if action.RequireNew && node.kind != svn.NodeNone {
-					return nil, fmt.Errorf("%w: %s already exists", svn.ErrFSAlreadyExists, name)
+					return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("%s already exists", name))
 				}
 				if node.kind == svn.NodeFile {
 					file, err = parent.OpenFile(ctx, name, base)
@@ -275,7 +275,7 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 			}
 		case ActionDelete:
 			if directory != nil || file != nil {
-				return nil, fmt.Errorf("%w: delete must precede other actions for %s", svn.ErrIncorrectParams, name)
+				return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("delete must precede other actions for %s", name))
 			}
 			if err := parent.DeleteEntry(ctx, name, action.Revision); err != nil {
 				return nil, err
@@ -305,7 +305,7 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 				case svn.NodeFile:
 					file, err = parent.OpenFile(ctx, name, base)
 				case svn.NodeNone, svn.NodeUnknown, svn.NodeSymlink:
-					return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
+					return nil, svn.NewError(svn.ErrFSNotFound, name)
 				}
 				if err != nil {
 					return nil, err
@@ -319,7 +319,7 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 				return nil, err
 			}
 		default:
-			return nil, fmt.Errorf("%w: unknown repository action %d", svn.ErrIncorrectParams, action.Kind)
+			return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unknown repository action %d", action.Kind))
 		}
 	}
 	if file != nil {
