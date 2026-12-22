@@ -357,7 +357,7 @@ func validWord(word string) bool {
 	}
 	for index := 1; index < len(word); index++ {
 		value := word[index]
-		if !isAlpha(value) && !(value >= '0' && value <= '9') && value != '-' {
+		if !isAlpha(value) && (value < '0' || value > '9') && value != '-' {
 			return false
 		}
 	}

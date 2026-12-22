@@ -209,7 +209,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 		configFile = filepath.Join(conf, "svnserve.conf")
 	}
 	data, err := diskConfig(configFile)
-	if err != nil && !(local && errors.Is(err, os.ErrNotExist)) {
+	if err != nil && (!local || !errors.Is(err, os.ErrNotExist)) {
 		return nil, err
 	}
 	defer data.release()
