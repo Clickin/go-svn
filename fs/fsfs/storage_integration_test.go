@@ -72,6 +72,7 @@ func loadDump(t *testing.T, dump *os.File, format int, compression fsfs.Compress
 }
 
 func TestStorageInterop(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("svnadmin"); err != nil {
 		t.Skip(err)
 	}
@@ -116,6 +117,7 @@ func revBytes(t *testing.T, r *repos.Repository) int64 {
 }
 
 func TestStorageSize(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("large dump")
 	}

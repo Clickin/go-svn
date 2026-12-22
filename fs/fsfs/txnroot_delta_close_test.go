@@ -9,6 +9,7 @@ import (
 )
 
 func TestTxnDeltaReportsSourceCloseError(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	defer testutil.Close(t, f)

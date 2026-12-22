@@ -6,6 +6,7 @@ import (
 )
 
 func TestGateReleased(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "lock")
 	if err := withWriteLock(t.Context(), p, func() error { return nil }); err != nil {
 		t.Fatal(err)

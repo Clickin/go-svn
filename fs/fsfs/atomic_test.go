@@ -9,6 +9,7 @@ import (
 )
 
 func TestAtomicReplacementMode(t *testing.T) {
+	t.Parallel()
 	p := filepath.Join(t.TempDir(), "file")
 	for _, write := range []func() error{
 		func() error { return writeHashAtomic(p, nil) },

@@ -94,6 +94,7 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 }
 
 func TestCommitConfiguredPages(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo := concurrentRepo(t).path
 	config := filepath.Join(repo, "db", "fsfs.conf")
@@ -157,6 +158,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 }
 
 func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	defer testutil.Close(t, f)
@@ -199,6 +201,7 @@ func TestTxnDeltaCleanupAndLazyChildren(t *testing.T) {
 }
 
 func TestIndexedConflicts(t *testing.T) {
+	t.Parallel()
 	local := map[string]fs.PathChange{"/a/b": {Kind: fs.ChangeDelete}, "/foo": {Kind: fs.ChangeModify, TextModified: true}}
 	parents := changedParents(local)
 	for _, tc := range []struct {

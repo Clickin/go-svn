@@ -8,6 +8,7 @@ import (
 )
 
 func TestCancelledTxnCleanup(t *testing.T) {
+	t.Parallel()
 	f := concurrentRepo(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

@@ -17,6 +17,7 @@ import (
 )
 
 func TestReferenceWorkingModel(t *testing.T) {
+	t.Parallel()
 	svnTool := requireTool(t, "svn")
 	svnadmin := requireTool(t, "svnadmin")
 	svnmucc := requireTool(t, "svnmucc")
@@ -251,6 +252,7 @@ func TestReferenceWorkingModel(t *testing.T) {
 }
 
 func TestReferenceWorkingTopologies(t *testing.T) {
+	t.Parallel()
 	svnTool := requireTool(t, "svn")
 	svnadmin := requireTool(t, "svnadmin")
 	svnmucc := requireTool(t, "svnmucc")
@@ -473,6 +475,7 @@ func TestReferenceWorkingTopologies(t *testing.T) {
 }
 
 func TestReferenceConflicts(t *testing.T) {
+	t.Parallel()
 	svnTool := requireTool(t, "svn")
 	svnadmin := requireTool(t, "svnadmin")
 	svnmucc := requireTool(t, "svnmucc")

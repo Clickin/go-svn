@@ -11,6 +11,7 @@ import (
 )
 
 func TestDigestIndex(t *testing.T) {
+	t.Parallel()
 	f := concurrentRepo(t)
 	ctx := t.Context()
 	txn, e := f.BeginTxn(ctx, 0)

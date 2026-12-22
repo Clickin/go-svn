@@ -12,6 +12,7 @@ import (
 )
 
 func TestWorkItemReferenceGrammar(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		item *skel.Node
 		want string
@@ -36,6 +37,7 @@ func TestWorkItemReferenceGrammar(t *testing.T) {
 }
 
 func TestWorkQueueReplayAndIdempotence(t *testing.T) {
+	t.Parallel()
 	database := createTestWorkingCopy(t)
 	defer database.Close()
 	root := database.RootPath()
@@ -71,6 +73,7 @@ func TestWorkQueueReplayAndIdempotence(t *testing.T) {
 }
 
 func TestWorkQueueDirectoryRemoveFailureRetained(t *testing.T) {
+	t.Parallel()
 	db := createTestWorkingCopy(t)
 	defer func() { _ = db.Close() }()
 	if _, err := db.Enqueue(t.Context(), DirectoryRemoveWork("invalid\x00name", false)); err != nil {
@@ -84,6 +87,7 @@ func TestWorkQueueDirectoryRemoveFailureRetained(t *testing.T) {
 }
 
 func TestWorkQueueFailureRetained(t *testing.T) {
+	t.Parallel()
 	database := createTestWorkingCopy(t)
 	defer database.Close()
 	if _, err := database.Enqueue(context.Background(), WorkItem("unknown-operation")); err != nil {
@@ -99,6 +103,7 @@ func TestWorkQueueFailureRetained(t *testing.T) {
 }
 
 func TestWorkQueueFileError(t *testing.T) {
+	t.Parallel()
 	database := createTestWorkingCopy(t)
 	defer func() { _ = database.Close() }()
 	if _, err := database.Enqueue(t.Context(), RecordFileInfoWork("missing")); err != nil {
@@ -111,6 +116,7 @@ func TestWorkQueueFileError(t *testing.T) {
 }
 
 func TestWorkQueueMalformedSkeleton(t *testing.T) {
+	t.Parallel()
 	database := createTestWorkingCopy(t)
 	defer func() { _ = database.Close() }()
 	if _, err := database.sql.ExecContext(t.Context(), `INSERT INTO WORK_QUEUE (work) VALUES (?)`, []byte("(")); err != nil {
@@ -123,6 +129,7 @@ func TestWorkQueueMalformedSkeleton(t *testing.T) {
 }
 
 func TestWorkQueueCrashResumeAfterReopen(t *testing.T) {
+	t.Parallel()
 	database := createTestWorkingCopy(t)
 	root := database.RootPath()
 	bundle := skel.NewList(DirectoryInstallWork("directory"), FileRemoveWork("already-missing"))
@@ -165,6 +172,7 @@ func createTestWorkingCopy(t *testing.T) *Database {
 }
 
 func TestResolveWorkPathRejectsSymlinkAncestor(t *testing.T) {
+	t.Parallel()
 	database := createTestWorkingCopy(t)
 	defer database.Close()
 	outside := t.TempDir()

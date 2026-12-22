@@ -9,6 +9,7 @@ import (
 )
 
 func TestWasmLock(t *testing.T) {
+	t.Parallel()
 	name := filepath.Join(t.TempDir(), "lock")
 	try := func() error {
 		return withKeyedLock(t.Context(), name, name, true, func() error { return nil })

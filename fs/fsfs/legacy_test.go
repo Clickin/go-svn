@@ -14,6 +14,7 @@ import (
 )
 
 func TestLegacyAllocation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: 1})
 	if err != nil {
@@ -66,6 +67,7 @@ func TestLegacyAllocation(t *testing.T) {
 }
 
 func TestLegacyChangedPathKinds(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: 3})
 	txnOK(t, err)
@@ -104,6 +106,7 @@ func TestLegacyChangedPathKinds(t *testing.T) {
 }
 
 func TestLegacyWrites(t *testing.T) {
+	t.Parallel()
 	for _, tool := range []string{"svnadmin", "svnmucc", "svnlook"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip(err)

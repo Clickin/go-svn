@@ -10,6 +10,7 @@ import (
 )
 
 func TestInterruptedLock(t *testing.T) {
+	t.Parallel()
 	n := 0
 	err := waitLock(func() error {
 		n++

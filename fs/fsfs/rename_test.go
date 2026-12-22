@@ -10,6 +10,7 @@ import (
 )
 
 func TestReplaceReadOnlyFile(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "file")
 	if err := os.WriteFile(path, []byte("old"), 0o444); err != nil {

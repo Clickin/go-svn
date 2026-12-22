@@ -19,6 +19,7 @@ import (
 )
 
 func TestCrawlSubtreeBeforeSibling(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo := inmem.NewRepository("memory://order", "uuid")
 	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{"A": inmem.Directory(map[string]*inmem.Node{"f": inmem.File(nil)}), "A-b": inmem.File(nil)})})
@@ -46,6 +47,7 @@ func TestCrawlSubtreeBeforeSibling(t *testing.T) {
 }
 
 func TestUpdatePathErrors(t *testing.T) {
+	t.Parallel()
 	db := createTestWorkingCopy(t)
 	defer func() { _ = db.Close() }()
 	opts := UpdateOptions{AddsAsModification: true}
@@ -65,6 +67,7 @@ func TestUpdatePathErrors(t *testing.T) {
 }
 
 func TestEmptyUpdateBumpsBase(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo := inmem.NewRepository("memory://bump", "uuid")
 	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
@@ -121,6 +124,7 @@ func TestEmptyUpdateBumpsBase(t *testing.T) {
 }
 
 func TestInMemorySparseCheckoutAndUpdate(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository := inmem.NewRepository("memory://wc-update", "wc-update-uuid")
 	repository.AddRevision(inmem.Revision{
@@ -188,6 +192,7 @@ func (failingReporterSession) DoSwitch(context.Context, svn.Revnum, string, svn.
 }
 
 func TestReporterSetupFailureRollsBackTransaction(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository := inmem.NewRepository("memory://reporter-failure", "uuid")
 	repository.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{"trunk": inmem.Directory(nil)})})
@@ -230,6 +235,7 @@ func TestReporterSetupFailureRollsBackTransaction(t *testing.T) {
 }
 
 func TestUpdateEntryMetadata(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	working := filepath.Join(t.TempDir(), "working")
 	db, err := Create(ctx, working, CreateOptions{RepositoryRoot: "memory://repository", RepositoryUUID: "uuid", Revision: 1, Depth: svn.DepthInfinity})
@@ -286,6 +292,7 @@ func TestUpdateEntryMetadata(t *testing.T) {
 }
 
 func TestServerExcludedSubtree(t *testing.T) {
+	t.Parallel()
 	db := createTestWorkingCopy(t)
 	defer db.Close()
 	ctx := t.Context()
@@ -330,6 +337,7 @@ func TestServerExcludedSubtree(t *testing.T) {
 }
 
 func TestUpdateEditorRejectsPathTraversal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	working := filepath.Join(t.TempDir(), "working")
 	database, err := Create(ctx, working, CreateOptions{RepositoryRoot: "memory://repository", RepositoryUUID: "uuid", RepositoryPath: "trunk", Revision: 1, Depth: svn.DepthInfinity})
@@ -363,6 +371,7 @@ func TestUpdateEditorRejectsPathTraversal(t *testing.T) {
 }
 
 func TestUpdateEditorRejectsBadResultChecksum(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	working := filepath.Join(t.TempDir(), "working")
 	database, err := Create(ctx, working, CreateOptions{RepositoryRoot: "memory://repository", RepositoryUUID: "uuid", RepositoryPath: "trunk", Revision: 0, Depth: svn.DepthInfinity})
@@ -401,6 +410,7 @@ func TestUpdateEditorRejectsBadResultChecksum(t *testing.T) {
 }
 
 func TestInMemoryCheckoutAndSetDepthMatrices(t *testing.T) {
+	t.Parallel()
 	repository := inmem.NewRepository("memory://wc-depths", "wc-depths-uuid")
 	repository.AddRevision(inmem.Revision{
 		Root: inmem.Directory(map[string]*inmem.Node{
@@ -509,6 +519,7 @@ func runSetDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 }
 
 func TestInMemoryUpdateDepthMatrix(t *testing.T) {
+	t.Parallel()
 	repository := inmem.NewRepository("memory://wc-update-depths", "wc-update-depths-uuid")
 	repository.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
 		"trunk": inmem.Directory(map[string]*inmem.Node{
@@ -540,6 +551,7 @@ func TestInMemoryUpdateDepthMatrix(t *testing.T) {
 }
 
 func TestLocalDepthMatrices(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
@@ -657,6 +669,7 @@ func runUpdateDepthMatrix(t *testing.T, open func(*testing.T) ra.Session) {
 }
 
 func TestInMemorySwitch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository := inmem.NewRepository("memory://wc-switch", "wc-switch-uuid")
 	repository.AddRevision(inmem.Revision{
@@ -734,6 +747,7 @@ func TestInMemorySwitch(t *testing.T) {
 }
 
 func TestInMemorySwitchDepthMatrix(t *testing.T) {
+	t.Parallel()
 	const rootURL = "memory://wc-switch-depths"
 	repository := inmem.NewRepository(rootURL, "wc-switch-depths-uuid")
 	repository.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
@@ -772,6 +786,7 @@ func switchMatrixTree(prefix string) *inmem.Node {
 }
 
 func TestLocalSwitchDepthMatrix(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
@@ -1016,6 +1031,7 @@ func runSwitchedUpdateDepthMatrix(t *testing.T, rootURL string, oldRevision, new
 }
 
 func TestLargeCheckoutAndAlternatingUpdates(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	ctx := context.Background()
@@ -1087,6 +1103,7 @@ func TestLargeCheckoutAndAlternatingUpdates(t *testing.T) {
 }
 
 func TestCheckoutAndUpdateReferenceCompatible(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
@@ -1189,6 +1206,7 @@ func TestCheckoutAndUpdateReferenceCompatible(t *testing.T) {
 }
 
 func TestSwitchPersistsRepositoryPath(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
@@ -1233,6 +1251,7 @@ func TestSwitchPersistsRepositoryPath(t *testing.T) {
 }
 
 func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
@@ -1316,6 +1335,7 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 }
 
 func TestUpdateTreeConflictReferenceCompatible(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
@@ -1392,6 +1412,7 @@ func TestUpdateTreeConflictReferenceCompatible(t *testing.T) {
 }
 
 func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
@@ -1646,6 +1667,7 @@ func TestUpdateIncomingDeletePreservesLocalEdit(t *testing.T) {
 }
 
 func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	ctx := context.Background()
@@ -1739,6 +1761,7 @@ func TestUpdateEditorUsesLocalCopySource(t *testing.T) {
 }
 
 func TestCheckoutRecordsExternalDefinitions(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	ctx := context.Background()
@@ -1815,6 +1838,7 @@ func (s *failingRestoreSession) Reparent(ctx context.Context, targetURL string) 
 }
 
 func TestUpdatePropagatesReparentRestoreError(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo := inmem.NewRepository("memory://restore", "uuid")
 	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{

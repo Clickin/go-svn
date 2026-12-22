@@ -10,6 +10,7 @@ import (
 )
 
 func TestRevisionPropsCorruptPack(t *testing.T) {
+	t.Parallel()
 	f, err := Open(t.Context(), extractFixture(t, 8))
 	txnOK(t, err)
 	defer func() { txnOK(t, f.Close()) }()

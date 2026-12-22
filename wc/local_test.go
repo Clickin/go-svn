@@ -13,6 +13,7 @@ import (
 )
 
 func TestMoveMixedRevisions(t *testing.T) {
+	t.Parallel()
 	db := createTestWorkingCopy(t)
 	defer db.Close()
 	src, dst := filepath.Join(db.RootPath(), "src"), filepath.Join(db.RootPath(), "dst")
@@ -37,6 +38,7 @@ VALUES (?, 'src', 0, '', ?, 'trunk/src', 1, 'normal','dir','infinity',X'2829'),
 }
 
 func TestLocalOperationsReferenceCompatible(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()

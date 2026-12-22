@@ -20,6 +20,7 @@ import (
 )
 
 func TestCommitEmptyPropertyChanges(t *testing.T) {
+	t.Parallel()
 	base, working := svn.Props{"old": nil}, svn.Props{"new": nil}
 	if propertyStatus(base, working) != StatusModified {
 		t.Error("empty property rename was not detected")
@@ -35,6 +36,7 @@ func TestCommitEmptyPropertyChanges(t *testing.T) {
 }
 
 func TestCommitErrorChain(t *testing.T) {
+	t.Parallel()
 	item := &Info{Path: "f", Kind: svn.NodeFile}
 	for _, code := range []svn.Code{svn.ErrFSConflict, svn.ErrRAOutOfDate, svn.ErrFSTxnOutOfDate} {
 		err := commitError(item, svn.NewError(code, "server error"))
@@ -49,6 +51,7 @@ func TestCommitErrorChain(t *testing.T) {
 }
 
 func TestCommitCopySourceURL(t *testing.T) {
+	t.Parallel()
 	db := &Database{repository: Repository{Root: "svn://h/r"}}
 	src := commitCopySource(db, &Info{Copied: true, CopyFromPath: "trunk/a b%20c", CopyFromRevision: 1})
 	if src == nil || src.Path != "svn://h/r/trunk/a%20b%2520c" {
@@ -57,6 +60,7 @@ func TestCommitCopySourceURL(t *testing.T) {
 }
 
 func TestCommitInMemoryRoundTrip(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	repository := inmem.NewRepository("memory://wc-commit", "wc-commit-uuid")
 	repository.AddRevision(inmem.Revision{
@@ -220,6 +224,7 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 }
 
 func TestCommitDepthMatrixInMemory(t *testing.T) {
+	t.Parallel()
 	repository := inmem.NewRepository("memory://wc-commit-depths", "wc-commit-depths-uuid")
 	repository.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
 		"trunk": inmem.Directory(map[string]*inmem.Node{
@@ -238,6 +243,7 @@ func TestCommitDepthMatrixInMemory(t *testing.T) {
 }
 
 func TestCommitDepthMatrixLocal(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
@@ -845,6 +851,7 @@ func assertRepositoryFile(t *testing.T, ctx context.Context, session ra.Session,
 }
 
 func TestCommitWorkingCopyRoundTrip(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	root := t.TempDir()
@@ -1147,6 +1154,7 @@ func TestCommitWorkingCopyRoundTrip(t *testing.T) {
 }
 
 func TestCommitChangelistFiltering(t *testing.T) {
+	t.Parallel()
 	svnadmin := requireTool(t, "svnadmin")
 	svnTool := requireTool(t, "svn")
 	ctx := context.Background()

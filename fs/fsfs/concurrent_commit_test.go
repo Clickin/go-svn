@@ -35,6 +35,7 @@ func runConcurrent(n int, worker func(int)) {
 }
 
 func TestConcurrentInProcessCommits(t *testing.T) {
+	t.Parallel()
 	t.Run("shared-handle", func(t *testing.T) { concurrentCommits(t, false) })
 	t.Run("separate-handles", func(t *testing.T) { concurrentCommits(t, true) })
 }
@@ -117,6 +118,7 @@ func concurrentCommits(t *testing.T, separate bool) {
 }
 
 func TestConcurrentBeginTxnNamesAreUnique(t *testing.T) {
+	t.Parallel()
 	filesystem := concurrentRepo(t)
 	var names sync.Map
 	runConcurrent(32, func(int) {
@@ -130,6 +132,7 @@ func TestConcurrentBeginTxnNamesAreUnique(t *testing.T) {
 }
 
 func TestWriteLockWaitHonoursContext(t *testing.T) {
+	t.Parallel()
 	filesystem := concurrentRepo(t)
 	err := filesystem.withDBLock(t.Context(), "write-lock", func() error {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)

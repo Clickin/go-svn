@@ -9,6 +9,7 @@ import (
 )
 
 func TestRevisionPermissions(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	for i, mode := range []os.FileMode{0o660, 0o440} {
@@ -40,6 +41,7 @@ func TestRevisionPermissions(t *testing.T) {
 }
 
 func TestCommitPublication(t *testing.T) {
+	t.Parallel()
 	for _, phase := range []string{"before", "after"} {
 		t.Run(phase, func(t *testing.T) {
 			ctx := t.Context()

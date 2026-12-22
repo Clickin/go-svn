@@ -18,6 +18,7 @@ import (
 )
 
 func TestProtoStorage(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	txn, err := f.BeginTxn(ctx, 0)
@@ -74,6 +75,7 @@ func TestProtoStorage(t *testing.T) {
 }
 
 func TestInterruptedProtoWrite(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	txn, err := f.BeginTxn(ctx, 0)
@@ -108,6 +110,7 @@ func TestInterruptedProtoWrite(t *testing.T) {
 }
 
 func TestStorageConfig(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	for _, linear := range []int{1, 3, 16} {
 		t.Run(fmt.Sprint(linear), func(t *testing.T) {
@@ -184,6 +187,7 @@ func (z *zeroStream) Read(p []byte) (int, error) {
 }
 
 func TestStorageScale(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("large commits")
 	}

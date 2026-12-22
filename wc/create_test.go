@@ -11,6 +11,7 @@ import (
 )
 
 func TestCreateReferenceCompatibleWorkingCopy(t *testing.T) {
+	t.Parallel()
 	svnTool := requireTool(t, "svn")
 	root := filepath.Join(t.TempDir(), "working")
 	database, err := Create(context.Background(), root, CreateOptions{

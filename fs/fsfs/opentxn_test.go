@@ -50,6 +50,7 @@ func txnTool(t *testing.T, cmd string, args ...string) string {
 }
 
 func TestOpenTxn(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	var want string
 	var rev []byte
@@ -117,6 +118,7 @@ func TestOpenTxn(t *testing.T) {
 }
 
 func TestOpenTxnNestedCopies(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	type revision struct {
 		ids, dump string
@@ -189,6 +191,7 @@ func TestOpenTxnNestedCopies(t *testing.T) {
 }
 
 func TestOpenTxnWriters(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	if repo := os.Getenv("GO_SVN_TEST_BUSY_REPO"); repo != "" {
 		f, err := Open(ctx, repo)
@@ -258,6 +261,7 @@ func TestOpenTxnWriters(t *testing.T) {
 }
 
 func TestOpenTxnMissingNextIDs(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	tx, err := f.BeginTxn(ctx, 0)
@@ -271,6 +275,7 @@ func TestOpenTxnMissingNextIDs(t *testing.T) {
 }
 
 func TestOpenTxnInterruptedProto(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	tx, err := f.BeginTxn(ctx, 0)
@@ -295,6 +300,7 @@ func TestOpenTxnInterruptedProto(t *testing.T) {
 }
 
 func TestOpenTxnPhysical(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repo := filepath.Join(t.TempDir(), "repo")
 	f, err := Create(ctx, repo, CreateOptions{Format: 6})
@@ -320,6 +326,7 @@ func TestOpenTxnPhysical(t *testing.T) {
 }
 
 func TestOpenTxnApache(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	repo := filepath.Join(dir, "repo")

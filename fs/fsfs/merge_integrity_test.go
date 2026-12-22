@@ -10,6 +10,7 @@ import (
 )
 
 func TestConcurrentDeleteReplaceCopy(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	seed, err := f.BeginTxn(ctx, 0)

@@ -14,6 +14,7 @@ import (
 )
 
 func TestApachePermanentIDs(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	fs := concurrentRepo(t)
 	// The tree is flat; only the copy retains an earlier node ID.
@@ -82,6 +83,7 @@ func TestApachePermanentIDs(t *testing.T) {
 }
 
 func TestMergeApacheRevision(t *testing.T) {
+	t.Parallel()
 	for _, tool := range []string{"svnadmin", "svn"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip(tool + " not on PATH")

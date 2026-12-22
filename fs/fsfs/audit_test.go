@@ -18,6 +18,7 @@ import (
 )
 
 func TestOpenMetadataAndConfig(t *testing.T) {
+	t.Parallel()
 	repository := extractFixture(t, 8)
 	configuration := []byte("[caches]\nfail-stop = yes\n[deltification]\ncompression = zlib-9\n[io]\nblock-size = 32\nl2p-page-size = 4096\np2l-page-size = 512\n")
 	if err := os.WriteFile(filepath.Join(repository, "db", "fsfs.conf"), configuration, 0o644); err != nil {
@@ -43,6 +44,7 @@ func TestOpenMetadataAndConfig(t *testing.T) {
 }
 
 func TestOpenRejectsMalformedMetadata(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		file string
@@ -73,6 +75,7 @@ func TestOpenRejectsMalformedMetadata(t *testing.T) {
 }
 
 func TestLogicalIndexCorruption(t *testing.T) {
+	t.Parallel()
 	filesystem, err := Open(t.Context(), extractFixture(t, 8))
 	if err != nil {
 		t.Fatal(err)
@@ -99,6 +102,7 @@ func TestLogicalIndexCorruption(t *testing.T) {
 }
 
 func TestLogicalIndexesForEveryFixtureRevision(t *testing.T) {
+	t.Parallel()
 	for _, format := range []int{7, 8} {
 		t.Run(fmt.Sprint(format), func(t *testing.T) {
 			filesystem, err := Open(t.Context(), extractFixture(t, format))
@@ -127,6 +131,7 @@ func TestLogicalIndexesForEveryFixtureRevision(t *testing.T) {
 }
 
 func TestMissingFSFSFormatMeansFormatOne(t *testing.T) {
+	t.Parallel()
 	repository := extractFixture(t, 1)
 	name := filepath.Join(repository, "db", "format")
 	if err := os.Remove(name); err != nil {
@@ -145,6 +150,7 @@ func TestMissingFSFSFormatMeansFormatOne(t *testing.T) {
 }
 
 func TestNodeOriginMatchesOldestHistory(t *testing.T) {
+	t.Parallel()
 	filesystem, err := Open(t.Context(), extractFixture(t, 8))
 	if err != nil {
 		t.Fatal(err)
@@ -167,6 +173,7 @@ func TestNodeOriginMatchesOldestHistory(t *testing.T) {
 }
 
 func TestReadLocks(t *testing.T) {
+	t.Parallel()
 	repository := extractFixture(t, 8)
 	filesystem, err := Open(t.Context(), repository)
 	if err != nil {
@@ -212,6 +219,7 @@ func writeTestLock(t *testing.T, filesystem *FS, lock svn.Lock) {
 }
 
 func TestLowLevelParserGoldens(t *testing.T) {
+	t.Parallel()
 	if id, err := ParseID("1.0.r2/3"); err != nil || id.String() != "1.0.r2/3" {
 		t.Fatalf("ID = %v, error = %v", id, err)
 	}
@@ -225,6 +233,7 @@ func TestLowLevelParserGoldens(t *testing.T) {
 }
 
 func TestFNV1a32x4Reader(t *testing.T) {
+	t.Parallel()
 	for length := 0; length < 200000; length = length*2 + 1 {
 		data := bytes.Repeat([]byte{0, 1, 2, 3, 4, 5, 6}, (length+6)/7)[:length]
 		got, err := fnv1a32x4Reader(bytes.NewReader(data), 0, int64(len(data)))
@@ -238,6 +247,7 @@ func TestFNV1a32x4Reader(t *testing.T) {
 }
 
 func TestLogicalIndexCacheIsBounded(t *testing.T) {
+	t.Parallel()
 	cache := readCache[string, int]{budget: 2}
 	cache.put("one", 0, 1)
 	cache.put("two", 0, 1)

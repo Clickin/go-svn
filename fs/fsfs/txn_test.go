@@ -33,6 +33,7 @@ func abortTestTxn(t testing.TB, txn fs.Txn) {
 }
 
 func TestTransactionLifecycleWithSVNAdmin(t *testing.T) {
+	t.Parallel()
 	svnadmin, err := exec.LookPath("svnadmin")
 	if err != nil {
 		t.Skip("svnadmin is not installed")
@@ -76,6 +77,7 @@ func TestTransactionLifecycleWithSVNAdmin(t *testing.T) {
 }
 
 func TestLiveTransactionWithSVNLook(t *testing.T) {
+	t.Parallel()
 	svnlook, err := exec.LookPath("svnlook")
 	if err != nil {
 		t.Skip("svnlook is not installed")
@@ -119,6 +121,7 @@ func TestLiveTransactionWithSVNLook(t *testing.T) {
 }
 
 func TestConcurrentTransactionMergeAndConflict(t *testing.T) {
+	t.Parallel()
 	repositoryPath := filepath.Join(t.TempDir(), "repository")
 	filesystem, err := Create(t.Context(), repositoryPath, CreateOptions{Format: 8})
 	if err != nil {
@@ -207,6 +210,7 @@ func TestConcurrentTransactionMergeAndConflict(t *testing.T) {
 }
 
 func TestCommitLogicalRevisionWithSVNAdmin(t *testing.T) {
+	t.Parallel()
 	svnadmin, err := exec.LookPath("svnadmin")
 	if err != nil {
 		t.Skip("svnadmin is not installed")
@@ -316,6 +320,7 @@ func TestCommitLogicalRevisionWithSVNAdmin(t *testing.T) {
 }
 
 func TestCommitPhysicalRevisionWithSVNAdmin(t *testing.T) {
+	t.Parallel()
 	svnadmin, err := exec.LookPath("svnadmin")
 	if err != nil {
 		t.Skip("svnadmin is not installed")

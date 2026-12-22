@@ -8,6 +8,7 @@ import (
 )
 
 func TestParseExternals(t *testing.T) {
+	t.Parallel()
 	definitions, err := ParseExternals(`# comment
 -r 7 ^/libs/core@9 "vendor/core lib"
 legacy -r8 ../legacy@10
@@ -50,6 +51,7 @@ func mustRevision(t *testing.T, value string) svn.Revision {
 }
 
 func TestParseExternalsRejectsInvalidDefinitions(t *testing.T) {
+	t.Parallel()
 	for _, value := range []string{"^/remote", "^/remote ../escape", "^/remote a/../b", `^/remote "unterminated`, "-r nope ^/remote local", "http://example.com/ http://example.com/", "http://example.com/ -r1 foo", "-r1 foo http://example.com/"} {
 		if _, err := ParseExternals(value); err == nil {
 			t.Errorf("ParseExternals(%q) succeeded", value)
@@ -58,6 +60,7 @@ func TestParseExternalsRejectsInvalidDefinitions(t *testing.T) {
 }
 
 func TestRecordUpdateExternalsKeepsRegistrationsOnParseError(t *testing.T) {
+	t.Parallel()
 	db := createTestWorkingCopy(t)
 	defer func() { _ = db.Close() }()
 	ctx := t.Context()

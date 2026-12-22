@@ -10,6 +10,7 @@ import (
 )
 
 func TestWriteLockExcludesAPR(t *testing.T) {
+	t.Parallel()
 	name := filepath.Join(t.TempDir(), "write-lock")
 	err := withWriteLock(t.Context(), name, func() error {
 		other, err := os.OpenFile(name, os.O_RDWR, 0) //nolint:gosec // Fixed lock name inside t.TempDir().

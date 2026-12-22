@@ -69,6 +69,7 @@ func cacheNode(t *testing.T, f *FS, rev svn.Revnum, p string) NodeRevision {
 }
 
 func TestRepSharing(t *testing.T) {
+	t.Parallel()
 	f := concurrentRepo(t)
 	data := make([]byte, 256<<10)
 	_, _ = rand.NewChaCha8([32]byte{42}).Read(data)
@@ -98,6 +99,7 @@ func TestRepSharing(t *testing.T) {
 }
 
 func TestRepCacheRows(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	for _, format := range []int{6, 7, 8} {
 		t.Run(fmt.Sprint(format), func(t *testing.T) {
@@ -157,6 +159,7 @@ func TestRepCacheRows(t *testing.T) {
 }
 
 func TestRepCacheLifetime(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	path := filepath.Join(f.path, "db", "rep-cache.db")
@@ -206,6 +209,7 @@ func TestRepCacheLifetime(t *testing.T) {
 }
 
 func TestRepCachePublication(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f := concurrentRepo(t)
 	tx, err := f.BeginTxn(ctx, 0)
@@ -263,6 +267,7 @@ func TestRepCachePublication(t *testing.T) {
 }
 
 func TestRepCacheFailedRollback(t *testing.T) {
+	t.Parallel()
 	f := concurrentRepo(t)
 	defer testutil.Close(t, f)
 	ctx := t.Context()
@@ -282,6 +287,7 @@ func TestRepCacheFailedRollback(t *testing.T) {
 }
 
 func TestRepCacheConcurrentApache(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("svnmucc"); err != nil {
 		t.Skip(err)
 	}
@@ -333,6 +339,7 @@ func TestRepCacheConcurrentApache(t *testing.T) {
 }
 
 func TestRepSharingDisabled(t *testing.T) {
+	t.Parallel()
 	if defaultConfig(3).EnableRepSharing {
 		t.Error("format 3 must not use rep sharing")
 	}
@@ -369,6 +376,7 @@ var (
 )
 
 func TestRepCacheCustomDriver(t *testing.T) {
+	t.Parallel()
 	const customName = "sqlite-custom-repcache-test"
 	customDriverOnce.Do(func() {
 		db, err := sql.Open("sqlite", ":memory:")

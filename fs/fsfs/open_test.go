@@ -17,6 +17,7 @@ import (
 )
 
 func TestOpenInvalidRepositoryFormatNumber(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "format")
 	if err := os.WriteFile(path, []byte("invalid\n"), 0o600); err != nil {
@@ -29,6 +30,7 @@ func TestOpenInvalidRepositoryFormatNumber(t *testing.T) {
 }
 
 func TestOpenFixtureFormats(t *testing.T) {
+	t.Parallel()
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
 			repository := extractFixture(t, number)
@@ -54,6 +56,7 @@ func TestOpenFixtureFormats(t *testing.T) {
 }
 
 func TestRevisionRootsInFixtureFormats(t *testing.T) {
+	t.Parallel()
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
 			filesystem, err := Open(t.Context(), extractFixture(t, number))
@@ -75,6 +78,7 @@ func TestRevisionRootsInFixtureFormats(t *testing.T) {
 }
 
 func TestReadTreesInFixtureFormats(t *testing.T) {
+	t.Parallel()
 	wantReadme := []byte("go-svn fixture\nsecond line\n")
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
@@ -134,6 +138,7 @@ func TestReadTreesInFixtureFormats(t *testing.T) {
 }
 
 func TestRevisionPropsErrorChain(t *testing.T) {
+	t.Parallel()
 	f := concurrentRepo(t)
 	defer func() { txnOK(t, f.Close()) }()
 	name, _, err := f.revpropPath(0)
@@ -151,6 +156,7 @@ func TestRevisionPropsErrorChain(t *testing.T) {
 }
 
 func TestRevisionPropsInFixtureFormats(t *testing.T) {
+	t.Parallel()
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
 		t.Run(strconv.Itoa(number), func(t *testing.T) {
 			filesystem, err := Open(t.Context(), extractFixture(t, number))
@@ -228,6 +234,7 @@ func extractFixture(t *testing.T, number int) string {
 }
 
 func TestOpenWithCacheReusesRepoMetadataAndDetectsChanges(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "repo")
 	created, err := Create(t.Context(), dir, CreateOptions{Format: 8})
 	if err != nil {

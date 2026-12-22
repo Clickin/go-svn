@@ -14,6 +14,7 @@ import (
 )
 
 func TestFormat32StatusWithoutPristineFile(t *testing.T) {
+	t.Parallel()
 	database := createTestWorkingCopy(t)
 	root := database.RootPath()
 	file := filepath.Join(root, "file")
@@ -57,6 +58,7 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 }
 
 func TestDamagedDatabase(t *testing.T) {
+	t.Parallel()
 	for name, code := range map[string]svn.Code{"missing": svn.ErrWCCorrupt, "corrupt": svn.ErrWCCorrupt, "empty": svn.ErrSQLiteError} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
@@ -84,6 +86,7 @@ func TestDamagedDatabase(t *testing.T) {
 }
 
 func TestCleanupLocked(t *testing.T) {
+	t.Parallel()
 	ctx, root := t.Context(), t.TempDir()
 	db, err := Create(ctx, root, CreateOptions{RepositoryRoot: "file:///repo", RepositoryUUID: "uuid"})
 	if err != nil {
@@ -106,6 +109,7 @@ func TestCleanupLocked(t *testing.T) {
 }
 
 func TestSQLiteDSNForWindowsDrive(t *testing.T) {
+	t.Parallel()
 	got := sqliteDSNForOS(`C:\Users\runner\working\.svn\wc.db`, "rwc", "windows")
 	if got != "file:///C:/Users/runner/working/.svn/wc.db?mode=rwc" {
 		t.Fatalf("DSN = %q", got)
@@ -113,6 +117,7 @@ func TestSQLiteDSNForWindowsDrive(t *testing.T) {
 }
 
 func TestOpenDatabaseFormat(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		format int
 		want   error
@@ -142,6 +147,7 @@ func TestOpenDatabaseFormat(t *testing.T) {
 }
 
 func TestOpenDatabaseFormat32Writable(t *testing.T) {
+	t.Parallel()
 	databasePath := filepath.Join(t.TempDir(), "wc.db")
 	handle, err := sql.Open("sqlite", databasePath)
 	if err != nil {
@@ -166,6 +172,7 @@ func TestOpenDatabaseFormat32Writable(t *testing.T) {
 }
 
 func TestOpenReferenceWorkingCopy(t *testing.T) {
+	t.Parallel()
 	svn, err := exec.LookPath("svn")
 	if err != nil {
 		t.Skip("svn is not installed")

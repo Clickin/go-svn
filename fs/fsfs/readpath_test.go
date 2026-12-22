@@ -86,6 +86,7 @@ func BenchmarkCheckout(b *testing.B) {
 }
 
 func TestSharedReadCaches(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	cfg := DefaultCacheConfig()
 	cfg.BlockRead = true
@@ -192,6 +193,7 @@ func TestCheckoutReusesIndex(t *testing.T) {
 }
 
 func TestReadRangeTruncatedRevision(t *testing.T) {
+	t.Parallel()
 	f := checkoutRepo(t, 1)
 	file, _, err := f.openRevisionData(t.Context(), 1)
 	if err != nil {
@@ -207,6 +209,7 @@ func TestReadRangeTruncatedRevision(t *testing.T) {
 }
 
 func TestReplacedRevisionInvalidatesIndex(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
 	if err != nil {
@@ -242,6 +245,7 @@ func TestReplacedRevisionInvalidatesIndex(t *testing.T) {
 }
 
 func TestVerifyItemAgainstSVNAdmin(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("svnadmin"); err != nil {
 		t.Skip(err)
 	}

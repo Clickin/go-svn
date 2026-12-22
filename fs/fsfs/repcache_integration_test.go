@@ -16,6 +16,7 @@ import (
 )
 
 func TestRepCacheInterop(t *testing.T) {
+	t.Parallel()
 	for _, tool := range []string{"svnadmin", "svnmucc"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skip(err)

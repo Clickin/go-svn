@@ -7,6 +7,7 @@ import (
 )
 
 func TestConflictPathSkipsNonStructuralAncestors(t *testing.T) {
+	t.Parallel()
 	local := map[string]fs.PathChange{
 		"/a":     {Kind: fs.ChangeReplace},
 		"/a/b":   {Kind: fs.ChangeModify},

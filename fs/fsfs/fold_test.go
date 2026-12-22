@@ -8,6 +8,7 @@ import (
 )
 
 func TestFoldChanges(t *testing.T) {
+	t.Parallel()
 	r := TxnRoot{transaction: &Transaction{changes: map[string]fsapi.PathChange{}}}
 	add := func(p string, k fsapi.ChangeKind, n svn.NodeKind, text, props bool) {
 		r.recordChange(p, k, n, text, props, "", svn.InvalidRevnum)

@@ -7,6 +7,7 @@ import (
 )
 
 func TestParseChangesSpaces(t *testing.T) {
+	t.Parallel()
 	for prefix, kind := range map[string]svn.NodeKind{
 		"add true false":           svn.NodeUnknown,
 		"add-dir false true":       svn.NodeDir,

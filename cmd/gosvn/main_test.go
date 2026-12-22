@@ -423,8 +423,9 @@ func TestCLIMergedLog(t *testing.T) {
 	}
 }
 
-func TestCLIUpdateAddCopy(t *testing.T) {
-	ctx := context.Background()
+func seedUpdateAddCopyRepo(t *testing.T) string {
+	t.Helper()
+	ctx := t.Context()
 	repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -449,7 +450,24 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	write := func(p, s string) {
+	return url
+}
+
+func TestCLIUpdateAddCopy(t *testing.T) {
+	seedURL := seedUpdateAddCopyRepo(t)
+	mutatesRepo := map[string]bool{
+		"importRules":  true,
+		"shallowCopy":  true,
+		"staleLock":    true,
+		"switchCommit": true,
+		"mixedCopy":    true,
+		"nestedAdd":    true,
+		"replaceTree":  true,
+		"mixed":        true,
+		"snapshot":     true,
+		"history":      true,
+	}
+	writeFile := func(t *testing.T, p, s string) {
 		t.Helper()
 		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
 			t.Fatal(err)
@@ -457,6 +475,15 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 	}
 	for _, test := range []string{"safeCrop", "targetDelete", "logPeg", "logPaths", "relativeProps", "summaryWC", "recheckout", "pegCheckout", "mkdirPeg", "propChecks", "legacyExternal", "forceUpdate", "summary", "logEnd", "inherit", "ignoredTarget", "subdir", "sticky", "staleLock", "partial", "mixedCopy", "infoWC", "exclude", "nestedAdd", "obstruct", "missing", "noop", "restore", "ignore", "columns", "replace", "force", "peg", "multi", "snapshot", "history", "mixed", "move", "external", "replaceTree", "shadow", "bothDelete", "switchCommit", "shallowCopy", "copyDelete", "propPeg", "reverseElide", "nestedWarning", "externalSummary", "importRules", "exportVersioned", "logValidation", "commitLock"} {
 		t.Run(test, func(t *testing.T) {
+			if test != "relativeProps" && test != "subdir" {
+				t.Parallel()
+			}
+			ctx := t.Context()
+			url := seedURL
+			if mutatesRepo[test] {
+				url = seedUpdateAddCopyRepo(t)
+			}
+			write := func(p, s string) { writeFile(t, p, s) }
 			w := filepath.Join(t.TempDir(), "wc")
 			runCLI(t, "co", "-r1", url, w)
 			src := filepath.Join(w, "src")

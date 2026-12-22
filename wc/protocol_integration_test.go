@@ -20,6 +20,7 @@ import (
 )
 
 func TestProtocolWorkingCopyMatrices(t *testing.T) {
+	t.Parallel()
 	testutil.SkipUnlessIntegration(t)
 	t.Run("svn", func(t *testing.T) {
 		t.Run("depth", func(t *testing.T) {

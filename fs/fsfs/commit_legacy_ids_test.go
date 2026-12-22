@@ -9,6 +9,7 @@ import (
 )
 
 func TestCommitRejectsNegativeLegacyCounter(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: 1})
 	txnOK(t, err)

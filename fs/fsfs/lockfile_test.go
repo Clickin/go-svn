@@ -12,6 +12,7 @@ import (
 )
 
 func TestReadLockFileTruncatedHash(t *testing.T) {
+	t.Parallel()
 	name := filepath.Join(t.TempDir(), "lock")
 	if err := os.WriteFile(name, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -23,6 +24,7 @@ func TestReadLockFileTruncatedHash(t *testing.T) {
 }
 
 func TestWithWriteLockSerializes(t *testing.T) {
+	t.Parallel()
 	name := filepath.Join(t.TempDir(), "write-lock")
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -66,6 +68,7 @@ func TestWithWriteLockSerializes(t *testing.T) {
 }
 
 func TestWithWriteLockRejectsCancelledContext(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	called := false

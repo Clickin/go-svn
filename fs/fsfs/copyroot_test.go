@@ -8,6 +8,7 @@ import (
 )
 
 func TestCopyRootDefault(t *testing.T) {
+	t.Parallel()
 	base, err := parseNodeRevision([]byte("id: 1-1.0-2.r2/3\ntype: dir\ncpath: /branch\n\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -32,6 +33,7 @@ func TestCopyRootDefault(t *testing.T) {
 }
 
 func TestClosestCopyNewChildren(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	store := concurrentRepo(t)
 	check := func(err error) {

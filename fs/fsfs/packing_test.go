@@ -15,6 +15,7 @@ import (
 )
 
 func TestExternalPack(t *testing.T) {
+	t.Parallel()
 	if _, e := exec.LookPath("svnadmin"); e != nil {
 		t.Skip(e)
 	}
@@ -130,6 +131,7 @@ func TestExternalPack(t *testing.T) {
 }
 
 func TestUUIDWriteLock(t *testing.T) {
+	t.Parallel()
 	f := concurrentRepo(t)
 	err := f.withDBLock(t.Context(), "write-lock", func() error {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
