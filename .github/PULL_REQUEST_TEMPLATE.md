@@ -1,10 +1,10 @@
 ## Objective
 
-<!-- Required: State the objective this PR tries to achieve (as short or long as needed) so the code changes can be verified against it — e.g. bug fix, feature, maintainability, code quality, testability, performance (CPU/RSS/heap/GC), scalability (concurrency/coalescing/caching), modernization, security, or cleaner lifecycle (context/cleanup). -->
+<!-- Required: State the objective this PR tries to achieve (as short or long as needed) so the code changes can be verified against it — e.g. bug fix, feature, Apache SVN compatibility/interop, maintainability, code quality, testability, performance (CPU/RSS/heap/GC), scalability (concurrency/coalescing/caching), modernization, security, cleaner lifecycle (context/cleanup), portability, observability, or documentation/tooling. -->
 
 ## Summary
 
-<!-- Briefly describe what this PR changes and how it meets the objective. -->
+<!-- Briefly describe what this PR changes, how it meets the objective, and any exported API changes. -->
 
 ## Related Issues
 
