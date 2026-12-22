@@ -6,6 +6,7 @@ on:
   pull_request:
   schedule:
     - cron: "23 2 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -70,11 +71,18 @@ jobs:
       - run: go vet ./...
       - run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
       - run: staticcheck ./...
-      - name: golangci-lint
+      - name: golangci-lint (PR / push diff)
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
         uses: golangci/golangci-lint-action@v9
         with:
           version: v2.15.0
           only-new-issues: true
+      - name: golangci-lint (scheduled / manual check)
+        if: github.event_name != 'push' && github.event_name != 'pull_request'
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.15.0
+          args: --new-from-rev=HEAD~1
 
   vulnerability-scan:
     name: Vulnerability scan
