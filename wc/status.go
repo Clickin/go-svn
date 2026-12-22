@@ -219,18 +219,18 @@ func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRe
 		depth = svn.DepthInfinity
 	}
 	locks, err := options.Session.GetLocks(ctx, target, depth)
-	if err != nil {
+	if err != nil || len(locks) == 0 {
 		return err
 	}
+	locksByPath := make(map[string]*svn.Lock, len(locks))
 	for _, lock := range locks {
-		if lock == nil {
-			continue
+		if lock != nil {
+			locksByPath[strings.TrimPrefix(lock.Path, "/")] = lock
 		}
-		repositoryPath := strings.TrimPrefix(lock.Path, "/")
-		for _, status := range statuses {
-			if status.RepositoryPath == repositoryPath {
-				status.RepositoryLock = lock
-			}
+	}
+	for _, status := range statuses {
+		if lock, ok := locksByPath[status.RepositoryPath]; ok {
+			status.RepositoryLock = lock
 		}
 	}
 	return nil
