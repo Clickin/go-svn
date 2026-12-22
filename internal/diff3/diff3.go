@@ -2,6 +2,8 @@ package diff3
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"slices"
 
 	"github.com/otuschhoff/go-svn/internal/diff"
@@ -51,80 +53,113 @@ const (
 
 // Select conflicting hunks before rendering markers: a side may lack a final newline.
 func MergeWithFavor(base, mine, theirs []byte, mineLabel, oldLabel, newLabel string, options diff.Options, favor Favor) Result {
+	res, _ := MergeWithFavorContext(context.Background(), base, mine, theirs, mineLabel, oldLabel, newLabel, options, favor)
+	return res
+}
+
+// MergeWithFavorContext performs a 3-way merge honoring ctx cancellation.
+func MergeWithFavorContext(ctx context.Context, base, mine, theirs []byte, mineLabel, oldLabel, newLabel string, options diff.Options, favor Favor) (Result, error) {
 	baseLines := diff.Lines(base)
 	var local []string
 	if options.IgnoreSpaceChange || options.IgnoreAllSpace || options.IgnoreEOL {
 		local = diff.Lines(mine)
 	}
-	mineHunks := differences(base, mine, options, baseLines, local)
-	theirHunks := differences(base, theirs, options, nil, nil)
+	mineHunks, err := differences(ctx, base, mine, options, baseLines, local)
+	if err != nil {
+		return Result{}, err
+	}
+	theirHunks, err := differences(ctx, base, theirs, options, nil, nil)
+	if err != nil {
+		return Result{}, err
+	}
+	return mergeHunks(baseLines, mineHunks, theirHunks, mineLabel, oldLabel, newLabel, favor), nil
+}
+
+func mergeHunks(baseLines []string, mineHunks, theirHunks []hunk, mineLabel, oldLabel, newLabel string, favor Favor) Result {
 	var output bytes.Buffer
 	position, mineIndex, theirIndex := 0, 0, 0
 	conflicted := false
 	for mineIndex < len(mineHunks) || theirIndex < len(theirHunks) {
-		next := len(baseLines)
-		if mineIndex < len(mineHunks) && mineHunks[mineIndex].start < next {
-			next = mineHunks[mineIndex].start
-		}
-		if theirIndex < len(theirHunks) && theirHunks[theirIndex].start < next {
-			next = theirHunks[theirIndex].start
-		}
+		next := nextHunkStart(len(baseLines), mineHunks, mineIndex, theirHunks, theirIndex)
 		writeLines(&output, baseLines[position:next])
-		end := next
-		mineEnd, theirEnd := mineIndex, theirIndex
-		for {
-			changed := false
-			for mineEnd < len(mineHunks) && touches(mineHunks[mineEnd], next, end) {
-				if mineHunks[mineEnd].end > end {
-					end = mineHunks[mineEnd].end
-				}
-				mineEnd++
-				changed = true
-			}
-			for theirEnd < len(theirHunks) && touches(theirHunks[theirEnd], next, end) {
-				if theirHunks[theirEnd].end > end {
-					end = theirHunks[theirEnd].end
-				}
-				theirEnd++
-				changed = true
-			}
-			if !changed {
-				break
-			}
-		}
+		end, mineEnd, theirEnd := advanceTouchingHunks(next, mineHunks, mineIndex, theirHunks, theirIndex)
 		mineChanged := mineEnd > mineIndex
 		theirsChanged := theirEnd > theirIndex
 		mineResult := apply(baseLines, next, end, mineHunks[mineIndex:mineEnd])
 		theirResult := apply(baseLines, next, end, theirHunks[theirIndex:theirEnd])
-		switch {
-		case !mineChanged:
-			writeLines(&output, theirResult)
-		case !theirsChanged || slices.Equal(mineResult, theirResult):
-			writeLines(&output, mineResult)
-		case favor == Mine:
+		if renderHunkChoice(&output, baseLines[next:end], mineResult, theirResult, mineChanged, theirsChanged, mineLabel, oldLabel, newLabel, favor) {
 			conflicted = true
-			writeLines(&output, mineResult)
-		case favor == Theirs:
-			conflicted = true
-			writeLines(&output, theirResult)
-		default:
-			conflicted = true
-			output.WriteString("<<<<<<< " + mineLabel + "\n")
-			writeLines(&output, mineResult)
-			output.WriteString("||||||| ")
-			output.WriteString(oldLabel)
-			output.WriteByte('\n')
-			writeLines(&output, baseLines[next:end])
-			output.WriteString("=======\n")
-			writeLines(&output, theirResult)
-			output.WriteString(">>>>>>> ")
-			output.WriteString(newLabel)
-			output.WriteByte('\n')
 		}
 		position, mineIndex, theirIndex = end, mineEnd, theirEnd
 	}
 	writeLines(&output, baseLines[position:])
 	return Result{Contents: output.Bytes(), Conflicted: conflicted}
+}
+
+func nextHunkStart(limit int, mineHunks []hunk, mineIndex int, theirHunks []hunk, theirIndex int) int {
+	next := limit
+	if mineIndex < len(mineHunks) && mineHunks[mineIndex].start < next {
+		next = mineHunks[mineIndex].start
+	}
+	if theirIndex < len(theirHunks) && theirHunks[theirIndex].start < next {
+		next = theirHunks[theirIndex].start
+	}
+	return next
+}
+
+func advanceTouchingHunks(next int, mineHunks []hunk, mineStart int, theirHunks []hunk, theirStart int) (int, int, int) {
+	end := next
+	mineEnd, theirEnd := mineStart, theirStart
+	for {
+		changed := false
+		for mineEnd < len(mineHunks) && touches(mineHunks[mineEnd], next, end) {
+			if mineHunks[mineEnd].end > end {
+				end = mineHunks[mineEnd].end
+			}
+			mineEnd++
+			changed = true
+		}
+		for theirEnd < len(theirHunks) && touches(theirHunks[theirEnd], next, end) {
+			if theirHunks[theirEnd].end > end {
+				end = theirHunks[theirEnd].end
+			}
+			theirEnd++
+			changed = true
+		}
+		if !changed {
+			return end, mineEnd, theirEnd
+		}
+	}
+}
+
+func renderHunkChoice(output *bytes.Buffer, baseSlice, mineResult, theirResult []string, mineChanged, theirsChanged bool, mineLabel, oldLabel, newLabel string, favor Favor) bool {
+	switch {
+	case !mineChanged:
+		writeLines(output, theirResult)
+		return false
+	case !theirsChanged || slices.Equal(mineResult, theirResult):
+		writeLines(output, mineResult)
+		return false
+	case favor == Mine:
+		writeLines(output, mineResult)
+		return true
+	case favor == Theirs:
+		writeLines(output, theirResult)
+		return true
+	default:
+		output.WriteString("<<<<<<< " + mineLabel + "\n")
+		writeLines(output, mineResult)
+		output.WriteString("||||||| ")
+		output.WriteString(oldLabel)
+		output.WriteByte('\n')
+		writeLines(output, baseSlice)
+		output.WriteString("=======\n")
+		writeLines(output, theirResult)
+		output.WriteString(">>>>>>> ")
+		output.WriteString(newLabel)
+		output.WriteByte('\n')
+		return true
+	}
 }
 
 func touches(change hunk, start, end int) bool {
@@ -148,11 +183,15 @@ func apply(base []string, start, end int, changes []hunk) []string {
 	return append(result, base[position:end]...)
 }
 
-func differences(base, target []byte, options diff.Options, baseLines, local []string) []hunk {
+func differences(ctx context.Context, base, target []byte, options diff.Options, baseLines, local []string) ([]hunk, error) {
+	ops, err := diff.OperationsContext(ctx, base, target, options)
+	if err != nil {
+		return nil, fmt.Errorf("diff3 operations: %w", err)
+	}
 	var hunks []hunk
 	pos := 0
 	i := 0
-	for _, op := range diff.Operations(base, target, options) {
+	for _, op := range ops {
 		if op.Kind == diff.Equal {
 			// Preserve the working spelling of lines equal under -x.
 			if local != nil {
@@ -174,7 +213,7 @@ func differences(base, target []byte, options diff.Options, baseLines, local []s
 			i++
 		}
 	}
-	return hunks
+	return hunks, nil
 }
 
 func writeLines(output *bytes.Buffer, lines []string) {

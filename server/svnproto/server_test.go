@@ -297,3 +297,37 @@ func TestDriveIdleTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestServerBaseContextCancellation(t *testing.T) {
+	baseCtx, cancelBase := context.WithCancel(t.Context())
+	defer cancelBase()
+
+	srv := newServer(t)
+	srv.BaseContext = func(net.Listener) context.Context { return baseCtx }
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(ln) }()
+
+	conn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	buf := make([]byte, 64)
+	if _, readErr := conn.Read(buf); readErr != nil {
+		t.Fatal(readErr)
+	}
+	cancelBase()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, readAfterCancel := io.ReadAll(conn)
+	if readAfterCancel != nil && !errors.Is(readAfterCancel, net.ErrClosed) {
+		t.Fatalf("expected connection to close when BaseContext cancels, got %v", readAfterCancel)
+	}
+	_ = srv.Shutdown(t.Context())
+	if serveErr := <-serveDone; !errors.Is(serveErr, ErrServerClosed) {
+		t.Fatalf("Serve error = %v, want ErrServerClosed", serveErr)
+	}
+}

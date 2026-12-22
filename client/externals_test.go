@@ -5,9 +5,12 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/wc"
@@ -235,5 +238,57 @@ func TestCommitIncludesDirectoryExternal(t *testing.T) {
 	var contents bytes.Buffer
 	if err := instance.Cat(ctx, rootURL+"/library/file", &contents, client.CatOptions{IgnoreKeywords: true}); err != nil || contents.String() != "two\n" {
 		t.Fatalf("committed external = %q, error = %v", contents.String(), err)
+	}
+}
+
+func TestExportBlocksSymlinkEscapeAndSpillsLargeKeywordFile(t *testing.T) {
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = repository.Close() }()
+	rootURL := repository.URL()
+	instance := client.New(nil)
+
+	largeBody := "$Rev$\n" + strings.Repeat("payload-line\n", (spillbuf.MaxInMemoryBytes/13)+64)
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "safe"},
+		{Kind: client.ActionPut, Path: "safe/large.txt", Content: []byte(largeBody)},
+		{Kind: client.ActionSetProperty, Path: "safe/large.txt", PropertyName: "svn:keywords", PropertyValue: []byte("Rev")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("large")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	safeDest := filepath.Join(t.TempDir(), "safe-export")
+	if _, expErr := instance.Export(ctx, rootURL+"/safe", safeDest, client.ExportOptions{}); expErr != nil {
+		t.Fatal(expErr)
+	}
+	gotLarge, err := os.ReadFile(filepath.Join(safeDest, "large.txt")) //nolint:gosec // test temp directory path
+	if err != nil || !strings.HasPrefix(string(gotLarge), "$Rev: 1 $\n") || len(gotLarge) <= spillbuf.MaxInMemoryBytes {
+		t.Fatalf("exported spilled keyword file len=%d err=%v", len(gotLarge), err)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+	outsideDir := t.TempDir()
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "escape"},
+		{Kind: client.ActionMkdir, Path: "ext"},
+		{Kind: client.ActionPut, Path: "ext/pwn.txt", Content: []byte("escaped\n")},
+		{Kind: client.ActionPut, Path: "escape/out", Content: []byte("link " + outsideDir)},
+		{Kind: client.ActionSetProperty, Path: "escape/out", PropertyName: "svn:special", PropertyValue: []byte("*")},
+		{Kind: client.ActionSetProperty, Path: "escape", PropertyName: "svn:externals", PropertyValue: []byte("^/ext/pwn.txt out/pwn.txt\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("escape")}, BaseRevision: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	escapeDest := filepath.Join(t.TempDir(), "escape-export")
+	if _, expErr := instance.Export(ctx, rootURL+"/escape", escapeDest, client.ExportOptions{Force: true}); expErr == nil {
+		t.Fatal("expected Export through symlink escaping destination root to fail")
+	}
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "pwn.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("symlink escape wrote outside export root: %v", statErr)
 	}
 }

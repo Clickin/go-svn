@@ -8,13 +8,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
@@ -32,7 +32,7 @@ type commitEditor struct {
 	openBatons       int
 	transaction      bool
 	done             bool
-	temporaries      map[string]*commitFile
+	temporaries      map[*commitFile]struct{}
 	deleted          map[string]bool
 	svndiffVersion   int
 	compressionLevel int
@@ -54,8 +54,7 @@ type commitFile struct {
 	added        bool
 	copied       bool
 	properties   svn.Props
-	deltaFile    *os.File
-	deltaName    string
+	deltaBuf     *spillbuf.Buffer
 	baseChecksum *svn.Checksum
 	deltaClosed  bool
 	closed       bool
@@ -106,7 +105,7 @@ func (session *Session) startCommit(revprops svn.Props, lockTokens map[string]st
 	}
 	return &commitEditor{
 		session: session, revprops: properties, lockTokens: cloneStrings(lockTokens), keepLocks: keepLocks, callback: callback,
-		temporaries: make(map[string]*commitFile), deleted: make(map[string]bool), svndiffVersion: version, compressionLevel: compression,
+		temporaries: make(map[*commitFile]struct{}), deleted: make(map[string]bool), svndiffVersion: version, compressionLevel: compression,
 	}, nil
 }
 
@@ -229,7 +228,7 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 	if editor.done {
 		return nil
 	}
-	for _, file := range editor.temporaries {
+	for file := range editor.temporaries {
 		file.cleanup()
 	}
 	if !editor.transaction || editor.txnURL == "" {
@@ -378,18 +377,14 @@ func (directory *commitDir) validateChild(name string) error {
 }
 
 func (file *commitFile) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
-	if file.closed || file.deltaFile != nil {
+	if file.closed || file.deltaBuf != nil {
 		return nil, fmt.Errorf("%w: invalid text delta state", svn.ErrIncorrectParams)
 	}
-	temporary, err := os.CreateTemp("", "go-svn-radav-delta-*")
-	if err != nil {
-		return nil, err
-	}
-	file.deltaFile = temporary
-	file.deltaName = temporary.Name()
+	buf := spillbuf.New("go-svn-radav-delta-*")
+	file.deltaBuf = buf
 	file.baseChecksum = base
-	file.editor.temporaries[file.deltaName] = file
-	handler := delta.NewSvndiffWriter(temporary, file.editor.svndiffVersion, file.editor.compressionLevel)
+	file.editor.temporaries[file] = struct{}{}
+	handler := delta.NewSvndiffWriter(buf, file.editor.svndiffVersion, file.editor.compressionLevel)
 	return &commitDelta{file: file, handler: handler}, nil
 }
 
@@ -409,7 +404,7 @@ func (stream *commitDelta) Close() error {
 		return err
 	}
 	stream.file.deltaClosed = true
-	return stream.file.deltaFile.Close()
+	return nil
 }
 
 func (file *commitFile) ChangeProp(_ context.Context, name string, value []byte) error {
@@ -430,10 +425,10 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 	file.closed = true
 	file.editor.openBatons--
 	defer file.cleanup()
-	if file.deltaFile != nil && !file.deltaClosed {
+	if file.deltaBuf != nil && !file.deltaClosed {
 		return fmt.Errorf("%w: text delta is not closed", svn.ErrFSIncorrectEditorCompletion)
 	}
-	if file.deltaName != "" || file.added && !file.copied {
+	if file.deltaBuf != nil || file.added && !file.copied {
 		if err := file.put(ctx, checksum); err != nil {
 			return err
 		}
@@ -448,7 +443,7 @@ func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error
 
 func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
 	headers := file.editor.mutationHeaders(file.name, file.baseRevision)
-	if file.deltaName == "" {
+	if file.deltaBuf == nil {
 		headers.Set("Content-Type", "text/plain")
 	} else {
 		headers.Set("Content-Type", davxml.Svndiff)
@@ -461,10 +456,10 @@ func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
 	}
 	var response *http.Response
 	var err error
-	if file.deltaName != "" {
-		response, err = file.editor.session.transport.requestFile(ctx, http.MethodPut, file.editor.nodeURL(file.name), file.deltaName, headers)
+	if file.deltaBuf != nil {
+		response, err = file.editor.session.transport.requestSpill(ctx, http.MethodPut, file.editor.nodeURL(file.name), file.deltaBuf, headers) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
 	} else {
-		response, err = file.editor.session.transport.request(ctx, http.MethodPut, file.editor.nodeURL(file.name), nil, headers)
+		response, err = file.editor.session.transport.request(ctx, http.MethodPut, file.editor.nodeURL(file.name), nil, headers) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
 	}
 	if err != nil {
 		return err
@@ -498,12 +493,10 @@ func (editor *commitEditor) wasDeleted(name string) bool {
 }
 
 func (file *commitFile) cleanup() {
-	if file.deltaFile != nil {
-		_ = file.deltaFile.Close()
-	}
-	if file.deltaName != "" {
-		delete(file.editor.temporaries, file.deltaName)
-		_ = os.Remove(file.deltaName)
+	delete(file.editor.temporaries, file)
+	if file.deltaBuf != nil {
+		_ = file.deltaBuf.Close()
+		file.deltaBuf = nil
 	}
 }
 

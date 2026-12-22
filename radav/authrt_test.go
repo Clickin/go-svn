@@ -314,9 +314,29 @@ func TestAuthRoundTripperReportsCredentialExhaustion(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &http.Client{Transport: newAuthRoundTripper(http.DefaultTransport, &auth.Baton{})}
-	_, err := client.Get(server.URL)
+	res, err := client.Get(server.URL)
+	if res != nil && res.Body != nil {
+		_ = res.Body.Close()
+	}
 	if !errors.Is(err, svn.ErrRANotAuthorized) {
 		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestAuthRoundTripperStateEvictionBound(t *testing.T) {
+	rt, ok := newAuthRoundTripper(http.DefaultTransport, nil).(*authRoundTripper)
+	if !ok {
+		t.Fatal("unexpected round tripper type")
+	}
+	st := &authState{
+		challenge:   authChallenge{scheme: "basic", parameters: map[string]string{"realm": "r"}},
+		credentials: &auth.Credentials{Username: "u", Password: "p"},
+	}
+	for i := range maxAuthStates + 32 {
+		rt.remember(strings.Repeat("x", 4)+string(rune('a'+i%26))+hex.EncodeToString([]byte{byte(i >> 8), byte(i & 0xff)}), st)
+	}
+	if len(rt.states) != maxAuthStates || len(rt.stateOrder) != maxAuthStates {
+		t.Fatalf("expected bounded auth states=%d, got states=%d order=%d", maxAuthStates, len(rt.states), len(rt.stateOrder))
 	}
 }
 

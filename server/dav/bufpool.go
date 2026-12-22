@@ -11,8 +11,6 @@ const (
 	initialResponseBufferBytes = 1024
 	maxPooledBufferBytes       = 64 << 10
 	reportWriterBufBytes       = 32 << 10
-	minPooledPutBytes          = 16 << 10
-	maxInMemPutBytes           = 256 << 10
 )
 
 func newResponseBuffer() *bytes.Buffer {
@@ -27,14 +25,6 @@ var responseBuffers = sync.Pool{
 //nolint:gochecknoglobals // process-wide sync.Pool for 32 KiB streaming REPORT writers
 var reportWriters = sync.Pool{
 	New: func() any { return bufio.NewWriterSize(io.Discard, reportWriterBufBytes) },
-}
-
-//nolint:gochecknoglobals // process-wide sync.Pool for <=256 KiB PUT staging slices
-var putBuffers = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, minPooledPutBytes)
-		return &buf
-	},
 }
 
 func acquireBuffer() *bytes.Buffer {
@@ -70,21 +60,4 @@ func releaseReportWriter(bw *bufio.Writer) {
 	}
 	bw.Reset(io.Discard)
 	reportWriters.Put(bw)
-}
-
-func acquirePutBuffer() *[]byte {
-	if bufPtr, ok := putBuffers.Get().(*[]byte); ok && bufPtr != nil {
-		*bufPtr = (*bufPtr)[:0]
-		return bufPtr
-	}
-	buf := make([]byte, 0, minPooledPutBytes)
-	return &buf
-}
-
-func releasePutBuffer(bufPtr *[]byte) {
-	if bufPtr == nil || cap(*bufPtr) == 0 || cap(*bufPtr) > maxInMemPutBytes {
-		return
-	}
-	*bufPtr = (*bufPtr)[:0]
-	putBuffers.Put(bufPtr)
 }

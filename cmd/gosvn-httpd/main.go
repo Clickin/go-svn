@@ -115,7 +115,11 @@ func main() {
 		}
 		handler = mux
 		if *config != "" {
-			handler = configure(*config, h, passwords, mount, mux)
+			var cfgErr error
+			handler, cfgErr = configure(*config, h, passwords, mount, mux)
+			if cfgErr != nil {
+				log.Fatal(cfgErr)
+			}
 		}
 	}
 	if (*tlsCert == "") != (*tlsKey == "") {

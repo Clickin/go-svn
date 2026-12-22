@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -23,9 +23,6 @@ const (
 	headerAcceptEncoding  = "Accept-Encoding"
 	encodingSvndiff       = "svndiff"
 	skeltaPrefetchWorkers = 4
-	maxPrefetchMemBytes   = 256 << 10
-	maxPrefetchCap        = maxPrefetchMemBytes + 1
-	minPrefetchCap        = 16 << 10
 	maxSkeltaFileBytes    = 4 << 30
 	fetchChunkSize        = 32 << 10
 	skeltaTempPattern     = "gosvn-skelta-*"
@@ -35,14 +32,6 @@ const (
 var fetchBufPool = sync.Pool{
 	New: func() any {
 		buf := make([]byte, fetchChunkSize)
-		return &buf
-	},
-}
-
-//nolint:gochecknoglobals // process-wide sync.Pool for bounded <=256 KiB+1 skelta prefetch slices
-var prefetchBufPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, minPrefetchCap)
 		return &buf
 	},
 }
@@ -127,29 +116,12 @@ func applyDeltaBody(ctx context.Context, file delta.FileEditor, baseChecksum, co
 type prefetchedSkelta struct {
 	done        chan struct{}
 	contentType string
-	mem         *[]byte
-	spill       *os.File
+	buf         spillbuf.Buffer
 	err         error
 }
 
-func releasePrefetchBuf(bufPtr *[]byte) {
-	if bufPtr != nil && cap(*bufPtr) <= maxPrefetchCap {
-		*bufPtr = (*bufPtr)[:0]
-		prefetchBufPool.Put(bufPtr)
-	}
-}
-
 func (p *prefetchedSkelta) close() {
-	if p.mem != nil {
-		releasePrefetchBuf(p.mem)
-		p.mem = nil
-	}
-	if p.spill != nil {
-		name := p.spill.Name()
-		_ = p.spill.Close()
-		_ = os.Remove(name)
-		p.spill = nil
-	}
+	_ = p.buf.Close()
 }
 
 func (session *Session) startPrefetchWorkers(fetchCtx context.Context, batch []editorNode, slots []prefetchedSkelta, wg *sync.WaitGroup) {
@@ -189,6 +161,7 @@ func (session *Session) flushBatchConcurrently(ctx context.Context, batch []edit
 	slots := make([]prefetchedSkelta, len(batch))
 	for i := range slots {
 		slots[i].done = make(chan struct{})
+		slots[i].buf.Pattern = skeltaTempPattern
 	}
 	var wg sync.WaitGroup
 	defer func() {
@@ -205,13 +178,12 @@ func (session *Session) flushBatchConcurrently(ctx context.Context, batch []edit
 		if slots[i].err != nil {
 			return slots[i].err
 		}
-		var reader io.Reader
-		if slots[i].spill != nil {
-			reader = slots[i].spill
-		} else {
-			reader = bytes.NewReader(*slots[i].mem)
+		reader, err := slots[i].buf.Reader()
+		if err != nil {
+			slots[i].close()
+			return fmt.Errorf("open prefetched skelta: %w", err)
 		}
-		err := applyDeltaBody(ctx, node.file, node.baseChecksum, slots[i].contentType, reader)
+		err = applyDeltaBody(ctx, node.file, node.baseChecksum, slots[i].contentType, reader)
 		slots[i].close()
 		if err != nil {
 			return err
@@ -220,34 +192,6 @@ func (session *Session) flushBatchConcurrently(ctx context.Context, batch []edit
 			return fmt.Errorf("close fetched file: %w", closeErr)
 		}
 	}
-	return nil
-}
-
-func readPrefetchHead(r io.Reader, contentLength int64, bufPtr *[]byte) error {
-	b := (*bufPtr)[:0]
-	if contentLength > 0 {
-		if want := int(min(contentLength+1, int64(maxPrefetchCap))); cap(b) < want {
-			b = make([]byte, 0, want)
-		}
-	}
-	for len(b) < maxPrefetchCap {
-		if len(b) == cap(b) {
-			nextCap := min(max(2*cap(b), minPrefetchCap), maxPrefetchCap)
-			grown := make([]byte, len(b), nextCap)
-			copy(grown, b)
-			b = grown
-		}
-		n, err := r.Read(b[len(b):min(cap(b), maxPrefetchCap)])
-		b = b[:len(b)+n]
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			*bufPtr = b
-			return fmt.Errorf("read prefetch head: %w", err)
-		}
-	}
-	*bufPtr = b
 	return nil
 }
 
@@ -260,58 +204,13 @@ func (p *prefetchedSkelta) prefetch(ctx context.Context, session *Session, href,
 	defer drainAndClose(response.Body)
 	p.contentType = response.Header.Get("Content-Type")
 
-	bufPtr, ok := prefetchBufPool.Get().(*[]byte)
-	if !ok || bufPtr == nil {
-		b := make([]byte, 0, minPrefetchCap)
-		bufPtr = &b
-	}
-	if readErr := readPrefetchHead(response.Body, response.ContentLength, bufPtr); readErr != nil {
-		releasePrefetchBuf(bufPtr)
+	if readErr := p.buf.ReadFromLimit(response.Body, response.ContentLength, maxSkeltaFileBytes); readErr != nil {
+		if errors.Is(readErr, spillbuf.ErrMaxBytesExceeded) {
+			p.err = fmt.Errorf("%w: skelta response exceeds %d bytes", svn.ErrRADAVMalformedData, int64(maxSkeltaFileBytes))
+			return
+		}
 		p.err = readErr
-		return
 	}
-	if len(*bufPtr) <= maxPrefetchMemBytes {
-		p.mem = bufPtr
-		return
-	}
-	p.spillToTemp(*bufPtr, response.Body)
-	releasePrefetchBuf(bufPtr)
-}
-
-func (p *prefetchedSkelta) spillToTemp(head []byte, rest io.Reader) {
-	f, err := os.CreateTemp("", skeltaTempPattern)
-	if err != nil {
-		p.err = fmt.Errorf("create skelta temp file: %w", err)
-		return
-	}
-	cleanup := func() {
-		name := f.Name()
-		_ = f.Close()
-		_ = os.Remove(name)
-	}
-	if _, writeErr := f.Write(head); writeErr != nil {
-		p.err = fmt.Errorf("write skelta temp file: %w", writeErr)
-		cleanup()
-		return
-	}
-	limit := maxSkeltaFileBytes - int64(len(head))
-	written, copyErr := io.Copy(f, io.LimitReader(rest, limit+1))
-	if copyErr != nil {
-		p.err = fmt.Errorf("copy skelta temp file: %w", copyErr)
-		cleanup()
-		return
-	}
-	if written > limit {
-		p.err = fmt.Errorf("%w: skelta response exceeds %d bytes", svn.ErrRADAVMalformedData, int64(maxSkeltaFileBytes))
-		cleanup()
-		return
-	}
-	if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
-		p.err = fmt.Errorf("rewind skelta temp file: %w", seekErr)
-		cleanup()
-		return
-	}
-	p.spill = f
 }
 
 func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowHandler) error {

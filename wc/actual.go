@@ -3,6 +3,7 @@ package wc
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -35,18 +36,25 @@ type actualRow struct {
 }
 
 func (database *Database) readActual(ctx context.Context, relpath string) (*actualRow, error) {
+	prepared, err := database.prepare(ctx, stmtActual) //nolint:sqlclosecheck // statement cached in Database.statements
+	if err != nil {
+		return nil, err
+	}
 	var properties, conflictData []byte
 	var oldPath, newPath, workingPath, propertyPath, changelist, treeData sql.NullString
-	err := database.sql.QueryRowContext(ctx, `SELECT properties, conflict_old, conflict_new, conflict_working,
-		prop_reject, changelist, tree_conflict_data, conflict_data FROM ACTUAL_NODE WHERE wc_id = ? AND local_relpath = ?`, database.wcID, relpath).Scan(
+	err = prepared.QueryRowContext(ctx, database.wcID, relpath).Scan(
 		&properties, &oldPath, &newPath, &workingPath, &propertyPath, &changelist, &treeData, &conflictData,
 	)
-	if err == sql.ErrNoRows {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	return decodeActualColumns(properties, oldPath, newPath, workingPath, propertyPath, changelist, treeData, conflictData)
+}
+
+func decodeActualColumns(properties []byte, oldPath, newPath, workingPath, propertyPath, changelist, treeData sql.NullString, conflictData []byte) (*actualRow, error) {
 	actual := &actualRow{properties: properties, changelist: changelist.String}
 	if oldPath.Valid || newPath.Valid || workingPath.Valid || propertyPath.Valid || treeData.Valid || len(conflictData) != 0 {
 		conflict := &Conflict{OldPath: oldPath.String, NewPath: newPath.String, WorkingPath: workingPath.String, PropertyPath: propertyPath.String, Tree: treeData.Valid}

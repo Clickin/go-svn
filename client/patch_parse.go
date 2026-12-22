@@ -1,7 +1,10 @@
 package client
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -34,7 +37,8 @@ type filePatch struct {
 	binary                              []binaryBlock
 }
 
-func patchLines(s string) (lines []string) {
+func patchLines(s string) []string {
+	var lines []string
 	for len(s) > 0 {
 		i := strings.IndexAny(s, "\r\n")
 		if i < 0 {
@@ -47,7 +51,38 @@ func patchLines(s string) (lines []string) {
 		lines = append(lines, s[:i])
 		s = s[i:]
 	}
-	return
+	return lines
+}
+
+func patchLinesReader(r io.Reader) ([]string, error) {
+	br := bufio.NewReaderSize(r, 32<<10)
+	var lines []string
+	var cur strings.Builder
+	for {
+		b, err := br.ReadByte()
+		if errors.Is(err, io.EOF) {
+			if cur.Len() > 0 {
+				lines = append(lines, cur.String())
+			}
+			return lines, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read patch stream: %w", err)
+		}
+		cur.WriteByte(b)
+		switch b {
+		case '\r':
+			if next, peekErr := br.Peek(1); peekErr == nil && next[0] == '\n' {
+				_, _ = br.ReadByte()
+				cur.WriteByte('\n')
+			}
+			lines = append(lines, cur.String())
+			cur.Reset()
+		case '\n':
+			lines = append(lines, cur.String())
+			cur.Reset()
+		}
+	}
 }
 func noEOL(s string) string { return strings.TrimRight(s, "\r\n") }
 
@@ -159,162 +194,233 @@ func symlinkMode(mode string) bool {
 }
 
 func parsePatch(data string, o PatchOptions) ([]filePatch, error) {
-	var out []filePatch
-	var p *filePatch
-	var prop string
-	var paired bool
-	begin := func(a, b string, git bool) {
-		out = append(out, filePatch{old: a, new: b, git: git, hunks: make(map[string][]patchHunk)})
-		p = &out[len(out)-1]
-		prop = ""
-		paired = false
+	return parsePatchLines(patchLines(data), o)
+}
+
+func parsePatchReader(r io.Reader, o PatchOptions) ([]filePatch, error) {
+	lines, err := patchLinesReader(r)
+	if err != nil {
+		return nil, err
 	}
-	lines := patchLines(data)
+	return parsePatchLines(lines, o)
+}
+
+type patchParser struct {
+	lines  []string
+	opts   PatchOptions
+	out    []filePatch
+	cur    *filePatch
+	prop   string
+	paired bool
+}
+
+func (pp *patchParser) begin(a, b string, git bool) {
+	pp.out = append(pp.out, filePatch{old: a, new: b, git: git, hunks: make(map[string][]patchHunk)})
+	pp.cur = &pp.out[len(pp.out)-1]
+	pp.prop = ""
+	pp.paired = false
+}
+
+func parsePatchLines(lines []string, o PatchOptions) ([]filePatch, error) {
+	pp := patchParser{lines: lines, opts: o}
 	for i := 0; i < len(lines); i++ {
-		line := noEOL(lines[i])
-		key, val, _ := strings.Cut(line, " ")
-		switch {
-		case strings.HasPrefix(line, "Index: "):
-			p = nil
-		case strings.HasPrefix(line, "diff --git a/"):
-			a, b, ok := strings.Cut(line[13:], " b/")
-			if ok {
-				begin(a, b, true)
-			}
-		case strings.HasPrefix(line, "--- ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "+++ "):
-			a, _, _ := strings.Cut(val, "\t")
-			i++
-			b, _, _ := strings.Cut(noEOL(lines[i][4:]), "\t")
-			if p == nil || !p.git || paired {
-				begin(a, b, false)
-			} else if !p.move && !p.copy {
-				p.old = strings.TrimPrefix(a, "a/")
-				p.new = strings.TrimPrefix(b, "b/")
-			}
-			paired = true
-		case strings.HasPrefix(line, "Property changes on: "):
-			if p == nil || prop != "" {
-				name := strings.TrimPrefix(line, "Property changes on: ")
-				begin(name, name, false)
-			}
-			prop = ""
-		case p == nil:
-			continue
-		case key == "Added:" || key == "Modified:" || key == "Deleted:":
-			prop = strings.TrimSpace(val)
-		case strings.HasPrefix(line, "@@") || strings.HasPrefix(line, "##"):
-			m := patchHeader.FindStringSubmatch(line)
-			if m == nil || m[1] != m[6] {
-				if p.del || p.add || p.move || p.copy {
-					return nil, fmt.Errorf("invalid patch hunk header: %s", line)
-				}
-				continue
-			}
-			if m[1] == "@@" {
-				prop = ""
-			} else if prop == "" {
-				continue
-			}
-			// Apache parses pretty-printed mergeinfo separately, not as literal property text.
-			if prop == props.Mergeinfo && i+1 < len(lines) && prettyMergeinfo(lines[i+1]) {
-				continue
-			}
-			h, n := readPatchHunk(lines[i+1:], m, o)
-			if n > 0 {
-				p.hunks[prop] = append(p.hunks[prop], h)
-				i += n
-			}
-		case !p.git:
-			continue
-		case line == "GIT binary patch":
-			if len(p.binary) > 0 || len(p.hunks[""]) > 0 {
-				return nil, errPatchBinary
-			}
-			for range 2 {
-				i++
-				block, n, err := readBinaryBlock(lines[i:])
-				if err != nil {
-					return nil, err
-				}
-				p.binary = append(p.binary, block)
-				i += n
-				if len(p.binary) == 2 {
-					i--
-					break
-				}
-				if i >= len(lines) || noEOL(lines[i]) != "" {
-					return nil, fmt.Errorf("missing reverse binary patch")
-				}
-			}
-		case strings.HasPrefix(val, "from ") && (key == "rename" || key == "copy"):
-			p.old = val[5:]
-			p.move = key == "rename"
-			p.copy = key == "copy"
-			if at := strings.LastIndexByte(p.old, '@'); p.copy && at >= 0 {
-				if _, err := strconv.ParseUint(p.old[at+1:], 10, 64); err == nil {
-					p.old = p.old[:at]
-				}
-			}
-		case strings.HasPrefix(val, "to ") && (key == "rename" || key == "copy"):
-			p.new = val[3:]
-		case strings.HasPrefix(line, "new file mode "):
-			p.add = true
-			p.newMode = line[14:]
-		case strings.HasPrefix(line, "deleted file mode "):
-			p.del = true
-			p.oldMode = line[18:]
-		case strings.HasPrefix(line, "old mode "):
-			p.oldMode = line[9:]
-		case strings.HasPrefix(line, "new mode "):
-			p.newMode = line[9:]
-		case key == "index":
-			if fields := strings.Fields(val); len(fields) == 2 && p.oldMode == "" {
-				p.oldMode = fields[1]
-				p.newMode = fields[1]
-			}
+		nextIdx, err := pp.parseLine(i)
+		if err != nil {
+			return nil, err
+		}
+		i = nextIdx
+	}
+	for i := range pp.out {
+		if err := finalizeFilePatch(&pp.out[i], o); err != nil {
+			return nil, err
 		}
 	}
-	for i := range out {
-		p := &out[i]
-		if len(p.binary) > 0 && len(p.hunks[""]) > 0 {
-			return nil, errPatchBinary
+	return pp.out, nil
+}
+
+func (pp *patchParser) parseLine(i int) (int, error) {
+	line := noEOL(pp.lines[i])
+	key, val, _ := strings.Cut(line, " ")
+	switch {
+	case strings.HasPrefix(line, "Index: "):
+		pp.cur = nil
+		return i, nil
+	case strings.HasPrefix(line, "diff --git a/"):
+		if a, b, ok := strings.Cut(line[13:], " b/"); ok {
+			pp.begin(a, b, true)
 		}
-		p.add = p.add || p.old == "/dev/null"
-		p.del = p.del || p.new == "/dev/null"
-		if o.ReverseDiff {
-			p.old, p.new = p.new, p.old
-			p.oldMode, p.newMode = p.newMode, p.oldMode
-			p.add, p.del = p.del, p.add
-			if len(p.binary) == 2 {
-				p.binary[0], p.binary[1] = p.binary[1], p.binary[0]
-			}
-			if p.copy {
-				p.undoCopy = true
-				p.copy = false
-				p.del = true
-				p.new = "/dev/null"
-			}
+		return i, nil
+	case strings.HasPrefix(line, "--- ") && i+1 < len(pp.lines) && strings.HasPrefix(pp.lines[i+1], "+++ "):
+		pp.openUnifiedHeader(val, pp.lines[i+1])
+		return i + 1, nil
+	case strings.HasPrefix(line, "Property changes on: "):
+		if pp.cur == nil || pp.prop != "" {
+			name := strings.TrimPrefix(line, "Property changes on: ")
+			pp.begin(name, name, false)
 		}
-		for _, name := range []string{props.Special, props.Executable} {
-			oldSet, newSet := symlinkMode(p.oldMode), symlinkMode(p.newMode)
-			if name == props.Executable {
-				oldSet, newSet = strings.HasSuffix(p.oldMode, "755"), strings.HasSuffix(p.newMode, "755")
-			}
-			if oldSet == newSet {
-				continue
-			}
-			if hs := p.hunks[name]; len(hs) > 0 {
-				if newSet != (hs[0].next != 0) {
-					return nil, svn.NewError(svn.ErrInvalidInput, fmt.Sprintf("Invalid patch: specifies contradicting mode changes and %s changes (for '%s')", name, p.target()))
-				}
-				continue
-			}
-			h := patchHunk{next: 1, new: []string{"*"}}
-			if oldSet {
-				h = patchHunk{start: 1, old: []string{"*"}}
-			}
-			p.hunks[name] = []patchHunk{h}
+		pp.prop = ""
+		return i, nil
+	case pp.cur == nil:
+		return i, nil
+	case key == "Added:" || key == "Modified:" || key == "Deleted:":
+		pp.prop = strings.TrimSpace(val)
+		return i, nil
+	case strings.HasPrefix(line, "@@") || strings.HasPrefix(line, "##"):
+		return pp.parseHunkAt(i, line)
+	case !pp.cur.git:
+		return i, nil
+	default:
+		return pp.parseGitLine(i, line, key, val)
+	}
+}
+
+func (pp *patchParser) openUnifiedHeader(oldVal, nextLine string) {
+	a, _, _ := strings.Cut(oldVal, "\t")
+	b, _, _ := strings.Cut(noEOL(nextLine[4:]), "\t")
+	if pp.cur == nil || !pp.cur.git || pp.paired {
+		pp.begin(a, b, false)
+	} else if !pp.cur.move && !pp.cur.copy {
+		pp.cur.old = strings.TrimPrefix(a, "a/")
+		pp.cur.new = strings.TrimPrefix(b, "b/")
+	}
+	pp.paired = true
+}
+
+func (pp *patchParser) parseHunkAt(i int, line string) (int, error) {
+	m := patchHeader.FindStringSubmatch(line)
+	if m == nil || m[1] != m[6] {
+		if pp.cur.del || pp.cur.add || pp.cur.move || pp.cur.copy {
+			return i, fmt.Errorf("invalid patch hunk header: %s", line)
+		}
+		return i, nil
+	}
+	if m[1] == "@@" {
+		pp.prop = ""
+	} else if pp.prop == "" {
+		return i, nil
+	}
+	// Apache parses pretty-printed mergeinfo separately, not as literal property text.
+	if pp.prop == props.Mergeinfo && i+1 < len(pp.lines) && prettyMergeinfo(pp.lines[i+1]) {
+		return i, nil
+	}
+	h, n := readPatchHunk(pp.lines[i+1:], m, pp.opts)
+	if n > 0 {
+		pp.cur.hunks[pp.prop] = append(pp.cur.hunks[pp.prop], h)
+		i += n
+	}
+	return i, nil
+}
+
+func (pp *patchParser) parseGitLine(i int, line, key, val string) (int, error) {
+	switch {
+	case line == "GIT binary patch":
+		return pp.parseGitBinary(i)
+	case strings.HasPrefix(val, "from ") && (key == "rename" || key == "copy"):
+		pp.cur.old = trimCopyRev(val[5:], key == "copy")
+		pp.cur.move = key == "rename"
+		pp.cur.copy = key == "copy"
+	case strings.HasPrefix(val, "to ") && (key == "rename" || key == "copy"):
+		pp.cur.new = val[3:]
+	case strings.HasPrefix(line, "new file mode "):
+		pp.cur.add, pp.cur.newMode = true, line[14:]
+	case strings.HasPrefix(line, "deleted file mode "):
+		pp.cur.del, pp.cur.oldMode = true, line[18:]
+	case strings.HasPrefix(line, "old mode "):
+		pp.cur.oldMode = line[9:]
+	case strings.HasPrefix(line, "new mode "):
+		pp.cur.newMode = line[9:]
+	case key == "index":
+		if fields := strings.Fields(val); len(fields) == 2 && pp.cur.oldMode == "" {
+			pp.cur.oldMode, pp.cur.newMode = fields[1], fields[1]
 		}
 	}
-	return out, nil
+	return i, nil
+}
+
+func trimCopyRev(raw string, isCopy bool) string {
+	if !isCopy {
+		return raw
+	}
+	if at := strings.LastIndexByte(raw, '@'); at >= 0 {
+		if _, err := strconv.ParseUint(raw[at+1:], 10, 64); err == nil {
+			return raw[:at]
+		}
+	}
+	return raw
+}
+
+func (pp *patchParser) parseGitBinary(i int) (int, error) {
+	if len(pp.cur.binary) > 0 || len(pp.cur.hunks[""]) > 0 {
+		return i, errPatchBinary
+	}
+	for range 2 {
+		i++
+		block, n, err := readBinaryBlock(pp.lines[i:])
+		if err != nil {
+			return i, err
+		}
+		pp.cur.binary = append(pp.cur.binary, block)
+		i += n
+		if len(pp.cur.binary) == 2 {
+			return i - 1, nil
+		}
+		if i >= len(pp.lines) || noEOL(pp.lines[i]) != "" {
+			return i, errors.New("missing reverse binary patch")
+		}
+	}
+	return i, nil
+}
+
+func finalizeFilePatch(p *filePatch, o PatchOptions) error {
+	if len(p.binary) > 0 && len(p.hunks[""]) > 0 {
+		return errPatchBinary
+	}
+	p.add = p.add || p.old == "/dev/null"
+	p.del = p.del || p.new == "/dev/null"
+	if o.ReverseDiff {
+		applyReverseFilePatch(p)
+	}
+	for _, name := range []string{props.Special, props.Executable} {
+		if err := synthesizeModeHunk(p, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func applyReverseFilePatch(p *filePatch) {
+	p.old, p.new = p.new, p.old
+	p.oldMode, p.newMode = p.newMode, p.oldMode
+	p.add, p.del = p.del, p.add
+	if len(p.binary) == 2 {
+		p.binary[0], p.binary[1] = p.binary[1], p.binary[0]
+	}
+	if p.copy {
+		p.undoCopy = true
+		p.copy = false
+		p.del = true
+		p.new = "/dev/null"
+	}
+}
+
+func synthesizeModeHunk(p *filePatch, name string) error {
+	oldSet, newSet := symlinkMode(p.oldMode), symlinkMode(p.newMode)
+	if name == props.Executable {
+		oldSet, newSet = strings.HasSuffix(p.oldMode, "755"), strings.HasSuffix(p.newMode, "755")
+	}
+	if oldSet == newSet {
+		return nil
+	}
+	if hs := p.hunks[name]; len(hs) > 0 {
+		if newSet != (hs[0].next != 0) {
+			return fmt.Errorf("%w", svn.NewError(svn.ErrInvalidInput, fmt.Sprintf("Invalid patch: specifies contradicting mode changes and %s changes (for '%s')", name, p.target())))
+		}
+		return nil
+	}
+	h := patchHunk{next: 1, new: []string{"*"}}
+	if oldSet {
+		h = patchHunk{start: 1, old: []string{"*"}}
+	}
+	p.hunks[name] = []patchHunk{h}
+	return nil
 }

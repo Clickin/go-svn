@@ -4,16 +4,48 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const maxRepresentationDepth = 1024
+const (
+	maxRepresentationDepth    = 1024
+	maxCachedDeltaBytes       = 32 << 10
+	defaultRepHeaderBufBytes  = 4 << 10
+	maxRepHeaderLineBytes     = 64 << 10
+	cachedDeltaHeaderSlack    = 128
+	repBaseCacheEntryOverhead = 128
+)
+
+//nolint:gochecknoglobals // process-wide sync.Pool for 4 KiB FSFS representation bufio.Readers
+var repBufReaders = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(bytes.NewReader(nil), defaultRepHeaderBufBytes)
+	},
+}
+
+func acquireRepBufReader(r io.Reader) *bufio.Reader {
+	if br, ok := repBufReaders.Get().(*bufio.Reader); ok && br != nil {
+		br.Reset(r)
+		return br
+	}
+	return bufio.NewReaderSize(r, defaultRepHeaderBufBytes)
+}
+
+func releaseRepBufReader(br *bufio.Reader) {
+	if br == nil || br.Size() != defaultRepHeaderBufBytes {
+		return
+	}
+	br.Reset(bytes.NewReader(nil))
+	repBufReaders.Put(br)
+}
 
 type representationHeader struct {
 	plain  bool
@@ -48,6 +80,37 @@ func (filesystem *FS) expand(ctx context.Context, rep *Representation, h represe
 	return err
 }
 
+func (filesystem *FS) recordRepBase(rep *Representation, base *Representation) {
+	if rep == nil || !rep.Revision.IsValid() || filesystem.repBases.budget <= 0 {
+		return
+	}
+	key := repBaseKey{repo: filesystem.cachePrefix, rev: rep.Revision, item: rep.Item, length: rep.Length}
+	var entry cachedRepBase
+	if base != nil {
+		entry = cachedRepBase{hasBase: true, base: *base}
+	}
+	filesystem.repBases.put(key, entry, repBaseCacheEntryOverhead+len(filesystem.cachePrefix))
+}
+
+func (filesystem *FS) representationBase(rep *Representation) (*Representation, error) {
+	if rep != nil && rep.Revision.IsValid() && filesystem.repBases.budget > 0 {
+		key := repBaseKey{repo: filesystem.cachePrefix, rev: rep.Revision, item: rep.Item, length: rep.Length}
+		if entry, ok := filesystem.repBases.get(key); ok {
+			if !entry.hasBase {
+				return nil, nil
+			}
+			copied := entry.base
+			return &copied, nil
+		}
+	}
+	h, err := filesystem.readRepresentation(rep)
+	if err != nil {
+		return nil, err
+	}
+	_ = h.close()
+	return h.base, nil
+}
+
 func (filesystem *FS) readRepresentation(representation *Representation) (representationHeader, error) {
 	file, err := filesystem.openRevision(representation.Revision)
 	if err != nil {
@@ -56,34 +119,61 @@ func (filesystem *FS) readRepresentation(representation *Representation) (repres
 	reader := file.reader
 	offset, err := file.itemOffset(representation.Revision, representation.Item)
 	if err != nil {
-		reader.Close()
+		_ = reader.Close()
 		return representationHeader{}, err
 	}
 	end := file.end
 	if file.index != nil {
 		end = file.index.footer.l2pOffset
-		// Keep small svndiffs encoded; each decoder owns its output windows.
-		cache := &filesystem.deltas
-		if n := representation.Length; cache.budget > 0 && n >= 0 && n <= 32<<10 && offset >= 0 && offset < end {
-			key := pageKey{file.index.generation, offset}
-			raw, hit := cache.get(key)
-			if !hit {
-				raw, err = file.readRange(offset, offset+min(end-offset, n+128))
-				if err != nil {
-					reader.Close()
-					return representationHeader{}, err
-				}
-			}
-			if h, ok := cachedDelta(raw, int(n)); ok {
-				reader.Close()
-				if !hit && file.blocks == nil {
-					cache.put(key, raw, 192+len(raw))
-				}
-				return h, nil
-			}
+		if h, ok, deltaErr := filesystem.tryReadCachedDelta(file, offset, end, representation); deltaErr != nil {
+			_ = reader.Close()
+			return representationHeader{}, deltaErr
+		} else if ok {
+			_ = reader.Close()
+			filesystem.recordRepBase(representation, h.base)
+			return h, nil
 		}
 	}
-	return headerAt(reader, offset, end, representation)
+	h, err := headerAt(reader, offset, end, representation)
+	if err == nil {
+		filesystem.recordRepBase(representation, h.base)
+	}
+	return h, err
+}
+
+func (filesystem *FS) tryReadCachedDelta(file *revisionFile, offset, end int64, representation *Representation) (representationHeader, bool, error) {
+	cache := &filesystem.deltas
+	n := representation.Length
+	if cache.budget <= 0 || n < 0 || n > maxCachedDeltaBytes || offset < 0 || offset >= end {
+		return representationHeader{}, false, nil
+	}
+	key := pageKey{file.index.generation, offset}
+	readEnd := offset + min(end-offset, n+cachedDeltaHeaderSlack)
+	raw, err := loadCachedDeltaBytes(file, cache, key, offset, readEnd, int(n))
+	if err != nil {
+		return representationHeader{}, false, err
+	}
+	h, ok := cachedDelta(raw, int(n))
+	return h, ok, nil
+}
+
+func loadCachedDeltaBytes(file *revisionFile, cache *readCache[pageKey, []byte], key pageKey, offset, readEnd int64, length int) ([]byte, error) {
+	if file.blocks != nil {
+		if raw, hit := cache.get(key); hit {
+			return raw, nil
+		}
+		return file.readRange(offset, readEnd)
+	}
+	return cache.getOrLoad(context.Background(), key, func(context.Context) ([]byte, int, error) {
+		loaded, readErr := file.readRange(offset, readEnd)
+		if readErr != nil {
+			return nil, 0, readErr
+		}
+		if _, valid := cachedDelta(loaded, length); !valid {
+			return loaded, 0, nil
+		}
+		return loaded, 192 + len(loaded), nil
+	})
 }
 
 // Fall back to the streaming parser for unusual headers and diagnostics.
@@ -110,44 +200,48 @@ func cachedDelta(raw []byte, n int) (representationHeader, bool) {
 
 func headerAt(reader *os.File, offset, size int64, representation *Representation) (representationHeader, error) {
 	if offset < 0 || offset >= size {
-		reader.Close()
+		_ = reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation offset is outside revision file", svn.ErrFSCorrupt)
 	}
-	if _, err := reader.Seek(offset, io.SeekStart); err != nil {
-		reader.Close()
-		return representationHeader{}, err
-	}
-	buffered := bufio.NewReader(reader)
+	section := io.NewSectionReader(reader, offset, size-offset)
+	buffered := acquireRepBufReader(section)
 	line, err := buffered.ReadSlice('\n')
-	if err == bufio.ErrBufferFull {
-		// Preserve the old header limit without paying for 64 KiB per small file.
-		if _, err = reader.Seek(offset, io.SeekStart); err == nil {
-			buffered = bufio.NewReaderSize(reader, 64*1024)
+	if errors.Is(err, bufio.ErrBufferFull) {
+		releaseRepBufReader(buffered)
+		// Preserve the 64 KiB header limit without paying for it per small file.
+		if _, seekErr := section.Seek(0, io.SeekStart); seekErr == nil {
+			buffered = bufio.NewReaderSize(section, maxRepHeaderLineBytes)
 			line, err = buffered.ReadSlice('\n')
 		}
 	}
 	if err != nil {
-		reader.Close()
+		releaseRepBufReader(buffered)
+		_ = reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation header is incomplete", svn.ErrFSCorrupt)
 	}
 	if representation.Length < 0 || offset+int64(len(line)) > size || representation.Length > size-offset-int64(len(line)) {
-		reader.Close()
+		releaseRepBufReader(buffered)
+		_ = reader.Close()
 		return representationHeader{}, fmt.Errorf("%w: representation data is truncated", svn.ErrFSCorrupt)
 	}
 	parsed, err := parseRepresentationHeader(bytes.TrimSuffix(line, []byte("\n")))
 	if err != nil {
-		reader.Close()
+		releaseRepBufReader(buffered)
+		_ = reader.Close()
 		return representationHeader{}, err
 	}
 	payload := &io.LimitedReader{R: buffered, N: representation.Length}
 	parsed.data = payload
-	parsed.close = reader.Close
+	parsed.close = sync.OnceValue(func() error {
+		releaseRepBufReader(buffered)
+		return reader.Close()
+	})
 	parsed.finish = func() error {
 		if payload.N != 0 {
 			return fmt.Errorf("%w: representation payload was not fully consumed", svn.ErrFSCorrupt)
 		}
-		trailer := make([]byte, len("ENDREP\n"))
-		if _, err := io.ReadFull(buffered, trailer); err != nil || !bytes.Equal(trailer, []byte("ENDREP\n")) {
+		var trailer [len("ENDREP\n")]byte
+		if _, err := io.ReadFull(buffered, trailer[:]); err != nil || !bytes.Equal(trailer[:], []byte("ENDREP\n")) {
 			return fmt.Errorf("%w: representation trailer is missing", svn.ErrFSCorrupt)
 		}
 		return nil

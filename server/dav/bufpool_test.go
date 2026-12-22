@@ -5,9 +5,13 @@ import (
 	"bytes"
 	"encoding/xml"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -87,32 +91,54 @@ func TestReportWriterPoolSafePropTagEscapeAndPutPool(t *testing.T) {
 		t.Fatalf("out-of-range Tristate.String() = %q, want unknown", got)
 	}
 
-	// Exact 256 KiB PUT stays in pooled memory at <= maxInMemPutBytes cap; >256 KiB spills and frees s.buf immediately.
+	// Exact 256 KiB PUT stays in pooled memory; >256 KiB spills and frees the in-memory slice immediately.
 	chunk := []byte(strings.Repeat("x", 32<<10))
-	var sb spillBuffer
-	for range maxInMemPutBytes / len(chunk) {
+	sb := spillbuf.Buffer{Pattern: "dav-put-*"}
+	for range spillbuf.MaxInMemoryBytes / len(chunk) {
 		if _, err := sb.Write(chunk); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if sb.file != nil || sb.buf == nil || cap(*sb.buf) != maxInMemPutBytes {
-		t.Fatalf("256 KiB spillBuffer state: file=%v bufNil=%v", sb.file, sb.buf == nil)
+	if sb.Spilled() || sb.Cap() != spillbuf.MaxInMemoryBytes {
+		t.Fatalf("256 KiB spillbuf state: spilled=%v cap=%d", sb.Spilled(), sb.Cap())
 	}
 	if _, err := sb.Write([]byte("!")); err != nil {
 		t.Fatal(err)
 	}
-	if sb.file == nil || sb.buf != nil {
-		t.Fatalf("expected spillBuffer to spill to disk and release s.buf immediately, got file=%v buf=%v", sb.file, sb.buf)
+	if !sb.Spilled() || sb.Cap() != 0 {
+		t.Fatalf("expected spillbuf to spill to disk and release slice immediately, got spilled=%v cap=%d", sb.Spilled(), sb.Cap())
 	}
-	r, err := sb.reader()
+	r, err := sb.Reader()
 	if err != nil {
 		t.Fatal(err)
 	}
 	spilledData, err := io.ReadAll(r)
-	if err != nil || len(spilledData) != maxInMemPutBytes+1 {
+	if err != nil || len(spilledData) != spillbuf.MaxInMemoryBytes+1 {
 		t.Fatalf("spilled len=%d err=%v", len(spilledData), err)
 	}
-	sb.close()
+	_ = sb.Close()
+}
+
+func TestSweepStaleActivities(t *testing.T) {
+	dir := t.TempDir()
+	stalePath := filepath.Join(dir, "stale-act")
+	freshPath := filepath.Join(dir, "fresh-act")
+	for _, p := range []string{stalePath, freshPath} {
+		if err := os.WriteFile(p, []byte("\nid\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	past := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(stalePath, past, past); err != nil {
+		t.Fatal(err)
+	}
+	sweepStaleActivities(t.Context(), nil, dir, time.Now().Add(-staleActivityTTL))
+	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
+		t.Fatalf("expected stale activity to be removed, got %v", err)
+	}
+	if _, err := os.Stat(freshPath); err != nil {
+		t.Fatalf("expected fresh activity to remain, got %v", err)
+	}
 }
 
 func BenchmarkXMLBufPool(b *testing.B) {

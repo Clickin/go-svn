@@ -121,25 +121,36 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 	if root.Kind != svn.NodeDir || depth == svn.DepthEmpty {
 		return nil
 	}
-	paths, err := database.versionedPaths(ctx, root.RelativePath, depth)
+	infos, err := database.readSubtreeInfos(ctx, root.RelativePath, depth, false)
 	if err != nil {
 		return err
+	}
+	byPath := make(map[string]*Info, len(infos))
+	paths := make([]string, 0, len(infos))
+	for _, info := range infos {
+		byPath[info.RelativePath] = info
+		paths = append(paths, info.RelativePath)
 	}
 	victims := map[string]*Status{}
 	if err := database.addConflictVictims(ctx, root.RelativePath, depth, victims); err != nil {
 		return err
 	}
-	for path := range victims {
-		paths = append(paths, path)
+	for victimPath := range victims {
+		if _, exists := byPath[victimPath]; !exists {
+			paths = append(paths, victimPath)
+		}
 	}
 	sort.Strings(paths)
-	for i, path := range paths {
-		if path == root.RelativePath || i > 0 && paths[i-1] == path {
+	for i, relpath := range paths {
+		if relpath == root.RelativePath || i > 0 && paths[i-1] == relpath {
 			continue
 		}
-		info, err := database.InfoIncludingConflicts(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(path)))
-		if err != nil {
-			return err
+		info := byPath[relpath]
+		if info == nil {
+			info, err = database.InfoIncludingConflicts(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
+			if err != nil {
+				return err
+			}
 		}
 		if info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.Conflict == nil {
 			continue
@@ -147,6 +158,132 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 		if err := visit(info); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+type joinedSubtreeRow struct {
+	current      nodeRow
+	hasBase      bool
+	base         nodeRow
+	hasActual    bool
+	actualProps  []byte
+	oldPath      sql.NullString
+	newPath      sql.NullString
+	workingPath  sql.NullString
+	propertyPath sql.NullString
+	changelist   sql.NullString
+	treeData     sql.NullString
+	conflictData []byte
+	hasLock      bool
+	lockToken    string
+	lockOwner    string
+	lockComment  sql.NullString
+	lockDate     sql.NullInt64
+}
+
+func (database *Database) readSubtreeInfos(ctx context.Context, target string, depth svn.Depth, hidden bool) ([]*Info, error) {
+	scanned, err := database.scanSubtreeRows(ctx, target, depth, hidden)
+	if err != nil {
+		return nil, err
+	}
+	infos := make([]*Info, 0, len(scanned))
+	for i := range scanned {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("subtree info canceled: %w", ctxErr)
+		}
+		info, infoErr := database.infoFromJoinedRow(ctx, &scanned[i])
+		if infoErr != nil {
+			return nil, infoErr
+		}
+		infos = append(infos, info)
+	}
+	return infos, nil
+}
+
+func (database *Database) scanSubtreeRows(ctx context.Context, target string, depth svn.Depth, hidden bool) ([]joinedSubtreeRow, error) {
+	prepared, err := database.prepare(ctx, stmtSubtreeNodes) //nolint:sqlclosecheck // statement cached in Database.statements
+	if err != nil {
+		return nil, err
+	}
+	rows, err := prepared.QueryContext(ctx, database.wcID)
+	if err != nil {
+		return nil, fmt.Errorf("query subtree nodes: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var scanned []joinedSubtreeRow
+	files := map[string]bool{}
+	for rows.Next() {
+		var r joinedSubtreeRow
+		if scanErr := scanJoinedSubtreeRow(rows, &r); scanErr != nil {
+			return nil, scanErr
+		}
+		candidate := r.current.relpath
+		// A replacement file hides deleted descendants of the old directory.
+		if i := strings.LastIndexByte(candidate, '/'); i >= 0 && files[candidate[:i]] {
+			files[candidate] = true
+			continue
+		}
+		if !hidden && r.current.kind == svn.NodeFile.String() {
+			files[candidate] = true
+		}
+		if withinDepth(target, candidate, depth, r.current.kind != svn.NodeDir.String()) {
+			scanned = append(scanned, r)
+		}
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, fmt.Errorf("iterate subtree nodes: %w", rowsErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return nil, fmt.Errorf("close subtree nodes: %w", closeErr)
+	}
+	return scanned, nil
+}
+
+func (database *Database) infoFromJoinedRow(ctx context.Context, r *joinedSubtreeRow) (*Info, error) {
+	var basePtr *nodeRow
+	if r.hasBase {
+		basePtr = &r.base
+	}
+	var actualPtr *actualRow
+	if r.hasActual {
+		var err error
+		actualPtr, err = decodeActualColumns(r.actualProps, r.oldPath, r.newPath, r.workingPath, r.propertyPath, r.changelist, r.treeData, r.conflictData)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var preloadedLock *svn.Lock
+	if r.hasLock {
+		reposPath := r.current.reposPath
+		if r.current.presence == string(PresenceBaseDeleted) && basePtr != nil {
+			reposPath = basePtr.reposPath
+		}
+		preloadedLock = buildLock(reposPath, r.lockToken, r.lockOwner, r.lockComment, r.lockDate)
+	}
+	return database.infoFromRowsWithLock(ctx, &r.current, basePtr, actualPtr, true, preloadedLock)
+}
+
+func scanJoinedSubtreeRow(rows *sql.Rows, r *joinedSubtreeRow) error {
+	if err := rows.Scan(
+		&r.current.relpath, &r.current.opDepth, &r.current.reposID, &r.current.reposPath,
+		&r.current.revision, &r.current.presence, &r.current.movedHere, &r.current.movedTo, &r.current.kind,
+		&r.current.properties, &r.current.depth, &r.current.checksum, &r.current.symlinkTarget,
+		&r.current.changedRevision, &r.current.changedDate, &r.current.changedAuthor,
+		&r.current.translatedSize, &r.current.lastModified, &r.current.fileExternal,
+		&r.hasBase,
+		&r.base.relpath, &r.base.opDepth, &r.base.reposID, &r.base.reposPath,
+		&r.base.revision, &r.base.presence, &r.base.movedHere, &r.base.movedTo, &r.base.kind,
+		&r.base.properties, &r.base.depth, &r.base.checksum, &r.base.symlinkTarget,
+		&r.base.changedRevision, &r.base.changedDate, &r.base.changedAuthor,
+		&r.base.translatedSize, &r.base.lastModified, &r.base.fileExternal,
+		&r.hasActual,
+		&r.actualProps, &r.oldPath, &r.newPath, &r.workingPath, &r.propertyPath, &r.changelist, &r.treeData, &r.conflictData,
+		&r.hasLock,
+		&r.lockToken, &r.lockOwner, &r.lockComment, &r.lockDate,
+	); err != nil {
+		return fmt.Errorf("scan joined subtree node: %w", err)
 	}
 	return nil
 }
@@ -188,15 +325,26 @@ func (database *Database) Info(ctx context.Context, targetPath string) (*Info, e
 }
 
 func (database *Database) readNode(ctx context.Context, table, relpath string) (*nodeRow, error) {
-	query := `SELECT ` + nodeColumns + ` FROM ` + table + ` WHERE wc_id = ? AND local_relpath = ?`
 	row := &nodeRow{}
-	err := database.sql.QueryRowContext(ctx, query, database.wcID, relpath).Scan(
-		&row.relpath, &row.opDepth, &row.reposID, &row.reposPath, &row.revision, &row.presence,
-		&row.movedHere, &row.movedTo, &row.kind, &row.properties, &row.depth, &row.checksum,
-		&row.symlinkTarget, &row.changedRevision, &row.changedDate, &row.changedAuthor,
-		&row.translatedSize, &row.lastModified, &row.fileExternal,
-	)
-	if err == sql.ErrNoRows {
+	var err error
+	switch table {
+	case "NODES_CURRENT":
+		prepared, prepErr := database.prepare(ctx, stmtNodeCurrent) //nolint:sqlclosecheck // statement cached in Database.statements
+		if prepErr != nil {
+			return nil, prepErr
+		}
+		err = scanNode(prepared.QueryRowContext(ctx, database.wcID, relpath), row)
+	case "NODES_BASE":
+		prepared, prepErr := database.prepare(ctx, stmtNodeBase) //nolint:sqlclosecheck // statement cached in Database.statements
+		if prepErr != nil {
+			return nil, prepErr
+		}
+		err = scanNode(prepared.QueryRowContext(ctx, database.wcID, relpath), row)
+	default:
+		query := `SELECT ` + nodeColumns + ` FROM ` + table + ` WHERE wc_id = ? AND local_relpath = ?`
+		err = scanNode(database.sql.QueryRowContext(ctx, query, database.wcID, relpath), row)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: %s", svn.ErrWCPathNotFound, relpath)
 	}
 	if err != nil {
@@ -206,24 +354,65 @@ func (database *Database) readNode(ctx context.Context, table, relpath string) (
 }
 
 func (database *Database) infoFromRows(ctx context.Context, current, base *nodeRow, actual *actualRow) (*Info, error) {
-	// A delete or replacement inside a copy covers the next lower layer,
-	// not necessarily BASE (libsvn_wc/wc_db.c: read_info).
-	if current.opDepth > 1 && (current.presence == string(PresenceBaseDeleted) || current.opDepth == relpathDepth(current.relpath)) {
-		var lower nodeRow
-		err := scanNode(database.sql.QueryRowContext(ctx, `SELECT `+nodeColumns+` FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0 AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, database.wcID, current.relpath, current.opDepth), &lower)
-		if err == nil {
-			base = &lower
-			if lower.presence != string(PresenceNormal) {
-				base = nil
-			}
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
+	return database.infoFromRowsWithLock(ctx, current, base, actual, false, nil)
+}
+
+func (database *Database) infoFromRowsWithLock(ctx context.Context, current, base *nodeRow, actual *actualRow, haveLock bool, preloadedLock *svn.Lock) (*Info, error) {
+	resolvedBase, resolvedHaveLock, err := database.resolveLowerBase(ctx, current, base, haveLock)
+	if err != nil {
+		return nil, err
 	}
+	base = resolvedBase
+	haveLock = resolvedHaveLock
+
 	metadata := current
 	if current.presence == string(PresenceBaseDeleted) && base != nil {
 		metadata = base
 	}
+	info, err := database.buildBaseNodeInfo(current, base, metadata, actual)
+	if err != nil {
+		return nil, err
+	}
+	if err = database.refineReplaceSchedule(ctx, info, current); err != nil {
+		return nil, err
+	}
+	if err = database.populateNodeURLAndMoves(ctx, info, current, metadata); err != nil {
+		return nil, err
+	}
+	database.populateNodeActual(info, actual)
+	if haveLock {
+		info.Lock = preloadedLock
+		return info, nil
+	}
+	info.Lock, err = database.readLock(ctx, metadata.reposID, metadata.reposPath)
+	return info, err
+}
+
+func (database *Database) resolveLowerBase(ctx context.Context, current, base *nodeRow, haveLock bool) (*nodeRow, bool, error) {
+	// A delete or replacement inside a copy covers the next lower layer,
+	// not necessarily BASE (libsvn_wc/wc_db.c: read_info).
+	if current.opDepth <= 1 || (current.presence != string(PresenceBaseDeleted) && current.opDepth != relpathDepth(current.relpath)) {
+		return base, haveLock, nil
+	}
+	lowerStmt, prepErr := database.prepare(ctx, stmtNodeLower) //nolint:sqlclosecheck // statement cached in Database.statements
+	if prepErr != nil {
+		return nil, false, prepErr
+	}
+	var lower nodeRow
+	err := scanNode(lowerStmt.QueryRowContext(ctx, database.wcID, current.relpath, current.opDepth), &lower)
+	if err == nil {
+		if lower.presence != string(PresenceNormal) {
+			return nil, false, nil
+		}
+		return &lower, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, false, err
+	}
+	return base, false, nil
+}
+
+func (database *Database) buildBaseNodeInfo(current, base, metadata *nodeRow, actual *actualRow) (*Info, error) {
 	kind, err := svn.ParseNodeKind(metadata.kind)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", svn.ErrWCCorrupt, err)
@@ -235,25 +424,9 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 			return nil, fmt.Errorf("%w: %v", svn.ErrWCCorrupt, err)
 		}
 	}
-	properties, err := parseProperties([]byte(metadata.properties))
+	workingProps, baseProps, copied, err := decodeLayerProperties(current, base, metadata, actual)
 	if err != nil {
 		return nil, err
-	}
-	baseProperties := properties.Clone()
-	copied := metadata.opDepth > 0 && metadata.revision.IsValid()
-	if base != nil && !copied {
-		baseProperties, err = parseProperties([]byte(base.properties))
-		if err != nil {
-			return nil, err
-		}
-	} else if current.opDepth > 0 && !copied {
-		baseProperties = make(svn.Props)
-	}
-	if actual != nil && actual.properties != nil {
-		properties, err = parseProperties(actual.properties)
-		if err != nil {
-			return nil, err
-		}
 	}
 	info := &Info{
 		Path: filepath.Join(database.wcRoot, filepath.FromSlash(current.relpath)), RelativePath: current.relpath,
@@ -263,23 +436,11 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		ChangedAuthor: metadata.changedAuthor, SymlinkTarget: metadata.symlinkTarget,
 		TranslatedSize: metadata.translatedSize, Copied: copied,
 		CopyFromRevision: svn.InvalidRevnum,
-		FileExternal:     metadata.fileExternal, WorkingProperties: properties, BaseProperties: baseProperties,
+		FileExternal:     metadata.fileExternal, WorkingProperties: workingProps, BaseProperties: baseProps,
+		Schedule: scheduleFor(current, base),
 	}
 	if copied {
 		info.CopyFromPath, info.CopyFromRevision = metadata.reposPath, metadata.revision
-	}
-	info.Schedule = scheduleFor(current, base)
-	if info.Schedule == ScheduleReplace && !copied {
-		// A deletion below a replaced directory belongs to the old tree.
-		var hidden int
-		err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth<? AND presence='base-deleted')`, database.wcID, current.relpath, current.opDepth).Scan(&hidden)
-		if err != nil {
-			return nil, err
-		}
-		if hidden != 0 {
-			info.Schedule = ScheduleAdd
-		}
-		info.BaseProperties = make(svn.Props)
 	}
 	if metadata.changedDate != 0 {
 		info.ChangedDate = time.UnixMicro(metadata.changedDate).UTC()
@@ -288,50 +449,121 @@ func (database *Database) infoFromRows(ctx context.Context, current, base *nodeR
 		info.LastModified = time.UnixMicro(metadata.lastModified)
 	}
 	if metadata.checksum != "" {
-		checksum, err := svn.ParseChecksum(metadata.checksum)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %v", svn.ErrWCCorrupt, err)
+		checksum, parseErr := svn.ParseChecksum(metadata.checksum)
+		if parseErr != nil {
+			return nil, fmt.Errorf("%w: %w", svn.ErrWCCorrupt, parseErr)
 		}
 		info.Checksum = &checksum
 	}
+	return info, nil
+}
+
+func decodeLayerProperties(current, base, metadata *nodeRow, actual *actualRow) (svn.Props, svn.Props, bool, error) {
+	properties, err := parseProperties([]byte(metadata.properties))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	baseProperties := properties.Clone()
+	copied := metadata.opDepth > 0 && metadata.revision.IsValid()
+	if base != nil && !copied {
+		baseProperties, err = parseProperties([]byte(base.properties))
+		if err != nil {
+			return nil, nil, false, err
+		}
+	} else if current.opDepth > 0 && !copied {
+		baseProperties = make(svn.Props)
+	}
+	if actual != nil && actual.properties != nil {
+		properties, err = parseProperties(actual.properties)
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
+	return properties, baseProperties, copied, nil
+}
+
+func (database *Database) refineReplaceSchedule(ctx context.Context, info *Info, current *nodeRow) error {
+	if info.Schedule != ScheduleReplace || info.Copied {
+		return nil
+	}
+	// A deletion below a replaced directory belongs to the old tree.
+	hiddenStmt, prepErr := database.prepare(ctx, stmtNodeHiddenDelete) //nolint:sqlclosecheck // statement cached in Database.statements
+	if prepErr != nil {
+		return prepErr
+	}
+	var hidden int
+	if scanErr := hiddenStmt.QueryRowContext(ctx, database.wcID, current.relpath, current.opDepth).Scan(&hidden); scanErr != nil {
+		return fmt.Errorf("scan hidden delete: %w", scanErr)
+	}
+	if hidden != 0 {
+		info.Schedule = ScheduleAdd
+	}
+	info.BaseProperties = make(svn.Props)
+	return nil
+}
+
+func (database *Database) populateNodeURLAndMoves(ctx context.Context, info *Info, current, metadata *nodeRow) error {
 	if metadata.reposPath == "" && metadata.reposID != 0 {
 		info.URL = database.repository.Root
 	} else if metadata.reposPath != "" {
-		baseURL, err := url.Parse(database.repository.Root)
+		nodeURL, err := database.joinRepositoryURL(metadata.reposPath)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		baseURL.Path = strings.TrimSuffix(baseURL.Path, "/") + "/" + strings.TrimPrefix(metadata.reposPath, "/")
-		info.URL = baseURL.String()
+		info.URL = nodeURL
 	}
 	if current.movedTo != "" {
 		info.MovedTo = filepath.Join(database.wcRoot, filepath.FromSlash(current.movedTo))
 	}
-	if current.movedHere {
-		var movedFrom string
-		err := database.sql.QueryRowContext(ctx, `SELECT local_relpath FROM NODES WHERE wc_id = ? AND moved_to = ? ORDER BY op_depth DESC LIMIT 1`, database.wcID, current.relpath).Scan(&movedFrom)
-		if err != nil && err != sql.ErrNoRows {
-			return nil, err
-		}
-		if movedFrom != "" {
-			info.MovedFrom = filepath.Join(database.wcRoot, filepath.FromSlash(movedFrom))
-		}
+	if !current.movedHere {
+		return nil
 	}
-	if actual != nil {
-		info.Changelist, info.Conflict = actual.changelist, actual.conflict
-		if info.Conflict != nil {
-			parent := filepath.Dir(info.Path)
-			if info.Path == database.wcRoot {
-				parent = info.Path
-			}
-			info.Conflict.OldPath = database.conflictMarkerPath(parent, info.Conflict.OldPath)
-			info.Conflict.NewPath = database.conflictMarkerPath(parent, info.Conflict.NewPath)
-			info.Conflict.WorkingPath = database.conflictMarkerPath(parent, info.Conflict.WorkingPath)
-			info.Conflict.PropertyPath = database.conflictMarkerPath(parent, info.Conflict.PropertyPath)
-		}
+	movedStmt, prepErr := database.prepare(ctx, stmtNodeMovedFrom) //nolint:sqlclosecheck // statement cached in Database.statements
+	if prepErr != nil {
+		return prepErr
 	}
-	info.Lock, err = database.readLock(ctx, metadata.reposID, metadata.reposPath)
-	return info, err
+	var movedFrom string
+	if scanErr := movedStmt.QueryRowContext(ctx, database.wcID, current.relpath).Scan(&movedFrom); scanErr != nil && !errors.Is(scanErr, sql.ErrNoRows) {
+		return fmt.Errorf("scan moved_from: %w", scanErr)
+	}
+	if movedFrom != "" {
+		info.MovedFrom = filepath.Join(database.wcRoot, filepath.FromSlash(movedFrom))
+	}
+	return nil
+}
+
+func (database *Database) joinRepositoryURL(reposPath string) (string, error) {
+	var baseURL url.URL
+	if database.repositoryURL != nil {
+		baseURL = *database.repositoryURL
+	} else {
+		parsedURL, parseErr := url.Parse(database.repository.Root)
+		if parseErr != nil {
+			return "", fmt.Errorf("parse repository root URL: %w", parseErr)
+		}
+		baseURL = *parsedURL
+	}
+	baseURL.Path = strings.TrimSuffix(baseURL.Path, "/") + "/" + strings.TrimPrefix(reposPath, "/")
+	baseURL.RawPath = ""
+	return baseURL.String(), nil
+}
+
+func (database *Database) populateNodeActual(info *Info, actual *actualRow) {
+	if actual == nil {
+		return
+	}
+	info.Changelist, info.Conflict = actual.changelist, actual.conflict
+	if info.Conflict == nil {
+		return
+	}
+	parent := filepath.Dir(info.Path)
+	if info.Path == database.wcRoot {
+		parent = info.Path
+	}
+	info.Conflict.OldPath = database.conflictMarkerPath(parent, info.Conflict.OldPath)
+	info.Conflict.NewPath = database.conflictMarkerPath(parent, info.Conflict.NewPath)
+	info.Conflict.WorkingPath = database.conflictMarkerPath(parent, info.Conflict.WorkingPath)
+	info.Conflict.PropertyPath = database.conflictMarkerPath(parent, info.Conflict.PropertyPath)
 }
 
 func (database *Database) conflictMarkerPath(parent, marker string) string {

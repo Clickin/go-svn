@@ -5,6 +5,14 @@ import (
 	"strings"
 )
 
+// Entry properties synthesized on directory and file metadata reads.
+const (
+	EntryUUID          = "svn:entry:uuid"
+	EntryCommittedRev  = "svn:entry:committed-rev"
+	EntryCommittedDate = "svn:entry:committed-date"
+	EntryLastAuthor    = "svn:entry:last-author"
+)
+
 type Props map[string][]byte
 
 func (props Props) Clone() Props {

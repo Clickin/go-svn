@@ -23,6 +23,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
@@ -443,13 +444,8 @@ func (transport *transport) request(ctx context.Context, method, rawURL string, 
 	return transport.requestBody(ctx, method, rawURL, getBody, int64(len(body)), headers)
 }
 
-func (transport *transport) requestFile(ctx context.Context, method, rawURL, filename string, headers http.Header) (*http.Response, error) {
-	info, err := os.Stat(filename)
-	if err != nil {
-		return nil, err
-	}
-	getBody := func() (io.ReadCloser, error) { return os.Open(filename) }
-	return transport.requestBody(ctx, method, rawURL, getBody, info.Size(), headers)
+func (transport *transport) requestSpill(ctx context.Context, method, rawURL string, buf *spillbuf.Buffer, headers http.Header) (*http.Response, error) {
+	return transport.requestBody(ctx, method, rawURL, buf.OpenReader, buf.Size(), headers)
 }
 
 func (transport *transport) requestBody(ctx context.Context, method, rawURL string, getBody func() (io.ReadCloser, error), length int64, headers http.Header) (*http.Response, error) {

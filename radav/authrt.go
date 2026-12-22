@@ -22,7 +22,11 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const maxAuthAttempts = 8
+const (
+	maxAuthAttempts = 8
+	maxAuthStates   = 256
+	authLockStripes = 64
+)
 
 type authChallenge struct {
 	scheme     string
@@ -41,7 +45,8 @@ type authRoundTripper struct {
 	random      io.Reader
 	mutex       sync.Mutex
 	states      map[string]*authState
-	originLocks map[string]*sync.Mutex
+	stateOrder  []string
+	originLocks [authLockStripes]sync.Mutex
 }
 
 func newAuthRoundTripper(transport http.RoundTripper, baton *auth.Baton) http.RoundTripper {
@@ -50,7 +55,7 @@ func newAuthRoundTripper(transport http.RoundTripper, baton *auth.Baton) http.Ro
 	}
 	return &authRoundTripper{
 		transport: transport, auth: baton, random: rand.Reader,
-		states: make(map[string]*authState), originLocks: make(map[string]*sync.Mutex),
+		states: make(map[string]*authState),
 	}
 }
 
@@ -215,14 +220,12 @@ func (roundTripper *authRoundTripper) resolveChallengeState(
 }
 
 func (roundTripper *authRoundTripper) originLock(key string) *sync.Mutex {
-	roundTripper.mutex.Lock()
-	defer roundTripper.mutex.Unlock()
-	lock := roundTripper.originLocks[key]
-	if lock == nil {
-		lock = &sync.Mutex{}
-		roundTripper.originLocks[key] = lock
+	h := uint64(14695981039346656037)
+	for i := range len(key) {
+		h ^= uint64(key[i])
+		h *= 1099511628211
 	}
-	return lock
+	return &roundTripper.originLocks[h%authLockStripes]
 }
 
 func (roundTripper *authRoundTripper) credentials(ctx context.Context, request *http.Request, challenge authChallenge, proxy bool, rejected []*auth.Credentials) (*auth.Credentials, error) {
@@ -290,9 +293,18 @@ func (roundTripper *authRoundTripper) state(key string) *authState {
 func (roundTripper *authRoundTripper) remember(key string, state *authState) {
 	roundTripper.mutex.Lock()
 	defer roundTripper.mutex.Unlock()
-	copy := *state
-	copy.challenge.parameters = cloneAuthParameters(state.challenge.parameters)
-	roundTripper.states[key] = &copy
+	cloned := *state
+	cloned.challenge.parameters = cloneAuthParameters(state.challenge.parameters)
+	if _, exists := roundTripper.states[key]; !exists {
+		if len(roundTripper.states) >= maxAuthStates && len(roundTripper.stateOrder) > 0 {
+			evict := roundTripper.stateOrder[0]
+			roundTripper.stateOrder[0] = ""
+			roundTripper.stateOrder = roundTripper.stateOrder[1:]
+			delete(roundTripper.states, evict)
+		}
+		roundTripper.stateOrder = append(roundTripper.stateOrder, key)
+	}
+	roundTripper.states[key] = &cloned
 }
 
 func cloneAuthParameters(parameters map[string]string) map[string]string {

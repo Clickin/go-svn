@@ -72,6 +72,12 @@ func normalize(line string, o Options) string {
 	return b.String()
 }
 
+// OperationsContext computes the diff operations between oldData and newData,
+// aborting early if ctx is canceled.
+func OperationsContext(ctx context.Context, oldData, newData []byte, options Options) ([]Operation, error) {
+	return operations(ctx, oldData, newData, options)
+}
+
 func Operations(oldData, newData []byte, options Options) []Operation {
 	ops, _ := operations(context.Background(), oldData, newData, options)
 	return ops

@@ -1,6 +1,12 @@
 package diff3
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/internal/diff"
+)
 
 func TestMerge(t *testing.T) {
 	tests := []struct {
@@ -23,5 +29,14 @@ func TestMerge(t *testing.T) {
 				t.Fatalf("Merge = (%q, %v), want (%q, %v)", result.Contents, result.Conflicted, test.want, test.conflict)
 			}
 		})
+	}
+}
+
+func TestMergeWithFavorContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := MergeWithFavorContext(ctx, []byte("a\n"), []byte("b\n"), []byte("c\n"), ".mine", ".r1", ".r2", diff.Options{}, Markers)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

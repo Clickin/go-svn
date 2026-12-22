@@ -50,21 +50,52 @@ const (
 	stmtRepos  statement = `SELECT r.id, r.root, r.uuid
 		FROM REPOSITORY r JOIN NODES n ON n.repos_id = r.id
 		WHERE n.wc_id = ? AND n.local_relpath = '' AND n.op_depth = 0`
+	stmtNodeCurrent      statement = `SELECT ` + nodeColumns + ` FROM NODES_CURRENT WHERE wc_id = ? AND local_relpath = ?`
+	stmtNodeBase         statement = `SELECT ` + nodeColumns + ` FROM NODES_BASE WHERE wc_id = ? AND local_relpath = ?`
+	stmtNodeLower        statement = `SELECT ` + nodeColumns + ` FROM NODES WHERE wc_id = ? AND local_relpath = ? AND op_depth > 0 AND op_depth < ? ORDER BY op_depth DESC LIMIT 1`
+	stmtNodeHiddenDelete statement = `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id = ? AND local_relpath = ? AND op_depth < ? AND presence = 'base-deleted')`
+	stmtNodeMovedFrom    statement = `SELECT local_relpath FROM NODES WHERE wc_id = ? AND moved_to = ? ORDER BY op_depth DESC LIMIT 1`
+	stmtActual           statement = `SELECT properties, conflict_old, conflict_new, conflict_working, prop_reject, changelist, tree_conflict_data, conflict_data FROM ACTUAL_NODE WHERE wc_id = ? AND local_relpath = ?`
+	stmtLock             statement = `SELECT lock_token, COALESCE(lock_owner, ''), lock_comment, lock_date FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`
+	stmtSubtreeNodes     statement = `SELECT
+		c.local_relpath, c.op_depth, COALESCE(c.repos_id, 0), COALESCE(c.repos_path, ''),
+		COALESCE(c.revision, -1), c.presence, COALESCE(c.moved_here, 0), COALESCE(c.moved_to, ''), c.kind,
+		COALESCE(c.properties, X''), COALESCE(c.depth, ''), COALESCE(c.checksum, ''), COALESCE(c.symlink_target, ''),
+		COALESCE(c.changed_revision, -1), COALESCE(c.changed_date, 0), COALESCE(c.changed_author, ''),
+		COALESCE(c.translated_size, -1), COALESCE(c.last_mod_time, 0), COALESCE(c.file_external, 0),
+		b.local_relpath IS NOT NULL,
+		COALESCE(b.local_relpath, ''), COALESCE(b.op_depth, 0), COALESCE(b.repos_id, 0), COALESCE(b.repos_path, ''),
+		COALESCE(b.revision, -1), COALESCE(b.presence, ''), COALESCE(b.moved_here, 0), COALESCE(b.moved_to, ''), COALESCE(b.kind, ''),
+		COALESCE(b.properties, X''), COALESCE(b.depth, ''), COALESCE(b.checksum, ''), COALESCE(b.symlink_target, ''),
+		COALESCE(b.changed_revision, -1), COALESCE(b.changed_date, 0), COALESCE(b.changed_author, ''),
+		COALESCE(b.translated_size, -1), COALESCE(b.last_mod_time, 0), COALESCE(b.file_external, 0),
+		a.local_relpath IS NOT NULL,
+		a.properties, a.conflict_old, a.conflict_new, a.conflict_working, a.prop_reject, a.changelist, a.tree_conflict_data, a.conflict_data,
+		l.lock_token IS NOT NULL,
+		COALESCE(l.lock_token, ''), COALESCE(l.lock_owner, ''), l.lock_comment, l.lock_date
+		FROM NODES_CURRENT c
+		LEFT JOIN NODES_BASE b ON b.wc_id = c.wc_id AND b.local_relpath = c.local_relpath
+		LEFT JOIN ACTUAL_NODE a ON a.wc_id = c.wc_id AND a.local_relpath = c.local_relpath
+		LEFT JOIN LOCK l ON l.repos_id = CASE WHEN c.presence = 'base-deleted' AND b.local_relpath IS NOT NULL THEN COALESCE(b.repos_id, 0) ELSE COALESCE(c.repos_id, 0) END
+		                AND l.repos_relpath = CASE WHEN c.presence = 'base-deleted' AND b.local_relpath IS NOT NULL THEN COALESCE(b.repos_path, '') ELSE COALESCE(c.repos_path, '') END
+		WHERE c.wc_id = ?
+		ORDER BY c.local_relpath`
 )
 
 type Database struct {
-	sql        *sql.DB
-	path       string
-	format     int
-	optional   bool
-	callbacks  *ra.Callbacks
-	wcRoot     string
-	wcID       int64
-	repository Repository
-	statements map[statement]*sql.Stmt
-	inherited  map[string][]InheritedProperties
-	writable   bool
-	mu         sync.Mutex
+	sql           *sql.DB
+	path          string
+	format        int
+	optional      bool
+	callbacks     *ra.Callbacks
+	wcRoot        string
+	wcID          int64
+	repository    Repository
+	repositoryURL *url.URL
+	statements    map[statement]*sql.Stmt
+	inherited     map[string][]InheritedProperties
+	writable      bool
+	mu            sync.Mutex
 }
 
 func OpenDatabase(ctx context.Context, databasePath string, options Options) (*Database, error) {
@@ -79,7 +110,7 @@ func OpenDatabase(ctx context.Context, databasePath string, options Options) (*D
 	if options.Writable {
 		mode = "rw"
 	}
-	dsn := sqliteDSN(absolute, mode)
+	dsn := sqliteDSNForOS(absolute, mode, runtime.GOOS)
 	handle, err := sql.Open(sqliteDriverName(options.SQLiteDriver), dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open working copy database: %w", err)
@@ -92,10 +123,6 @@ func OpenDatabase(ctx context.Context, databasePath string, options Options) (*D
 		return nil, err
 	}
 	return database, nil
-}
-
-func sqliteDSN(name, mode string) string {
-	return sqliteDSNForOS(name, mode, runtime.GOOS)
 }
 
 func sqliteDSNForOS(name, mode, goos string) string {

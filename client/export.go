@@ -1,7 +1,6 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,8 +10,10 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -55,151 +56,272 @@ func (client *Client) Export(ctx context.Context, source, destination string, op
 		return svn.InvalidRevnum, fmt.Errorf("%w: %s", svn.ErrFSNotFound, source)
 	}
 	if kind == svn.NodeFile {
-		u, err := url.Parse(target.url)
-		if err != nil {
-			return svn.InvalidRevnum, err
+		u, parseErr := url.Parse(target.url)
+		if parseErr != nil {
+			return svn.InvalidRevnum, fmt.Errorf("parse export target URL: %w", parseErr)
 		}
 		destination = exportFileDestination(destination, path.Base(u.Path))
-	}
-	if err := client.exportRepositoryNode(ctx, target, "", destination, kind, options, make(map[string]bool)); err != nil {
-		return svn.InvalidRevnum, err
-	}
-	// File exports have no update editor to supply a completion revision.
-	if kind == svn.NodeFile {
+		parentDir := filepath.Dir(destination)
+		if mkdirErr := os.MkdirAll(parentDir, 0o755); mkdirErr != nil { //nolint:gosec // exported working directory respects user umask
+			return svn.InvalidRevnum, fmt.Errorf("create export parent directory: %w", mkdirErr)
+		}
+		exportRoot, rootErr := os.OpenRoot(parentDir)
+		if rootErr != nil {
+			return svn.InvalidRevnum, fmt.Errorf("open export parent root: %w", rootErr)
+		}
+		defer exportRoot.Close()
+		if expErr := client.exportRepositoryNode(ctx, target, "", exportRoot, filepath.Base(destination), destination, kind, options, make(map[string]bool)); expErr != nil {
+			return svn.InvalidRevnum, expErr
+		}
+		// File exports have no update editor to supply a completion revision.
 		return svn.InvalidRevnum, nil
+	}
+	if mkdirErr := makeExportDirectory(destination, options.Force); mkdirErr != nil {
+		return svn.InvalidRevnum, mkdirErr
+	}
+	exportRoot, err := os.OpenRoot(destination)
+	if err != nil {
+		return svn.InvalidRevnum, fmt.Errorf("open export root: %w", err)
+	}
+	defer exportRoot.Close()
+	if expErr := client.exportRepositoryNode(ctx, target, "", exportRoot, ".", destination, kind, options, make(map[string]bool)); expErr != nil {
+		return svn.InvalidRevnum, expErr
 	}
 	return target.revision, nil
 }
 
-func (client *Client) exportRepositoryNode(ctx context.Context, target *resolvedTarget, name, destination string, kind svn.NodeKind, options ExportOptions, visited map[string]bool) error {
+func (client *Client) exportRepositoryNode(ctx context.Context, target *resolvedTarget, name string, exportRoot *os.Root, relDest, displayDest string, kind svn.NodeKind, options ExportOptions, visited map[string]bool) error {
 	repositoryPath := path.Join(target.path, name)
 	nodeURL := joinRepositoryURL(target.url, repositoryPath)
 	if kind == svn.NodeDir {
-		if err := makeExportDirectory(destination, options.Force); err != nil {
+		return client.exportRepositoryDir(ctx, target, name, repositoryPath, nodeURL, exportRoot, relDest, displayDest, options, visited)
+	}
+	return client.exportRepositoryFile(ctx, target, repositoryPath, nodeURL, exportRoot, relDest, displayDest, kind, options)
+}
+
+func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedTarget, name, repositoryPath, nodeURL string, exportRoot *os.Root, relDest, displayDest string, options ExportOptions, visited map[string]bool) error {
+	if relDest != "." {
+		if err := makeExportDirInRoot(exportRoot, relDest, options.Force); err != nil {
 			return err
 		}
-		client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: destination, Kind: kind})
-		entries, _, properties, err := target.session.GetDir(ctx, repositoryPath, target.revision, svn.DirentKind)
-		if err != nil {
+	}
+	client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: svn.NodeDir})
+	entries, _, properties, err := target.session.GetDir(ctx, repositoryPath, target.revision, svn.DirentKind)
+	if err != nil {
+		return fmt.Errorf("read export directory %s: %w", repositoryPath, err)
+	}
+	for _, entry := range entries {
+		if !filepath.IsLocal(entry.Path) || strings.ContainsAny(entry.Path, "/\\") || entry.Path == "." || strings.EqualFold(entry.Path, ".svn") {
+			return svn.ErrRAIllegalURL
+		}
+		if !exportChild(options.Depth, name != "", entry.Kind == svn.NodeDir) {
+			continue
+		}
+		childRel := filepath.Join(relDest, filepath.FromSlash(entry.Path))
+		childDisplay := filepath.Join(displayDest, filepath.FromSlash(entry.Path))
+		if err := client.exportRepositoryNode(ctx, target, path.Join(name, entry.Path), exportRoot, childRel, childDisplay, entry.Kind, options, visited); err != nil {
 			return err
 		}
-		for _, entry := range entries {
-			if !filepath.IsLocal(entry.Path) || strings.ContainsAny(entry.Path, "/\\") || entry.Path == "." || strings.EqualFold(entry.Path, ".svn") {
-				return svn.ErrRAIllegalURL
-			}
-			if !exportChild(options.Depth, name != "", entry.Kind == svn.NodeDir) {
-				continue
-			}
-			if err := client.exportRepositoryNode(ctx, target, path.Join(name, entry.Path), filepath.Join(destination, filepath.FromSlash(entry.Path)), entry.Kind, options, visited); err != nil {
-				return err
-			}
-		}
-		if (options.Depth == nil || *options.Depth == svn.DepthInfinity) && !options.IgnoreExternals && len(properties[props.Externals]) != 0 {
-			definitions, err := wc.ParseExternals(string(properties[props.Externals]))
-			if err != nil {
-				return err
-			}
-			definingURL := nodeURL
-			for _, definition := range definitions {
-				externalURL, err := resolveExportExternalURL(target.repositoryRoot, definingURL, definition.URL)
-				if err != nil {
-					return err
-				}
-				peg := definition.PegRevision
-				if peg.Kind != svn.RevisionUnspecified {
-					externalURL += "@" + peg.String()
-				}
-				key := externalURL
-				if visited[key] {
-					return fmt.Errorf("%w: recursive external %s", svn.ErrClientCycleDetected, externalURL)
-				}
-				visited[key] = true
-				revision := definition.OperativeRevision
-				if revision.Kind == svn.RevisionUnspecified {
-					revision = peg
-				}
-				resolved, err := client.resolveTarget(ctx, externalURL, InfoOptions{PegRevision: peg, Revision: revision})
-				if err != nil {
-					return err
-				}
-				kind, err := resolved.session.CheckPath(ctx, resolved.path, resolved.revision)
-				if err == nil {
-					err = client.exportRepositoryNode(ctx, resolved, "", filepath.Join(destination, filepath.FromSlash(definition.LocalPath)), kind, options, visited)
-				}
-				resolved.close()
-				delete(visited, key)
-				if err != nil {
-					return err
-				}
-			}
-		}
+	}
+	if (options.Depth != nil && *options.Depth != svn.DepthInfinity) || options.IgnoreExternals || len(properties[props.Externals]) == 0 {
 		return nil
 	}
-	var contents bytes.Buffer
-	_, properties, err := target.session.GetFile(ctx, repositoryPath, target.revision, &contents, true)
+	return client.exportRepositoryExternals(ctx, target, nodeURL, string(properties[props.Externals]), exportRoot, relDest, displayDest, options, visited)
+}
+
+func (client *Client) exportRepositoryExternals(ctx context.Context, target *resolvedTarget, definingURL, rawExternals string, exportRoot *os.Root, relDest, displayDest string, options ExportOptions, visited map[string]bool) error {
+	definitions, err := wc.ParseExternals(rawExternals)
+	if err != nil {
+		return fmt.Errorf("parse export externals: %w", err)
+	}
+	for _, definition := range definitions {
+		if err := client.exportSingleExternal(ctx, target.repositoryRoot, definingURL, definition, exportRoot, relDest, displayDest, options, visited); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (client *Client) exportSingleExternal(ctx context.Context, repositoryRoot, definingURL string, definition wc.ExternalDefinition, exportRoot *os.Root, relDest, displayDest string, options ExportOptions, visited map[string]bool) error {
+	externalURL, err := resolveExportExternalURL(repositoryRoot, definingURL, definition.URL)
 	if err != nil {
 		return err
 	}
-	if len(properties[props.Special]) != 0 && strings.HasPrefix(contents.String(), "link ") && runtime.GOOS != "windows" {
-		if options.Force {
-			_ = os.Remove(destination)
-		}
-		if err := os.Symlink(strings.TrimSuffix(strings.TrimPrefix(contents.String(), "link "), "\n"), destination); err != nil {
-			return err
-		}
-		client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: destination, Kind: kind})
+	peg := definition.PegRevision
+	if peg.Kind != svn.RevisionUnspecified {
+		externalURL += "@" + peg.String()
+	}
+	if visited[externalURL] {
+		return fmt.Errorf("%w: recursive external %s", svn.ErrClientCycleDetected, externalURL)
+	}
+	visited[externalURL] = true
+	defer delete(visited, externalURL)
+
+	revision := definition.OperativeRevision
+	if revision.Kind == svn.RevisionUnspecified {
+		revision = peg
+	}
+	resolved, err := client.resolveTarget(ctx, externalURL, InfoOptions{PegRevision: peg, Revision: revision})
+	if err != nil {
+		return err
+	}
+	defer resolved.close()
+
+	kind, err := resolved.session.CheckPath(ctx, resolved.path, resolved.revision)
+	if err != nil {
+		return fmt.Errorf("check external %s: %w", externalURL, err)
+	}
+	localRel := filepath.Join(relDest, filepath.FromSlash(definition.LocalPath))
+	localDisplay := filepath.Join(displayDest, filepath.FromSlash(definition.LocalPath))
+	return client.exportRepositoryNode(ctx, resolved, "", exportRoot, localRel, localDisplay, kind, options, visited)
+}
+
+func (client *Client) exportRepositoryFile(ctx context.Context, target *resolvedTarget, repositoryPath, nodeURL string, exportRoot *os.Root, relDest, displayDest string, kind svn.NodeKind, options ExportOptions) error {
+	contents := spillbuf.Buffer{Pattern: "gosvn-export-*"}
+	defer func() { _ = contents.Close() }()
+
+	_, properties, err := target.session.GetFile(ctx, repositoryPath, target.revision, &contents, true)
+	if err != nil {
+		return fmt.Errorf("get export file %s: %w", repositoryPath, err)
+	}
+	if exported, symErr := tryExportSymlink(exportRoot, relDest, &contents, properties, options.Force); symErr != nil {
+		return symErr
+	} else if exported {
+		client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: kind})
 		return nil
 	}
+	keywords, err := exportKeywordValues(ctx, target, repositoryPath, nodeURL, properties, options.IgnoreKeywords)
+	if err != nil {
+		return err
+	}
+	reader, err := contents.Reader()
+	if err != nil {
+		return fmt.Errorf("open staged export buffer: %w", err)
+	}
+	if err := writeExportedFile(exportRoot, relDest, reader, properties, keywords, options); err != nil {
+		return err
+	}
+	client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: kind})
+	return nil
+}
+
+func tryExportSymlink(exportRoot *os.Root, relDest string, contents *spillbuf.Buffer, properties svn.Props, force bool) (bool, error) {
+	if len(properties[props.Special]) == 0 || runtime.GOOS == "windows" || contents.Spilled() {
+		return false, nil
+	}
+	linkTarget, decErr := props.DecodeSpecial(contents.Bytes())
+	if decErr != nil {
+		return false, nil //nolint:nilerr // non-link svn:special payloads fall back to exporting raw file bytes
+	}
+	linkTarget = strings.TrimSuffix(linkTarget, "\n")
+	if dir := filepath.Dir(relDest); dir != "." {
+		if mkdirErr := exportRoot.MkdirAll(dir, 0o755); mkdirErr != nil {
+			return false, fmt.Errorf("create export parent directory: %w", mkdirErr)
+		}
+	}
+	if force {
+		_ = exportRoot.Remove(relDest)
+	}
+	if symErr := exportRoot.Symlink(linkTarget, relDest); symErr != nil {
+		return false, fmt.Errorf("create export symlink %s: %w", relDest, symErr)
+	}
+	return true, nil
+}
+
+func openExportFile(exportRoot *os.Root, relDest string, force bool) (*os.File, error) {
 	flag := os.O_WRONLY | os.O_CREATE
-	if options.Force {
-		if dst, err := os.Lstat(destination); err == nil && !dst.Mode().IsRegular() {
-			return svn.ErrWCObstructedUpdate
+	if force {
+		if dst, statErr := exportRoot.Lstat(relDest); statErr == nil && !dst.Mode().IsRegular() {
+			return nil, svn.ErrWCObstructedUpdate
 		}
 		flag |= os.O_TRUNC
 	} else {
 		flag |= os.O_EXCL
 	}
-	if mkdirErr := os.MkdirAll(filepath.Dir(destination), 0o755); mkdirErr != nil { //nolint:gosec // exported working directory respects user umask
-		return fmt.Errorf("create export parent directory: %w", mkdirErr)
+	if dir := filepath.Dir(relDest); dir != "." {
+		if mkdirErr := exportRoot.MkdirAll(dir, 0o755); mkdirErr != nil {
+			return nil, fmt.Errorf("create export parent directory: %w", mkdirErr)
+		}
 	}
-	output, err := os.OpenFile(destination, flag, 0o644) //nolint:gosec // exported file respects user umask
+	output, err := exportRoot.OpenFile(relDest, flag, 0o644)
+	if err != nil {
+		return nil, fmt.Errorf("open export file %s: %w", relDest, err)
+	}
+	return output, nil
+}
+
+func writeExportedFile(exportRoot *os.Root, relDest string, reader io.Reader, properties svn.Props, keywords props.KeywordValues, options ExportOptions) error {
+	output, err := openExportFile(exportRoot, relDest, options.Force)
 	if err != nil {
 		return err
-	}
-	keywords := props.KeywordValues(nil)
-	if !options.IgnoreKeywords {
-		entry, err := target.session.Stat(ctx, repositoryPath, target.revision)
-		if err != nil {
-			_ = output.Close()
-			return err
-		}
-		if entry == nil {
-			_ = output.Close()
-			return fmt.Errorf("%w: %s", svn.ErrFSNotFound, repositoryPath)
-		}
-		keywords = props.ParseKeywords(string(properties[props.Keywords]), props.KeywordContext{
-			Author: entry.LastAuthor, Basename: path.Base(nodeURL), Date: entry.Time, Revision: entry.CreatedRev, Path: strings.TrimPrefix(nodeURL, target.repositoryRoot+"/"),
-			RootURL: target.repositoryRoot, URL: nodeURL,
-		})
 	}
 	eol := string(properties[props.EOLStyle])
 	if eol == "native" && options.NativeEOL != "" {
 		eol = options.NativeEOL
 	}
-	writeErr := props.Translate(&contents, output, eol, keywords, true, true)
+	writeErr := props.Translate(reader, output, eol, keywords, true, true)
 	closeErr := output.Close()
 	if writeErr != nil {
-		return writeErr
+		return fmt.Errorf("translate export file %s: %w", relDest, writeErr)
 	}
 	if closeErr != nil {
-		return closeErr
+		return fmt.Errorf("close export file %s: %w", relDest, closeErr)
 	}
 	if _, ok := properties[props.Executable]; ok {
-		if err := os.Chmod(destination, 0o755); err != nil { //nolint:gosec // svn:executable requires executable bits
-			return err
+		if chmodErr := exportRoot.Chmod(relDest, 0o755); chmodErr != nil {
+			return fmt.Errorf("chmod export file %s: %w", relDest, chmodErr)
 		}
 	}
-	client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: destination, Kind: kind})
+	return nil
+}
+
+func exportKeywordValues(ctx context.Context, target *resolvedTarget, repositoryPath, nodeURL string, properties svn.Props, ignoreKeywords bool) (props.KeywordValues, error) {
+	spec := string(properties[props.Keywords])
+	if ignoreKeywords || spec == "" {
+		return nil, nil
+	}
+	relPath := strings.TrimPrefix(nodeURL, target.repositoryRoot+"/")
+	if revRaw := properties[svn.EntryCommittedRev]; len(revRaw) != 0 {
+		if parsedRev, err := strconv.ParseInt(string(revRaw), 10, 64); err == nil && svn.Revnum(parsedRev).IsValid() {
+			committedDate, _ := svn.ParseDate(string(properties[svn.EntryCommittedDate]))
+			return props.ParseKeywords(spec, props.KeywordContext{
+				Author: string(properties[svn.EntryLastAuthor]), Basename: path.Base(nodeURL),
+				Date: committedDate, Revision: svn.Revnum(parsedRev), Path: relPath,
+				RootURL: target.repositoryRoot, URL: nodeURL,
+			}), nil
+		}
+	}
+	entry, err := target.session.Stat(ctx, repositoryPath, target.revision)
+	if err != nil {
+		return nil, fmt.Errorf("stat export file %s: %w", repositoryPath, err)
+	}
+	if entry == nil {
+		return nil, fmt.Errorf("%w: %s", svn.ErrFSNotFound, repositoryPath)
+	}
+	return props.ParseKeywords(spec, props.KeywordContext{
+		Author: entry.LastAuthor, Basename: path.Base(nodeURL), Date: entry.Time, Revision: entry.CreatedRev,
+		Path: relPath, RootURL: target.repositoryRoot, URL: nodeURL,
+	}), nil
+}
+
+func makeExportDirInRoot(exportRoot *os.Root, relDest string, force bool) error {
+	if force {
+		if st, err := exportRoot.Lstat(relDest); err == nil && !st.IsDir() {
+			return svn.ErrWCObstructedUpdate
+		}
+		if err := exportRoot.MkdirAll(relDest, 0o755); err != nil {
+			return fmt.Errorf("create export directory: %w", err)
+		}
+		return nil
+	}
+	if dir := filepath.Dir(relDest); dir != "." {
+		if err := exportRoot.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create export parent directory: %w", err)
+		}
+	}
+	if err := exportRoot.Mkdir(relDest, 0o755); err != nil {
+		return fmt.Errorf("create export directory: %w", err)
+	}
 	return nil
 }
 

@@ -42,12 +42,17 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	if err != nil {
 		return err
 	}
-	file, err := os.Stat(patchFile)
+	patchHandle, err := os.Open(patchFile) //nolint:gosec // user-requested patch input path
 	if errors.Is(err, os.ErrNotExist) {
 		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' does not exist", patchFile))
 	}
 	if err != nil {
 		return err
+	}
+	defer patchHandle.Close()
+	file, err := patchHandle.Stat()
+	if err != nil {
+		return fmt.Errorf("stat patch %s: %w", patchFile, err)
 	}
 	if !file.Mode().IsRegular() {
 		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not a file", patchFile))
@@ -66,14 +71,11 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	if !st.IsDir() {
 		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' is not a directory", root))
 	}
-	data, err := os.ReadFile(patchFile)
+	patches, err := parsePatchReader(patchHandle, options)
 	if err != nil {
 		return err
 	}
-	patches, err := parsePatch(string(data), options)
-	if err != nil {
-		return err
-	}
+	_ = patchHandle.Close()
 	db, err := wc.Open(ctx, root, wc.Options{Callbacks: client.Callbacks, Writable: !options.DryRun})
 	if err != nil {
 		return err

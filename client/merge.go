@@ -923,7 +923,11 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 				}
 			}
 			if !external || merged.Conflicted && favor != internaldiff3.Markers {
-				merged = internaldiff3.MergeWithFavor(before.content, mine, after.content, mineLabel, leftLabel, rightLabel, diff.Options{IgnoreAllSpace: options.IgnoreAllSpace, IgnoreEOL: options.IgnoreEOL, IgnoreSpaceChange: options.IgnoreSpaceChange}, favor)
+				var mergeErr error
+				merged, mergeErr = internaldiff3.MergeWithFavorContext(ctx, before.content, mine, after.content, mineLabel, leftLabel, rightLabel, diff.Options{IgnoreAllSpace: options.IgnoreAllSpace, IgnoreEOL: options.IgnoreEOL, IgnoreSpaceChange: options.IgnoreSpaceChange}, favor)
+				if mergeErr != nil {
+					return fmt.Errorf("merge file contents: %w", mergeErr)
+				}
 			}
 		}
 		if merged.Conflicted {

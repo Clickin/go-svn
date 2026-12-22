@@ -109,20 +109,17 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 			return err
 		}
 	}
-	versioned, err := database.statusPaths(ctx, targetRelpath, options.Depth, options.IncludeHiddenDeletes)
+	versionedInfos, err := database.readSubtreeInfos(ctx, targetRelpath, options.Depth, options.IncludeHiddenDeletes)
 	if err != nil {
 		return err
 	}
-	statuses := make(map[string]*Status, len(versioned))
+	statuses := make(map[string]*Status, len(versionedInfos))
 	targetBelowDelete := false
-	for _, relpath := range versioned {
+	for _, info := range versionedInfos {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		info, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
-		if err != nil {
-			return err
-		}
+		relpath := info.RelativePath
 		if info.Presence == PresenceExcluded || info.Presence == PresenceServerExcluded || info.Presence == PresenceNotPresent && info.OperationDepth == 0 {
 			if options.IncludeNotPresent && info.Presence == PresenceNotPresent {
 				statuses[relpath] = &Status{Path: info.Path, RelativePath: relpath, Kind: info.Kind, NodeStatus: StatusDeleted, TextStatus: StatusDeleted}
@@ -132,9 +129,9 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 			}
 			continue
 		}
-		status, err := database.statusForInfo(ctx, info)
-		if err != nil {
-			return err
+		status, statusErr := database.statusForInfo(ctx, info)
+		if statusErr != nil {
+			return statusErr
 		}
 		if relpath == targetRelpath && info.Schedule == ScheduleDelete {
 			targetBelowDelete = info.OperationDepth < relpathDepth(relpath)
@@ -355,15 +352,11 @@ func (editor *statusEditor) mark(name string, kind svn.NodeKind, item StatusKind
 }
 
 func (database *Database) versionedPaths(ctx context.Context, target string, depth svn.Depth) ([]string, error) {
-	return database.statusPaths(ctx, target, depth, false)
-}
-
-func (database *Database) statusPaths(ctx context.Context, target string, depth svn.Depth, hidden bool) ([]string, error) {
 	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath, kind FROM NODES_CURRENT WHERE wc_id = ? ORDER BY local_relpath`, database.wcID)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var result []string
 	files := map[string]bool{}
 	for rows.Next() {
@@ -376,7 +369,7 @@ func (database *Database) statusPaths(ctx context.Context, target string, depth 
 			files[candidate] = true
 			continue
 		}
-		if !hidden && kind == svn.NodeFile.String() {
+		if kind == svn.NodeFile.String() {
 			files[candidate] = true
 		}
 		if withinDepth(target, candidate, depth, kind != svn.NodeDir.String()) {

@@ -1,105 +1,17 @@
 package dav
 
 import (
-	"bytes"
 	"crypto/md5"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
-
-// spillBuffer stages small PUT payloads in pooled memory and spills to a temp
-// file only when they exceed maxInMemPutBytes.
-type spillBuffer struct {
-	buf  *[]byte
-	file *os.File
-}
-
-func (s *spillBuffer) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	if s.file != nil {
-		n, err := s.file.Write(p)
-		if err != nil {
-			return n, fmt.Errorf("write spilled put: %w", err)
-		}
-		return n, nil
-	}
-	curLen := 0
-	if s.buf != nil {
-		curLen = len(*s.buf)
-	}
-	if curLen+len(p) <= maxInMemPutBytes {
-		if s.buf == nil {
-			s.buf = acquirePutBuffer()
-		}
-		b := *s.buf
-		if len(b)+len(p) > cap(b) {
-			nextCap := min(max(2*cap(b), len(b)+len(p), minPooledPutBytes), maxInMemPutBytes)
-			grown := make([]byte, len(b), nextCap)
-			copy(grown, b)
-			b = grown
-		}
-		b = append(b, p...)
-		*s.buf = b
-		return len(p), nil
-	}
-	return s.spillAndWrite(p)
-}
-
-func (s *spillBuffer) spillAndWrite(p []byte) (int, error) {
-	f, err := os.CreateTemp("", "dav-put-")
-	if err != nil {
-		return 0, fmt.Errorf("create put temp file: %w", err)
-	}
-	s.file = f
-	if s.buf != nil {
-		_, writeErr := f.Write(*s.buf)
-		releasePutBuffer(s.buf)
-		s.buf = nil
-		if writeErr != nil {
-			return 0, fmt.Errorf("spill put buffer: %w", writeErr)
-		}
-	}
-	n, err := f.Write(p)
-	if err != nil {
-		return n, fmt.Errorf("write spilled put: %w", err)
-	}
-	return n, nil
-}
-
-func (s *spillBuffer) reader() (io.Reader, error) {
-	if s.file == nil {
-		if s.buf == nil {
-			return bytes.NewReader(nil), nil
-		}
-		return bytes.NewReader(*s.buf), nil
-	}
-	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
-		return nil, fmt.Errorf("seek put temp file: %w", err)
-	}
-	return s.file, nil
-}
-
-func (s *spillBuffer) close() {
-	if s.buf != nil {
-		releasePutBuffer(s.buf)
-		s.buf = nil
-	}
-	if s.file != nil {
-		name := s.file.Name()
-		_ = s.file.Close()
-		_ = os.Remove(name)
-		s.file = nil
-	}
-}
 
 // repos.c:2935-3025,3047-3086. Stage the fulltext before editing the
 // transaction so a truncated request cannot install partial data.
@@ -112,34 +24,32 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 	base := q.r.Header.Get("X-SVN-Base-Fulltext-MD5")
 	var source io.ReadSeeker
 	if diff || base != "" {
-		f, e := os.CreateTemp("", "dav-source-")
-		if e != nil {
-			return fmt.Errorf("create base temp file: %w", e)
-		}
-		defer func() {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
-		}()
-		source = f
+		sourceBuf := spillbuf.Buffer{Pattern: "dav-source-*"}
+		defer func() { _ = sourceBuf.Close() }()
 		h := md5.New()
 		if kind == svn.NodeFile {
-			if e = q.tree.FileContents(q.ctx, p, io.MultiWriter(f, h)); e != nil {
+			if e := q.tree.FileContents(q.ctx, p, io.MultiWriter(&sourceBuf, h)); e != nil {
 				return fmt.Errorf("read base file %s: %w", p, e)
 			}
 		}
-		if e = checkMD5(p, "Base checksum mismatch on", base, fmt.Sprintf("%x", h.Sum(nil))); e != nil {
+		if e := checkMD5(p, "Base checksum mismatch on", base, fmt.Sprintf("%x", h.Sum(nil))); e != nil {
 			return e
 		}
+		var e error
+		source, e = sourceBuf.Reader()
+		if e != nil {
+			return fmt.Errorf("open base buffer: %w", e)
+		}
 	}
-	var out spillBuffer
-	defer out.close()
+	out := spillbuf.Buffer{Pattern: "dav-put-*"}
+	defer func() { _ = out.Close() }()
 	sum, err := stagePutPayload(q.r.Body, diff, source, &out)
 	if err != nil {
 		return err
 	}
-	reader, err := out.reader()
+	reader, err := out.Reader()
 	if err != nil {
-		return err
+		return fmt.Errorf("open staged put buffer: %w", err)
 	}
 	if kind == svn.NodeNone {
 		if err = q.tree.MakeFile(q.ctx, p); err != nil {

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -337,7 +338,7 @@ func TestCheckedInHrefScopingSpillAndAbortCleanup(t *testing.T) {
 		t.Fatalf("negative rev attribute = %d, want InvalidRevnum", got)
 	}
 
-	largePayload := strings.Repeat("x", maxPrefetchMemBytes+4096)
+	largePayload := strings.Repeat("x", spillbuf.MaxInMemoryBytes+4096)
 	cancelDuringReport := false
 	reqCtx, cancelReq := context.WithCancel(t.Context())
 	defer cancelReq()
@@ -406,48 +407,26 @@ func TestCheckedInHrefScopingSpillAndAbortCleanup(t *testing.T) {
 }
 
 func TestPrefetchBufferCapAndPoolReuse(t *testing.T) {
-	exact256K := strings.Repeat("a", maxPrefetchMemBytes)
-	spillInput := strings.Repeat("b", maxPrefetchMemBytes+4096)
+	exact256K := strings.Repeat("a", spillbuf.MaxInMemoryBytes)
+	spillInput := strings.Repeat("b", spillbuf.MaxInMemoryBytes+4096)
 
 	for _, tc := range []struct {
-		name    string
-		payload string
-		cl      int64
-		wantLen int
+		name        string
+		payload     string
+		cl          int64
+		wantSpilled bool
 	}{
-		{"chunked-exact-256k", exact256K, -1, maxPrefetchMemBytes},
-		{"known-len-exact-256k", exact256K, int64(len(exact256K)), maxPrefetchMemBytes},
-		{"chunked-spill-head", spillInput, -1, maxPrefetchCap},
+		{"chunked-exact-256k", exact256K, -1, false},
+		{"known-len-exact-256k", exact256K, int64(len(exact256K)), false},
+		{"chunked-spill", spillInput, -1, true},
 	} {
-		buf := make([]byte, 0, minPrefetchCap)
-		if err := readPrefetchHead(strings.NewReader(tc.payload), tc.cl, &buf); err != nil {
+		sb := spillbuf.Buffer{Pattern: skeltaTempPattern}
+		if err := sb.ReadFromLimit(strings.NewReader(tc.payload), tc.cl, maxSkeltaFileBytes); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		if len(buf) != tc.wantLen || cap(buf) > maxPrefetchCap {
-			t.Fatalf("%s: len=%d cap=%d (maxCap=%d)", tc.name, len(buf), cap(buf), maxPrefetchCap)
+		if sb.Spilled() != tc.wantSpilled || sb.Size() != int64(len(tc.payload)) {
+			t.Fatalf("%s: spilled=%v size=%d", tc.name, sb.Spilled(), sb.Size())
 		}
-		releasePrefetchBuf(&buf)
-	}
-
-	// Verify releasePrefetchBuf retains maxPrefetchCap buffers and warm reads make 0 heap allocations.
-	warm := make([]byte, 0, maxPrefetchCap)
-	var reader strings.Reader
-	allocs := testing.AllocsPerRun(50, func() {
-		reader.Reset(spillInput)
-		if err := readPrefetchHead(&reader, -1, &warm); err != nil {
-			t.Fatal(err)
-		}
-		if cap(warm) != maxPrefetchCap {
-			t.Fatalf("cap=%d, want %d", cap(warm), maxPrefetchCap)
-		}
-	})
-	if allocs != 0 {
-		t.Fatalf("expected 0 allocs/op on warm 256 KiB+1 prefetch head, got %v", allocs)
-	}
-
-	// Verify releasePrefetchBuf resets and retains maxPrefetchCap buffers.
-	releasePrefetchBuf(&warm)
-	if len(warm) != 0 || cap(warm) != maxPrefetchCap {
-		t.Fatalf("after releasePrefetchBuf: len=%d cap=%d", len(warm), cap(warm))
+		_ = sb.Close()
 	}
 }

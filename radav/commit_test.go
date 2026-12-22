@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -190,10 +191,27 @@ func TestCommitAbortCleansDeltaAndTransaction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := fileEditor.ApplyTextDelta(context.Background(), nil); err != nil {
+	wh, err := fileEditor.ApplyTextDelta(context.Background(), nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	temporary := fileEditor.(*commitFile).deltaName
+	cf := fileEditor.(*commitFile)
+	if cf.deltaBuf.TempName() != "" {
+		t.Fatalf("small commit delta unexpectedly created temp file %q", cf.deltaBuf.TempName())
+	}
+	// Force spill past MaxInMemoryBytes using incompressible bytes so AbortEdit cleans up the temp file.
+	large := make([]byte, spillbuf.MaxInMemoryBytes+8192)
+	for i := range large {
+		v := uint(i)*131 + uint(i)>>7
+		large[i] = byte(v & 0xff)
+	}
+	if err := wh.Window(&delta.Window{TargetLength: len(large), Ops: []delta.Op{{Kind: delta.OpNew, Length: len(large)}}, NewData: large}); err != nil {
+		t.Fatal(err)
+	}
+	temporary := cf.deltaBuf.TempName()
+	if temporary == "" {
+		t.Fatal("expected oversized delta to spill to temporary file")
+	}
 	if err := editor.AbortEdit(context.Background()); err != nil {
 		t.Fatal(err)
 	}

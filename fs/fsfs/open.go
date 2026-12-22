@@ -132,17 +132,34 @@ func readRepoMetaStamps(absolute string) (repoMetaStamps, bool) {
 	return s, true
 }
 
-func loadRepoMeta(absolute string, cache *Cache) (cachedRepoMeta, error) {
-	var stamps repoMetaStamps
-	var haveStamps bool
-	if cache != nil {
-		stamps, haveStamps = readRepoMetaStamps(absolute)
-		if haveStamps {
-			if meta, ok := cache.repos.get(absolute); ok && meta.stamps == stamps {
-				return meta, nil
-			}
-		}
+func loadRepoMeta(ctx context.Context, absolute string, cache *Cache) (cachedRepoMeta, error) {
+	if cache == nil {
+		return readRepoMetaFromDisk(absolute, repoMetaStamps{})
 	}
+	stamps, haveStamps := readRepoMetaStamps(absolute)
+	if !haveStamps {
+		return readRepoMetaFromDisk(absolute, repoMetaStamps{})
+	}
+	if meta, ok := cache.repos.get(absolute); ok {
+		if meta.stamps == stamps {
+			return meta, nil
+		}
+		cache.repos.remove(absolute)
+	}
+	return cache.repos.getOrLoad(ctx, absolute, func(context.Context) (cachedRepoMeta, int, error) {
+		freshStamps, ok := readRepoMetaStamps(absolute)
+		meta, err := readRepoMetaFromDisk(absolute, freshStamps)
+		if err != nil {
+			return cachedRepoMeta{}, 0, err
+		}
+		if !ok {
+			return meta, 0, nil
+		}
+		return meta, 512 + len(absolute) + len(meta.cachePrefix), nil
+	})
+}
+
+func readRepoMetaFromDisk(absolute string, stamps repoMetaStamps) (cachedRepoMeta, error) {
 	format, err := readFSFSFormat(absolute)
 	if err != nil {
 		return cachedRepoMeta{}, err
@@ -165,9 +182,6 @@ func loadRepoMeta(absolute string, cache *Cache) (cachedRepoMeta, error) {
 	if len(uuidLines) > 1 {
 		meta.instanceID = uuidLines[1]
 	}
-	if cache != nil && haveStamps {
-		cache.repos.put(absolute, meta, 512+len(absolute)+len(meta.cachePrefix))
-	}
 	return meta, nil
 }
 
@@ -181,7 +195,7 @@ func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, e
 	if err != nil {
 		return nil, err
 	}
-	meta, err := loadRepoMeta(absolute, opts.Cache)
+	meta, err := loadRepoMeta(ctx, absolute, opts.Cache)
 	if err != nil {
 		return nil, err
 	}

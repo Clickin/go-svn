@@ -6,18 +6,31 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
+
+const (
+	activitySweepInterval = 15 * time.Minute
+	staleActivityTTL      = 24 * time.Hour
+	maxSweepEntries       = 512
+	maxTrackedSweepDirs   = 256
+)
+
+//nolint:gochecknoglobals // process-wide throttle timestamps for DAV activities.d sweeps
+var activitySweeps flightlru.Shard[string, int64]
 
 func (a resource) stub() bool {
 	return a.kind == "txn" || a.kind == "vtxn" || a.kind == "act" || a.kind == "wbl"
@@ -54,6 +67,7 @@ func (q *request) storeActivity(id, name string) error {
 	if e := os.MkdirAll(dir, 0o750); e != nil {
 		return e
 	}
+	maybeSweepActivities(q.ctx, q.repository, dir, time.Now())
 	f, e := os.CreateTemp(dir, "activity-")
 	if e != nil {
 		return e
@@ -72,6 +86,58 @@ func (q *request) storeActivity(id, name string) error {
 		return os.Link(f.Name(), file)
 	}
 	return os.Rename(f.Name(), file)
+}
+
+func maybeSweepActivities(ctx context.Context, repo *repos.Repository, dir string, now time.Time) {
+	nowNs := now.UnixNano()
+	if lastNs, ok := activitySweeps.Get(dir); ok && nowNs-lastNs < int64(activitySweepInterval) {
+		return
+	}
+	activitySweeps.Put(dir, nowNs, 1, maxTrackedSweepDirs)
+	sweepStaleActivities(ctx, repo, dir, now.Add(-staleActivityTTL))
+}
+
+func sweepStaleActivities(ctx context.Context, repo *repos.Repository, dir string, cutoff time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for i, entry := range entries {
+		if i >= maxSweepEntries || ctx.Err() != nil {
+			return
+		}
+		if entry.IsDir() {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		fullPath := filepath.Join(dir, entry.Name())
+		if !strings.HasPrefix(entry.Name(), "activity-") && repo != nil {
+			abortActivityTxn(ctx, repo, fullPath)
+		}
+		_ = os.Remove(fullPath)
+	}
+}
+
+func abortActivityTxn(ctx context.Context, repo *repos.Repository, activityPath string) {
+	f, err := os.Open(activityPath) //nolint:gosec // path is DirEntry.Name() under repository activities.d
+	if err != nil {
+		return
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, 4<<10))
+	_ = f.Close()
+	if readErr != nil {
+		return
+	}
+	txnName, _, _ := strings.Cut(string(raw), "\n")
+	if txnName == "" {
+		return
+	}
+	if txn, openErr := repo.OpenTxn(ctx, txnName); openErr == nil {
+		_ = txn.Abort(ctx)
+	}
 }
 
 // posts/create_txn.c:35-123 and activity.c:231-273.

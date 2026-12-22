@@ -42,7 +42,13 @@ func TestLocations(t *testing.T) {
 	const sha = ":{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"
 	passwords := "alice" + sha + "ALICE" + sha + "BOB" + sha
 	mux := http.NewServeMux()
-	handler := configure(write("config", string(config)), dav.Handler{AuthzFile: rules}, passwords, func(prefix string, h http.Handler) { mux.Handle(prefix, h); mux.Handle(prefix+"/", h) }, mux)
+	handler, err := configure(write("config", string(config)), dav.Handler{AuthzFile: rules}, passwords, func(prefix string, h http.Handler) { mux.Handle(prefix, h); mux.Handle(prefix+"/", h) }, mux)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, badErr := configure(write("bad-config", `{"Locations":[{"Prefix":"/bad","Mode":"unknown","Parent":"`+dir+`"}]}`), dav.Handler{AuthzFile: rules}, passwords, func(string, http.Handler) {}, http.NewServeMux()); badErr == nil {
+		t.Fatal("expected invalid location mode to return error")
+	}
 
 	check := func(method, path, user, header string, status int, challenge bool) *httptest.ResponseRecorder {
 		t.Helper()

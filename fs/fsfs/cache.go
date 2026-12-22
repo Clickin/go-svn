@@ -30,6 +30,7 @@ const repoMetaCacheBudget = 64 << 10
 type Cache struct {
 	repos       readCache[string, cachedRepoMeta]
 	manifests   readCache[string, []int64]
+	repBases    readCache[repBaseKey, cachedRepBase]
 	headers     readCache[string, *l2pHeader]
 	pages       readCache[pageKey, []int64]
 	directories readCache[repKey, map[string]directoryEntry]
@@ -39,6 +40,18 @@ type Cache struct {
 	props       readCache[repKey, svn.Props]
 	revprops    readCache[[sha256.Size]byte, propPack]
 	blocks      readCache[pageKey, []byte]
+}
+
+type repBaseKey struct {
+	repo   string
+	rev    svn.Revnum
+	item   int64
+	length int64
+}
+
+type cachedRepBase struct {
+	hasBase bool
+	base    Representation
 }
 
 type repKey struct {
@@ -60,6 +73,7 @@ func NewCache(cfg CacheConfig) *Cache {
 	c := new(Cache)
 	c.repos.budget = repoMetaCacheBudget
 	c.manifests.budget = repoMetaCacheBudget
+	c.repBases.budget = repoMetaCacheBudget
 	unit := min(size, int(^uint(0)>>1)>>20) << 20 / 16
 	c.headers.budget = 2 * unit
 	c.pages.budget = unit

@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
-	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/server/dav"
@@ -29,80 +31,142 @@ type redirect struct {
 	Status   int
 }
 
-func configure(file string, base dav.Handler, passwords string, mount func(string, http.Handler), next http.Handler) http.Handler {
+func configure(file string, base dav.Handler, passwords string, mount func(string, http.Handler), next http.Handler) (http.Handler, error) {
 	var cfg struct {
 		Locations []location
 		Redirects []redirect
 	}
-	data, err := os.ReadFile(file)
+	data, err := os.ReadFile(file) //nolint:gosec // operator-configured locations.json path
 	if err != nil {
-		log.Fatal(err)
+		return nil, fmt.Errorf("read locations config: %w", err)
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err = dec.Decode(&cfg); err != nil {
-		log.Fatal(err)
+		return nil, fmt.Errorf("decode locations config: %w", err)
 	}
-	if dec.Decode(new(any)) != io.EOF {
-		log.Fatal("trailing location configuration")
+	if !errors.Is(dec.Decode(new(any)), io.EOF) {
+		return nil, errors.New("trailing location configuration")
 	}
 	verify := userdb.HTPasswdFile(passwords)
 	for _, loc := range cfg.Locations {
-		if loc.Prefix == "" {
-			log.Fatal("missing location prefix")
+		if err := mountLocation(loc, base, passwords, verify, mount); err != nil {
+			return nil, err
 		}
-		if loc.Mode == "plain" {
-			mount(loc.Prefix, http.HandlerFunc(plain))
-			continue
-		}
-		if loc.Parent == "" || loc.Mode != "anonymous" && passwords == "" {
-			log.Fatalf("missing parent or password file for %s", loc.Prefix)
-		}
-		h := dav.Handler{ParentPath: loc.Parent, MountPath: loc.Prefix, AuthzFile: base.AuthzFile, DisableV2: base.DisableV2, ListParentPath: loc.ListParentPath, HideSignature: true, DenyRecursiveRoot: loc.DenyRecursiveRoot}
-		if loc.AuthzFile != "" {
-			h.AuthzFile = loc.AuthzFile
-		}
-		if name, ok := strings.CutPrefix(h.AuthzFile, "^/"); ok && (name == "" || path.Clean("/"+name) != "/"+name) {
-			log.Fatal("invalid repository authz path")
-		}
-		if h.AuthzFile == "" {
-			log.Fatal("DAV locations require authz rules")
-		}
-		a := dav.AccessPolicy{Verify: verify, Lowercase: loc.Lowercase}
-		switch loc.Mode {
-		case "anonymous":
-			a.Verify = nil
-		case "mixed":
-			a.SatisfyAny = true
-		case "no-auth-when-anonymous":
-			a.NoAuthWhenAnonymousAllowed = true
-		case "user", "anonymous-off": // Require valid-user with Satisfy All in either case.
-		case "group":
-			if loc.Group == "" || loc.GroupFile == "" {
-				log.Fatal("missing group or group file")
-			}
-			a.GroupFallback = func(user string) bool { return member(loc.GroupFile, loc.Group, user) }
-		case "any", "all":
-			a.Header, a.Value, a.RequireAll = loc.Header, loc.Value, loc.Mode == "all"
-			if loc.Header == "" || loc.Value == "" {
-				log.Fatal("missing required header or value")
-			}
-		default:
-			log.Fatalf("invalid location mode %q", loc.Mode)
-		}
-		h.Access = &a
-		mount(loc.Prefix, &h)
 	}
 	for _, rule := range cfg.Redirects {
-		if rule.Status != 301 && rule.Status != 302 || !strings.HasPrefix(rule.From, "/") || !strings.HasPrefix(rule.To, "/") {
-			log.Fatal("invalid redirect")
+		if rule.Status != http.StatusMovedPermanently && rule.Status != http.StatusFound || !strings.HasPrefix(rule.From, "/") || !strings.HasPrefix(rule.To, "/") {
+			return nil, errors.New("invalid redirect")
 		}
 	}
-	return redirects(cfg.Redirects, next)
+	return redirects(cfg.Redirects, next), nil
 }
 
-//nolint:gochecknoglobals // process-wide bounded LRU cache for parsed Apache group files
-var parsedGroupFiles flightlru.Shard[[sha256.Size]byte, map[string]map[string]struct{}]
+func mountLocation(loc location, base dav.Handler, passwords string, verify func(string, string) bool, mount func(string, http.Handler)) error {
+	if loc.Prefix == "" {
+		return errors.New("missing location prefix")
+	}
+	if loc.Mode == "plain" {
+		mount(loc.Prefix, http.HandlerFunc(plain))
+		return nil
+	}
+	if loc.Parent == "" || loc.Mode != "anonymous" && passwords == "" {
+		return fmt.Errorf("missing parent or password file for %s", loc.Prefix)
+	}
+	h := dav.Handler{ParentPath: loc.Parent, MountPath: loc.Prefix, AuthzFile: base.AuthzFile, DisableV2: base.DisableV2, ListParentPath: loc.ListParentPath, HideSignature: true, DenyRecursiveRoot: loc.DenyRecursiveRoot}
+	if loc.AuthzFile != "" {
+		h.AuthzFile = loc.AuthzFile
+	}
+	if name, ok := strings.CutPrefix(h.AuthzFile, "^/"); ok && (name == "" || path.Clean("/"+name) != "/"+name) {
+		return errors.New("invalid repository authz path")
+	}
+	if h.AuthzFile == "" {
+		return errors.New("DAV locations require authz rules")
+	}
+	policy, err := buildLocationPolicy(loc, verify)
+	if err != nil {
+		return err
+	}
+	h.Access = &policy
+	mount(loc.Prefix, &h)
+	return nil
+}
+
+func buildLocationPolicy(loc location, verify func(string, string) bool) (dav.AccessPolicy, error) {
+	a := dav.AccessPolicy{Verify: verify, Lowercase: loc.Lowercase}
+	switch loc.Mode {
+	case "anonymous":
+		a.Verify = nil
+	case "mixed":
+		a.SatisfyAny = true
+	case "no-auth-when-anonymous":
+		a.NoAuthWhenAnonymousAllowed = true
+	case "user", "anonymous-off": // Require valid-user with Satisfy All in either case.
+	case "group":
+		if loc.Group == "" || loc.GroupFile == "" {
+			return dav.AccessPolicy{}, errors.New("missing group or group file")
+		}
+		a.GroupFallback = func(user string) bool { return member(loc.GroupFile, loc.Group, user) }
+	case "any", "all":
+		a.Header, a.Value, a.RequireAll = loc.Header, loc.Value, loc.Mode == "all"
+		if loc.Header == "" || loc.Value == "" {
+			return dav.AccessPolicy{}, errors.New("missing required header or value")
+		}
+	default:
+		return dav.AccessPolicy{}, fmt.Errorf("invalid location mode %q", loc.Mode)
+	}
+	return a, nil
+}
+
+//nolint:gochecknoglobals // process-wide bounded LRU cache and read buffers for Apache group files
+var (
+	parsedGroupFiles flightlru.Shard[[sha256.Size]byte, map[string]map[string]struct{}]
+	groupReadBuffers = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, 8<<10)
+			return &buf
+		},
+	}
+)
+
+func readGroupBytes(f *os.File, maxBytes int) (*[]byte, error) {
+	const minCap = 8 << 10
+	bufPtr, ok := groupReadBuffers.Get().(*[]byte)
+	if !ok || bufPtr == nil {
+		buf := make([]byte, 0, minCap)
+		bufPtr = &buf
+	}
+	b := (*bufPtr)[:0]
+	limit := maxBytes + 1
+	for len(b) < limit {
+		if len(b) == cap(b) {
+			nextCap := min(max(2*cap(b), minCap), limit)
+			grown := make([]byte, len(b), nextCap)
+			copy(grown, b)
+			b = grown
+		}
+		n, err := f.Read(b[len(b):min(cap(b), limit)])
+		b = b[:len(b)+n]
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			*bufPtr = b
+			releaseGroupBytes(bufPtr)
+			return nil, fmt.Errorf("read group file: %w", err)
+		}
+	}
+	*bufPtr = b
+	return bufPtr, nil
+}
+
+func releaseGroupBytes(bufPtr *[]byte) {
+	if bufPtr == nil || cap(*bufPtr) == 0 || cap(*bufPtr) > 256<<10 {
+		return
+	}
+	*bufPtr = (*bufPtr)[:0]
+	groupReadBuffers.Put(bufPtr)
+}
 
 func member(file, group, user string) bool {
 	const maxGroupFileBytes = 16 << 20
@@ -111,27 +175,32 @@ func member(file, group, user string) bool {
 	if err != nil {
 		return false
 	}
-	data, readErr := io.ReadAll(io.LimitReader(f, maxGroupFileBytes+1))
+	bufPtr, readErr := readGroupBytes(f, maxGroupFileBytes)
 	_ = f.Close()
-	if readErr != nil || len(data) > maxGroupFileBytes {
+	if readErr != nil {
+		return false
+	}
+	defer releaseGroupBytes(bufPtr)
+	data := *bufPtr
+	if len(data) > maxGroupFileBytes {
 		return false
 	}
 	digest := sha256.Sum256(data)
 	groups, err := parsedGroupFiles.Do(digest, maxCachedGroupFiles, func() (map[string]map[string]struct{}, int, error) {
 		parsed := make(map[string]map[string]struct{})
-		for line := range strings.Lines(string(data)) {
-			name, users, ok := strings.Cut(line, ":")
+		for line := range bytes.Lines(data) {
+			name, users, ok := bytes.Cut(line, []byte(":"))
 			if !ok {
 				continue
 			}
-			key := strings.TrimSpace(name)
+			key := string(bytes.TrimSpace(name))
 			set := parsed[key]
 			if set == nil {
 				set = make(map[string]struct{})
 				parsed[key] = set
 			}
-			for u := range strings.FieldsSeq(users) {
-				set[u] = struct{}{}
+			for u := range bytes.FieldsSeq(users) {
+				set[string(u)] = struct{}{}
 			}
 		}
 		return parsed, 1, nil

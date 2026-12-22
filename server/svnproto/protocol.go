@@ -47,11 +47,13 @@ func (c *connection) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (c *connection) logEvent(level slog.Level, message string, code int) {
+func (c *connection) logEvent(ctx context.Context, level slog.Level, message string, code int) {
 	if c.logger == nil {
 		return
 	}
-	ctx := c.ctx
+	if ctx == nil {
+		ctx = c.ctx
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -100,7 +102,7 @@ func (c *connection) failure(err error) error {
 			c.commandCode = code
 		}
 		msg := code.DefaultMessage()
-		c.logEvent(slog.LevelError, msg, int(code))
+		c.logEvent(c.ctx, slog.LevelError, msg, int(code))
 		// Svndiff writers may wrap a peer's failure with local I/O context.
 		var e *svn.Error
 		if errors.As(err, &e) && e.Code == code {
@@ -230,7 +232,7 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	if mergeinfo {
 		repoCaps = append(repoCaps, rasvn.Word("mergeinfo"))
 	}
-	c.logEvent(slog.LevelInfo, "open", 0)
+	c.logEvent(ctx, slog.LevelInfo, "open", 0)
 	return c.reply("w(ccl)", "success", uuid, c.root, repoCaps)
 }
 
@@ -274,22 +276,26 @@ func permissions(cfg *server.RepoConfig, repo, user string) ralocal.AuthzFunc {
 
 // serve.c: main_commands; libsvn_ra_svn/marshal.c: handle_command.
 var commands = map[string]func(*connection, context.Context, []rasvn.Item) error{
-	"commit":                (*connection).commit,
-	"change-rev-prop":       changeRevProp(false),
-	"change-rev-prop2":      changeRevProp(true),
-	"update":                reportCommand("update"),
-	"switch":                reportCommand("switch"),
-	"status":                reportCommand("status"),
-	"diff":                  reportCommand("diff"),
-	"reparent":              (*connection).reparent,
-	"get-latest-rev":        (*connection).latest,
-	"get-dated-rev":         (*connection).dated,
-	"rev-proplist":          (*connection).revProplist,
-	"rev-prop":              (*connection).revProp,
-	"check-path":            (*connection).checkPath,
-	"stat":                  (*connection).stat,
-	"get-file":              (*connection).getFile,
-	"get-dir":               (*connection).getDir,
+	"commit":           (*connection).commit,
+	"change-rev-prop":  changeRevProp(false),
+	"change-rev-prop2": changeRevProp(true),
+	"update":           reportCommand("update"),
+	"switch":           reportCommand("switch"),
+	"status":           reportCommand("status"),
+	"diff":             reportCommand("diff"),
+	"reparent":         (*connection).reparent,
+	"get-latest-rev":   (*connection).latest,
+	"get-dated-rev":    (*connection).dated,
+	"rev-proplist":     (*connection).revProplist,
+	"rev-prop":         (*connection).revProp,
+	"check-path":       (*connection).checkPath,
+	"stat":             (*connection).stat,
+	"get-file": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.get(ctx, p, svn.NodeFile)
+	},
+	"get-dir": func(c *connection, ctx context.Context, p []rasvn.Item) error {
+		return c.get(ctx, p, svn.NodeDir)
+	},
 	"log":                   (*connection).log,
 	"get-locations":         (*connection).getLocations,
 	"get-location-segments": (*connection).getLocationSegments,
@@ -333,7 +339,7 @@ func (c *connection) commands(ctx context.Context) error {
 			if err != nil && c.commandCode == 0 {
 				c.commandCode = failureCode(err)
 			}
-			c.logEvent(slog.LevelInfo, name, int(c.commandCode))
+			c.logEvent(ctx, slog.LevelInfo, name, int(c.commandCode))
 			if err == svn.ErrRANotAuthorized {
 				err = c.failure(err)
 			}

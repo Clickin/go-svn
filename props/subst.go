@@ -3,16 +3,30 @@ package props
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+const translateBufSize = 32 << 10
+
+//nolint:gochecknoglobals // process-wide sync.Pool for keyword/EOL translation readers
+var translateReaders = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, translateBufSize) },
+}
+
+//nolint:gochecknoglobals // process-wide sync.Pool for keyword/EOL translation writers
+var translateWriters = sync.Pool{
+	New: func() any { return bufio.NewWriterSize(io.Discard, translateBufSize) },
+}
 
 type KeywordValues map[string]string
 
@@ -70,21 +84,54 @@ func Translate(reader io.Reader, writer io.Writer, eol string, keywords KeywordV
 	if err != nil {
 		return err
 	}
-	buffered := bufio.NewReader(reader)
-	state := &translationState{writer: writer, eol: targetEOL, keywords: keywords, expand: expand, repair: repair}
+	if targetEOL == nil && len(keywords) == 0 {
+		if _, copyErr := io.Copy(writer, reader); copyErr != nil {
+			return fmt.Errorf("copy untranslated stream: %w", copyErr)
+		}
+		return nil
+	}
+	buffered, ok := translateReaders.Get().(*bufio.Reader)
+	if !ok || buffered == nil {
+		buffered = bufio.NewReaderSize(reader, translateBufSize)
+	} else {
+		buffered.Reset(reader)
+	}
+	defer func() {
+		buffered.Reset(nil)
+		translateReaders.Put(buffered)
+	}()
+
+	bw, ok := translateWriters.Get().(*bufio.Writer)
+	if !ok || bw == nil {
+		bw = bufio.NewWriterSize(writer, translateBufSize)
+	} else {
+		bw.Reset(writer)
+	}
+	defer func() {
+		bw.Reset(io.Discard)
+		translateWriters.Put(bw)
+	}()
+
+	state := &translationState{writer: bw, eol: targetEOL, keywords: keywords, expand: expand, repair: repair}
 	for {
 		value, readErr := buffered.ReadByte()
-		if readErr == io.EOF {
+		if errors.Is(readErr, io.EOF) {
 			break
 		}
 		if readErr != nil {
-			return readErr
+			return fmt.Errorf("read translation stream: %w", readErr)
 		}
 		if err := state.consume(value); err != nil {
 			return err
 		}
 	}
-	return state.close()
+	if err := state.close(); err != nil {
+		return err
+	}
+	if err := bw.Flush(); err != nil {
+		return fmt.Errorf("flush translation stream: %w", err)
+	}
+	return nil
 }
 
 func DetranslateFile(reader io.Reader, writer io.Writer, eol string, keywords KeywordValues, repair bool) error {
@@ -104,7 +151,7 @@ func DecodeSpecial(contents []byte) (string, error) {
 }
 
 type translationState struct {
-	writer    io.Writer
+	writer    *bufio.Writer
 	eol       []byte
 	keywords  KeywordValues
 	expand    bool
@@ -165,7 +212,10 @@ func (state *translationState) emitEOL(style byte) error {
 func (state *translationState) emitTextByte(value byte) error {
 	if !state.inKeyword {
 		if value != '$' {
-			return writeAll(state.writer, []byte{value})
+			if err := state.writer.WriteByte(value); err != nil {
+				return fmt.Errorf("write translated byte: %w", err)
+			}
+			return nil
 		}
 		state.inKeyword = true
 		state.keyword = append(state.keyword[:0], value)
@@ -176,13 +226,18 @@ func (state *translationState) emitTextByte(value byte) error {
 		result := translateKeyword(state.keyword, state.keywords, state.expand)
 		state.inKeyword = false
 		state.keyword = state.keyword[:0]
-		return writeAll(state.writer, result)
+		if _, err := state.writer.Write(result); err != nil {
+			return fmt.Errorf("write translated keyword: %w", err)
+		}
+		return nil
 	}
 	if len(state.keyword) > 255 || value == '\n' || value == '\r' {
 		state.inKeyword = false
-		data := append([]byte(nil), state.keyword...)
+		_, err := state.writer.Write(state.keyword)
 		state.keyword = state.keyword[:0]
-		return writeAll(state.writer, data)
+		if err != nil {
+			return fmt.Errorf("write unclosed keyword: %w", err)
+		}
 	}
 	return nil
 }
@@ -194,7 +249,9 @@ func (state *translationState) close() error {
 		}
 	}
 	if state.inKeyword {
-		return writeAll(state.writer, state.keyword)
+		if _, err := state.writer.Write(state.keyword); err != nil {
+			return fmt.Errorf("write trailing keyword: %w", err)
+		}
 	}
 	return nil
 }
@@ -272,20 +329,6 @@ func formatKeywordDate(value time.Time) string {
 		return ""
 	}
 	return value.UTC().Format("2006-01-02 15:04:05 +0000 (Mon, 02 Jan 2006)")
-}
-
-func writeAll(writer io.Writer, data []byte) error {
-	for len(data) > 0 {
-		written, err := writer.Write(data)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			return io.ErrShortWrite
-		}
-		data = data[written:]
-	}
-	return nil
 }
 
 func KeywordNames(values KeywordValues) []string {

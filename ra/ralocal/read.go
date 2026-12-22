@@ -96,13 +96,13 @@ func (session *Session) entryProps(ctx context.Context, root fs.Root, full strin
 	if err != nil {
 		return nil, err
 	}
-	props["svn:entry:uuid"] = []byte(uuid)
-	props["svn:entry:committed-rev"] = []byte(strconv.FormatInt(int64(created), 10))
+	props[svn.EntryUUID] = []byte(uuid)
+	props[svn.EntryCommittedRev] = []byte(strconv.FormatInt(int64(created), 10))
 	if date, ok := info["svn:date"]; ok {
-		props["svn:entry:committed-date"] = date
+		props[svn.EntryCommittedDate] = date
 	}
 	if author, ok := info["svn:author"]; ok {
-		props["svn:entry:last-author"] = author
+		props[svn.EntryLastAuthor] = author
 	}
 	return props, nil
 }

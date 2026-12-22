@@ -300,36 +300,52 @@ func (encoder *Encoder) encode(item Item, depth int) error {
 	}
 	switch item.Kind {
 	case NumberKind:
-		_, err := fmt.Fprintf(encoder.writer, "%d ", item.Number)
-		return err
+		buf := strconv.AppendUint(encoder.writer.AvailableBuffer(), item.Number, 10)
+		buf = append(buf, ' ')
+		if _, err := encoder.writer.Write(buf); err != nil {
+			return fmt.Errorf("encode rasvn number: %w", err)
+		}
+		return nil
 	case WordKind:
 		if !validWord(item.Word) {
 			return malformed("invalid word %q", item.Word)
 		}
-		_, err := io.WriteString(encoder.writer, item.Word+" ")
-		return err
+		if _, err := encoder.writer.WriteString(item.Word); err != nil {
+			return fmt.Errorf("encode rasvn word: %w", err)
+		}
+		if err := encoder.writer.WriteByte(' '); err != nil {
+			return fmt.Errorf("encode rasvn word terminator: %w", err)
+		}
+		return nil
 	case StringKind:
 		if len(item.String) > MaxStringLength {
 			return malformed("string length %d exceeds limit %d", len(item.String), MaxStringLength)
 		}
-		if _, err := fmt.Fprintf(encoder.writer, "%d:", len(item.String)); err != nil {
-			return err
+		prefix := strconv.AppendInt(encoder.writer.AvailableBuffer(), int64(len(item.String)), 10)
+		prefix = append(prefix, ':')
+		if _, err := encoder.writer.Write(prefix); err != nil {
+			return fmt.Errorf("encode rasvn string prefix: %w", err)
 		}
 		if _, err := encoder.writer.Write(item.String); err != nil {
-			return err
+			return fmt.Errorf("encode rasvn string payload: %w", err)
 		}
-		return encoder.writer.WriteByte(' ')
+		if err := encoder.writer.WriteByte(' '); err != nil {
+			return fmt.Errorf("encode rasvn string terminator: %w", err)
+		}
+		return nil
 	case ListKind:
-		if _, err := io.WriteString(encoder.writer, "( "); err != nil {
-			return err
+		if _, err := encoder.writer.WriteString("( "); err != nil {
+			return fmt.Errorf("encode rasvn list start: %w", err)
 		}
 		for _, value := range item.List {
 			if err := encoder.encode(value, depth+1); err != nil {
 				return err
 			}
 		}
-		_, err := io.WriteString(encoder.writer, ") ")
-		return err
+		if _, err := encoder.writer.WriteString(") "); err != nil {
+			return fmt.Errorf("encode rasvn list end: %w", err)
+		}
+		return nil
 	default:
 		return malformed("unknown item kind %d", item.Kind)
 	}

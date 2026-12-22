@@ -108,6 +108,8 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 	if backward {
 		first = start
 	}
+	var textBufs [3]bytes.Buffer
+	curBuf, mainBuf := -1, -1
 	previous := 0
 	err = target.session.GetFileRevs(ctx, target.path, first, end, options.IncludeMerged, func(_ context.Context, revision ra.FileRevision) error {
 		for name, value := range revision.PropDiffs {
@@ -118,12 +120,19 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 			}
 		}
 		next := current
+		nextBuf := curBuf
 		if revision.Delta != nil {
-			var output bytes.Buffer
-			if _, err := delta.Apply(bytes.NewReader(current), &output, revision.Delta, nil); err != nil {
-				return err
+			for idx := range textBufs {
+				if idx != curBuf && idx != mainBuf {
+					nextBuf = idx
+					break
+				}
 			}
-			next = output.Bytes()
+			textBufs[nextBuf].Reset()
+			if _, applyErr := delta.Apply(bytes.NewReader(current), &textBufs[nextBuf], revision.Delta, nil); applyErr != nil {
+				return fmt.Errorf("apply blame delta: %w", applyErr)
+			}
+			next = textBufs[nextBuf].Bytes()
 		}
 		entry := blameRevision{revision: revision.Revision, author: string(revision.RevProps["svn:author"]), path: revision.Path}
 		entry.date, _ = time.Parse(time.RFC3339Nano, string(revision.RevProps["svn:date"]))
@@ -148,8 +157,10 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 				return matchErr
 			}
 			mainText = next
+			mainBuf = nextBuf
 		}
 		current = next
+		curBuf = nextBuf
 		client.notify(notify.Notify{Action: notify.ActionBlameRevision, Path: targetValue, Revision: revision.Revision})
 		return nil
 	})

@@ -474,7 +474,11 @@ func (file *updateFile) computeMergeResult(ctx context.Context, binary bool, bas
 		}
 	}
 	if file.editor.options.ExternalDiff3 == "" || result.Conflicted && favor != diff3.Markers {
-		result = diff3.MergeWithFavor(*base, *mine, *theirs, mineLabel, oldLabel, newLabel, diff.Options{}, favor)
+		var mergeErr error
+		result, mergeErr = diff3.MergeWithFavorContext(ctx, *base, *mine, *theirs, mineLabel, oldLabel, newLabel, diff.Options{}, favor)
+		if mergeErr != nil {
+			return diff3.Result{}, fmt.Errorf("merge file contents: %w", mergeErr)
+		}
 	}
 	return result, nil
 }

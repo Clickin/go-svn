@@ -4,10 +4,12 @@ package svnproto
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -23,10 +25,11 @@ type Server struct {
 	Locator                         server.Locator
 	ConfigFile                      string
 	Logger                          *slog.Logger
-	ReadOnly                        bool  // Cap anonymous and authenticated access at read.
-	Compression                     *int  // nil uses the default, 0 disables svndiff compression.
-	MaxRequestSize, MaxResponseSize int64 // Bytes per command; zero disables the limit.
-	MaxConnections                  int   // Concurrent connections per listener; zero is unlimited.
+	BaseContext                     func(net.Listener) context.Context // Optional parent context per Serve listener.
+	ReadOnly                        bool                               // Cap anonymous and authenticated access at read.
+	Compression                     *int                               // nil uses the default, 0 disables svndiff compression.
+	MaxRequestSize, MaxResponseSize int64                              // Bytes per command; zero disables the limit.
+	MaxConnections                  int                                // Concurrent connections per listener; zero is unlimited.
 
 	// Optional net.Conn deadlines. Zero leaves the corresponding I/O unrestricted.
 	HandshakeTimeout time.Duration // Total greeting through initial authentication.
@@ -61,7 +64,14 @@ func (s *Server) Serve(l net.Listener) error {
 		s.mu.Unlock()
 		s.wg.Done()
 	}()
-	serveCtx, cancelServe := context.WithCancel(context.Background())
+	baseCtx := context.Background()
+	if s.BaseContext != nil {
+		baseCtx = s.BaseContext(l)
+		if baseCtx == nil {
+			return errors.New("svnproto: BaseContext returned nil")
+		}
+	}
+	serveCtx, cancelServe := context.WithCancel(baseCtx)
 	defer cancelServe()
 	var slots chan struct{}
 	if s.MaxConnections > 0 {
@@ -110,33 +120,63 @@ func (s *Server) Serve(l net.Listener) error {
 
 type timedConn struct {
 	net.Conn
-	handshake   time.Time
-	idle, write time.Duration
+	handshakeNs     atomic.Int64
+	readDeadlineNs  atomic.Int64
+	writeDeadlineNs atomic.Int64
+	idle, write     time.Duration
+}
+
+func shouldRefreshDeadline(prevNs, targetNs int64, window time.Duration) bool {
+	if prevNs <= 0 || window < 4*time.Millisecond {
+		return true
+	}
+	return targetNs-prevNs >= int64(window/4)
+}
+
+func (c *timedConn) extendReadDeadline() error {
+	if c.handshakeNs.Load() != 0 || c.idle <= 0 {
+		return nil
+	}
+	next := time.Now().Add(c.idle)
+	nextNs := next.UnixNano()
+	if !shouldRefreshDeadline(c.readDeadlineNs.Load(), nextNs, c.idle) {
+		return nil
+	}
+	if err := c.SetReadDeadline(next); err != nil {
+		return fmt.Errorf("set read deadline: %w", err)
+	}
+	c.readDeadlineNs.Store(nextNs)
+	return nil
 }
 
 func (c *timedConn) Read(b []byte) (int, error) {
-	if c.handshake.IsZero() && c.idle > 0 {
-		if err := c.SetReadDeadline(time.Now().Add(c.idle)); err != nil {
-			return 0, err
-		}
+	if err := c.extendReadDeadline(); err != nil {
+		return 0, err
 	}
-	return c.Conn.Read(b)
+	return c.Conn.Read(b) //nolint:wrapcheck // net.Conn.Read errors (io.EOF, os.ErrDeadlineExceeded) are part of the io.Reader contract
 }
 
 func (c *timedConn) Write(b []byte) (int, error) {
 	if c.write > 0 {
 		deadline := time.Now().Add(c.write)
-		if !c.handshake.IsZero() && c.handshake.Before(deadline) {
-			deadline = c.handshake
+		hsNs := c.handshakeNs.Load()
+		if hsNs != 0 {
+			if hs := time.Unix(0, hsNs); hs.Before(deadline) {
+				deadline = hs
+			}
 		}
-		if err := c.SetWriteDeadline(deadline); err != nil {
-			return 0, err
+		targetNs := deadline.UnixNano()
+		if hsNs != 0 || shouldRefreshDeadline(c.writeDeadlineNs.Load(), targetNs, c.write) {
+			if err := c.SetWriteDeadline(deadline); err != nil {
+				return 0, fmt.Errorf("set write deadline: %w", err)
+			}
+			c.writeDeadlineNs.Store(targetNs)
 		}
 	}
 	n, err := c.Conn.Write(b)
 	// During an editor drive the peer's final status read runs concurrently.
-	if n > 0 && err == nil && c.handshake.IsZero() && c.idle > 0 {
-		err = c.SetReadDeadline(time.Now().Add(c.idle))
+	if n > 0 && err == nil {
+		err = c.extendReadDeadline()
 	}
 	return n, err
 }
@@ -192,7 +232,7 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 		} else if err != nil && s.Logger != nil {
 			// Neither error text nor panic values are safe to log during authentication.
 			code, _ := svn.ErrorCode(err)
-			c.logEvent(slog.LevelDebug, "svnproto: connection failed", int(code))
+			c.logEvent(ctx, slog.LevelDebug, "svnproto: connection failed", int(code))
 		}
 	}()
 	// Close the transport before joining a pending editor status read.
@@ -208,8 +248,9 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 		return err
 	}
 	if timed != nil && s.HandshakeTimeout > 0 {
-		timed.handshake = time.Now().Add(s.HandshakeTimeout)
-		if err = timed.SetDeadline(timed.handshake); err != nil {
+		hs := time.Now().Add(s.HandshakeTimeout)
+		timed.handshakeNs.Store(hs.UnixNano())
+		if err = timed.SetDeadline(hs); err != nil {
 			return err
 		}
 	}
@@ -217,8 +258,9 @@ func (s *Server) ServeConn(ctx context.Context, rw io.ReadWriter, tunnelUser str
 	if c.session != nil {
 		defer c.session.Close()
 	}
-	if err == nil && timed != nil && !timed.handshake.IsZero() {
-		timed.handshake = time.Time{}
+	if err == nil && timed != nil && timed.handshakeNs.Swap(0) != 0 {
+		timed.readDeadlineNs.Store(0)
+		timed.writeDeadlineNs.Store(0)
 		err = timed.SetDeadline(time.Time{})
 	}
 	if err == nil {
@@ -251,7 +293,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		for _, cancel := range s.active {
 			cancel()
 		}
-		go func() { s.wg.Wait(); close(s.done) }()
+		go func() {
+			defer close(s.done)
+			defer func() {
+				if recover() != nil && s.Logger != nil {
+					s.Logger.Error("svnproto: panic waiting for shutdown")
+				}
+			}()
+			s.wg.Wait()
+		}()
 	}
 	done := s.done
 	s.mu.Unlock()

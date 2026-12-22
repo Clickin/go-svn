@@ -111,6 +111,9 @@ func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) e
 	if err := prepared.QueryRowContext(ctx, database.wcID).Scan(&database.repository.ID, &database.repository.Root, &database.repository.UUID); err != nil {
 		return fmt.Errorf("%w: repository metadata: %v", svn.ErrWCCorrupt, err)
 	}
+	if parsedRoot, parseErr := url.Parse(database.repository.Root); parseErr == nil {
+		database.repositoryURL = parsedRoot
+	}
 	return nil
 }
 
@@ -147,7 +150,7 @@ func (database *Database) Relocate(ctx context.Context, repositoryRoot string) e
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	database.repository.ID, database.repository.Root = dst, repositoryRoot
+	database.repository.ID, database.repository.Root, database.repositoryURL = dst, repositoryRoot, parsed
 	return nil
 }
 func (database *Database) RepositoryUUID() string { return database.repository.UUID }

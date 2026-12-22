@@ -239,14 +239,6 @@ func direntItems(entry svn.Dirent, named bool) []rasvn.Item {
 }
 
 // serve.c: get_file, get_dir.
-func (c *connection) getFile(ctx context.Context, params []rasvn.Item) error {
-	return c.get(ctx, params, svn.NodeFile)
-}
-
-func (c *connection) getDir(ctx context.Context, params []rasvn.Item) error {
-	return c.get(ctx, params, svn.NodeDir)
-}
-
 func (c *connection) get(ctx context.Context, params []rasvn.Item, kind svn.NodeKind) error {
 	r, err := c.readPath(ctx, params, kind)
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/internal/flightlru"
@@ -63,14 +64,81 @@ type configStamp struct {
 	digest   [sha256.Size]byte
 }
 type configData struct {
+	buf   *[]byte
 	data  []byte
 	stamp configStamp
+}
+
+func (d *configData) release() {
+	if d.buf != nil {
+		releaseConfigBuf(d.buf)
+		d.buf = nil
+		d.data = nil
+	}
 }
 
 const (
 	maxConfigFileBytes   = 16 << 20
 	maxConfigPoolEntries = 64
+	minPooledConfigBytes = 8 << 10
+	maxPooledConfigBytes = 256 << 10
 )
+
+//nolint:gochecknoglobals // process-wide sync.Pool for reading server config/authz files without heap churn
+var configReadPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, minPooledConfigBytes)
+		return &buf
+	},
+}
+
+func acquireConfigBuf() *[]byte {
+	if bufPtr, ok := configReadPool.Get().(*[]byte); ok && bufPtr != nil {
+		*bufPtr = (*bufPtr)[:0]
+		return bufPtr
+	}
+	buf := make([]byte, 0, minPooledConfigBytes)
+	return &buf
+}
+
+func releaseConfigBuf(bufPtr *[]byte) {
+	if bufPtr == nil || cap(*bufPtr) == 0 || cap(*bufPtr) > maxPooledConfigBytes {
+		return
+	}
+	*bufPtr = (*bufPtr)[:0]
+	configReadPool.Put(bufPtr)
+}
+
+func readIntoPooledBuf(r io.Reader, sizeHint int64, maxBytes int) (*[]byte, error) {
+	bufPtr := acquireConfigBuf()
+	b := (*bufPtr)[:0]
+	if sizeHint > 0 && sizeHint <= int64(maxBytes) {
+		if want := int(sizeHint) + 1; cap(b) < want {
+			b = make([]byte, 0, want)
+		}
+	}
+	limit := maxBytes + 1
+	for len(b) < limit {
+		if len(b) == cap(b) {
+			nextCap := min(max(2*cap(b), minPooledConfigBytes), limit)
+			grown := make([]byte, len(b), nextCap)
+			copy(grown, b)
+			b = grown
+		}
+		n, err := r.Read(b[len(b):min(cap(b), limit)])
+		b = b[:len(b)+n]
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			*bufPtr = b
+			releaseConfigBuf(bufPtr)
+			return nil, fmt.Errorf("read config stream: %w", err)
+		}
+	}
+	*bufPtr = b
+	return bufPtr, nil
+}
 
 func diskConfig(path string) (configData, error) {
 	f, err := os.Open(path) //nolint:gosec // operator-configured server config path
@@ -82,14 +150,16 @@ func diskConfig(path string) (configData, error) {
 	if err != nil {
 		return configData{}, fmt.Errorf("stat config %s: %w", path, err)
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	bufPtr, err := readIntoPooledBuf(f, info.Size(), maxConfigFileBytes)
 	if err != nil {
 		return configData{}, fmt.Errorf("read config %s: %w", path, err)
 	}
+	data := *bufPtr
 	if len(data) > maxConfigFileBytes {
+		releaseConfigBuf(bufPtr)
 		return configData{}, fmt.Errorf("%w: config file exceeds %d bytes", svn.ErrMalformedFile, maxConfigFileBytes)
 	}
-	return configData{data, configStamp{info.ModTime().UnixNano(), sha256.Sum256(data)}}, nil
+	return configData{buf: bufPtr, data: data, stamp: configStamp{info.ModTime().UnixNano(), sha256.Sum256(data)}}, nil
 }
 
 // Cache immutable parse results only; each connection gets its own access flags.
@@ -142,6 +212,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 	if err != nil && !(local && errors.Is(err, os.ErrNotExist)) {
 		return nil, err
 	}
+	defer data.release()
 	doc, err := configs.get(data, configData{}, func() (*config.Document, error) { return config.Parse(bytes.NewReader(data.data)) })
 	if err != nil {
 		// config.Parse can quote a whole line containing credentials.
@@ -157,6 +228,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 		file, err := diskConfig(path)
 		if err == nil {
 			c.Users, err = passwords.get(file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
+			file.release()
 		}
 		// Like load_pwdb_config, omit password authentication in these two cases.
 		if err != nil && !errors.Is(err, os.ErrPermission) && !errors.Is(err, svn.ErrBadFilename) {
@@ -169,6 +241,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 		if err != nil {
 			return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, path, err)
 		}
+		defer rules.release()
 		var groups configData
 		if name, ok := doc.Lookup("general", "groups-db"); ok {
 			groupPath := accessPath(base, name)
@@ -176,6 +249,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 			if err != nil {
 				return nil, fmt.Errorf("%w: %s: %w", svn.ErrAuthzInvalidConfig, groupPath, err)
 			}
+			defer groups.release()
 			path += " (groups: " + groupPath + ")"
 		}
 		c.Authz, err = rulesets.get(rules, groups, func() (*authz.Authz, error) {
@@ -261,7 +335,10 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 		return configData{}, err
 	}
 	data, err := repos.ReadFile(ctx, head, "/"+rel)
-	return configData{data, configStamp{digest: sha256.Sum256(data)}}, err
+	if err != nil {
+		return configData{}, fmt.Errorf("read repository config %s: %w", rel, err)
+	}
+	return configData{data: data, stamp: configStamp{digest: sha256.Sum256(data)}}, nil
 }
 
 // LoadAuthzFile loads and parses an authz file from disk or a repository-relative
@@ -271,6 +348,7 @@ func LoadAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Rev
 	if err != nil {
 		return nil, err
 	}
+	defer rules.release()
 	return rulesets.get(rules, configData{}, func() (*authz.Authz, error) {
 		return authz.Parse(bytes.NewReader(rules.data), nil)
 	})
@@ -290,5 +368,5 @@ func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.R
 		return configData{}, fmt.Errorf("read authz %s: %w", file, err)
 	}
 	raw := data.Bytes()
-	return configData{raw, configStamp{digest: sha256.Sum256(raw)}}, nil
+	return configData{data: raw, stamp: configStamp{digest: sha256.Sum256(raw)}}, nil
 }

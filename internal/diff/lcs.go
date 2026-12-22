@@ -1,7 +1,10 @@
 // Adapted from Apache Subversion libsvn_diff/lcs.c (Apache License 2.0).
 package diff
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 type token struct {
 	line int
@@ -18,43 +21,52 @@ type (
 // Wu-Manber-Myers, with the fp order and tie rule of lcs.c:110-123,340-351.
 // Carry the first point crossing the midpoint instead of retaining all paths.
 // Replaying each half with the same tie rule keeps traceback linear in space.
-func midpoint(ctx context.Context, a, b []token) (point, error) {
+func advanceSnake(a, b []token, fp []snake, n, k int) {
+	m := len(a)
+	limit := len(b)
+	i := n + 1 + k
+	s := fp[i-1]
+	if s.y >= fp[i+1].y {
+		s.y++
+	} else {
+		s = fp[i+1]
+		s.x++
+	}
+	half := (m + limit) / 2
+	for {
+		if s.middle == (point{}) && s.x+s.y >= half {
+			s.middle = s.point
+		}
+		if s.x >= m || s.y >= limit || a[s.x].key != b[s.y].key {
+			break
+		}
+		s.x++
+		s.y++
+	}
+	fp[i] = s
+}
+
+func midpoint(ctx context.Context, a, b []token, scratch *[]snake) (point, error) {
 	m, n := len(a), len(b)
-	fp := make([]snake, m+n+3)
+	need := m + n + 3
+	if cap(*scratch) < need {
+		*scratch = make([]snake, need)
+	}
+	fp := (*scratch)[:need]
+	clear(fp)
 	for i := range fp {
 		fp[i].y = -1
 	}
 	d := m - n
-	advance := func(k int) {
-		i := n + 1 + k
-		s := fp[i-1]
-		if s.y >= fp[i+1].y {
-			s.y++
-		} else {
-			s = fp[i+1]
-			s.x++
-		}
-		for {
-			if s.middle == (point{}) && s.x+s.y >= (m+n)/2 {
-				s.middle = s.point
-			}
-			if s.x >= m || s.y >= n || a[s.x].key != b[s.y].key {
-				break
-			}
-			s.x++
-			s.y++
-		}
-		fp[i] = s
-	}
 	for p := 0; ; p++ {
 		if err := ctx.Err(); err != nil {
-			return point{}, err
+			return point{}, fmt.Errorf("diff canceled: %w", err)
 		}
 		for k := min(d, 0) - p; k < 0; k++ {
-			advance(k)
+			advanceSnake(a, b, fp, n, k)
 		}
 		for k := max(d, 0) + p; k >= 0; k-- {
-			advance(k)
+			advanceSnake(a, b, fp, n, k)
 		}
 		if fp[n+1].y == n {
 			return fp[n+1].middle, nil
@@ -112,6 +124,7 @@ func operations(ctx context.Context, oldData, newData []byte, o Options) ([]Oper
 	for i < prefix {
 		match()
 	}
+	var scratch []snake
 	var trace func([]token, []token) error
 	trace = func(a, b []token) error {
 		if err := ctx.Err(); err != nil {
@@ -125,7 +138,7 @@ func operations(ctx context.Context, oldData, newData []byte, o Options) ([]Oper
 		if len(a) == 0 || len(b) == 0 {
 			return nil
 		}
-		p, err := midpoint(ctx, a, b)
+		p, err := midpoint(ctx, a, b, &scratch)
 		if err != nil {
 			return err
 		}

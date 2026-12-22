@@ -1,7 +1,6 @@
 package dav
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -364,7 +363,8 @@ func (q *request) get() error {
 			if q.r.Method == "HEAD" {
 				out = io.Discard
 			}
-			buf := bufio.NewWriterSize(out, 32<<10)
+			buf := acquireReportWriter(out)
+			defer releaseReportWriter(buf)
 			h.Set("Content-Type", davxml.Svndiff)
 			h.Set("Vary", davxml.DeltaBase)
 			h.Set(davxml.DeltaBase, base)

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -150,7 +151,7 @@ func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, n
 
 func upgradeRoot(ctx context.Context, target, root string, format int, notify func(string, bool)) error {
 	name := filepath.Join(root, ".svn", "wc.db")
-	db, err := sql.Open("sqlite", sqliteDSN(name, "rw"))
+	db, err := sql.Open("sqlite", sqliteDSNForOS(name, "rw", runtime.GOOS))
 	if err != nil {
 		return err
 	}

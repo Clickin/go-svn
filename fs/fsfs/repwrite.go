@@ -72,12 +72,11 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 				return nil, nil
 			}
 		}
-		h, err := fs.readRepresentation(r)
+		nextBase, err := fs.representationBase(r)
 		if err != nil {
 			return nil, err
 		}
-		h.close()
-		r = h.base
+		r = nextBase
 	}
 	return rep, nil
 }

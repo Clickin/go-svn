@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -63,7 +64,7 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 		}
 	}
 	databasePath := filepath.Join(adminPath, "wc.db")
-	dsn := sqliteDSN(databasePath, "rwc")
+	dsn := sqliteDSNForOS(databasePath, "rwc", runtime.GOOS)
 	handle, err := sql.Open(sqliteDriverName(options.SQLiteDriver), dsn)
 	if err != nil {
 		return nil, err
