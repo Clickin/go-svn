@@ -44,6 +44,28 @@ func String(value []byte) Item {
 }
 func List(values ...Item) Item { return Item{Kind: ListKind, List: values} }
 
+func parseItemRevnum(item Item) (svn.Revnum, error) {
+	if item.Kind != NumberKind {
+		return svn.InvalidRevnum, malformed("expected revision number")
+	}
+	num := item.Number
+	if num > math.MaxInt64 {
+		return svn.InvalidRevnum, malformed("revision number %d exceeds maximum", num)
+	}
+	return svn.Revnum(num), nil
+}
+
+func parseItemInt64(item Item) (int64, error) {
+	if item.Kind != NumberKind {
+		return 0, malformed("expected integer")
+	}
+	num := item.Number
+	if num > math.MaxInt64 {
+		return 0, malformed("integer %d exceeds maximum", num)
+	}
+	return int64(num), nil
+}
+
 type Decoder struct {
 	reader               *bufio.Reader
 	limited              *io.LimitedReader

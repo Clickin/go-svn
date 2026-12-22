@@ -98,10 +98,17 @@ func (driver *editorDriver) dispatch(ctx context.Context, command string, params
 	}
 	switch command {
 	case "target-rev":
-		if len(params) != 1 || params[0].Kind != NumberKind || params[0].Number > math.MaxInt64 {
+		if len(params) != 1 {
 			return false, malformed("invalid target-rev")
 		}
-		return false, driver.editor.SetTargetRevision(ctx, svn.Revnum(params[0].Number))
+		rev, err := parseItemRevnum(params[0])
+		if err != nil {
+			return false, malformed("invalid target-rev")
+		}
+		if setErr := driver.editor.SetTargetRevision(ctx, rev); setErr != nil {
+			return false, fmt.Errorf("set target revision: %w", setErr)
+		}
+		return false, nil
 	case "open-root":
 		if len(params) != 2 || params[0].Kind != ListKind || params[1].Kind != StringKind {
 			return false, malformed("invalid open-root")

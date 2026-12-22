@@ -228,10 +228,10 @@ func (windows *commitWindows) Window(window *delta.Window) error {
 	if window == nil {
 		return windows.Close()
 	}
-	start := int(window.SourceOffset)
-	if start < 0 || start+window.SourceLength > len(windows.file.base) {
+	if window.SourceLength < 0 || window.SourceLength > len(windows.file.base) || window.SourceOffset < 0 || window.SourceOffset > int64(len(windows.file.base)-window.SourceLength) {
 		return fmt.Errorf("%w: source view", svn.ErrSvndiffInvalidOps)
 	}
+	start := int(window.SourceOffset)
 	content, err := delta.ApplyWindow(windows.file.base[start:start+window.SourceLength], *window)
 	if err != nil {
 		return err

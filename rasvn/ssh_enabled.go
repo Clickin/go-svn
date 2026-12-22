@@ -454,7 +454,14 @@ func appendIdentitySigner(ctx context.Context, signers []ssh.Signer, keyPath str
 	if err != nil {
 		return signers
 	}
-	callbacks.Auth.Accepted(ctx, creds)
+	if creds.MaySave {
+		callbacks.Auth.Accepted(ctx, &auth.Credentials{
+			Kind:     auth.SSLClientCertPassword,
+			Realm:    keyPath,
+			Password: creds.Password,
+			MaySave:  true,
+		})
+	}
 	return append(signers, signer)
 }
 

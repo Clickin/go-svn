@@ -526,8 +526,8 @@ func dumpLength(headers map[string]string, name string) (int, error) {
 	if value == "" {
 		return 0, nil
 	}
-	length, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || length < 0 || length > int64(^uint(0)>>1) {
+	length, err := strconv.ParseUint(value, 10, 31)
+	if err != nil {
 		return 0, fmt.Errorf("%w: invalid %s %q", svn.ErrMalformedFile, name, value)
 	}
 	return int(length), nil

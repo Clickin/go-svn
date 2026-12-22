@@ -208,10 +208,14 @@ func (editor *commitEditor) pendingResponse() error {
 }
 
 func parseCommitInfo(item Item, repositoryURL string) (*ra.CommitInfo, error) {
-	if item.Kind != ListKind || len(item.List) < 3 || item.List[0].Kind != NumberKind {
+	if item.Kind != ListKind || len(item.List) < 3 {
 		return nil, malformed("invalid commit info")
 	}
-	info := &ra.CommitInfo{Revision: svn.Revnum(item.List[0].Number), ReposRoot: repositoryURL}
+	rev, err := parseItemRevnum(item.List[0])
+	if err != nil {
+		return nil, err
+	}
+	info := &ra.CommitInfo{Revision: rev, ReposRoot: repositoryURL}
 	date, err := optionalItemString(item.List[1])
 	if err != nil {
 		return nil, malformedCause(err, "invalid commit date")

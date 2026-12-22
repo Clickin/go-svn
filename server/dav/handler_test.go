@@ -268,3 +268,33 @@ func TestServeHTTPPanicRecovery(t *testing.T) {
 		t.Fatalf("committed response must not have HTML error appended: %q", rec.Body.String())
 	}
 }
+
+func TestDAVSecurityEscapingAndHeaders(t *testing.T) {
+	root := fixture(t)
+	h := &Handler{ParentPath: root, ListParentPath: true}
+
+	// Untrusted method token must be HTML-escaped in 405/501 HTML responses.
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Method = "<script>alert(1)</script>"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("status = %d, want 405", w.Code)
+	}
+	if strings.Contains(w.Body.String(), "<script>") || !strings.Contains(w.Body.String(), "&lt;script&gt;") {
+		t.Fatalf("method was not HTML-escaped in body: %q", w.Body.String())
+	}
+
+	// Browser file GET sets nosniff and sandbox CSP headers.
+	fileResp := httptest.NewRecorder()
+	h.ServeHTTP(fileResp, httptest.NewRequest("GET", "/basic/trunk/README.txt", nil))
+	if fileResp.Code != http.StatusOK {
+		t.Fatalf("file GET status = %d, want 200", fileResp.Code)
+	}
+	if got := fileResp.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := fileResp.Header().Get("Content-Security-Policy"); got != "sandbox" {
+		t.Fatalf("Content-Security-Policy = %q, want sandbox", got)
+	}
+}

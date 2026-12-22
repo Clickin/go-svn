@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -368,27 +369,32 @@ func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error)
 	if count > int64(len(data)) {
 		return 0, nil, fmt.Errorf("%w: invalid packed revprop count", svn.ErrFSPackedRevpropReadFailure)
 	}
-	sizes := make([]int64, count)
-	var total int64
+	sizes := make([]int, count)
+	var total int
 	for index := range sizes {
-		sizes[index], err = readContainerNumber(reader)
-		if err != nil || sizes[index] < 0 || total > int64(len(data))-sizes[index] {
+		rawSize, readErr := readContainerNumber(reader)
+		if readErr != nil || rawSize < 0 || rawSize > math.MaxInt32 {
 			return 0, nil, fmt.Errorf("%w: invalid packed revprop size", svn.ErrFSPackedRevpropReadFailure)
 		}
-		total += sizes[index]
+		n := int(rawSize)
+		if n > len(data)-total {
+			return 0, nil, fmt.Errorf("%w: invalid packed revprop size", svn.ErrFSPackedRevpropReadFailure)
+		}
+		sizes[index] = n
+		total += n
 	}
 	separator, err := reader.ReadByte()
 	if err != nil || separator != '\n' {
 		return 0, nil, fmt.Errorf("%w: missing packed revprop header separator", svn.ErrFSPackedRevpropReadFailure)
 	}
 	offset := len(data) - raw.Len() - reader.Buffered()
-	if int64(len(data)-offset) != total {
+	if len(data)-offset != total {
 		return 0, nil, svn.ErrFSPackedRevpropReadFailure
 	}
 	values := make([][]byte, count)
 	for i, n := range sizes {
-		values[i] = data[offset : offset+int(n)]
-		offset += int(n)
+		values[i] = data[offset : offset+n]
+		offset += n
 	}
 	return start, values, nil
 }

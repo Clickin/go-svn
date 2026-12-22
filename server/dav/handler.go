@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"mime"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -173,36 +175,42 @@ type httpError int
 
 func (s httpError) Error() string { return http.StatusText(int(s)) }
 
+var validRepoSegment = regexp.MustCompile(`^[^\x00-\x1f\x7f/\\]+$`)
+
 func (h *Handler) sendHTML(w http.ResponseWriter, r *http.Request, status int, extra string) {
+	if rt, ok := w.(*responseTracker); ok {
+		rt.committed = true
+		w = rt.ResponseWriter
+	}
 	w.Header().Set("Content-Type", "text/html; charset=iso-8859-1")
 	w.WriteHeader(status)
 	if r.Method == "HEAD" {
 		return
 	}
-	message := http.StatusText(status)
+	method := html.EscapeString(r.Method)
+	escapedExtra := html.EscapeString(extra)
+	escapedMsg := html.EscapeString(http.StatusText(status))
+	escapedStatus := html.EscapeString(strconv.Itoa(status))
 	detail := map[int]string{
 		401: "This server could not verify that you\nare authorized to access the document\nrequested.  Either you supplied the wrong\ncredentials (e.g., bad password), or your\nbrowser doesn't understand how to supply\nthe credentials required.",
-		400: "Your browser sent a request that this server could not understand.<br />\n" + extra,
+		400: "Your browser sent a request that this server could not understand.<br />\n" + escapedExtra,
 		403: "You don't have permission to access this resource.",
 		404: "The requested URL was not found on this server.",
-		405: "The requested method " + r.Method + " is not allowed for this URL.",
+		405: "The requested method " + method + " is not allowed for this URL.",
 		412: "The precondition on the request for this URL evaluated to false.",
 		423: "The requested resource is currently locked.\nThe lock must be released or proper identification\ngiven before the method can be applied.",
 		500: "The server encountered an internal error or\nmisconfiguration and was unable to complete\nyour request.</p>\n<p>Please contact the server administrator at \n [no address given] to inform them of the time this error occurred,\n and the actions you performed just before this error.</p>\n<p>More information about this error may be available\nin the server error log.",
-		501: r.Method + " not supported for current URL.<br />\n",
+		501: method + " not supported for current URL.<br />\n",
 	}[status]
 	separator := "<hr>\n"
 	if h.HideSignature {
 		separator = ""
 	}
-	fmt.Fprintf(w, `<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
-<html><head>
-<title>%d %s</title>
-</head><body>
-<h1>%s</h1>
-<p>%s</p>
-%s</body></html>
-`, status, message, message, detail, separator)
+	body := "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n" +
+		"<html><head>\n<title>" + escapedStatus + " " + escapedMsg + "</title>\n</head><body>\n" +
+		"<h1>" + escapedMsg + "</h1>\n<p>" + detail + "</p>\n" +
+		separator + "</body></html>\n"
+	_, _ = io.WriteString(w, body)
 }
 
 type responseTracker struct {
@@ -216,8 +224,16 @@ func (rt *responseTracker) WriteHeader(statusCode int) {
 }
 
 func (rt *responseTracker) Write(p []byte) (int, error) {
-	rt.committed = true
-	n, err := rt.ResponseWriter.Write(p)
+	w := rt.ResponseWriter
+	if !rt.committed {
+		ct := w.Header().Get("Content-Type")
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		w.Header().Set("Content-Type", ct)
+		rt.committed = true
+	}
+	n, err := w.Write(p)
 	if err != nil {
 		return n, fmt.Errorf("write response: %w", err)
 	}
@@ -297,7 +313,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		name, p, _ = strings.Cut(p, "/")
-		if !filepath.IsLocal(name) || name == "." || strings.Contains(name, `\`) {
+		if !filepath.IsLocal(name) || name == "." || !validRepoSegment.MatchString(name) {
 			http.NotFound(w, r)
 			return
 		}

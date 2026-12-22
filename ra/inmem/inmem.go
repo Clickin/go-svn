@@ -145,7 +145,7 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 func (session *Session) ChangeRevProp(_ context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	session.repository.mu.Lock()
 	defer session.repository.mu.Unlock()
-	if !revision.IsValid() || int(revision) >= len(session.repository.revisions) || name == "" {
+	if !revision.IsValid() || int64(revision) >= int64(len(session.repository.revisions)) || name == "" {
 		return fmt.Errorf("%w: revision property", svn.ErrIncorrectParams)
 	}
 	props := session.repository.revisions[revision].Props

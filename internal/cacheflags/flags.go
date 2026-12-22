@@ -3,6 +3,7 @@ package cacheflags
 
 import (
 	"flag"
+	"fmt"
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/config"
@@ -15,9 +16,12 @@ func Register(f *flag.FlagSet) func() *fsfs.Cache {
 	c := fsfs.DefaultCacheConfig()
 	for _, name := range []string{"M", "memory-cache-size"} {
 		f.Func(name, "FSFS cache size in MiB (default 16)", func(s string) error {
-			n, err := strconv.ParseUint(s, 10, strconv.IntSize-1)
+			n, err := strconv.ParseUint(s, 10, 31)
+			if err != nil {
+				return fmt.Errorf("parse cache size: %w", err)
+			}
 			c.Size = int(n)
-			return err
+			return nil
 		})
 	}
 	// svnserve.c:939-956: only an affirmative word enables a feature.

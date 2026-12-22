@@ -239,9 +239,13 @@ func (q *request) get() error {
 			if n != "" {
 				status = http.StatusMovedPermanently
 			}
-			to := fmt.Sprintf("%s/%s?p=%d", q.root, uri(strings.TrimPrefix(loc, "/")), work)
+			encodedLoc := path.Clean("/" + q.root + "/" + uri(strings.TrimPrefix(loc, "/")))
+			to := fmt.Sprintf("%s?p=%d", encodedLoc, work)
 			if query.Get("kw") == "1" {
 				to += "&kw=1"
+			}
+			if !strings.HasPrefix(to, "/") || strings.HasPrefix(to, "//") || strings.HasPrefix(to, `/\`) {
+				return svn.ErrIncorrectParams
 			}
 			http.Redirect(q.w, q.r, to, status)
 			return nil
@@ -351,13 +355,18 @@ func (q *request) get() error {
 		}
 	}
 	typ := string(props["svn:mime-type"])
-	if typ == "" && !strings.HasPrefix(q.r.UserAgent(), "SVN/") {
+	isSVNClient := strings.HasPrefix(q.r.UserAgent(), "SVN/")
+	if typ == "" && !isSVNClient {
 		typ = mappedType(q.name)
 	}
 	if typ == "" || strings.ContainsAny(typ, "\x00\r\n") {
 		typ = "text/plain"
 	}
 	h.Set("Content-Type", typ)
+	if !isSVNClient {
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Content-Security-Policy", "sandbox")
+	}
 	if spec := string(props["svn:keywords"]); spec != "" && query.Get("kw") == "1" {
 		if q.r.Method == "HEAD" {
 			return nil

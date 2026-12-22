@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/url"
 	"sort"
 	"strings"
@@ -108,10 +107,10 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	if len(items) != 1 || items[0].Kind != NumberKind || items[0].Number > math.MaxInt64 {
+	if len(items) != 1 {
 		return svn.InvalidRevnum, malformed("invalid latest revision response")
 	}
-	return svn.Revnum(items[0].Number), nil
+	return parseItemRevnum(items[0])
 }
 
 func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
@@ -119,10 +118,10 @@ func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	if len(items) != 1 || items[0].Kind != NumberKind {
+	if len(items) != 1 {
 		return svn.InvalidRevnum, malformed("invalid dated revision response")
 	}
-	return svn.Revnum(items[0].Number), nil
+	return parseItemRevnum(items[0])
 }
 
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
@@ -213,7 +212,7 @@ func (session *Session) GetFile(ctx context.Context, path string, revision svn.R
 		if err != nil {
 			return err
 		}
-		if len(items) < 3 || items[0].Kind != ListKind || items[1].Kind != NumberKind || items[2].Kind != ListKind {
+		if len(items) < 3 || items[0].Kind != ListKind || items[2].Kind != ListKind {
 			return malformed("invalid get-file response")
 		}
 		var expectedChecksum string
@@ -222,7 +221,10 @@ func (session *Session) GetFile(ctx context.Context, path string, revision svn.R
 		} else if len(items[0].List) != 0 {
 			return malformed("invalid file checksum")
 		}
-		resultRevision = svn.Revnum(items[1].Number)
+		resultRevision, err = parseItemRevnum(items[1])
+		if err != nil {
+			return err
+		}
 		resultProps, err = parseProps(items[2].List)
 		if err != nil || !wantContents {
 			return err
@@ -295,8 +297,12 @@ func (session *Session) GetDir(ctx context.Context, path string, revision svn.Re
 		}
 		entries = append(entries, *entry)
 	}
+	dirRev, err := parseItemRevnum(items[0])
+	if err != nil {
+		return nil, svn.InvalidRevnum, nil, err
+	}
 	sort.Slice(entries, func(left, right int) bool { return entries[left].Path < entries[right].Path })
-	return entries, svn.Revnum(items[0].Number), props, nil
+	return entries, dirRev, props, nil
 }
 
 func (session *Session) GetLocks(ctx context.Context, path string, depth svn.Depth) (map[string]*svn.Lock, error) {
@@ -335,7 +341,7 @@ func (session *Session) GetDeletedRev(ctx context.Context, path string, pegRevis
 	if items[0].Number == ^uint64(0) {
 		return svn.InvalidRevnum, nil
 	}
-	return svn.Revnum(items[0].Number), nil
+	return parseItemRevnum(items[0])
 }
 
 func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
@@ -498,10 +504,14 @@ func (session *Session) GetLocations(ctx context.Context, path string, pegRevisi
 				_, err = session.conn.readResponse()
 				return err
 			}
-			if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != NumberKind || item.List[1].Kind != StringKind {
+			if item.Kind != ListKind || len(item.List) != 2 || item.List[1].Kind != StringKind {
 				return malformed("invalid location entry")
 			}
-			result[svn.Revnum(item.List[0].Number)] = string(item.List[1].String)
+			locRev, revErr := parseItemRevnum(item.List[0])
+			if revErr != nil {
+				return revErr
+			}
+			result[locRev] = string(item.List[1].String)
 		}
 	}, String([]byte(path)), Number(uint64(pegRevision)), List(revisionItems...))
 	return result, err
@@ -518,10 +528,15 @@ func (session *Session) GetLocationSegments(ctx context.Context, path string, pe
 				_, err = session.conn.readResponse()
 				return err
 			}
-			if item.Kind != ListKind || len(item.List) != 3 || item.List[0].Kind != NumberKind || item.List[1].Kind != NumberKind || item.List[2].Kind != ListKind {
+			if item.Kind != ListKind || len(item.List) != 3 || item.List[2].Kind != ListKind {
 				return malformed("invalid location segment")
 			}
-			segment := ra.LocationSegment{RangeStart: svn.Revnum(item.List[0].Number), RangeEnd: svn.Revnum(item.List[1].Number)}
+			rangeStart, startErr := parseItemRevnum(item.List[0])
+			rangeEnd, endErr := parseItemRevnum(item.List[1])
+			if startErr != nil || endErr != nil {
+				return malformed("invalid location segment")
+			}
+			segment := ra.LocationSegment{RangeStart: rangeStart, RangeEnd: rangeEnd}
 			if len(item.List[2].List) == 1 && item.List[2].List[0].Kind == StringKind {
 				segment.Path = string(item.List[2].List[0].String)
 			} else if len(item.List[2].List) != 0 {
@@ -666,20 +681,22 @@ func parseListDirent(item Item, fields svn.DirentFields) (string, *svn.Dirent, e
 		}
 		switch field {
 		case svn.DirentSize:
-			if optional[0].Kind != NumberKind {
+			size, sizeErr := parseItemInt64(optional[0])
+			if sizeErr != nil {
 				return "", nil, malformed("invalid list entry size")
 			}
-			entry.Size = int64(optional[0].Number)
+			entry.Size = size
 		case svn.DirentHasProps:
 			if optional[0].Kind != WordKind || (optional[0].Word != "true" && optional[0].Word != "false") {
 				return "", nil, malformed("invalid list entry property flag")
 			}
 			entry.HasProps = optional[0].Word == "true"
 		case svn.DirentCreatedRev:
-			if optional[0].Kind != NumberKind {
+			createdRev, revErr := parseItemRevnum(optional[0])
+			if revErr != nil {
 				return "", nil, malformed("invalid list entry revision")
 			}
-			entry.CreatedRev = svn.Revnum(optional[0].Number)
+			entry.CreatedRev = createdRev
 		case svn.DirentTime:
 			if optional[0].Kind != StringKind {
 				return "", nil, malformed("invalid list entry date")
@@ -699,10 +716,14 @@ func parseListDirent(item Item, fields svn.DirentFields) (string, *svn.Dirent, e
 }
 
 func parseLogEntry(item Item) (*svn.LogEntry, error) {
-	if item.Kind != ListKind || len(item.List) < 5 || item.List[0].Kind != ListKind || item.List[1].Kind != NumberKind {
+	if item.Kind != ListKind || len(item.List) < 5 || item.List[0].Kind != ListKind {
 		return nil, malformed("invalid log entry")
 	}
-	entry := &svn.LogEntry{Revision: svn.Revnum(item.List[1].Number), RevProps: make(svn.Props)}
+	logRev, err := parseItemRevnum(item.List[1])
+	if err != nil {
+		return nil, malformed("invalid log entry")
+	}
+	entry := &svn.LogEntry{Revision: logRev, RevProps: make(svn.Props)}
 	for index, target := range []*string{&entry.Author, nil, &entry.Message} {
 		optional := item.List[index+2]
 		if optional.Kind != ListKind || len(optional.List) > 1 {
@@ -757,8 +778,12 @@ func parseChangedPath(item Item) (svn.ChangedPath, error) {
 	}
 	changed := svn.ChangedPath{Path: string(item.List[0].String), Action: svn.LogChangeAction(item.List[1].Word[0]), CopyfromRev: svn.InvalidRevnum}
 	if len(item.List) > 2 && item.List[2].Kind == ListKind && len(item.List[2].List) == 2 {
+		copyRev, copyErr := parseItemRevnum(item.List[2].List[1])
+		if copyErr != nil {
+			return svn.ChangedPath{}, copyErr
+		}
 		changed.CopyfromPath = string(item.List[2].List[0].String)
-		changed.CopyfromRev = svn.Revnum(item.List[2].List[1].Number)
+		changed.CopyfromRev = copyRev
 	}
 	if len(item.List) > 3 && item.List[3].Kind == ListKind {
 		flags := item.List[3].List
@@ -798,11 +823,14 @@ func parseTristate(item Item) svn.Tristate {
 }
 
 func parseFileRevision(item Item) (ra.FileRevision, error) {
-	if item.Kind != ListKind || len(item.List) < 4 || item.List[0].Kind != StringKind || item.List[1].Kind != NumberKind || item.List[2].Kind != ListKind || item.List[3].Kind != ListKind {
+	if item.Kind != ListKind || len(item.List) < 4 || item.List[0].Kind != StringKind || item.List[2].Kind != ListKind || item.List[3].Kind != ListKind {
 		return ra.FileRevision{}, malformed("invalid file revision")
 	}
-	revision := ra.FileRevision{Path: string(item.List[0].String), Revision: svn.Revnum(item.List[1].Number)}
-	var err error
+	revNum, err := parseItemRevnum(item.List[1])
+	if err != nil {
+		return ra.FileRevision{}, malformed("invalid file revision")
+	}
+	revision := ra.FileRevision{Path: string(item.List[0].String), Revision: revNum}
 	revision.RevProps, err = parseProps(item.List[2].List)
 	if err != nil {
 		return ra.FileRevision{}, err
@@ -902,14 +930,19 @@ func parseProps(items []Item) (svn.Props, error) {
 }
 
 func parseDirent(items []Item, path string) (*svn.Dirent, error) {
-	if len(items) < 4 || items[0].Kind != WordKind || items[1].Kind != NumberKind || items[2].Kind != WordKind || items[3].Kind != NumberKind {
+	if len(items) < 4 || items[0].Kind != WordKind || items[2].Kind != WordKind {
+		return nil, malformed("invalid directory entry %#v", items)
+	}
+	size, sizeErr := parseItemInt64(items[1])
+	createdRev, revErr := parseItemRevnum(items[3])
+	if sizeErr != nil || revErr != nil {
 		return nil, malformed("invalid directory entry %#v", items)
 	}
 	kind, err := svn.ParseNodeKind(items[0].Word)
 	if err != nil {
 		return nil, malformedCause(err, "invalid directory entry kind")
 	}
-	dirent := &svn.Dirent{Path: path, Kind: kind, Size: int64(items[1].Number), HasProps: items[2].Word == "true", CreatedRev: svn.Revnum(items[3].Number)}
+	dirent := &svn.Dirent{Path: path, Kind: kind, Size: size, HasProps: items[2].Word == "true", CreatedRev: createdRev}
 	if items[2].Word != "true" && items[2].Word != "false" {
 		return nil, malformed("invalid directory entry property flag")
 	}

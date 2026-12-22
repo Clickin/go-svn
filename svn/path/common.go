@@ -55,7 +55,7 @@ func skipAncestor(parent, child string) (string, bool) {
 		return "", true
 	}
 	if parent == "" {
-		if strings.HasPrefix(child, "/") {
+		if len(child) > 0 && child[0] == '/' {
 			return "", false
 		}
 		return child, true
