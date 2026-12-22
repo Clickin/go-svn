@@ -32,13 +32,20 @@ func (handler WindowHandlerFunc) Close() error { return handler(nil) }
 
 // Apply streams reconstructed target data to target and returns its MD5.
 func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expectedMD5 *svn.Checksum) (svn.Checksum, error) {
+	if windows == nil {
+		return svn.Checksum{}, svn.NewError(svn.ErrIncorrectParams, "nil window reader")
+	}
 	if source == nil {
 		source = bytes.NewReader(nil)
 	}
+	if target == nil {
+		target = io.Discard
+	}
 	digest := md5.New()
-	output := io.MultiWriter(target, digest)
-	var sourceView []byte
-	var targetView []byte
+	sourceBuf := acquireWindowBuffer()
+	defer windowBuffers.Put(sourceBuf)
+	targetBuf := acquireWindowBuffer()
+	defer windowBuffers.Put(targetBuf)
 
 	for {
 		window, err := windows.NextWindow()
@@ -48,17 +55,18 @@ func Apply(source io.ReadSeeker, target io.Writer, windows WindowReader, expecte
 		if err != nil {
 			return svn.Checksum{}, err
 		}
-		sourceView, err = readSourceView(source, sourceView, window)
+		sourceView, err := readSourceView(source, sourceBuf[:], window)
 		if err != nil {
 			return svn.Checksum{}, err
 		}
-		targetView, err = applyWindowInto(targetView[:0], sourceView, *window)
+		targetView, err := applyWindowInto(targetBuf[:0], sourceView, *window)
 		if err != nil {
 			return svn.Checksum{}, err
 		}
-		if _, err := output.Write(targetView); err != nil {
+		if _, err := target.Write(targetView); err != nil {
 			return svn.Checksum{}, fmt.Errorf("write target view: %w", err)
 		}
+		_, _ = digest.Write(targetView)
 	}
 
 	actual := svn.Checksum{Kind: svn.ChecksumMD5, Digest: digest.Sum(nil)}

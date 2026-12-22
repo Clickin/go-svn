@@ -98,4 +98,12 @@ func TestApplyRejectsInvalidWindowLengthsWithoutPanic(t *testing.T) {
 			}
 		})
 	}
+	if _, err := Apply(nil, nil, nil, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Apply(nil windows) error = %v, want ErrIncorrectParams", err)
+	}
+	expected := svn.Sum(svn.ChecksumMD5, []byte("abc"))
+	actual, err := Apply(nil, nil, Windows(Window{TargetLength: 3, Ops: []Op{{Kind: OpNew, Length: 3}}, NewData: []byte("abc")}), &expected)
+	if err != nil || !actual.Equal(expected) {
+		t.Fatalf("Apply(nil target) = (%s, %v), want %s", actual.Hex(), err, expected.Hex())
+	}
 }

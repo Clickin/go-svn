@@ -170,6 +170,9 @@ const (
 	eolCR
 	eolCRLF
 	eolLF
+
+	maxKeywordBytes     = 255
+	maxKeywordNameBytes = 250
 )
 
 type translationState struct {
@@ -250,7 +253,7 @@ func (state *translationState) emitTextByte(value byte) error {
 		}
 		return nil
 	}
-	if len(state.keyword) > 255 || value == '\n' || value == '\r' {
+	if len(state.keyword) > maxKeywordBytes || value == '\n' || value == '\r' {
 		state.inKeyword = false
 		_, err := state.writer.Write(state.keyword)
 		state.keyword = state.keyword[:0]
@@ -279,7 +282,7 @@ func translateKeyword(candidate []byte, values KeywordValues, expand bool) []byt
 	inside := string(candidate[1 : len(candidate)-1])
 	name, field, colon := strings.Cut(inside, ":")
 	value, enabled := values[name]
-	if !enabled || len(name) > 250 || len(candidate) > 255 {
+	if !enabled || len(name) > maxKeywordNameBytes || len(candidate) > maxKeywordBytes {
 		return candidate
 	}
 	if strings.HasPrefix(field, ": ") && len(field) >= 4 && (strings.HasSuffix(field, " ") || strings.HasSuffix(field, "#")) {

@@ -240,6 +240,7 @@ func (l *level) add(n *node) {
 }
 
 const (
+	defaultLookupCap     = 8
 	maxPooledLookupNodes = 256
 	maxPooledRepeated    = 64
 )
@@ -250,32 +251,31 @@ type lookupScratch struct {
 	repeated recursiveVisits
 }
 
+func newLookupScratch() *lookupScratch {
+	return &lookupScratch{
+		current: make([]*node, 0, defaultLookupCap),
+		next:    make([]*node, 0, defaultLookupCap),
+	}
+}
+
 //nolint:gochecknoglobals // process-wide sync.Pool for authz tree traversal scratch buffers
 var lookupScratchPool = sync.Pool{
-	New: func() any {
-		return &lookupScratch{
-			current: make([]*node, 0, 8),
-			next:    make([]*node, 0, 8),
-		}
-	},
+	New: func() any { return newLookupScratch() },
 }
 
 func acquireLookupScratch() *lookupScratch {
 	if s, ok := lookupScratchPool.Get().(*lookupScratch); ok && s != nil {
 		return s
 	}
-	return &lookupScratch{
-		current: make([]*node, 0, 8),
-		next:    make([]*node, 0, 8),
-	}
+	return newLookupScratch()
 }
 
 func releaseLookupScratch(s *lookupScratch) {
 	if s == nil {
 		return
 	}
-	clear(s.current)
-	clear(s.next)
+	clear(s.current[:cap(s.current)])
+	clear(s.next[:cap(s.next)])
 	if cap(s.current) > maxPooledLookupNodes {
 		s.current = nil
 	} else {
