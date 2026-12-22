@@ -192,16 +192,36 @@ func (h *Handler) parentEntryAllowed(ctx context.Context, dir, name, user string
 	return err == nil && rules.Check(name, "/", h.Access.username(user), authz.Read)
 }
 
-func redirectDir(w http.ResponseWriter, r *http.Request) {
-	target := *r.URL
-	target.Path += "/"
-	target.RawPath = ""
-	target.Scheme = "http"
-	if r.TLS != nil {
-		target.Scheme = "https"
+func isValidRedirect(loc, expectedHost string) bool {
+	if strings.HasPrefix(loc, "/") {
+		return !strings.HasPrefix(loc, "//") && !strings.HasPrefix(loc, `/\`)
 	}
-	target.Host = r.Host
-	http.Redirect(w, r, target.String(), http.StatusMovedPermanently)
+	parsed, err := url.Parse(loc)
+	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && expectedHost != "" && parsed.Host == expectedHost
+}
+
+func redirectDir(w http.ResponseWriter, r *http.Request) {
+	cleaned := path.Clean("/"+r.URL.Path) + "/"
+	if cleaned == "//" {
+		cleaned = "/"
+	}
+	target := url.URL{
+		Path:     cleaned,
+		RawQuery: r.URL.RawQuery,
+	}
+	if r.Host != "" {
+		target.Scheme = "http"
+		if r.TLS != nil {
+			target.Scheme = "https"
+		}
+		target.Host = r.Host
+	}
+	loc := target.String()
+	if !isValidRedirect(loc, r.Host) {
+		http.NotFound(w, r)
+		return
+	}
+	http.Redirect(w, r, loc, http.StatusMovedPermanently)
 }
 
 // repos.c: set_headers, deliver and deliver_directory.
@@ -244,7 +264,7 @@ func (q *request) get() error {
 			if query.Get("kw") == "1" {
 				to += "&kw=1"
 			}
-			if !strings.HasPrefix(to, "/") || strings.HasPrefix(to, "//") || strings.HasPrefix(to, `/\`) {
+			if !isValidRedirect(to, "") {
 				return svn.ErrIncorrectParams
 			}
 			http.Redirect(q.w, q.r, to, status)
