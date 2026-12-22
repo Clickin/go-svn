@@ -12,7 +12,7 @@ import (
 	"io"
 	"os"
 	"path"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -133,7 +133,7 @@ func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.D
 	for name, child := range node.children {
 		entries = append(entries, fsapi.DirEntry{Name: name, Kind: child.kind})
 	}
-	sort.Slice(entries, func(left, right int) bool { return entries[left].Name < entries[right].Name })
+	slices.SortFunc(entries, func(left, right fsapi.DirEntry) int { return strings.Compare(left.Name, right.Name) })
 	return entries, nil
 }
 
@@ -265,7 +265,7 @@ func (root *TxnRoot) Copy(ctx context.Context, sourceRevision svn.Revnum, source
 // ChangeNodeProp sets a node property or deletes it when value is nil.
 func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, value []byte) error {
 	if name == "" {
-		return fmt.Errorf("%w: empty node property name", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "empty node property name")
 	}
 	return root.transaction.withLock(ctx, func() error {
 		node, ancestors, err := root.require(ctx, nodePath)
@@ -353,15 +353,18 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	}
 	h.size = counted.count
 	if checksum != nil && !bytes.Equal(digest.Sum(nil), checksum.Digest) {
-		return nil, fmt.Errorf("%w: base checksum", svn.ErrChecksumMismatch)
+		return nil, svn.NewError(svn.ErrChecksumMismatch, "base checksum")
 	}
-	if err = os.WriteFile(h.target, nil, 0o600); err != nil {
+	targetFile, err := os.OpenFile(h.target, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
 		return nil, fmt.Errorf("create delta target: %w", err)
 	}
+	h.targetFile = targetFile
 	if t.deltaBases == nil {
 		t.deltaBases = make(map[*os.File]struct{})
 	}
 	t.deltaBases[base] = struct{}{}
+	t.deltaBases[targetFile] = struct{}{}
 	ready = true
 	return h, nil
 }
@@ -370,6 +373,8 @@ type txnWindowHandler struct {
 	root         *TxnRoot
 	ctx          context.Context
 	base         *os.File
+	targetFile   *os.File
+	sourceBuf    []byte
 	target, path string
 	size         int64
 	closed       bool
@@ -380,19 +385,32 @@ func (h *txnWindowHandler) cleanup(err error) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	delete(t.deltaBases, h.base)
+	delete(t.deltaBases, h.targetFile)
 	return h.removeFiles(err)
 }
 
 func (h *txnWindowHandler) removeFiles(err error) error {
 	h.closed = true
-	closeErr := h.base.Close()
-	if closeErr != nil {
-		closeErr = fmt.Errorf("close delta source: %w", closeErr)
+	var closeErr, targetCloseErr, baseErr, targetErr error
+	if h.base != nil {
+		baseName := h.base.Name()
+		if cErr := h.base.Close(); cErr != nil {
+			closeErr = fmt.Errorf("close delta source: %w", cErr)
+		}
+		h.base = nil
+		baseErr = removeIfExists(baseName)
 	}
-	baseErr := removeIfExists(h.base.Name())
-	targetErr := removeIfExists(h.target)
-	if closeErr != nil || baseErr != nil || targetErr != nil {
-		return errors.Join(err, closeErr, baseErr, targetErr)
+	if h.targetFile != nil {
+		if cErr := h.targetFile.Close(); cErr != nil {
+			targetCloseErr = fmt.Errorf("close delta target: %w", cErr)
+		}
+		h.targetFile = nil
+	}
+	if h.target != "" {
+		targetErr = removeIfExists(h.target)
+	}
+	if closeErr != nil || targetCloseErr != nil || baseErr != nil || targetErr != nil {
+		return errors.Join(err, closeErr, targetCloseErr, baseErr, targetErr)
 	}
 	return err
 }
@@ -417,10 +435,13 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 	if err = h.ctx.Err(); err != nil {
 		return err
 	}
-	if w.SourceLength < 0 || w.SourceLength > delta.MaxWindowSize || w.TargetLength > delta.MaxWindowSize || w.SourceOffset < 0 || w.SourceOffset > h.size-int64(w.SourceLength) {
-		return fmt.Errorf("%w: source view", svn.ErrSvndiffInvalidOps)
+	if w.SourceLength < 0 || w.SourceLength > delta.MaxWindowSize || w.TargetLength < 0 || w.TargetLength > delta.MaxWindowSize || w.SourceOffset < 0 || w.SourceOffset > h.size-int64(w.SourceLength) {
+		return svn.NewError(svn.ErrSvndiffInvalidOps, "source view")
 	}
-	source := make([]byte, w.SourceLength)
+	if cap(h.sourceBuf) < w.SourceLength {
+		h.sourceBuf = make([]byte, w.SourceLength)
+	}
+	source := h.sourceBuf[:w.SourceLength]
 	if len(source) > 0 {
 		if _, err = h.base.ReadAt(source, w.SourceOffset); err != nil {
 			return fmt.Errorf("read delta source at offset %d: %w", w.SourceOffset, err)
@@ -430,7 +451,10 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 	if err != nil {
 		return err
 	}
-	return appendFile(h.target, data)
+	if _, err = h.targetFile.Write(data); err != nil {
+		return fmt.Errorf("write delta target: %w", err)
+	}
+	return nil
 }
 
 func (h *txnWindowHandler) Close() (err error) {
@@ -438,12 +462,10 @@ func (h *txnWindowHandler) Close() (err error) {
 		return errDeltaAlreadyClosed
 	}
 	defer func() { err = h.cleanup(err) }()
-	f, err := os.Open(h.target)
-	if err != nil {
-		return fmt.Errorf("open delta target: %w", err)
+	if _, err = h.targetFile.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek delta target: %w", err)
 	}
-	defer f.Close()
-	return h.root.ApplyText(h.ctx, h.path, f)
+	return h.root.ApplyText(h.ctx, h.path, h.targetFile)
 }
 
 func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*txnNode, error) {
@@ -458,8 +480,11 @@ func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*
 	if cleaned == "/" {
 		return current, nil, nil
 	}
-	ancestors := make([]*txnNode, 0)
+	ancestors := make([]*txnNode, 0, strings.Count(cleaned, "/"))
 	for name := range strings.SplitSeq(strings.TrimPrefix(cleaned, "/"), "/") {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		if current.kind != svn.NodeDir {
 			return nil, nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, current.createdPath)
 		}
@@ -657,7 +682,7 @@ func splitTxnPath(value string) (string, string, string, error) {
 		return "", "", "", err
 	}
 	if cleaned == "/" {
-		return "", "", "", fmt.Errorf("%w: cannot replace transaction root", svn.ErrIncorrectParams)
+		return "", "", "", svn.NewError(svn.ErrIncorrectParams, "cannot replace transaction root")
 	}
 	return cleaned, path.Dir(cleaned), path.Base(cleaned), nil
 }
