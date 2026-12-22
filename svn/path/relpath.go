@@ -1,13 +1,16 @@
 package path
 
-import "strings"
+import (
+	stdpath "path"
+	"strings"
+)
 
 func RelpathCanonicalize(value string) string {
 	return canonicalComponents(strings.TrimLeft(value, "/"), false)
 }
 
 func RelpathIsCanonical(value string) bool {
-	return !strings.HasPrefix(value, "/") && value == RelpathCanonicalize(value)
+	return !stdpath.IsAbs(value) && value == RelpathCanonicalize(value)
 }
 
 func RelpathIsRoot(value string) bool { return value == "" }

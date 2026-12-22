@@ -2,6 +2,7 @@ package path
 
 import (
 	"fmt"
+	stdpath "path"
 	"runtime"
 	"strings"
 )
@@ -35,7 +36,7 @@ func URICanonicalize(value string) string {
 	}
 	authority = canonicalAuthority(scheme, authority)
 	decodedPath := normalizeURIEscapes(rawPath)
-	canonicalPath := canonicalComponents(decodedPath, strings.HasPrefix(decodedPath, "/"))
+	canonicalPath := canonicalComponents(decodedPath, stdpath.IsAbs(decodedPath))
 	if canonicalPath == "/" {
 		canonicalPath = ""
 	}

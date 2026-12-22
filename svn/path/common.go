@@ -1,6 +1,9 @@
 package path
 
-import "strings"
+import (
+	stdpath "path"
+	"strings"
+)
 
 func canonicalComponents(value string, absolute bool) string {
 	parts := strings.Split(value, "/")
@@ -55,7 +58,7 @@ func skipAncestor(parent, child string) (string, bool) {
 		return "", true
 	}
 	if parent == "" {
-		if len(child) > 0 && child[0] == '/' {
+		if stdpath.IsAbs(child) {
 			return "", false
 		}
 		return child, true
