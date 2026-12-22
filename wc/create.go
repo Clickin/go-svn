@@ -95,17 +95,17 @@ func createAdminArea(adminPath string) error {
 func insertWorkingCopyRoot(ctx context.Context, handle *sql.DB, format int, options CreateOptions) error {
 	transaction, err := handle.BeginTx(ctx, nil)
 	if err != nil {
-		return rootTransactionError("begin working copy initialization", err)
+		return sqlError("begin working copy initialization", err)
 	}
 	defer func() { _ = transaction.Rollback() }()
 	result, err := transaction.ExecContext(ctx, `INSERT INTO REPOSITORY (root, uuid) VALUES (?, ?)`, strings.TrimSuffix(options.RepositoryRoot, "/"), options.RepositoryUUID)
 	if err != nil {
-		return rootTransactionError("insert working copy repository", err)
+		return sqlError("insert working copy repository", err)
 	}
 	repositoryID, _ := result.LastInsertId()
 	result, err = transaction.ExecContext(ctx, `INSERT INTO WCROOT (local_abspath) VALUES (NULL)`)
 	if err != nil {
-		return rootTransactionError("insert working copy root", err)
+		return sqlError("insert working copy root", err)
 	}
 	wcID, _ := result.LastInsertId()
 	if format == MaxFormat {
@@ -113,7 +113,7 @@ func insertWorkingCopyRoot(ctx context.Context, handle *sql.DB, format int, opti
 			_, err = transaction.ExecContext(ctx, "UPDATE SETTINGS SET store_pristine=0 WHERE wc_id=?", wcID)
 		}
 		if err != nil {
-			return rootTransactionError("initialize format 32 settings", err)
+			return sqlError("initialize format 32 settings", err)
 		}
 	}
 	_, err = transaction.ExecContext(ctx, `INSERT INTO NODES
@@ -121,17 +121,10 @@ func insertWorkingCopyRoot(ctx context.Context, handle *sql.DB, format int, opti
 		VALUES (?, '', 0, NULL, ?, ?, ?, 'incomplete', 'dir', X'2829', ?, ?)`,
 		wcID, repositoryID, strings.Trim(options.RepositoryPath, "/"), options.Revision, options.Depth.String(), options.Revision)
 	if err != nil {
-		return rootTransactionError("insert initial working copy node", err)
+		return sqlError("insert initial working copy node", err)
 	}
 	if err = transaction.Commit(); err != nil {
-		return rootTransactionError("commit working copy initialization", err)
+		return sqlError("commit working copy initialization", err)
 	}
 	return nil
-}
-
-func rootTransactionError(operation string, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	return fmt.Errorf("%s: %w", operation, err)
 }

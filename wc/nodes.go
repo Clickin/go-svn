@@ -151,6 +151,9 @@ func (database *Database) WalkInfo(ctx context.Context, target string, depth svn
 
 func (database *Database) visitInfoPaths(ctx context.Context, root *Info, paths []string, byPath map[string]*Info, visit func(*Info) error) error {
 	for _, relpath := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if relpath == root.RelativePath {
 			continue
 		}

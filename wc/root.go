@@ -160,18 +160,18 @@ func (database *Database) Relocate(ctx context.Context, repositoryRoot string) e
 	// File externals can already reference the destination repository row.
 	tx, err := database.sql.BeginTx(ctx, nil)
 	if err != nil {
-		return relocationError("begin repository relocation", err)
+		return sqlError("begin repository relocation", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO REPOSITORY(root,uuid) VALUES(?,?)`, repositoryRoot, database.repository.UUID); err != nil {
-		return relocationError("insert relocation destination", err)
+		return sqlError("insert relocation destination", err)
 	}
 	var dst int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM REPOSITORY WHERE root=? AND uuid=?`, repositoryRoot, database.repository.UUID).Scan(&dst); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return svn.ErrRAUUIDMismatch
 		}
-		return relocationError("look up relocation destination", err)
+		return sqlError("look up relocation destination", err)
 	}
 	for _, query := range []string{
 		`UPDATE NODES SET repos_id=? WHERE repos_id=?`,
@@ -179,21 +179,14 @@ func (database *Database) Relocate(ctx context.Context, repositoryRoot string) e
 		`UPDATE LOCK SET repos_id=? WHERE repos_id=?`,
 	} {
 		if _, err := tx.ExecContext(ctx, query, dst, database.repository.ID); err != nil {
-			return relocationError("relocate repository references", err)
+			return sqlError("relocate repository references", err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return relocationError("commit repository relocation", err)
+		return sqlError("commit repository relocation", err)
 	}
 	database.repository.ID, database.repository.Root, database.repositoryURL = dst, repositoryRoot, parsed
 	return nil
-}
-
-func relocationError(operation string, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone) {
-		return err
-	}
-	return fmt.Errorf("%s: %w", operation, err)
 }
 
 func (database *Database) localRelpath(targetPath string) (string, error) {

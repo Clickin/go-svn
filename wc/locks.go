@@ -23,13 +23,13 @@ func (database *Database) RecordLock(ctx context.Context, repositoryPath string,
 		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(repos_id, repos_relpath) DO UPDATE SET
 		lock_token=excluded.lock_token, lock_owner=excluded.lock_owner, lock_comment=excluded.lock_comment, lock_date=excluded.lock_date`,
 		database.repository.ID, strings.TrimPrefix(repositoryPath, "/"), lock.Token, lock.Owner, lock.Comment, date)
-	return lockSQLError("cache repository lock", repositoryPath, err)
+	return sqlTargetError("cache repository lock for", repositoryPath, err)
 }
 
 // RemoveLock clears the cached lock without unlocking the repository path.
 func (database *Database) RemoveLock(ctx context.Context, repositoryPath string) error {
 	_, err := database.sql.ExecContext(ctx, `DELETE FROM LOCK WHERE repos_id=? AND repos_relpath=?`, database.repository.ID, strings.TrimPrefix(repositoryPath, "/"))
-	return lockSQLError("remove cached repository lock", repositoryPath, err)
+	return sqlTargetError("remove cached repository lock for", repositoryPath, err)
 }
 
 func (database *Database) readLock(ctx context.Context, repositoryID int64, repositoryPath string) (*svn.Lock, error) {
@@ -48,7 +48,7 @@ func (database *Database) readLock(ctx context.Context, repositoryID int64, repo
 		return nil, nil
 	}
 	if err != nil {
-		return nil, lockSQLError("read cached repository lock", repositoryPath, err)
+		return nil, sqlTargetError("read cached repository lock for", repositoryPath, err)
 	}
 	return buildLock(repositoryPath, token, owner, comment, date), nil
 }

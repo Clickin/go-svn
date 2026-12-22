@@ -175,15 +175,7 @@ func (db *Database) upgradeExternal(ctx context.Context, ext External, legacy bo
 		return nil
 	}
 	_, err = db.sql.ExecContext(ctx, "UPDATE EXTERNALS SET kind='unknown' WHERE wc_id=? AND local_relpath=?", db.wcID, ext.LocalPath)
-	return upgradeSQLError("mark mismatched directory external", err)
-}
-
-func upgradeSQLError(op string, err error) error {
-	// Cancellation may surface as ErrTxDone if database/sql already rolled back.
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone) {
-		return err
-	}
-	return fmt.Errorf("%s: %w", op, err)
+	return sqlError("mark mismatched directory external", err)
 }
 
 func upgradeRoot(ctx context.Context, target, root string, format int, notify func(string, bool)) (resultErr error) {
@@ -199,12 +191,12 @@ func upgradeRoot(ctx context.Context, target, root string, format int, notify fu
 	}()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return upgradeSQLError("begin working copy upgrade", err)
+		return sqlError("begin working copy upgrade", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	var old int
 	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&old); err != nil {
-		return upgradeSQLError("read working copy format", err)
+		return sqlError("read working copy format", err)
 	}
 	format, err = upgradeFormat(target, root, old, format)
 	if err != nil {
@@ -214,10 +206,10 @@ func upgradeRoot(ctx context.Context, target, root string, format int, notify fu
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, "ANALYZE"); err != nil {
-		return upgradeSQLError("analyze working copy database", err)
+		return sqlError("analyze working copy database", err)
 	}
 	if err = tx.Commit(); err != nil {
-		return upgradeSQLError("commit working copy upgrade", err)
+		return sqlError("commit working copy upgrade", err)
 	}
 	return finishUpgrade(ctx, root, old, format, notify)
 }
@@ -255,7 +247,7 @@ func upgradeSchema(ctx context.Context, tx *sql.Tx, old, format int) error {
 	}
 	if old == 29 {
 		if _, err := tx.ExecContext(ctx, upgrade30); err != nil {
-			return upgradeSQLError("upgrade schema to format 30", err)
+			return sqlError("upgrade schema to format 30", err)
 		}
 		if err := upgradeConflicts(ctx, tx); err != nil {
 			return err
@@ -263,12 +255,12 @@ func upgradeSchema(ctx context.Context, tx *sql.Tx, old, format int) error {
 	}
 	if old < 31 {
 		if _, err := tx.ExecContext(ctx, upgrade31); err != nil {
-			return upgradeSQLError("upgrade schema to format 31", err)
+			return sqlError("upgrade schema to format 31", err)
 		}
 	}
 	if format == MaxFormat {
 		if _, err := tx.ExecContext(ctx, upgrade32); err != nil {
-			return upgradeSQLError("upgrade schema to format 32", err)
+			return sqlError("upgrade schema to format 32", err)
 		}
 	}
 	return nil
@@ -304,7 +296,7 @@ func (db *Database) restoreExternals(ctx context.Context, root string) error {
 		return err
 	}
 	_, err = db.sql.ExecContext(ctx, markFileExternals)
-	return upgradeSQLError("restore file external registrations", err)
+	return sqlError("restore file external registrations", err)
 }
 
 const markFileExternals = "UPDATE EXTERNALS SET kind='file' WHERE local_relpath IN(SELECT local_relpath FROM NODES WHERE file_external=1)"
@@ -347,7 +339,7 @@ WHERE op_depth=0 AND repos_path!='' AND NOT EXISTS (
 func upgradeConflicts(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT wc_id,local_relpath,ifnull(conflict_old,''),ifnull(conflict_working,''),ifnull(conflict_new,''),ifnull(prop_reject,''),tree_conflict_data FROM actual_node WHERE conflict_old IS NOT NULL OR conflict_working IS NOT NULL OR conflict_new IS NOT NULL OR prop_reject IS NOT NULL OR tree_conflict_data IS NOT NULL`)
 	if err != nil {
-		return upgradeSQLError("query legacy conflicts", err)
+		return sqlError("query legacy conflicts", err)
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
@@ -355,17 +347,17 @@ func upgradeConflicts(ctx context.Context, tx *sql.Tx) error {
 		var rel, old, mine, theirs, reject string
 		var tree []byte
 		if err := rows.Scan(&id, &rel, &old, &mine, &theirs, &reject, &tree); err != nil {
-			return upgradeSQLError("read legacy conflict", err)
+			return sqlError("read legacy conflict", err)
 		}
 		data, err := oldConflict(old, mine, theirs, reject, tree)
 		if err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "UPDATE actual_node SET conflict_data=?, conflict_old=NULL,conflict_working=NULL,conflict_new=NULL,prop_reject=NULL,tree_conflict_data=NULL WHERE wc_id=? AND local_relpath=?", data, id, rel); err != nil {
-			return upgradeSQLError("migrate legacy conflict", err)
+			return sqlError("migrate legacy conflict", err)
 		}
 	}
-	return upgradeSQLError("iterate legacy conflicts", rows.Err())
+	return sqlError("iterate legacy conflicts", rows.Err())
 }
 
 func oldConflict(old, mine, theirs, reject string, tree []byte) ([]byte, error) {

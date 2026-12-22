@@ -35,8 +35,9 @@ const (
 	workPostUpgrade    = "postupgrade"
 
 	// Match working-copy creation modes; the user's umask applies on creation.
-	workingDirectoryMode os.FileMode = 0o755
-	workingFileMode      os.FileMode = 0o644
+	workingDirectoryMode  os.FileMode = 0o755
+	workingExecutableMode os.FileMode = 0o755
+	workingFileMode       os.FileMode = 0o644
 
 	// maxSpecialFileBytes caps in-memory decoding of svn:special symlink payloads;
 	// larger unknown-special payloads are streamed directly to disk.
@@ -530,7 +531,7 @@ func (database *Database) syncFileFlags(ctx context.Context, relpath string) err
 	}
 	mode := workingFileMode
 	if _, ok := info.WorkingProperties[props.Executable]; ok {
-		mode = 0o755
+		mode = workingExecutableMode
 	}
 	if info.Schedule == ScheduleNormal && len(info.BaseProperties[props.NeedsLock]) != 0 && len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil {
 		mode &^= 0o222

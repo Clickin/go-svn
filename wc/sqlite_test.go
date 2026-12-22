@@ -69,8 +69,8 @@ func TestPrepareCanceledStatement(t *testing.T) {
 		defer testutil.Close(t, stmt)
 		t.Fatal("prepare returned a statement after cancellation")
 	}
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("prepare: %v, want cancellation", err)
+	if !errors.Is(err, context.Canceled) || errors.Unwrap(err) != nil {
+		t.Fatalf("prepare: %v, want unwrapped cancellation", err)
 	}
 	if db.statements[query] != nil {
 		t.Fatal("canceled statement was cached")

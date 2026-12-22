@@ -72,7 +72,7 @@ func (database *Database) InheritedPropList(ctx context.Context, targetPath stri
 		return nil, svn.NewError(svn.ErrWCPathNotFound, targetPath)
 	}
 	if err != nil {
-		return nil, nodeRecordError("read inherited properties for", relpath, err)
+		return nil, sqlTargetError("read inherited properties for", relpath, err)
 	}
 	result, err := decodeInheritedProperties(data)
 	if err != nil {
@@ -99,7 +99,7 @@ func (database *Database) CacheInheritedProps(ctx context.Context, targetPath st
 		return err
 	}
 	if _, err = database.sql.ExecContext(ctx, `UPDATE NODES SET inherited_props=? WHERE wc_id=? AND local_relpath=? AND op_depth=0`, data, database.wcID, rel); err != nil {
-		return nodeRecordError("cache inherited properties for", rel, err)
+		return sqlTargetError("cache inherited properties for", rel, err)
 	}
 	database.mu.Lock()
 	delete(database.inherited, rel)

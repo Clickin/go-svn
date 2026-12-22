@@ -39,7 +39,7 @@ func (db *Database) Pristine(ctx context.Context, checksum svn.Checksum) (*Prist
 		return nil, svn.NewError(svn.ErrWCPathNotFound, "pristine "+checksum.Hex())
 	}
 	if err != nil {
-		return nil, pristineSQLError("read pristine metadata", err)
+		return nil, sqlError("read pristine metadata", err)
 	}
 	var parseErr error
 	info.Checksum, parseErr = svn.ParseChecksum(serialized)
@@ -50,13 +50,6 @@ func (db *Database) Pristine(ctx context.Context, checksum svn.Checksum) (*Prist
 		return nil, svn.Wrap(svn.ErrWCCorrupt, parseErr.Error(), parseErr)
 	}
 	return info, nil
-}
-
-func pristineSQLError(operation string, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	return fmt.Errorf("%s: %w", operation, err)
 }
 
 type pristineReader interface {
@@ -106,7 +99,7 @@ func (db *Database) optionalBase(ctx context.Context, sum svn.Checksum) ([]byte,
 	var rev svn.Revnum
 	err := db.sql.QueryRowContext(ctx, `SELECT n.local_relpath,r.root,r.uuid,n.repos_path,n.revision FROM NODES n JOIN REPOSITORY r ON r.id=n.repos_id WHERE n.wc_id=? AND n.checksum=? AND n.revision IS NOT NULL ORDER BY n.op_depth LIMIT 1`, db.wcID, sum.Serialize()).Scan(&rel, &root, &uuid, &name, &rev)
 	if err != nil {
-		return nil, pristineSQLError("locate optional text base", err)
+		return nil, sqlError("locate optional text base", err)
 	}
 	if rel == "" || !svnpath.RelpathIsCanonical(rel) || !svnpath.RelpathIsCanonical(name) || !rev.IsValid() {
 		return nil, svn.ErrWCCorrupt
@@ -180,7 +173,7 @@ func (db *Database) syncPristines(ctx context.Context) error {
 	}
 	tx, err := db.sql.BeginTx(ctx, nil)
 	if err != nil {
-		return pristineSQLError("begin pristine sync", err)
+		return sqlError("begin pristine sync", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, r := range refs {
@@ -189,7 +182,7 @@ func (db *Database) syncPristines(ctx context.Context) error {
 			q = "INSERT OR IGNORE INTO TEXTBASE_REFS VALUES(?,?,?)"
 		}
 		if _, err = tx.ExecContext(ctx, q, db.wcID, r.rel, r.depth); err != nil {
-			return pristineSQLError("update pristine reference", err)
+			return sqlError("update pristine reference", err)
 		}
 	}
 	paths, err := db.evictPristines(ctx, tx)
@@ -197,7 +190,7 @@ func (db *Database) syncPristines(ctx context.Context) error {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
-		return pristineSQLError("commit pristine sync", err)
+		return sqlError("commit pristine sync", err)
 	}
 	for _, p := range paths {
 		if err = os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -217,22 +210,22 @@ type pristineRef struct {
 func (db *Database) pristineRefs(ctx context.Context) ([]pristineRef, error) {
 	rows, err := db.sql.QueryContext(ctx, `SELECT n.local_relpath,n.op_depth,c.op_depth FROM NODES n JOIN NODES_CURRENT c USING(wc_id,local_relpath) JOIN PRISTINE p ON p.checksum=n.checksum WHERE n.wc_id=? AND p.hydrated=1`, db.wcID)
 	if err != nil {
-		return nil, pristineSQLError("list hydrated pristine references", err)
+		return nil, sqlError("list hydrated pristine references", err)
 	}
 	defer func() { _ = rows.Close() }()
 	var refs []pristineRef
 	for rows.Next() {
 		var r pristineRef
 		if err = rows.Scan(&r.rel, &r.depth, &r.top); err != nil {
-			return nil, pristineSQLError("read pristine reference", err)
+			return nil, sqlError("read pristine reference", err)
 		}
 		refs = append(refs, r)
 	}
-	if err = rows.Close(); err != nil {
-		return nil, pristineSQLError("close pristine reference query", err)
-	}
 	if err = rows.Err(); err != nil {
-		return nil, pristineSQLError("iterate pristine references", err)
+		return nil, sqlError("iterate pristine references", err)
+	}
+	if err = rows.Close(); err != nil {
+		return nil, sqlError("close pristine reference query", err)
 	}
 	for i, r := range refs {
 		refs[i].keep, err = db.keepPristine(ctx, r)
@@ -269,13 +262,13 @@ func (db *Database) evictPristines(ctx context.Context, tx *sql.Tx) ([]string, e
  AND checksum NOT IN (SELECT n.checksum FROM TEXTBASE_REFS t JOIN NODES n USING(wc_id,local_relpath,op_depth) WHERE n.checksum IS NOT NULL)
  RETURNING checksum`)
 	if err != nil {
-		return nil, pristineSQLError("evict unpinned pristines", err)
+		return nil, sqlError("evict unpinned pristines", err)
 	}
 	defer func() { _ = evicted.Close() }()
 	for evicted.Next() {
 		var key string
 		if err = evicted.Scan(&key); err != nil {
-			return nil, pristineSQLError("read evicted pristine checksum", err)
+			return nil, sqlError("read evicted pristine checksum", err)
 		}
 		sum, parseErr := svn.ParseChecksum(key)
 		if parseErr != nil || sum.Kind != svn.ChecksumSHA1 {
@@ -284,7 +277,7 @@ func (db *Database) evictPristines(ctx context.Context, tx *sql.Tx) ([]string, e
 		paths = append(paths, db.pristinePath(sum))
 	}
 	if err = evicted.Err(); err != nil {
-		return nil, pristineSQLError("iterate evicted pristines", err)
+		return nil, sqlError("iterate evicted pristines", err)
 	}
 	return paths, nil
 }

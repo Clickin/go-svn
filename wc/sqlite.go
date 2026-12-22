@@ -171,6 +171,24 @@ func (database *Database) initialize(ctx context.Context, options Options) error
 	return nil
 }
 
+// sqlError wraps a SQL boundary failure with operation context while passing
+// nil, cancellation, and database/sql sentinel errors through directly.
+func sqlError(operation string, err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return fmt.Errorf("%s: %w", operation, err)
+}
+
+// sqlTargetError wraps a target-scoped SQL boundary failure while preserving
+// cancellation and database/sql sentinels.
+func sqlTargetError(operation, target string, err error) error {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone) || errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return fmt.Errorf("%s %q: %w", operation, target, err)
+}
+
 func (database *Database) configurationError(err error) error {
 	var sqliteErr interface{ Code() int }
 	if errors.As(err, &sqliteErr) {
@@ -179,7 +197,7 @@ func (database *Database) configurationError(err error) error {
 			return svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The working copy database at '%s' is corrupt", filepath.Dir(filepath.Dir(database.path))))
 		}
 	}
-	return fmt.Errorf("configure working copy database: %w", err)
+	return sqlError("configure working copy database", err)
 }
 
 func formatError(root string, format int) error {
@@ -211,7 +229,7 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 
 	prepared, err := database.sql.PrepareContext(ctx, string(query))
 	if err != nil {
-		return nil, fmt.Errorf("prepare working copy statement: %w", err)
+		return nil, sqlError("prepare working copy statement", err)
 	}
 
 	database.mu.Lock()

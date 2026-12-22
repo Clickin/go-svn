@@ -2,9 +2,6 @@ package wc
 
 import (
 	"context"
-	"database/sql"
-	"errors"
-	"fmt"
 	"path"
 	"strings"
 
@@ -30,35 +27,35 @@ func (database *Database) AcquireLock(ctx context.Context, targetPath string, le
 	}
 	transaction, err := database.sql.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, lockSQLError("begin working-copy lock transaction", targetPath, err)
+		return nil, sqlTargetError("begin working-copy lock transaction for", targetPath, err)
 	}
 	defer func() { _ = transaction.Rollback() }()
 	rows, err := transaction.QueryContext(ctx, `SELECT local_dir_relpath, locked_levels FROM WC_LOCK WHERE wc_id = ?`, database.wcID)
 	if err != nil {
-		return nil, lockSQLError("list working-copy locks", targetPath, err)
+		return nil, sqlTargetError("list working-copy locks for", targetPath, err)
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var existing string
 		var existingLevels int
 		if err := rows.Scan(&existing, &existingLevels); err != nil {
-			return nil, lockSQLError("scan working-copy lock", targetPath, err)
+			return nil, sqlTargetError("scan working-copy lock for", targetPath, err)
 		}
 		if lockCovers(existing, existingLevels, relpath) || lockCovers(relpath, levels, existing) {
 			return nil, svn.NewError(svn.ErrWCLocked, targetPath)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, lockSQLError("iterate working-copy locks", targetPath, err)
+		return nil, sqlTargetError("iterate working-copy locks for", targetPath, err)
 	}
 	if err := rows.Close(); err != nil {
-		return nil, lockSQLError("close working-copy lock query", targetPath, err)
+		return nil, sqlTargetError("close working-copy lock query for", targetPath, err)
 	}
 	if _, err := transaction.ExecContext(ctx, `INSERT INTO WC_LOCK (wc_id, local_dir_relpath, locked_levels) VALUES (?, ?, ?)`, database.wcID, relpath, levels); err != nil {
 		return nil, svn.Wrap(svn.ErrWCLocked, err.Error(), err)
 	}
 	if err := transaction.Commit(); err != nil {
-		return nil, lockSQLError("commit working-copy lock", targetPath, err)
+		return nil, sqlTargetError("commit working-copy lock for", targetPath, err)
 	}
 	return &WCLock{database: database, relpath: relpath}, nil
 }
@@ -70,20 +67,13 @@ func (lock *WCLock) Release(ctx context.Context) error {
 	}
 	result, err := lock.database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ? AND local_dir_relpath = ?`, lock.database.wcID, lock.relpath)
 	if err != nil {
-		return lockSQLError("release working-copy lock", lock.relpath, err)
+		return sqlTargetError("release working-copy lock for", lock.relpath, err)
 	}
 	if affected, _ := result.RowsAffected(); affected == 0 {
 		return svn.NewError(svn.ErrWCNotLocked, lock.relpath)
 	}
 	lock.released = true
 	return nil
-}
-
-func lockSQLError(operation, target string, err error) error {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, sql.ErrTxDone) {
-		return err
-	}
-	return fmt.Errorf("%s for %q: %w", operation, target, err)
 }
 
 func lockCovers(lockPath string, levels int, candidate string) bool {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"slices"
 	"strconv"
 
@@ -45,13 +44,6 @@ type actualRow struct {
 	conflict   *Conflict
 }
 
-func nodeRecordError(operation, relpath string, err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	return fmt.Errorf("%s %q: %w", operation, relpath, err)
-}
-
 func (database *Database) readActual(ctx context.Context, relpath string) (*actualRow, error) {
 	prepared, err := database.prepare(ctx, stmtActual) //nolint:sqlclosecheck // statement cached in Database.statements
 	if err != nil {
@@ -66,7 +58,7 @@ func (database *Database) readActual(ctx context.Context, relpath string) (*actu
 		return nil, nil
 	}
 	if err != nil {
-		return nil, nodeRecordError("read actual node", relpath, err)
+		return nil, sqlTargetError("read actual node", relpath, err)
 	}
 	return decodeActualColumns(properties, oldPath, newPath, workingPath, propertyPath, changelist, treeData, conflictData)
 }
