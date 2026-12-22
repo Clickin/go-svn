@@ -1,6 +1,7 @@
 package wc
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -56,6 +57,26 @@ func TestFormat32StatusWithoutPristineFile(t *testing.T) {
 	}
 }
 
+func TestPrepareCanceledStatement(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	const query statement = "SELECT 1"
+	stmt, err := db.prepare(ctx, query)
+	if stmt != nil {
+		defer testutil.Close(t, stmt)
+		t.Fatal("prepare returned a statement after cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("prepare: %v, want cancellation", err)
+	}
+	if db.statements[query] != nil {
+		t.Fatal("canceled statement was cached")
+	}
+}
+
 func TestDamagedDatabase(t *testing.T) {
 	t.Parallel()
 	for name, code := range map[string]svn.Code{"missing": svn.ErrWCCorrupt, "corrupt": svn.ErrWCCorrupt, "empty": svn.ErrSQLiteError} {
@@ -104,6 +125,14 @@ func TestCleanupLocked(t *testing.T) {
 	}
 	if _, err := os.Stat(file); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSQLiteDSNForUnixPath(t *testing.T) {
+	t.Parallel()
+	got := sqliteDSNForOS("/home/runner/working #1/.svn/wc.db", "ro", "linux")
+	if got != "file:///home/runner/working%20%231/.svn/wc.db?mode=ro" {
+		t.Fatalf("DSN = %q", got)
 	}
 }
 
