@@ -12,7 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -219,12 +219,12 @@ func TestSubversionClientOracle(t *testing.T) {
 	for _, entry := range entries {
 		gotNames = append(gotNames, entry.Path)
 	}
-	sort.Strings(gotNames)
+	slices.Sort(gotNames)
 	wantNames := strings.Fields(string(oracleList))
 	for index := range wantNames {
 		wantNames[index] = strings.TrimSuffix(wantNames[index], "/")
 	}
-	sort.Strings(wantNames)
+	slices.Sort(wantNames)
 	if strings.Join(gotNames, "\n") != strings.Join(wantNames, "\n") {
 		t.Fatalf("svn list = %v, local = %v", wantNames, gotNames)
 	}

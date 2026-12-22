@@ -3,12 +3,13 @@ package conformance
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
 	"path"
 	"reflect"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -186,7 +187,7 @@ func (fixture Fixture) checkDirectory(t *testing.T, session ra.Session) {
 	if err != nil || revision != fixture.Latest || len(entries) == 0 {
 		t.Fatalf("entries=%v revision=%d error=%v", entries, revision, err)
 	}
-	if !sort.SliceIsSorted(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path }) {
+	if !slices.IsSortedFunc(entries, func(a, b svn.Dirent) int { return cmp.Compare(a.Path, b.Path) }) {
 		t.Fatalf("directory entries are not sorted: %v", entries)
 	}
 	for fields := svn.DirentFields(0); fields <= svn.DirentAll; fields++ {
@@ -286,7 +287,7 @@ func (fixture Fixture) checkLog(t *testing.T, session ra.Session) {
 	if err := session.Log(ctx, ra.LogOptions{Start: 0, End: fixture.Latest}, func(entry *svn.LogEntry) error {
 		ascending = append(ascending, entry.Revision)
 		return nil
-	}); err != nil || len(ascending) != int(fixture.Latest)+1 || !sort.SliceIsSorted(ascending, func(i, j int) bool { return ascending[i] < ascending[j] }) {
+	}); err != nil || len(ascending) != int(fixture.Latest)+1 || !slices.IsSorted(ascending) {
 		t.Fatalf("ascending logs=%v error=%v", ascending, err)
 	}
 }
@@ -325,7 +326,7 @@ func (fixture Fixture) runHistoryTests(t *testing.T) {
 			reverse = append(reverse, revision.Revision)
 			return consumeWindows(revision.Delta)
 		})
-		if err != nil || len(reverse) != len(revisions) || !sort.SliceIsSorted(reverse, func(i, j int) bool { return reverse[i] > reverse[j] }) {
+		if err != nil || len(reverse) != len(revisions) || !slices.IsSortedFunc(reverse, func(a, b svn.Revnum) int { return cmp.Compare(b, a) }) {
 			t.Fatalf("reverse revisions=%v error=%v", reverse, err)
 		}
 	})

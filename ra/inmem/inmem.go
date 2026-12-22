@@ -905,7 +905,7 @@ func driveDiff(ctx context.Context, editor delta.Editor, old, current *Node, rev
 		return err
 	}
 	if err := diffDir(ctx, root, old, current, "", revision, text); err != nil {
-		_ = editor.AbortEdit(ctx)
+		_ = editor.AbortEdit(context.WithoutCancel(ctx))
 		return err
 	}
 	if err := root.Close(ctx); err != nil {
@@ -915,6 +915,9 @@ func driveDiff(ctx context.Context, editor delta.Editor, old, current *Node, rev
 }
 
 func diffDir(ctx context.Context, output delta.DirEditor, old, current *Node, prefix string, revision svn.Revnum, text bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if old == nil {
 		old = Directory()
 	}
@@ -1013,21 +1016,20 @@ func sendTextDelta(ctx context.Context, file delta.FileEditor, before, next *Nod
 }
 
 func changeProps(ctx context.Context, change func(context.Context, string, []byte) error, old, current svn.Props) error {
-	names := make(map[string]bool)
-	for name := range old {
-		names[name] = true
-	}
-	for name := range current {
-		names[name] = true
-	}
-	for name := range names {
+	for name, b := range current {
 		a, ok := old[name]
-		b, exists := current[name]
-		if ok != exists || !bytes.Equal(a, b) {
-			if exists && b == nil {
+		if !ok || !bytes.Equal(a, b) {
+			if b == nil {
 				b = []byte{}
 			}
 			if err := change(ctx, name, b); err != nil {
+				return err
+			}
+		}
+	}
+	for name := range old {
+		if _, exists := current[name]; !exists {
+			if err := change(ctx, name, nil); err != nil {
 				return err
 			}
 		}

@@ -755,6 +755,13 @@ func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end
 	return session.repository.GetDeletedRev(ctx, session.join(name), peg, end)
 }
 
+const (
+	txnClientCompatVersionProp = "svn:txn-client-compat-version"
+	txnClientCompatVersion     = "1.14.5"
+	txnUserAgentProp           = "svn:txn-user-agent"
+	txnUserAgent               = "go-svn/0"
+)
+
 // GetCommitEditor starts a commit rooted at the session URL.
 func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
 	if err := session.requireWrite(ctx, len(lockTokens) > 0); err != nil {
@@ -770,8 +777,8 @@ func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Prop
 	}
 	props := make(svn.Props, len(properties)+2)
 	maps.Copy(props, properties)
-	props["svn:txn-client-compat-version"] = []byte("1.14.5")
-	props["svn:txn-user-agent"] = []byte("go-svn/0")
+	props[txnClientCompatVersionProp] = []byte(txnClientCompatVersion)
+	props[txnUserAgentProp] = []byte(txnUserAgent)
 	if !keepLocks && len(tokens) > 0 {
 		// ra_plugin.c: deltify_etc releases even unchanged paths, after publication.
 		repo, base, targets, done := session.repository, session.base, maps.Clone(lockTokens), callback
@@ -780,7 +787,7 @@ func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Prop
 			if done != nil {
 				err = done(info)
 			}
-			_ = repo.UnlockMany(ctx, base, targets, false, nil)
+			_ = repo.UnlockMany(context.WithoutCancel(ctx), base, targets, false, nil)
 			return err
 		}
 	}
