@@ -225,15 +225,19 @@ func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowH
 	}
 	defer fetchBufPool.Put(bufPtr)
 	buffer := *bufPtr
+	var ops [1]delta.Op
+	window := delta.Window{Ops: ops[:]}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		count, readErr := body.Read(buffer)
 		if count > 0 {
-			window := &delta.Window{TargetLength: count, Ops: []delta.Op{{Kind: delta.OpNew, Length: count}}, NewData: buffer[:count]}
-			if winErr := handler.Window(window); winErr != nil {
-				return fmt.Errorf("write plain delta window: %w", winErr)
+			ops[0] = delta.Op{Kind: delta.OpNew, Length: count}
+			window.TargetLength = count
+			window.NewData = buffer[:count]
+			if winErr := handler.Window(&window); winErr != nil {
+				return winErr
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -243,34 +247,28 @@ func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowH
 			return fmt.Errorf("read fetched file: %w", readErr)
 		}
 	}
-	if closeErr := handler.Close(); closeErr != nil {
-		return fmt.Errorf("close plain delta handler: %w", closeErr)
-	}
-	return nil
+	return handler.Close()
 }
 
 func streamSvndiffDelta(ctx context.Context, body io.Reader, handler delta.WindowHandler) error {
 	windows, err := delta.NewSvndiffReader(body)
 	if err != nil {
-		return fmt.Errorf("decode svndiff: %w", err)
+		return err
 	}
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return fmt.Errorf("svndiff canceled: %w", ctxErr)
+			return ctxErr
 		}
 		window, winErr := windows.NextWindow()
 		if errors.Is(winErr, io.EOF) {
 			break
 		}
 		if winErr != nil {
-			return fmt.Errorf("read svndiff window: %w", winErr)
+			return winErr
 		}
 		if applyErr := handler.Window(window); applyErr != nil {
-			return fmt.Errorf("apply svndiff window: %w", applyErr)
+			return applyErr
 		}
 	}
-	if err := handler.Close(); err != nil {
-		return fmt.Errorf("close svndiff delta handler: %w", err)
-	}
-	return nil
+	return handler.Close()
 }
