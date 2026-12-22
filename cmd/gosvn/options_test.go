@@ -67,7 +67,9 @@ func TestCleanupMissingTarget(t *testing.T) {
 }
 
 func TestRemoteExternalOverlap(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	create := func() string {
 		r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 		if err != nil {
@@ -77,15 +79,15 @@ func TestRemoteExternalOverlap(t *testing.T) {
 	}
 	url, other := create(), create()
 	runCLI(t, "mkdir", other+"/e", "-mext")
-	runCLI(t, "co", url, "w")
-	runCLI(t, "ps", "svn:externals", other+" x", "w")
-	runCLI(t, "ci", "-mext", "w")
-	runCLI(t, "pd", "svn:externals", "w")
-	runCLI(t, "mkdir", "w/x", "w/x/e")
-	runCLI(t, "ci", "-mtree", "w")
-	runCLI(t, "up", "w")
-	runCLI(t, "up", "-r1", "w")
-	if got := filepath.ToSlash(runCLI(t, "st", "-uvq", "w")); strings.Count(got, "w/x/e") != 2 {
+	runCLI(t, "co", url, inDir("w"))
+	runCLI(t, "ps", "svn:externals", other+" x", inDir("w"))
+	runCLI(t, "ci", "-mext", inDir("w"))
+	runCLI(t, "pd", "svn:externals", inDir("w"))
+	runCLI(t, "mkdir", inDir("w/x"), inDir("w/x/e"))
+	runCLI(t, "ci", "-mtree", inDir("w"))
+	runCLI(t, "up", inDir("w"))
+	runCLI(t, "up", "-r1", inDir("w"))
+	if got := filepath.ToSlash(runCLI(t, "st", "-uvq", inDir("w"))); strings.Count(got, "w/x/e") != 2 {
 		t.Fatal(got)
 	}
 }
@@ -174,56 +176,60 @@ func TestReplayMovedObstructions(t *testing.T) {
 }
 
 func TestInteractiveIncomingMove(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "co", r.URL(), "w")
-	runCLI(t, "mkdir", "w/a", "w/a/d")
+	runCLI(t, "co", r.URL(), inDir("w"))
+	runCLI(t, "mkdir", inDir("w/a"), inDir("w/a/d"))
 	write := func(name, text string) {
 		if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write("w/a/d/f", "before")
-	runCLI(t, "add", "w/a/d/f")
-	runCLI(t, "ci", "-mseed", "w")
+	write(inDir("w/a/d/f"), "before")
+	runCLI(t, "add", inDir("w/a/d/f"))
+	runCLI(t, "ci", "-mseed", inDir("w"))
 	runCLI(t, "cp", r.URL()+"/a", r.URL()+"/b", "-mbranch")
-	runCLI(t, "up", "w")
-	runCLI(t, "mv", "w/a/d", "w/a/e")
-	runCLI(t, "ci", "-mmove", "w")
-	write("w/a/e/f", "after")
-	runCLI(t, "ci", "-medit", "w")
-	runCLI(t, "up", "w")
+	runCLI(t, "up", inDir("w"))
+	runCLI(t, "mv", inDir("w/a/d"), inDir("w/a/e"))
+	runCLI(t, "ci", "-mmove", inDir("w"))
+	write(inDir("w/a/e/f"), "after")
+	runCLI(t, "ci", "-medit", inDir("w"))
+	runCLI(t, "up", inDir("w"))
 	var out bytes.Buffer
-	if run(t.Context(), []string{"merge", "--force-interactive", "-c4", "^/a", "w/b"}, strings.NewReader(""), &out, &out) != 0 {
+	if run(t.Context(), []string{"merge", "--force-interactive", "-c4", "^/a", inDir("w/b")}, strings.NewReader(""), &out, &out) != 0 {
 		t.Fatal(out.String())
 	}
-	if data, err := os.ReadFile("w/b/d/f"); err != nil || string(data) != "after" {
+	if data, err := os.ReadFile(inDir("w/b/d/f")); err != nil || string(data) != "after" {
 		t.Fatal(string(data), err, out.String())
 	}
 }
 
 func TestWorkingCopyVersions(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	url := repo.URL()
-	runCLI(t, "co", url, "src")
+	runCLI(t, "co", url, inDir("src"))
 	write := func(t *testing.T, name, value string) {
 		t.Helper()
 		if err := os.WriteFile(name, []byte(value), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	write(t, "src/f", "one\n")
-	runCLI(t, "add", "src/f")
-	runCLI(t, "ci", "src", "-m", "one")
-	write(t, "src/f", "two\n")
-	runCLI(t, "ci", "src", "-m", "two")
+	write(t, inDir("src/f"), "one\n")
+	runCLI(t, "add", inDir("src/f"))
+	runCLI(t, "ci", inDir("src"), "-m", "one")
+	write(t, inDir("src/f"), "two\n")
+	runCLI(t, "ci", inDir("src"), "-m", "two")
 	item := func(t *testing.T, path, key, want string) {
 		t.Helper()
 		if got := strings.TrimSpace(runCLI(t, "info", "--show-item", key, path)); got != want {
@@ -231,37 +237,37 @@ func TestWorkingCopyVersions(t *testing.T) {
 		}
 	}
 	t.Run("upgrade", func(t *testing.T) {
-		item(t, "src", "wc-format", "31")
-		runCLI(t, "upgrade", "src", "--config-option=config:working-copy:compatible-version=1.15")
-		runCLI(t, "upgrade", "src")
-		item(t, "src", "wc-format", "32")
-		item(t, "src", "wc-compatible-version", "1.15")
-		item(t, "src", "store-pristine", "yes")
+		item(t, inDir("src"), "wc-format", "31")
+		runCLI(t, "upgrade", inDir("src"), "--config-option=config:working-copy:compatible-version=1.15")
+		runCLI(t, "upgrade", inDir("src"))
+		item(t, inDir("src"), "wc-format", "32")
+		item(t, inDir("src"), "wc-compatible-version", "1.15")
+		item(t, inDir("src"), "store-pristine", "yes")
 		var stderr bytes.Buffer
-		if code := run(t.Context(), []string{"upgrade", "src", "--compatible-version=1.8"}, strings.NewReader(""), &bytes.Buffer{}, &stderr); code == 0 || !strings.Contains(stderr.String(), "E155021") {
+		if code := run(t.Context(), []string{"upgrade", inDir("src"), "--compatible-version=1.8"}, strings.NewReader(""), &bytes.Buffer{}, &stderr); code == 0 || !strings.Contains(stderr.String(), "E155021") {
 			t.Fatalf("downgrade: %s", stderr.String())
 		}
-		item(t, "src", "wc-format", "32")
+		item(t, inDir("src"), "wc-format", "32")
 	})
 	t.Run("optional", func(t *testing.T) {
-		runCLI(t, "co", url, "opt", "--store-pristine=no", "-r1")
-		item(t, "opt", "store-pristine", "no")
-		item(t, "opt", "wc-format", "32")
+		runCLI(t, "co", url, inDir("opt"), "--store-pristine=no", "-r1")
+		item(t, inDir("opt"), "store-pristine", "no")
+		item(t, inDir("opt"), "wc-format", "32")
 		empty := func() {
 			t.Helper()
-			if paths, err := filepath.Glob("opt/.svn/pristine/*/*.svn-base"); err != nil || len(paths) != 0 {
+			if paths, err := filepath.Glob(inDir("opt/.svn/pristine/*/*.svn-base")); err != nil || len(paths) != 0 {
 				t.Fatalf("pristine files: %v (%v)", paths, err)
 			}
 		}
 		empty()
-		runCLI(t, "up", "opt")
+		runCLI(t, "up", inDir("opt"))
 		empty()
-		write(t, "opt/f", "local\n")
-		if diff := runCLI(t, "diff", "opt/f"); !strings.Contains(diff, "-two\n+local") {
+		write(t, inDir("opt/f"), "local\n")
+		if diff := runCLI(t, "diff", inDir("opt/f")); !strings.Contains(diff, "-two\n+local") {
 			t.Fatal(diff)
 		}
-		runCLI(t, "revert", "opt/f")
-		if data, _ := os.ReadFile("opt/f"); string(data) != "two\n" {
+		runCLI(t, "revert", inDir("opt/f"))
+		if data, _ := os.ReadFile(inDir("opt/f")); string(data) != "two\n" {
 			t.Fatalf("reverted to %q", data)
 		}
 		empty()
@@ -429,7 +435,9 @@ func TestImplicitFileMergeAndPegExport(t *testing.T) {
 }
 
 func TestMergeinfoRenamedSource(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -442,93 +450,99 @@ func TestMergeinfoRenamedSource(t *testing.T) {
 	if got := runCLI(t, "mergeinfo", "-R", "--show-revs", "eligible", u+"/new", u+"/branch"); got != "r3\n" {
 		t.Error(got)
 	}
-	runCLI(t, "co", u+"/branch", "wc")
-	runCLI(t, "ps", "svn:mergeinfo", "/src:3", "wc")
-	if got := runCLI(t, "mergeinfo", "--show-revs", "merged", u+"/new", "wc"); got != "r3\n" {
+	runCLI(t, "co", u+"/branch", inDir("wc"))
+	runCLI(t, "ps", "svn:mergeinfo", "/src:3", inDir("wc"))
+	if got := runCLI(t, "mergeinfo", "--show-revs", "merged", u+"/new", inDir("wc")); got != "r3\n" {
 		t.Error(got)
 	}
 }
 
 func TestMergeinfoDeltas(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	u := repo.URL()
-	runCLI(t, "co", u, "wc")
-	runCLI(t, "mkdir", "wc/src", "wc/dst", "wc/src/sub", "wc/dst/sub")
-	runCLI(t, "ps", "svn:mergeinfo", "/other:1", "wc/src/sub")
-	runCLI(t, "ci", "-mseed", "wc")
-	runCLI(t, "ps", "svn:mergeinfo", "/other:1-2", "wc/src/sub")
-	runCLI(t, "ci", "-mchange", "wc")
-	runCLI(t, "up", "wc")
-	runCLI(t, "merge", "-c2", u+"/src", "wc/dst")
-	if out := runCLI(t, "pg", "svn:mergeinfo", "wc/dst/sub"); !strings.Contains(out, "/other:2\n") {
+	runCLI(t, "co", u, inDir("wc"))
+	runCLI(t, "mkdir", inDir("wc/src"), inDir("wc/dst"), inDir("wc/src/sub"), inDir("wc/dst/sub"))
+	runCLI(t, "ps", "svn:mergeinfo", "/other:1", inDir("wc/src/sub"))
+	runCLI(t, "ci", "-mseed", inDir("wc"))
+	runCLI(t, "ps", "svn:mergeinfo", "/other:1-2", inDir("wc/src/sub"))
+	runCLI(t, "ci", "-mchange", inDir("wc"))
+	runCLI(t, "up", inDir("wc"))
+	runCLI(t, "merge", "-c2", u+"/src", inDir("wc/dst"))
+	if out := runCLI(t, "pg", "svn:mergeinfo", inDir("wc/dst/sub")); !strings.Contains(out, "/other:2\n") {
 		t.Error(out)
 	}
-	runCLI(t, "revert", "-R", "wc/dst")
-	runCLI(t, "ps", "svn:mergeinfo", "/src:1-2", "wc/dst")
-	runCLI(t, "merge", "--record-only", "-c2", u+"/src/sub", "wc/dst/sub")
-	if out := runCLI(t, "pg", "svn:mergeinfo", "wc/dst/sub"); !strings.Contains(out, "/src/sub:2") {
+	runCLI(t, "revert", "-R", inDir("wc/dst"))
+	runCLI(t, "ps", "svn:mergeinfo", "/src:1-2", inDir("wc/dst"))
+	runCLI(t, "merge", "--record-only", "-c2", u+"/src/sub", inDir("wc/dst/sub"))
+	if out := runCLI(t, "pg", "svn:mergeinfo", inDir("wc/dst/sub")); !strings.Contains(out, "/src/sub:2") {
 		t.Error(out)
 	}
 }
 
 func TestMergeChangedEOL(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "co", repo.URL(), "wc")
-	if err := os.WriteFile("wc/f", []byte("original\n"), 0o644); err != nil {
+	runCLI(t, "co", repo.URL(), inDir("wc"))
+	if err := os.WriteFile(inDir("wc/f"), []byte("original\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "add", "wc/f")
-	runCLI(t, "ci", "-mseed", "wc")
-	runCLI(t, "co", repo.URL(), "other")
-	runCLI(t, "ps", "svn:eol-style", "CRLF", "wc/f")
-	runCLI(t, "ci", "-meol", "wc")
-	if err := os.WriteFile("other/f", []byte("original\nlocal\n"), 0o644); err != nil {
+	runCLI(t, "add", inDir("wc/f"))
+	runCLI(t, "ci", "-mseed", inDir("wc"))
+	runCLI(t, "co", repo.URL(), inDir("other"))
+	runCLI(t, "ps", "svn:eol-style", "CRLF", inDir("wc/f"))
+	runCLI(t, "ci", "-meol", inDir("wc"))
+	if err := os.WriteFile(inDir("other/f"), []byte("original\nlocal\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "merge", "-c2", repo.URL(), "other")
-	if data, err := os.ReadFile("other/f"); err != nil || string(data) != "original\r\nlocal\r\n" {
+	runCLI(t, "merge", "-c2", repo.URL(), inDir("other"))
+	if data, err := os.ReadFile(inDir("other/f")); err != nil || string(data) != "original\r\nlocal\r\n" {
 		t.Fatalf("%q %v", data, err)
 	}
 }
 
 func TestFileExternalRefresh(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "co", repo.URL(), "wc")
+	runCLI(t, "co", repo.URL(), inDir("wc"))
 	for _, p := range []string{"a", "b"} {
-		if err := os.WriteFile("wc/"+p, []byte(p+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(inDir("wc/"+p), []byte(p+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		runCLI(t, "add", "wc/"+p)
+		runCLI(t, "add", inDir("wc/"+p))
 	}
-	runCLI(t, "ps", "svn:externals", "^/a x", "wc")
-	runCLI(t, "ci", "-mseed", "wc")
-	runCLI(t, "up", "wc")
-	if err := os.WriteFile("wc/x", []byte("mine\n"), 0o644); err != nil {
+	runCLI(t, "ps", "svn:externals", "^/a x", inDir("wc"))
+	runCLI(t, "ci", "-mseed", inDir("wc"))
+	runCLI(t, "up", inDir("wc"))
+	if err := os.WriteFile(inDir("wc/x"), []byte("mine\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "mkdir", "-mnext", repo.URL()+"/d")
-	runCLI(t, "up", "wc")
-	if data, err := os.ReadFile("wc/x"); err != nil || string(data) != "mine\n" {
+	runCLI(t, "up", inDir("wc"))
+	if data, err := os.ReadFile(inDir("wc/x")); err != nil || string(data) != "mine\n" {
 		t.Fatalf("edited %q %v", data, err)
 	}
-	runCLI(t, "ps", "svn:externals", "^/b x", "wc")
-	runCLI(t, "ci", "-mswitch", "wc")
-	if out := runCLI(t, "up", "wc"); !strings.Contains(out, "C    "+filepath.Join("wc", "x")) {
+	runCLI(t, "ps", "svn:externals", "^/b x", inDir("wc"))
+	runCLI(t, "ci", "-mswitch", inDir("wc"))
+	if out := runCLI(t, "up", inDir("wc")); !strings.Contains(out, "C    "+filepath.Join(inDir("wc"), "x")) {
 		t.Error(out)
 	}
-	if out := runCLI(t, "info", "wc/x"); !strings.Contains(out, "incoming file edit upon switch") || !strings.Contains(out, "^/a@2") || !strings.Contains(out, "^/b@3") {
+	if out := runCLI(t, "info", inDir("wc/x")); !strings.Contains(out, "incoming file edit upon switch") || !strings.Contains(out, "^/a@2") || !strings.Contains(out, "^/b@3") {
 		t.Error(out)
 	}
 }
@@ -876,23 +890,25 @@ func TestUpdateExternalConflict(t *testing.T) {
 }
 
 func TestMergeExcludedSibling(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "co", r.URL(), "wc")
-	runCLI(t, "mkdir", "wc/a", "wc/a/b", "wc/a/c")
-	runCLI(t, "ci", "-mseed", "wc")
+	runCLI(t, "co", r.URL(), inDir("wc"))
+	runCLI(t, "mkdir", inDir("wc/a"), inDir("wc/a/b"), inDir("wc/a/c"))
+	runCLI(t, "ci", "-mseed", inDir("wc"))
 	runCLI(t, "cp", r.URL()+"/a", r.URL()+"/branch", "-mbranch")
-	runCLI(t, "ps", "p", "changed", "wc/a/b")
-	runCLI(t, "ci", "-mchange", "wc")
-	runCLI(t, "mkdir", "wc/a/z")
-	runCLI(t, "ci", "-madd", "wc")
-	runCLI(t, "up", "wc")
-	runCLI(t, "up", "--set-depth=exclude", "wc/branch/c")
-	runCLI(t, "merge", "-r2:4", r.URL()+"/a", "wc/branch")
-	if got := runCLI(t, "pg", "svn:mergeinfo", "wc/branch"); strings.TrimSpace(got) != "/a:3-4" {
+	runCLI(t, "ps", "p", "changed", inDir("wc/a/b"))
+	runCLI(t, "ci", "-mchange", inDir("wc"))
+	runCLI(t, "mkdir", inDir("wc/a/z"))
+	runCLI(t, "ci", "-madd", inDir("wc"))
+	runCLI(t, "up", inDir("wc"))
+	runCLI(t, "up", "--set-depth=exclude", inDir("wc/branch/c"))
+	runCLI(t, "merge", "-r2:4", r.URL()+"/a", inDir("wc/branch"))
+	if got := runCLI(t, "pg", "svn:mergeinfo", inDir("wc/branch")); strings.TrimSpace(got) != "/a:3-4" {
 		t.Error(got)
 	}
 }
@@ -1471,45 +1487,47 @@ func TestClientParity(t *testing.T) {
 }
 
 func TestExternalCommands(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	url := repo.URL()
-	runCLI(t, "co", url, "wc")
+	runCLI(t, "co", url, inDir("wc"))
 	t.Run("parents", func(t *testing.T) {
-		if out := runCLI(t, "mkdir", "--parents", "wc/lib/sub"); !strings.Contains(out, filepath.FromSlash("wc/lib")+"\n") {
+		if out := runCLI(t, "mkdir", "--parents", inDir("wc/lib/sub")); !strings.Contains(out, filepath.FromSlash("wc/lib")+"\n") {
 			t.Error(out)
 		}
 	})
-	runCLI(t, "mkdir", "wc/project")
-	runCLI(t, "ci", "-mseed", "wc")
-	runCLI(t, "ps", "svn:externals", "^/lib@1 vendor", "wc/project")
-	runCLI(t, "ci", "-mext", "wc")
-	runCLI(t, "up", "wc")
+	runCLI(t, "mkdir", inDir("wc/project"))
+	runCLI(t, "ci", "-mseed", inDir("wc"))
+	runCLI(t, "ps", "svn:externals", "^/lib@1 vendor", inDir("wc/project"))
+	runCLI(t, "ci", "-mext", inDir("wc"))
+	runCLI(t, "up", inDir("wc"))
 	t.Run("ls", func(t *testing.T) {
 		if out := runCLI(t, "ls", "--include-externals", url+"/project"); !strings.Contains(out, "Listing external 'vendor'") || !strings.Contains(out, "sub/") {
 			t.Error(out)
 		}
 	})
 	t.Run("status", func(t *testing.T) {
-		if out := runCLI(t, "st", "-u", "wc"); !strings.Contains(out, "Performing status on external item") || !strings.Contains(out, "Status against revision:      1") {
+		if out := runCLI(t, "st", "-u", inDir("wc")); !strings.Contains(out, "Performing status on external item") || !strings.Contains(out, "Status against revision:      1") {
 			t.Error(out)
 		}
 	})
 	t.Run("exclude", func(t *testing.T) {
-		out := runCLI(t, "up", "--set-depth=exclude", "wc/project")
+		out := runCLI(t, "up", "--set-depth=exclude", inDir("wc/project"))
 		if !strings.Contains(out, "Removed external") {
 			t.Error(out)
 		}
 	})
 	t.Run("unversioned", func(t *testing.T) {
-		if err := os.WriteFile("wc/private", nil, 0o644); err != nil {
+		if err := os.WriteFile(inDir("wc/private"), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		runCLI(t, "rm", "--force", "wc/private")
-		if _, err := os.Stat("wc/private"); !os.IsNotExist(err) {
+		runCLI(t, "rm", "--force", inDir("wc/private"))
+		if _, err := os.Stat(inDir("wc/private")); !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
 	})
@@ -1619,7 +1637,7 @@ func TestCommitNotifications(t *testing.T) {
 
 func TestUpdateVictimKinds(t *testing.T) {
 	t.Chdir(t.TempDir())
-	repo, err := repos.Create(t.Context(), "repo", repos.CreateOptions{})
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1649,7 +1667,7 @@ func TestUpdateVictimKinds(t *testing.T) {
 
 func TestSwitchKeywordEdit(t *testing.T) {
 	t.Chdir(t.TempDir())
-	repo, err := repos.Create(t.Context(), "repo", repos.CreateOptions{})
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1677,7 +1695,7 @@ func TestSwitchKeywordEdit(t *testing.T) {
 
 func TestMovedEditReplay(t *testing.T) {
 	t.Chdir(t.TempDir())
-	repo, err := repos.Create(t.Context(), "repo", repos.CreateOptions{})
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1708,27 +1726,29 @@ func TestMovedEditReplay(t *testing.T) {
 }
 
 func TestMovedFileReplaced(t *testing.T) {
-	t.Chdir(t.TempDir())
-	repo, err := repos.Create(t.Context(), "repo", repos.CreateOptions{})
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, "co", repo.URL(), "wc")
+	runCLI(t, "co", repo.URL(), inDir("wc"))
 	for _, file := range []string{"a", "b"} {
-		if err := os.WriteFile("wc/"+file, []byte(file), 0o644); err != nil {
+		if err := os.WriteFile(inDir("wc/"+file), []byte(file), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	runCLI(t, "add", "wc/a", "wc/b")
-	runCLI(t, "ci", "wc", "-mseed")
-	runCLI(t, "mv", "wc/a", "wc/moved")
+	runCLI(t, "add", inDir("wc/a"), inDir("wc/b"))
+	runCLI(t, "ci", inDir("wc"), "-mseed")
+	runCLI(t, "mv", inDir("wc/a"), inDir("wc/moved"))
 	runCLI(t, "rm", repo.URL()+"/a", "-mdelete")
 	runCLI(t, "cp", repo.URL()+"/b", repo.URL()+"/a", "-mreplace")
-	got := runCLI(t, "up", "wc")
-	if !strings.Contains(got, "   A "+filepath.Join("wc", "a")) {
+	got := runCLI(t, "up", inDir("wc"))
+	if !strings.Contains(got, "   A "+filepath.Join(inDir("wc"), "a")) {
 		t.Fatal(got)
 	}
-	if _, err := os.Stat("wc/a"); !os.IsNotExist(err) {
+	if _, err := os.Stat(inDir("wc/a")); !os.IsNotExist(err) {
 		t.Fatal("reinstalled a moved-away file")
 	}
 }
@@ -1886,30 +1906,32 @@ func TestInterleavedOptions(t *testing.T) {
 }
 
 func TestQuiet(t *testing.T) {
-	t.Chdir(t.TempDir())
+	t.Parallel()
+	dir := t.TempDir()
+	inDir := func(rel string) string { return filepath.Join(dir, filepath.FromSlash(rel)) }
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
-		{"co", "-q", repo.URL(), "wc"},
-		{"mkdir", "wc/sub", "--quiet"},
-		{"ps", "key", "value", "wc/sub", "-q"},
-		{"ci", "wc", "-msecret", "--quiet"},
-		{"up", "wc", "-q"},
+		{"co", "-q", repo.URL(), inDir("wc")},
+		{"mkdir", inDir("wc/sub"), "--quiet"},
+		{"ps", "key", "value", inDir("wc/sub"), "-q"},
+		{"ci", inDir("wc"), "-msecret", "--quiet"},
+		{"up", inDir("wc"), "-q"},
 	} {
 		if out := runCLI(t, args...); out != "" {
 			t.Errorf("%v: %q", args, out)
 		}
 	}
-	if out := runCLI(t, "pl", "-q", "wc/sub"); out != "  key\n" {
+	if out := runCLI(t, "pl", "-q", inDir("wc/sub")); out != "  key\n" {
 		t.Fatal(out)
 	}
 	if out := runCLI(t, "log", "-q", "--xml", repo.URL()); strings.Contains(out, "<msg>") || !strings.Contains(out, "<logentry") {
 		t.Fatal(out)
 	}
 	var stdout, stderr bytes.Buffer
-	if code := run(t.Context(), []string{"add", "-q", "wc/missing"}, nil, &stdout, &stderr); code == 0 || stdout.Len() != 0 || stderr.Len() == 0 {
+	if code := run(t.Context(), []string{"add", "-q", inDir("wc/missing")}, nil, &stdout, &stderr); code == 0 || stdout.Len() != 0 || stderr.Len() == 0 {
 		t.Fatalf("quiet failure: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 	if _, _, err := parseGlobalOptions([]string{"info", "-q"}); err == nil {

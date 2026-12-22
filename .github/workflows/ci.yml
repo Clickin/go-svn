@@ -55,8 +55,16 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           rm -f coverage.out
-      - name: Run unit tests (macOS / Windows)
-        if: runner.os != 'Linux'
+      - name: Run unit tests (macOS)
+        if: runner.os == 'macOS'
+        run: go test -timeout 20m ./...
+      - name: Run unit tests (Windows, temp on local SSD)
+        if: runner.os == 'Windows'
+        env:
+          # Point TEMP/TMP to RUNNER_TEMP (local ephemeral SSD on D:\) instead
+          # of the slower network-attached C:\ OS disk.
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
         run: go test -timeout 20m ./...
       - run: go build -tags gosvn_no_modernc ./...
       - run: go test -tags gosvn_no_modernc -run '^TestRepCache(MissingDefaultDriver|DefaultNameRoutesFileURL)$' ./ra/ralocal
