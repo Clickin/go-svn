@@ -48,7 +48,7 @@ func TestDAVDiskAuthentication(t *testing.T) {
 		c := http.Client{Transport: newAuthRoundTripper(http.DefaultTransport, &b)}
 		res, err := c.Get(server.URL)
 		if res != nil {
-			drainAndClose(res.Body)
+			drainAndClose(res)
 		}
 		disk := b.Providers[0].(*auth.DiskProvider)
 		_, readErr := disk.Get(t.Context(), auth.Simple, "<"+server.URL+"> repo", "alice")
@@ -94,7 +94,7 @@ func TestAuthRoundTripperBasicCachesByOrigin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		drainAndClose(response.Body)
+		drainAndClose(response)
 		if response.StatusCode != http.StatusNoContent {
 			t.Fatalf("status=%d", response.StatusCode)
 		}
@@ -170,7 +170,7 @@ func TestAuthRoundTripperDoesNotLeakAcrossRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	drainAndClose(response.Body)
+	drainAndClose(response)
 	if leaked != "" {
 		t.Fatalf("redirect leaked Authorization=%q", leaked)
 	}
@@ -199,7 +199,7 @@ func TestAuthRoundTripperRejectsCredentialAndPromptsNext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	drainAndClose(response.Body)
+	drainAndClose(response)
 	if response.StatusCode != http.StatusNoContent || prompts.Load() != 1 {
 		t.Fatalf("status=%d prompts=%d", response.StatusCode, prompts.Load())
 	}
@@ -239,7 +239,7 @@ func TestAuthRoundTripperDigestStaleAndSHA256Preference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	drainAndClose(response.Body)
+	drainAndClose(response)
 	if response.StatusCode != http.StatusNoContent || prompts.Load() != 1 {
 		t.Fatalf("status=%d prompts=%d", response.StatusCode, prompts.Load())
 	}
@@ -266,7 +266,7 @@ func TestAuthRoundTripperCachesProxyCredentials(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		drainAndClose(response.Body)
+		drainAndClose(response)
 	}
 	if challenges.Load() != 1 {
 		t.Fatalf("proxy challenges=%d", challenges.Load())
@@ -303,7 +303,7 @@ func TestAuthRoundTripperAppliesNextNonce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		drainAndClose(response.Body)
+		drainAndClose(response)
 	}
 }
 
@@ -314,9 +314,12 @@ func TestAuthRoundTripperReportsCredentialExhaustion(t *testing.T) {
 	}))
 	defer server.Close()
 	client := &http.Client{Transport: newAuthRoundTripper(http.DefaultTransport, &auth.Baton{})}
-	res, err := client.Get(server.URL)
-	if res != nil && res.Body != nil {
-		_ = res.Body.Close()
+	response, err := client.Get(server.URL)
+	if response != nil && response.Body != nil {
+		_ = response.Body.Close()
+	}
+	if err == nil {
+		t.Fatalf("expected credential exhaustion, got %s", response.Status)
 	}
 	if !errors.Is(err, svn.ErrRANotAuthorized) {
 		t.Fatalf("error=%v", err)
