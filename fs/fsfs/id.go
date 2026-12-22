@@ -18,23 +18,27 @@ type ID struct {
 
 // ParseID decodes a committed FSFS node-revision ID of the form node.copy.rREV/ITEM.
 func ParseID(value string) (ID, error) {
-	parts := strings.Split(value, ".")
-	if len(parts) != 3 || !strings.HasPrefix(parts[2], "r") {
+	node, rest, ok := strings.Cut(value, ".")
+	if !ok {
 		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", value)
 	}
-	location := strings.Split(strings.TrimPrefix(parts[2], "r"), "/")
-	if len(location) != 2 {
+	copyID, revPart, ok := strings.Cut(rest, ".")
+	if !ok || strings.IndexByte(revPart, '.') >= 0 || !strings.HasPrefix(revPart, "r") {
+		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", value)
+	}
+	revText, itemText, ok := strings.Cut(revPart[1:], "/")
+	if !ok || strings.IndexByte(itemText, '/') >= 0 {
 		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision location", value)
 	}
-	revision, err := strconv.ParseInt(location[0], 10, 64)
+	revision, err := strconv.ParseInt(revText, 10, 64)
 	if err != nil || revision < 0 {
 		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision revision", value)
 	}
-	item, err := strconv.ParseInt(location[1], 10, 64)
+	item, err := strconv.ParseInt(itemText, 10, 64)
 	if err != nil || item < 0 {
 		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision item", value)
 	}
-	return ID{Node: parts[0], Copy: parts[1], Revision: svn.Revnum(revision), Item: item}, nil
+	return ID{Node: node, Copy: copyID, Revision: svn.Revnum(revision), Item: item}, nil
 }
 
 func (id ID) String() string {

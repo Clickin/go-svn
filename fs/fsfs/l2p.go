@@ -67,7 +67,8 @@ func readHeader(reader io.ReaderAt, size int64, first svn.Revnum, count int64) (
 	}
 	length := footer.p2lOffset - footer.l2pOffset
 	section := io.NewSectionReader(reader, footer.l2pOffset, length)
-	r := bufio.NewReader(section)
+	r := acquireRepBufReader(section)
+	defer releaseRepBufReader(r)
 	const marker = "L2P-INDEX\n"
 	var prefix [len(marker)]byte
 	if _, err = io.ReadFull(r, prefix[:]); err != nil || string(prefix[:]) != marker {
@@ -149,7 +150,8 @@ func (h *l2pHeader) readPageTable(r *bufio.Reader, counts []uint64, length int64
 }
 
 func (h *l2pHeader) readPage(reader io.ReaderAt, p l2pPage) ([]int64, error) {
-	r := bufio.NewReaderSize(io.NewSectionReader(reader, p.offset, p.size), int(min(4096, p.size)))
+	r := acquireRepBufReader(io.NewSectionReader(reader, p.offset, p.size))
+	defer releaseRepBufReader(r)
 	offsets := make([]int64, 0, min(4096, p.entries))
 	var offset int64
 	for range p.entries {

@@ -376,7 +376,8 @@ func readPackedUint(reader *bytes.Reader) (uint64, error) {
 
 func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error) {
 	raw := bytes.NewReader(data)
-	reader := bufio.NewReader(raw)
+	reader := acquireRepBufReader(raw)
+	defer releaseRepBufReader(reader)
 	start, err := readContainerNumber(reader)
 	if err != nil {
 		return 0, nil, err

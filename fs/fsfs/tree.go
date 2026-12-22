@@ -665,7 +665,7 @@ func (root *Root) findNode(ctx context.Context, nodePath string) (NodeRevision, 
 	if cleaned == "/" {
 		return node, true, nil
 	}
-	for _, name := range strings.Split(strings.TrimPrefix(cleaned, "/"), "/") {
+	for name := range strings.SplitSeq(strings.TrimPrefix(cleaned, "/"), "/") {
 		if err := ctx.Err(); err != nil {
 			return NodeRevision{}, false, err
 		}

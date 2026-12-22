@@ -459,7 +459,7 @@ func (root *TxnRoot) lookup(ctx context.Context, nodePath string) (*txnNode, []*
 		return current, nil, nil
 	}
 	ancestors := make([]*txnNode, 0)
-	for _, name := range strings.Split(strings.TrimPrefix(cleaned, "/"), "/") {
+	for name := range strings.SplitSeq(strings.TrimPrefix(cleaned, "/"), "/") {
 		if current.kind != svn.NodeDir {
 			return nil, nil, fmt.Errorf("%w: %s", svn.ErrFSNotDirectory, current.createdPath)
 		}

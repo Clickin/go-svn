@@ -159,8 +159,9 @@ func (t *Transaction) txnNodeID(node *txnNode) string {
 }
 
 func (t *Transaction) nodePath(node *txnNode) string {
-	parts := strings.Split(t.txnNodeID(node), ".")
-	return t.path("node." + parts[0] + "." + parts[1])
+	nodeID, rest, _ := strings.Cut(t.txnNodeID(node), ".")
+	copyID, _, _ := strings.Cut(rest, ".")
+	return t.path("node." + nodeID + "." + copyID)
 }
 
 func (t *Transaction) nodeRecord(node *txnNode, text, properties *Representation) []byte {
