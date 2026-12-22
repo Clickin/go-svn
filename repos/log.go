@@ -9,10 +9,13 @@ import (
 
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/mergeinfo"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
+
+const revPropAuthor = "svn:author"
 
 // Log reports revisions affecting the requested paths in start-to-end order.
 // A handler error stops traversal and is returned unchanged.
@@ -77,11 +80,12 @@ func (walk *logWalk) logRoot(ctx context.Context, start, end svn.Revnum) error {
 	if start > end {
 		step = -1
 	}
+	rootTargets := []string{"/"}
 	for rev, count := start, 1; ; rev, count = rev+step, count+1 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := walk.sendLog(ctx, rev, []string{"/"}, false, false); err != nil {
+		if err := walk.sendLog(ctx, rev, rootTargets, false, false); err != nil {
 			return err
 		}
 		if rev == end || count == walk.options.Limit {
@@ -106,6 +110,9 @@ func (walk *logWalk) logAscending(ctx context.Context, low, high svn.Revnum) err
 	}
 	slices.Reverse(pending)
 	for i, item := range pending {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := walk.sendLog(ctx, item.rev, item.paths, false, false); err != nil {
 			return err
 		}
@@ -193,6 +200,9 @@ func (walk *logWalk) logHistory(ctx context.Context, paths []string, low, high s
 		cursors[i].rev = high
 	}
 	for current, count := high, 1; ; count++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		latest, targets, err := walk.advanceCursors(ctx, cursors, current, low, merged)
 		if err != nil || !latest.IsValid() {
 			return err
@@ -294,21 +304,27 @@ func (walk *logWalk) sendLog(ctx context.Context, rev svn.Revnum, targets []stri
 	}
 	marker := &svn.LogEntry{Revision: svn.InvalidRevnum, RevProps: svn.Props{}, ChangedPaths: walk.pending}
 	walk.pending = nil
+	if walk.handler == nil {
+		return nil
+	}
 	return walk.handler(marker)
 }
 
 func (walk *logWalk) sendEntry(ctx context.Context, rev svn.Revnum, access revisionAccess, subtractive, hasChildren bool) error {
-	props, err := walk.visibleProps(ctx, rev, access)
+	revProps, err := walk.visibleProps(ctx, rev, access)
 	if err != nil {
 		return err
 	}
-	props = filterProps(props, walk.options.RevProps)
+	revProps = filterProps(revProps, walk.options.RevProps)
 	entry := &svn.LogEntry{
-		Revision: rev, RevProps: props, Author: string(props["svn:author"]), Message: string(props["svn:log"]),
+		Revision: rev, RevProps: revProps, Author: string(revProps[revPropAuthor]), Message: string(revProps[props.Log]),
 		SubtractiveMerge: subtractive, HasChildren: hasChildren, ChangedPaths: walk.pending,
 	}
 	walk.pending = nil
-	entry.Date, _ = revisionDate(props)
+	entry.Date, _ = revisionDate(revProps)
+	if walk.handler == nil {
+		return nil
+	}
 	return walk.handler(entry)
 }
 
@@ -377,28 +393,40 @@ func (walk *logWalk) sendChildren(ctx context.Context, merged map[string]mergein
 		addEvents(source, delta.deleted, true)
 	}
 	bounds := slices.Sorted(maps.Keys(events))
-	active := map[bool]map[string]bool{false: {}, true: {}}
+	addedActive := make(map[string]struct{})
+	deletedActive := make(map[string]struct{})
 	for i := len(bounds) - 1; i > 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		span := mergeinfo.Range{Start: bounds[i-1], End: bounds[i]}
 		for _, e := range events[span.End] {
+			active := addedActive
+			if e.subtractive {
+				active = deletedActive
+			}
 			if e.enter {
-				active[e.subtractive][e.source] = true
+				active[e.source] = struct{}{}
 			} else {
-				delete(active[e.subtractive], e.source)
+				delete(active, e.source)
 			}
 		}
-		for _, subtractive := range []bool{false, true} {
-			if err := walk.sendBand(ctx, span, active[subtractive], subtractive); err != nil {
-				return err
-			}
+		if err := walk.sendBand(ctx, span, addedActive, false); err != nil {
+			return err
+		}
+		if err := walk.sendBand(ctx, span, deletedActive, true); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func (walk *logWalk) sendBand(ctx context.Context, span mergeinfo.Range, sources map[string]bool, subtractive bool) error {
+func (walk *logWalk) sendBand(ctx context.Context, span mergeinfo.Range, sources map[string]struct{}, subtractive bool) error {
 	children := make(map[svn.Revnum][]string)
 	for source := range sources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		low, high := walk.reduceSearch(source, span)
 		if low > high {
 			continue
@@ -413,6 +441,9 @@ func (walk *logWalk) sendBand(ctx context.Context, span mergeinfo.Range, sources
 	}
 	revisions := slices.Sorted(maps.Keys(children))
 	for _, r := range slices.Backward(revisions) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := walk.sendLog(ctx, r, children[r], true, subtractive); err != nil {
 			return err
 		}
