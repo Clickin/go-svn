@@ -5,8 +5,9 @@ Thank you for your interest in contributing to `go-svn`. All contributors are ex
 ## Prerequisites
 
 - **Go toolchain**: Use the newest patch release of one minor Go version below the latest stable Go release (for example, the newest `1.26.x` patch while Go `1.27` is current). This keeps development, CI, and releases on a freshly patched toolchain while preserving compatibility with the preceding minor release. When a newer Go minor becomes stable, update `go.mod`, CI workflows, and this policy together.
-- **Optional for integration tests**: Apache Subversion (`svn`, `svnadmin`, `svnserve`) and Apache HTTP Server with `mod_dav_svn`.
-- **Optional for full linting**: `staticcheck`, `govulncheck`, and `golangci-lint` (v2).
+- **Optional for integration tests**: Apache Subversion (`svn`, `svnadmin`, `svnserve`) and Apache HTTP Server with `mod_dav_svn` (preconfigured in [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json)).
+- **Optional for full linting**: `staticcheck`, `govulncheck`, and `golangci-lint` (v2) — run `make tools` to install the exact CI-pinned versions.
+- **AI coding agents**: See [AGENTS.md](AGENTS.md) and [llms.txt](llms.txt) for concise agent-oriented guidelines and package maps.
 
 ## Development Workflow
 
@@ -15,22 +16,30 @@ Thank you for your interest in contributing to `go-svn`. All contributors are ex
 3. Run the local verification checks before opening a pull request (see [docs/ci-pipeline.md](docs/ci-pipeline.md) and [docs/build-tags.md](docs/build-tags.md) for full CI and build-tag details):
 
 ```sh
+# Install CI-pinned lint and vulnerability tools (one-time)
+make tools
+
+# Auto-format (gofmt + gofumpt + gci)
+make fmt
+
 # Format check, pure-Go build, go vet, and unit tests
 make check
 
 # Race detector (requires cgo)
 make race
 
-# Static analysis and vulnerability scan (diffs against HEAD~1)
-make lint
+# Static analysis and vulnerability scan matching PR CI (diffs against origin/main)
+make lint-pr
 
-# For multi-commit branches, match PR CI by diffing against origin/main
-CGO_ENABLED=0 golangci-lint run --new-from-rev=origin/main ./...
+# Single-commit diff lint (diffs against HEAD~1)
+make lint
 
 # Build with optional feature-exclusion tags
 CGO_ENABLED=0 go build -tags gosvn_no_modernc ./...
 CGO_ENABLED=0 go build -tags gosvn_no_ssh ./...
 ```
+
+For periodic deep offline audits (including custom `nilaway` nil-flow analysis), run `make lint-report`, which uses [`.golangci-report.yml`](.golangci-report.yml).
 
 ### Integration Tests & Fuzzing
 
@@ -51,8 +60,10 @@ make benchmark
 
 - **Dependencies:** Keep runtime dependencies minimal and pure Go (`CGO_ENABLED=0`). Before adding a new `go.mod` dependency, justify why the standard library is insufficient and verify it is pure Go, has a minimal transitive tree, and uses an Apache-2.0-compatible license.
 - **Layer isolation:** Respect the package dependency hierarchy enforced by `depguard` in [`.golangci.yml`](.golangci.yml) (`svn` → `delta` → `fs` → `repos` / `ra` / `wc` / `server` → `client`; see [DESIGN.md](DESIGN.md)).
-- **Streaming & context:** Accept `context.Context` on I/O and repository operations; stream large payloads via `io.Reader`/`io.Writer` and `delta.Editor` rather than buffering whole files in memory.
-- **Formatting & linters:** Follow [`.golangci.yml`](.golangci.yml) (`gofumpt`, `gci`, `errorlint`, `wrapcheck`, etc.).
+- **Code quality & maintainability:** Eliminate real code duplication, replace magic numbers and strings with named constants, and avoid small single-use helper functions with little or no value add that fragment control flow.
+- **Proactive panic safety:** Guard nil pointers/interfaces, slice/index bounds, negative or oversized untrusted wire/on-disk lengths, and integer overflows before they can panic. Never panic on malformed external input.
+- **Streaming, allocations & concurrency:** Accept `context.Context` on I/O, repository, and cache-load operations and check `ctx.Err()` in long loops/recursions; stream large payloads via `io.Reader`/`io.Writer` and `delta.Editor`; minimize hot-path heap allocations (`strings.Cut`/`SplitSeq`, scratch reuse, `sync.Pool` with full-cap `clear`); coalesce duplicate concurrent work (`singleflight`/`flightlru`) and bound caches/queues where appropriate.
+- **Formatting & linters:** Follow [`.golangci.yml`](.golangci.yml) (`gofumpt`, `gci`, `errorlint`, `wrapcheck`, etc.) and [`.editorconfig`](.editorconfig).
 - **Apache SVN references:** When citing Apache Subversion behavior, include the version and source path (e.g. `Apache Subversion 1.15.0 subversion/libsvn_repos/fs-wrap.c`).
 
 ### Error Handling

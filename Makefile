@@ -1,9 +1,18 @@
 GO ?= go
 GOFMT ?= gofmt
+BASE_REF ?= origin/main
+GOLANGCI_LINT_VERSION ?= v2.15.0
+STATICCHECK_VERSION ?= v0.8.1
+GOVULNCHECK_VERSION ?= v1.7.0
 
-.PHONY: all build check test race lint golangci-lint vet format-check fuzz integration benchmark fixtures fixtures-check transcripts
+.PHONY: all build check test race fmt format-check lint lint-pr lint-report golangci-lint vet tools fuzz integration benchmark fixtures fixtures-check transcripts
 
 all: check
+
+tools:
+	CGO_ENABLED=0 $(GO) install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+	CGO_ENABLED=0 $(GO) install honnef.co/go/tools/cmd/staticcheck@$(STATICCHECK_VERSION)
+	CGO_ENABLED=0 $(GO) install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 
 build:
 	@packages="$$(CGO_ENABLED=0 $(GO) list ./...)"; \
@@ -23,6 +32,13 @@ vet:
 	@packages="$$(CGO_ENABLED=0 $(GO) list ./...)"; \
 	if [ -n "$$packages" ]; then CGO_ENABLED=0 $(GO) vet $$packages; else echo 'no Go packages to vet'; fi
 
+fmt:
+	@files="$$(find . -type f -name '*.go' -not -path './.git/*' -print)"; \
+	if [ -n "$$files" ]; then printf '%s\n' "$$files" | xargs $(GOFMT) -w; fi
+	@if command -v golangci-lint >/dev/null 2>&1; then \
+		CGO_ENABLED=0 golangci-lint fmt; \
+	fi
+
 format-check:
 	@files="$$(find . -type f -name '*.go' -not -path './.git/*' -print)"; \
 	if [ -n "$$files" ]; then \
@@ -34,13 +50,26 @@ format-check:
 	fi
 
 lint: vet golangci-lint
-	@command -v staticcheck >/dev/null 2>&1 || { echo 'staticcheck is required for make lint'; exit 1; }
+	@command -v staticcheck >/dev/null 2>&1 || { echo 'staticcheck is required for make lint (run make tools)'; exit 1; }
 	CGO_ENABLED=0 staticcheck ./...
-	@command -v govulncheck >/dev/null 2>&1 || { echo 'govulncheck is required for make lint'; exit 1; }
+	@command -v govulncheck >/dev/null 2>&1 || { echo 'govulncheck is required for make lint (run make tools)'; exit 1; }
 	CGO_ENABLED=0 govulncheck ./...
 
+lint-pr: vet
+	@command -v golangci-lint >/dev/null 2>&1 || { echo 'golangci-lint is required for make lint-pr (run make tools)'; exit 1; }
+	CGO_ENABLED=0 golangci-lint run --new-from-rev=$(BASE_REF) ./...
+	@command -v staticcheck >/dev/null 2>&1 || { echo 'staticcheck is required for make lint-pr (run make tools)'; exit 1; }
+	CGO_ENABLED=0 staticcheck ./...
+	@command -v govulncheck >/dev/null 2>&1 || { echo 'govulncheck is required for make lint-pr (run make tools)'; exit 1; }
+	CGO_ENABLED=0 govulncheck ./...
+
+# Heavyweight offline audit using .golangci-report.yml (includes custom nilaway module).
+lint-report:
+	@command -v golangci-lint >/dev/null 2>&1 || { echo 'golangci-lint is required for make lint-report (run make tools)'; exit 1; }
+	CGO_ENABLED=0 golangci-lint run -c .golangci-report.yml ./...
+
 golangci-lint:
-	@command -v golangci-lint >/dev/null 2>&1 || { echo 'golangci-lint is required for make golangci-lint'; exit 1; }
+	@command -v golangci-lint >/dev/null 2>&1 || { echo 'golangci-lint is required for make golangci-lint (run make tools)'; exit 1; }
 	CGO_ENABLED=0 golangci-lint run --new-from-rev=HEAD~1 ./...
 
 fuzz:

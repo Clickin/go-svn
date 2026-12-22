@@ -1,0 +1,67 @@
+name: PR Guardrails
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-guardrails:
+    name: PR size & objective check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check PR objective and file count
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const changedFiles = pr.changed_files ?? 0;
+            const body = (pr.body ?? "").replace(/<!--[\s\S]*?-->/g, "").trim();
+            const warnings = [];
+
+            const objMatch = body.match(/^##\s+Objective\s*\r?\n([\s\S]*?)(?:\r?\n##\s|$)/mi);
+            const objectiveText = objMatch ? objMatch[1].trim() : "";
+            if (!objectiveText) {
+              const msg = "PR description is missing a filled-in `## Objective` section (see `.github/PULL_REQUEST_TEMPLATE.md` and `CONTRIBUTING.md`).";
+              core.warning(msg);
+              warnings.push(msg);
+            }
+
+            const preferredMaxFiles = 100;
+            const githubPatchLimit = 300;
+            if (changedFiles > githubPatchLimit) {
+              const msg = `PR touches ${changedFiles} files, exceeding GitHub's ~${githubPatchLimit}-file patch API cap; diff-only golangci-lint may fall back to full-tree analysis. Split into smaller focused PRs (< ${preferredMaxFiles} files).`;
+              core.warning(msg);
+              warnings.push(msg);
+            } else if (changedFiles > preferredMaxFiles) {
+              const msg = `PR touches ${changedFiles} files (preferred limit is < ${preferredMaxFiles} files per CONTRIBUTING.md). Consider splitting into smaller stages if practical.`;
+              core.warning(msg);
+              warnings.push(msg);
+            }
+
+            await core.summary
+              .addHeading("PR Guardrails", 3)
+              .addTable([
+                [
+                  { data: "Check", header: true },
+                  { data: "Value", header: true },
+                  { data: "Status", header: true },
+                ],
+                [
+                  "## Objective",
+                  objectiveText ? "Present" : "Missing or empty",
+                  objectiveText ? "OK" : "Warning",
+                ],
+                [
+                  "Changed files",
+                  String(changedFiles),
+                  changedFiles > preferredMaxFiles ? "Warning" : "OK",
+                ],
+              ])
+              .write();

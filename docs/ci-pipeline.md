@@ -49,12 +49,22 @@ feature tags that appear in design documents.
 The Static analysis job runs these checks:
 
 1. `gofmt` formatting verification.
-2. GoReleaser configuration validation.
-3. `go vet ./...`.
-4. `staticcheck ./...` at the repository-pinned version.
-5. `golangci-lint`:
+2. `go mod verify` and `go mod tidy -diff`.
+3. GoReleaser configuration validation.
+4. `go vet ./...`.
+5. `staticcheck ./...` at the repository-pinned version.
+6. `golangci-lint`:
    - Pull requests and pushes run diff-only lint with `only-new-issues: true`.
-   - Scheduled and manual runs can compare against the previous commit.
+   - Scheduled and manual runs compare against the previous commit (`HEAD~1`).
+7. `golangci-lint fmt --diff` (`gofumpt` + `gci` import grouping).
+
+A separate offline configuration ([`.golangci-report.yml`](../.golangci-report.yml),
+run via `make lint-report`) is maintained for periodic heavyweight audits
+(including custom `nilaway` nil-flow analysis) and is not part of PR CI.
+
+A lightweight non-blocking workflow ([`.github/workflows/pr-check.yml`](../.github/workflows/pr-check.yml))
+also checks pull requests for a filled-in `## Objective` section and warns when
+touched files exceed the preferred `< 100` limit.
 
 Diff-only lint depends on GitHub providing the pull-request patch. GitHub limits
 the patch API to about 300 changed files. When a patch exceeds that limit,

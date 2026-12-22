@@ -1,0 +1,36 @@
+# go-svn
+
+> Pure-Go (`CGO_ENABLED=0`) Apache Subversion implementation: embeddable Go libraries plus standalone CLI and server binaries (`gosvn`, `gosvnsync`, `gosvnserve`, `gosvn-httpd`), wire- and on-disk-compatible with Apache Subversion.
+
+## Architecture & Core Docs
+
+- [README.md](README.md): Overview, CLI quickstart, binaries, and library map
+- [DESIGN.md](DESIGN.md): Layered architecture, wire protocols, FSFS, and WC-NG design
+- [AGENTS.md](AGENTS.md): AI agent engineering standards, error policy, and verification commands
+- [CONTRIBUTING.md](CONTRIBUTING.md): Contributor workflow, Go toolchain policy, 3-tier error handling, and PR guidelines
+- [SECURITY.md](SECURITY.md): Security posture, vulnerability reporting, and operational notes
+- [docs/embedding.md](docs/embedding.md): Embedding `go-svn` libraries in Go applications
+- [docs/ra-cookbook.md](docs/ra-cookbook.md): Repository Access (`ra`) usage patterns
+- [docs/design-server.md](docs/design-server.md): `gosvnserve` (`svn://`) and `gosvn-httpd` (WebDAV HTTPv2) server design
+- [docs/design-auth.md](docs/design-auth.md): Authentication, credentials, and authz design
+- [docs/build-tags.md](docs/build-tags.md): Implemented vs. proposed build tags (`gosvn_no_modernc`, `gosvn_no_ssh`) and SQLite backends
+- [docs/ci-pipeline.md](docs/ci-pipeline.md): CI jobs, linting, fuzzing, and CodeQL pipeline
+- [docs/perf.md](docs/perf.md): Performance notes and benchmarking
+- [docs/troubleshooting.md](docs/troubleshooting.md): Common operational and interop diagnostics
+
+## Package Layers (`depguard`-enforced)
+
+- L0 Foundation: `svn`, `svn/path`, `svn/hashfile`, `svn/skel`
+- L1 Utilities: `delta`, `props`, `mergeinfo`, `config`, `auth`
+- L2 Storage: `fs`, `fs/fsfs`
+- L3 Repository & Access: `repos`, `ra`, `ra/ralocal`, `ra/inmem`, `radav`, `rasvn`
+- L4 Working Copy & Servers: `wc`, `server/authz`, `server/dav`, `server/svnserve`
+- L5 High-Level & CLI: `client`, `svnsync`, `cmd/gosvn`, `cmd/gosvnsync`, `cmd/gosvnserve`, `cmd/gosvn-httpd`
+
+## Build & Verification
+
+- Pure-Go check: `make check` (`gofmt`, `golangci-lint fmt --diff`, `CGO_ENABLED=0` build, `go vet`, unit tests)
+- Race detector: `make race` (`CGO_ENABLED=1 go test -race ./...`)
+- PR diff lint: `make lint-pr` (`golangci-lint` v2 against `origin/main` + `staticcheck` + `govulncheck`)
+- Auto-format: `make fmt` (`gofumpt` + `gci`)
+- Install pinned lint/security tools: `make tools`

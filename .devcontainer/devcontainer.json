@@ -1,0 +1,25 @@
+{
+  "name": "go-svn",
+  "image": "mcr.microsoft.com/devcontainers/go:1-1.26-bookworm",
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y subversion apache2 libapache2-mod-svn && make tools",
+  "remoteEnv": {
+    "CGO_ENABLED": "0"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "editorconfig.editorconfig"
+      ],
+      "settings": {
+        "go.toolsEnvVars": {
+          "CGO_ENABLED": "0"
+        },
+        "go.lintTool": "golangci-lint",
+        "go.lintFlags": [
+          "--new-from-rev=origin/main"
+        ]
+      }
+    }
+  }
+}
