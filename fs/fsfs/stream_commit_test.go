@@ -37,7 +37,11 @@ func TestStoredAndGeneratedDeltas(t *testing.T) {
 	txnOK(t, err)
 	// Exercise the same stream through a pack when stock tools are available.
 	if admin, lookPathErr := exec.LookPath("svnadmin"); lookPathErr == nil {
-		if out, combinedOutputErr := testutil.SVNCommand(t.Context(), admin, "pack", f.path).CombinedOutput(); combinedOutputErr != nil {
+		pack, commandErr := testutil.SVNCommand(t.Context(), admin, "pack", f.path)
+		if commandErr != nil {
+			t.Fatal(commandErr)
+		}
+		if out, combinedOutputErr := pack.CombinedOutput(); combinedOutputErr != nil {
 			t.Fatalf("%v: %s", combinedOutputErr, out)
 		}
 		txnOK(t, f.Verify(ctx, 0, 2))
@@ -142,7 +146,11 @@ func TestCommitConfiguredPages(t *testing.T) {
 		if _, err := exec.LookPath("svnadmin"); err != nil {
 			t.Skip(err)
 		}
-		if out, err := testutil.SVNCommand(t.Context(), "svnadmin", "verify", f.path).CombinedOutput(); err != nil {
+		verify, verifyErr := testutil.SVNCommand(t.Context(), "svnadmin", "verify", f.path)
+		if verifyErr != nil {
+			t.Fatal(verifyErr)
+		}
+		if out, err := verify.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
 	})

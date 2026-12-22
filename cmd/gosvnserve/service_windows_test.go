@@ -18,6 +18,11 @@ func TestServiceHandler(t *testing.T) {
 		l, err = net.Listen("tcp4", "127.0.0.1:0")
 		return l, err
 	}}
+	t.Cleanup(func() {
+		if l != nil {
+			_ = l.Close()
+		}
+	})
 	requests := make(chan svc.ChangeRequest, 2)
 	statuses := make(chan svc.Status, 4)
 	done := make(chan uint32, 1)

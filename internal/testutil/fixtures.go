@@ -2,6 +2,7 @@ package testutil
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,12 +11,12 @@ import (
 )
 
 // SVNCommand runs only reference Subversion tools selected by the tests.
-func SVNCommand(ctx context.Context, tool string, args ...string) *exec.Cmd {
+func SVNCommand(ctx context.Context, tool string, args ...string) (*exec.Cmd, error) {
 	switch strings.TrimSuffix(filepath.Base(tool), ".exe") {
 	case "svn", "svnadmin", "svnlook", "svnmucc", "svnfsfs":
-		return exec.CommandContext(ctx, tool, args...) //nolint:gosec // Test-selected SVN binary, arguments passed without a shell.
+		return exec.CommandContext(ctx, tool, args...), nil //nolint:gosec // Test-selected SVN binary, arguments passed without a shell.
 	default:
-		panic("unexpected Subversion test tool: " + tool)
+		return nil, fmt.Errorf("unexpected Subversion test tool: %q", tool)
 	}
 }
 

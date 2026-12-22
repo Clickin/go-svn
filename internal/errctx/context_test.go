@@ -24,4 +24,13 @@ func TestWrap(t *testing.T) {
 	if got := fmt.Sprintf("%+v", err); got != "checkout: read: truncated: EOF" {
 		t.Fatalf("diagnostic: %s", got)
 	}
+	if got := fmt.Sprintf("%v", err); got != cause.Error() {
+		t.Fatalf("ordinary text: %s", got)
+	}
+	if got := fmt.Sprintf("%q", err); got != fmt.Sprintf("%q", cause) {
+		t.Fatalf("quoted text: %s", got)
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatal("wrapped EOF sentinel lost")
+	}
 }

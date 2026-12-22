@@ -52,7 +52,11 @@ func TestExternalPack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer before.reader.Close()
-	if out, packErr := testutil.SVNCommand(t.Context(), "svnadmin", "pack", f.path).CombinedOutput(); packErr != nil {
+	pack, packErr := testutil.SVNCommand(t.Context(), "svnadmin", "pack", f.path)
+	if packErr != nil {
+		t.Fatal(packErr)
+	}
+	if out, packErr := pack.CombinedOutput(); packErr != nil {
 		t.Fatalf("%v: %s", packErr, out)
 	}
 	if _, readRangeErr := before.readRange(0, 1); readRangeErr != nil {
@@ -72,7 +76,11 @@ func TestExternalPack(t *testing.T) {
 		t.Fatal("packed revprops not cached")
 	}
 	// Apache 1.15 invalidates its local cache, not a revprop-generation file.
-	if out, combinedOutputErr := testutil.SVNCommand(t.Context(), "svnadmin", "setrevprop", f.path, "-r2", "oracle", os.DevNull).CombinedOutput(); combinedOutputErr != nil {
+	setrevprop, setrevpropErr := testutil.SVNCommand(t.Context(), "svnadmin", "setrevprop", f.path, "-r2", "oracle", os.DevNull)
+	if setrevpropErr != nil {
+		t.Fatal(setrevpropErr)
+	}
+	if out, combinedOutputErr := setrevprop.CombinedOutput(); combinedOutputErr != nil {
 		t.Fatalf("setrevprop: %v: %s", combinedOutputErr, out)
 	}
 	props, err := f.RevisionProps(ctx, 2)
@@ -98,7 +106,11 @@ func TestExternalPack(t *testing.T) {
 		if string(data) != want {
 			t.Errorf("manifest %q, want %q", data, want)
 		}
-		if out, e := testutil.SVNCommand(t.Context(), "svnlook", "propget", "--revprop", "-r2", f.path, "test").Output(); e != nil || !bytes.Equal(out, value) {
+		propget, propgetErr := testutil.SVNCommand(t.Context(), "svnlook", "propget", "--revprop", "-r2", f.path, "test")
+		if propgetErr != nil {
+			t.Fatal(propgetErr)
+		}
+		if out, e := propget.Output(); e != nil || !bytes.Equal(out, value) {
 			t.Errorf("svnlook: %v, %d bytes", e, len(out))
 		}
 	}
@@ -108,7 +120,11 @@ func TestExternalPack(t *testing.T) {
 			t.Fatalf("r%d: %v %v", i, props, err)
 		}
 	}
-	if out, e := testutil.SVNCommand(t.Context(), "svnadmin", "verify", "-q", f.path).CombinedOutput(); e != nil {
+	verify, commandErr := testutil.SVNCommand(t.Context(), "svnadmin", "verify", "-q", f.path)
+	if commandErr != nil {
+		t.Fatal(commandErr)
+	}
+	if out, e := verify.CombinedOutput(); e != nil {
 		t.Fatalf("%v: %s", e, out)
 	}
 }

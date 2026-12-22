@@ -9,12 +9,10 @@ import (
 )
 
 func TestSVNCommandRejectsUnknownTool(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Error("accepted a non-SVN tool")
-		}
-	}()
-	SVNCommand(t.Context(), "not-svn")
+	cmd, err := SVNCommand(t.Context(), "not-svn")
+	if cmd != nil || err == nil {
+		t.Fatalf("accepted a non-SVN tool: cmd=%v err=%v", cmd, err)
+	}
 }
 
 func TestGoldenUpdateFlow(t *testing.T) {
