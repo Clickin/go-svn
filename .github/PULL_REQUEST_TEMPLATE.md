@@ -1,6 +1,10 @@
+## Objective
+
+<!-- Required: State the objective this PR tries to achieve (as short or long as needed) so the code changes can be verified against it. -->
+
 ## Summary
 
-<!-- Briefly describe what this PR changes and why. -->
+<!-- Briefly describe what this PR changes and how it meets the objective. -->
 
 ## Related Issues
 
