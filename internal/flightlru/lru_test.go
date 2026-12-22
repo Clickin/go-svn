@@ -1,0 +1,76 @@
+package flightlru_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/otuschhoff/go-svn/internal/flightlru"
+)
+
+func TestShardEvictionAndPromotion(t *testing.T) {
+	var s flightlru.Shard[string, int]
+	s.Put("a", 1, 10, 20)
+	s.Put("b", 2, 10, 20)
+	if v, ok := s.Get("a"); !ok || v != 1 {
+		t.Fatalf("Get(a) = (%d, %v)", v, ok)
+	}
+	s.Put("c", 3, 10, 20)
+	if _, ok := s.Get("b"); ok {
+		t.Fatal("expected b to be evicted")
+	}
+	if s.Used() != 20 || s.Len() != 2 {
+		t.Fatalf("Used=%d Len=%d, want 20 and 2", s.Used(), s.Len())
+	}
+}
+
+func TestShardDoCoalescesConcurrentLoads(t *testing.T) {
+	var s flightlru.Shard[string, int]
+	var loads atomic.Int32
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			got, err := s.Do("k", 10, func() (int, int, error) {
+				loads.Add(1)
+				<-gate
+				return 99, 1, nil
+			})
+			if err != nil || got != 99 {
+				t.Errorf("Do = (%d, %v), want (99, nil)", got, err)
+			}
+		})
+	}
+	close(gate)
+	wg.Wait()
+	if n := loads.Load(); n != 1 {
+		t.Fatalf("loads = %d, want 1", n)
+	}
+}
+
+func TestShardDoContextAllowsWaiterCancel(t *testing.T) {
+	var s flightlru.Shard[string, int]
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, _ = s.Do("k", 10, func() (int, int, error) {
+			close(started)
+			<-release
+			return 7, 1, nil
+		})
+	})
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := s.DoContext(ctx, "k", 10, func() (int, int, error) {
+		return 0, 0, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled waiter err = %v, want context.Canceled", err)
+	}
+	close(release)
+	wg.Wait()
+}

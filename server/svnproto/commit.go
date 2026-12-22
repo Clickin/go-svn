@@ -235,8 +235,10 @@ func editError(err error, kind string) error {
 	return err
 }
 
-type commitDir struct{ delta.DirEditor }
-type commitFileEditor struct{ delta.FileEditor }
+type (
+	commitDir        struct{ delta.DirEditor }
+	commitFileEditor struct{ delta.FileEditor }
+)
 
 func (d commitDir) AddDirectory(ctx context.Context, name string, src *delta.CopySource) (delta.DirEditor, error) {
 	name, err := readName(name)
@@ -246,6 +248,7 @@ func (d commitDir) AddDirectory(ctx context.Context, name string, src *delta.Cop
 	child, err := d.DirEditor.AddDirectory(ctx, name, src)
 	return commitDir{child}, editError(err, "Directory ")
 }
+
 func (d commitDir) OpenDirectory(ctx context.Context, name string, rev svn.Revnum) (delta.DirEditor, error) {
 	name, err := readName(name)
 	if err != nil {
@@ -254,6 +257,7 @@ func (d commitDir) OpenDirectory(ctx context.Context, name string, rev svn.Revnu
 	child, err := d.DirEditor.OpenDirectory(ctx, name, rev)
 	return commitDir{child}, editError(err, "Directory ")
 }
+
 func (d commitDir) AddFile(ctx context.Context, name string, src *delta.CopySource) (delta.FileEditor, error) {
 	name, err := readName(name)
 	if err != nil {
@@ -262,6 +266,7 @@ func (d commitDir) AddFile(ctx context.Context, name string, src *delta.CopySour
 	file, err := d.DirEditor.AddFile(ctx, name, src)
 	return commitFileEditor{file}, editError(err, "File ")
 }
+
 func (d commitDir) OpenFile(ctx context.Context, name string, rev svn.Revnum) (delta.FileEditor, error) {
 	name, err := readName(name)
 	if err != nil {
@@ -270,6 +275,7 @@ func (d commitDir) OpenFile(ctx context.Context, name string, rev svn.Revnum) (d
 	file, err := d.DirEditor.OpenFile(ctx, name, rev)
 	return commitFileEditor{file}, editError(err, "File ")
 }
+
 func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum) error {
 	name, err := readName(name)
 	if err != nil {
@@ -277,18 +283,21 @@ func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum)
 	}
 	return editError(d.DirEditor.DeleteEntry(ctx, name, rev), "")
 }
+
 func (d commitDir) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if err := repos.ValidateWriteProp(name, value); err != nil {
 		return err
 	}
 	return editError(d.DirEditor.ChangeProp(ctx, name, value), "Directory ")
 }
+
 func (f commitFileEditor) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if err := repos.ValidateWriteProp(name, value); err != nil {
 		return err
 	}
 	return editError(f.FileEditor.ChangeProp(ctx, name, value), "File ")
 }
+
 func (f commitFileEditor) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
 	h, err := f.FileEditor.ApplyTextDelta(ctx, base)
 	return h, editError(err, "File ")

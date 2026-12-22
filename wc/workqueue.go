@@ -57,6 +57,7 @@ func DirectoryRemoveWork(relpath string, recursive bool) *skel.Node {
 	}
 	return WorkItem(workDirRemove, relpath)
 }
+
 func FileMoveWork(source, destination string) *skel.Node {
 	return WorkItem(workFileMove, source, destination)
 }
@@ -89,6 +90,7 @@ func (database *Database) RunWorkQueue(ctx context.Context) error {
 	}
 	return database.syncPristines(ctx)
 }
+
 func (database *Database) runWorkQueue(ctx context.Context) error {
 	if !database.writable {
 		return fmt.Errorf("%w: database is read-only", svn.ErrWCNotLocked)
@@ -363,12 +365,33 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 	temporaryName := temporary.Name()
 	defer os.Remove(temporaryName)
 	special := len(info.WorkingProperties[props.Special]) != 0
+	var specialData []byte
 	if special {
-		data, readErr := io.ReadAll(source)
-		if readErr == nil {
-			_, readErr = temporary.Write(data)
+		specialData, err = io.ReadAll(source)
+		if err == nil {
+			if target, decodeErr := props.DecodeSpecial(specialData); decodeErr == nil {
+				_ = source.Close()
+				_ = temporary.Close()
+				if removeErr := os.Remove(temporaryName); removeErr != nil {
+					return fmt.Errorf("remove temporary special file: %w", removeErr)
+				}
+				if symlinkErr := os.Symlink(target, temporaryName); symlinkErr != nil {
+					return fmt.Errorf("create special symlink: %w", symlinkErr)
+				}
+				if renameErr := svnio.Rename(temporaryName, info.Path); renameErr != nil {
+					return fmt.Errorf("install special symlink: %w", renameErr)
+				}
+				if err = database.syncFileFlags(ctx, relpath); err != nil {
+					return err
+				}
+				if record {
+					return database.recordFileInfo(ctx, relpath)
+				}
+				return nil
+			}
+			// subst.c: unknown special types retain their repository bytes.
+			_, err = temporary.Write(specialData)
 		}
-		err = readErr
 	} else {
 		keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
 			Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate,
@@ -385,21 +408,6 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 	}
 	if err != nil {
 		return err
-	}
-	if special {
-		data, err := os.ReadFile(temporaryName)
-		if err != nil {
-			return err
-		}
-		// subst.c: unknown special types retain their repository bytes.
-		if target, err := props.DecodeSpecial(data); err == nil {
-			if err := os.Remove(temporaryName); err != nil {
-				return err
-			}
-			if err := os.Symlink(target, temporaryName); err != nil {
-				return err
-			}
-		}
 	}
 	if err := svnio.Rename(temporaryName, info.Path); err != nil {
 		return err
@@ -533,8 +541,8 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 			}
 		}()
 	} else {
-		if err := os.MkdirAll(filepath.Join(database.wcRoot, ".svn", "tmp"), 0755); err != nil {
-			return err
+		if mkdirErr := os.MkdirAll(filepath.Join(database.wcRoot, ".svn", "tmp"), 0o755); mkdirErr != nil { //nolint:gosec // working-copy admin temp dir respects user umask
+			return fmt.Errorf("create admin tmp dir: %w", mkdirErr)
 		}
 		if err := database.RunWorkQueue(ctx); err != nil {
 			return err

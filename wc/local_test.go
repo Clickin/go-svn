@@ -16,7 +16,7 @@ func TestMoveMixedRevisions(t *testing.T) {
 	db := createTestWorkingCopy(t)
 	defer db.Close()
 	src, dst := filepath.Join(db.RootPath(), "src"), filepath.Join(db.RootPath(), "dst")
-	if err := os.MkdirAll(filepath.Join(src, "child"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(src, "child"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	_, err := db.sql.Exec(`INSERT INTO nodes(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,depth,properties)
@@ -191,8 +191,8 @@ func TestLocalOperationsReferenceCompatible(t *testing.T) {
 	if err := database.Copy(context.Background(), filepath.Join(working, "copy-source"), copied); err != nil {
 		t.Fatal(err)
 	}
-	if st, err := os.Stat(copied); err != nil || st.Mode().Perm()&0200 == 0 {
-		t.Errorf("copied file not writable: %v %v", st, err)
+	if st, statErr := os.Stat(copied); statErr != nil || st.Mode().Perm()&0o200 == 0 {
+		t.Errorf("copied file not writable: %v %v", st, statErr)
 	}
 	moved := filepath.Join(working, "moved")
 	moveSource := filepath.Join(working, "move-source")

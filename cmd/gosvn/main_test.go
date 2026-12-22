@@ -14,6 +14,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/buildinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -36,7 +37,7 @@ func TestHelpAndVersion(t *testing.T) {
 		{[]string{"help", "-v", "ann"}, "Global options:\n  --username ARG"},
 		{[]string{"help", "auth"}, "usage: 1. custom auth"},
 		{[]string{"help", "version"}, "usage: custom --version"},
-		{[]string{"--version"}, "custom, version 0.1.0 ("},
+		{[]string{"--version"}, "custom, version 0.2.0 ("},
 		{[]string{"--version"}, "\n* ra_serf : "},
 		{[]string{"--version", "--verbose"}, "System information:\n\n* running on "},
 		{[]string{"--version", plaintext, "--config-option=config:auth:store-passwords=no"}, "* Plaintext cache in " + dir},
@@ -51,7 +52,7 @@ func TestHelpAndVersion(t *testing.T) {
 	if code := run(t.Context(), nil, nil, &out, &stderr); code != 1 || out.Len() != 0 || stderr.String() != "Type 'custom help' for usage.\n" {
 		t.Errorf("no args: %d %q %q", code, out.String(), stderr.String())
 	}
-	if got := runCLI(t, "--version", "--quiet", plaintext); got != version+"\n" {
+	if got := runCLI(t, "--version", "--quiet", plaintext); got != buildinfo.String()+"\n" {
 		t.Errorf("quiet: %q", got)
 	}
 	if runtime.GOOS != "windows" {
@@ -89,7 +90,7 @@ func TestConfigOptionWarnings(t *testing.T) {
 			want = diagnosticName() + ": warning: W205000: " + want + "\n"
 		}
 		code := run(t.Context(), []string{"--version", "-q", "--config-option", arg}, nil, &out, &stderr)
-		if code != 0 || out.String() != version+"\n" || stderr.String() != want {
+		if code != 0 || out.String() != buildinfo.String()+"\n" || stderr.String() != want {
 			t.Errorf("%s: %d %q %q", arg, code, out.String(), stderr.String())
 		}
 	}
@@ -241,7 +242,7 @@ func TestParseTrustFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if failures != sslUnknownCA|sslCNMismatch {
+	if failures != auth.SSLTrustUnknownCA|auth.SSLTrustCNMismatch {
 		t.Fatalf("failures = %d", failures)
 	}
 	if _, err := parseTrustFailures("unknown-ca,everything"); err == nil {
@@ -415,7 +416,8 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 	}
 	url := repo.URL()
 	_, err = client.New(nil).Mucc(ctx, url, []client.Action{
-		{Kind: client.ActionMkdir, Path: "src"}, {Kind: client.ActionMkdir, Path: "dst"},
+		{Kind: client.ActionMkdir, Path: "src"},
+		{Kind: client.ActionMkdir, Path: "dst"},
 		{Kind: client.ActionPut, Path: "gone", Content: []byte("old\n")},
 		{Kind: client.ActionPut, Path: "src/a", Content: []byte("a\n")},
 		{Kind: client.ActionPut, Path: "src/b", Content: []byte("b\n")},
@@ -426,13 +428,15 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 	_, err = client.New(nil).Mucc(ctx, url, []client.Action{
 		{Kind: client.ActionDelete, Path: "gone", Revision: 1},
 		{Kind: client.ActionPut, Path: "src/new", Content: []byte("new\n")},
-		{Kind: client.ActionPut, Path: "src/a", Content: []byte("other\n")}, {Kind: client.ActionSetProperty, Path: "src", PropertyName: "p", PropertyValue: []byte("v")}}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{props.Log: []byte("edit")}})
+		{Kind: client.ActionPut, Path: "src/a", Content: []byte("other\n")},
+		{Kind: client.ActionSetProperty, Path: "src", PropertyName: "p", PropertyValue: []byte("v")},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{props.Log: []byte("edit")}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	write := func(p, s string) {
 		t.Helper()
-		if err := os.WriteFile(p, []byte(s), 0644); err != nil {
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -506,7 +510,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				}
 			case "nestedWarning":
 				nested := filepath.Join(w, "one", "two")
-				if err := os.MkdirAll(nested, 0755); err != nil {
+				if err := os.MkdirAll(nested, 0o755); err != nil {
 					t.Fatal(err)
 				}
 				var out, stderr bytes.Buffer
@@ -748,7 +752,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				}
 				want := "scheduled for addition, but is missing"
 				if test == "obstruct" {
-					if err := os.Mkdir(a, 0755); err != nil {
+					if err := os.Mkdir(a, 0o755); err != nil {
 						t.Fatal(err)
 					}
 					want = "unexpectedly changed kind"
@@ -781,7 +785,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 			case "replaceTree":
 				runCLI(t, "up", "-r2", w)
 				runCLI(t, "rm", src)
-				if err := os.Mkdir(src, 0755); err != nil {
+				if err := os.Mkdir(src, 0o755); err != nil {
 					t.Fatal(err)
 				}
 				write(a, "replacement\n")
@@ -822,7 +826,7 @@ func TestCLIUpdateAddCopy(t *testing.T) {
 				}
 			case "ignore":
 				dir := filepath.Join(w, "new")
-				if err := os.Mkdir(dir, 0755); err != nil {
+				if err := os.Mkdir(dir, 0o755); err != nil {
 					t.Fatal(err)
 				}
 				write(filepath.Join(dir, "a.o"), "object")

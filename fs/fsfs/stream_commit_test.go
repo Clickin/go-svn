@@ -92,7 +92,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 	ctx := t.Context()
 	repo := concurrentRepo(t).path
 	config := filepath.Join(repo, "db", "fsfs.conf")
-	txnOK(t, os.WriteFile(config, []byte("[io]\nl2p-page-size = 4\np2l-page-size = 1\n"), 0644))
+	txnOK(t, os.WriteFile(config, []byte("[io]\nl2p-page-size = 4\np2l-page-size = 1\n"), 0o644))
 	f, err := Open(ctx, repo)
 	txnOK(t, err)
 	defer f.Close()

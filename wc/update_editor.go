@@ -142,7 +142,7 @@ func NewUpdateEditor(ctx context.Context, database *Database, anchorPath string,
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
 	}
-	repositoryBase := database.repositoryPathForAnchor(anchor)
+	repositoryBase := database.repositoryPathForAnchor(ctx, anchor)
 	if options.SwitchURL != "" {
 		var ok bool
 		repositoryBase, ok = svnpath.URISkipAncestor(database.repository.Root, options.SwitchURL)
@@ -213,12 +213,12 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
 		return fmt.Errorf("%w: update was aborted", svn.ErrCancelled)
 	}
 	if err := editor.bumpRevisions(ctx); err != nil {
-		editor.rollback()
+		editor.rollback(ctx)
 		return err
 	}
 	for _, child := range editor.options.dirents {
 		if !validCopyName(child.Path) {
-			editor.rollback()
+			editor.rollback(ctx)
 			return svn.ErrBadFilename
 		}
 		if child.Kind != svn.NodeDir && editor.options.Depth == svn.DepthFiles {
@@ -229,28 +229,28 @@ func (editor *updateEditor) CloseEdit(ctx context.Context) error {
  SELECT wc_id,?,0,local_relpath,repos_id,?,revision,'not-present',? FROM NODES_BASE
  WHERE wc_id=? AND local_relpath=? AND presence='normal' AND kind='dir'
  ON CONFLICT(wc_id,local_relpath,op_depth) DO NOTHING`, path.Join(parent, child.Path), editor.repositoryPath(path.Join(editor.repositoryTarget, child.Path)), child.Kind.String(), editor.database.wcID, parent); err != nil {
-			editor.rollback()
+			editor.rollback(ctx)
 			return err
 		}
 	}
 	if !editor.options.IgnoreExternals && editor.options.Depth == svn.DepthInfinity {
 		if err := editor.database.collectExternals(ctx, editor.relpath(editor.repositoryTarget), editor.repositoryBase, editor.anchor); err != nil {
-			editor.rollback()
+			editor.rollback(ctx)
 			return err
 		}
 		for _, name := range editor.externalObstructions {
 			if err := editor.retireFileExternal(ctx, name); err != nil {
-				editor.rollback()
+				editor.rollback(ctx)
 				return err
 			}
 		}
 	}
 	if err := editor.database.runWorkQueue(ctx); err != nil {
-		editor.rollback()
+		editor.rollback(ctx)
 		return err
 	}
 	if _, err := editor.database.sql.ExecContext(ctx, "COMMIT"); err != nil {
-		editor.rollback()
+		editor.rollback(ctx)
 		return err
 	}
 	editor.transactionOpen = false
@@ -368,7 +368,7 @@ func (editor *updateEditor) AbortEdit(ctx context.Context) error {
 		return nil
 	}
 	editor.aborted = true
-	editor.rollback()
+	editor.rollback(ctx)
 	// On a corrupt base, retry open directories from scratch, not the damaged file.
 	if editor.corruptPath != "" && editor.target.IsValid() && editor.options.SwitchURL == "" {
 		_, err := editor.database.sql.ExecContext(ctx, `UPDATE NODES SET presence='incomplete',revision=?
@@ -380,9 +380,9 @@ AND (local_relpath='' OR instr(?,local_relpath||'/')=1)`, editor.target, editor.
 	return nil
 }
 
-func (editor *updateEditor) rollback() {
+func (editor *updateEditor) rollback(ctx context.Context) {
 	if editor.transactionOpen {
-		_, _ = editor.database.sql.Exec("ROLLBACK")
+		_, _ = editor.database.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		editor.transactionOpen = false
 	}
 }
@@ -390,9 +390,11 @@ func (editor *updateEditor) rollback() {
 func (editor *updateEditor) relpath(editorPath string) string {
 	return path.Join(editor.anchor, editorPath)
 }
+
 func (editor *updateEditor) localPath(editorPath string) string {
 	return filepath.Join(editor.database.wcRoot, filepath.FromSlash(editor.relpath(editorPath)))
 }
+
 func (editor *updateEditor) rememberLink(name string, info *Info) {
 	editor.original[name] = nodeRow{reposPath: info.RepositoryPath, revision: info.Revision}
 	if editor.options.SwitchURL == "" && info.OperationDepth == 0 && info.RepositoryPath != editor.repositoryPath(name) {
@@ -594,9 +596,9 @@ func (editor *updateEditor) materializeCopyDirectory(ctx context.Context, editor
 	return root, nil
 }
 
-func (database *Database) repositoryPathForAnchor(anchor string) string {
+func (database *Database) repositoryPathForAnchor(ctx context.Context, anchor string) string {
 	var repositoryPath string
-	_ = database.sql.QueryRow(`SELECT COALESCE(repos_path, '') FROM NODES_CURRENT WHERE wc_id = ? AND local_relpath = ?`, database.wcID, anchor).Scan(&repositoryPath)
+	_ = database.sql.QueryRowContext(ctx, `SELECT COALESCE(repos_path, '') FROM NODES_CURRENT WHERE wc_id = ? AND local_relpath = ?`, database.wcID, anchor).Scan(&repositoryPath)
 	return repositoryPath
 }
 
@@ -858,7 +860,7 @@ func (editor *updateEditor) adoptAdd(ctx context.Context, info *Info, kind svn.N
 		return false, nil
 	}
 	st, err := os.Lstat(info.Path)
-	if err != nil || !(st.IsDir() && kind == svn.NodeDir || st.Mode().IsRegular() && kind == svn.NodeFile) {
+	if err != nil || (!st.IsDir() || kind != svn.NodeDir) && (!st.Mode().IsRegular() || kind != svn.NodeFile) {
 		return false, nil
 	}
 	_, err = editor.database.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=? AND op_depth>0", editor.database.wcID, info.RelativePath, info.OperationDepth)

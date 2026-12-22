@@ -11,7 +11,7 @@ import (
 func TestRevisionPermissions(t *testing.T) {
 	ctx := t.Context()
 	f := concurrentRepo(t)
-	for i, mode := range []os.FileMode{0660, 0440} {
+	for i, mode := range []os.FileMode{0o660, 0o440} {
 		base := svn.Revnum(i)
 		name := f.unpackedRevisionPath(base)
 		if err := os.Chmod(name, mode); err != nil {
@@ -52,8 +52,8 @@ func TestCommitPublication(t *testing.T) {
 			failure := errors.New("current directory sync")
 			if phase == "before" {
 				// Prevent the revision properties from being renamed into place.
-				if err := os.MkdirAll(f.unpackedRevpropPath(1), 0755); err != nil {
-					t.Fatal(err)
+				if mkdirErr := os.MkdirAll(f.unpackedRevpropPath(1), 0o750); mkdirErr != nil {
+					t.Fatal(mkdirErr)
 				}
 			} else {
 				want, head = 1, 1

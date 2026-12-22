@@ -9,8 +9,10 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-type userKey struct{}
-type lockKey struct{}
+type (
+	userKey struct{}
+	lockKey struct{}
+)
 
 // LockTarget carries DAV lock metadata through the repository hooks to FSFS.
 type LockTarget struct {
@@ -21,6 +23,7 @@ type LockTarget struct {
 func WithLockTarget(ctx context.Context, t LockTarget) context.Context {
 	return context.WithValue(ctx, lockKey{}, t)
 }
+
 func GetLockTarget(ctx context.Context) (LockTarget, bool) {
 	t, ok := ctx.Value(lockKey{}).(LockTarget)
 	return t, ok

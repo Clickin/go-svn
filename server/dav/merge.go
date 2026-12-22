@@ -70,6 +70,7 @@ func (q *request) tokens(p string, list lockList) (map[string]string, error) {
 	}
 	return tokens, nil
 }
+
 func (q *request) checkLocks(p string, recursive bool) (*svn.Lock, error) {
 	var list lockList
 	if q.r.Method == "DELETE" && q.r.ContentLength != 0 {

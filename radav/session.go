@@ -69,6 +69,7 @@ func (session *Session) legacyAncestor(ctx context.Context) (string, []propRespo
 		u.RawPath = ""
 	}
 }
+
 func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 	ancestor, responses, err := session.legacyAncestor(ctx)
 	if err != nil {
@@ -122,6 +123,7 @@ func (session *Session) Reparent(_ context.Context, rawURL string) error {
 	session.url = rawURL
 	return nil
 }
+
 func (session *Session) RepositoryRoot(context.Context) (string, error) {
 	return session.info.RepositoryRoot, nil
 }
@@ -130,6 +132,7 @@ func (session *Session) HasCapability(_ context.Context, capability ra.Capabilit
 	// libsvn_ra_serf/options.c:701: both commit protocols accept revprops.
 	return capability == ra.CapabilityCommitRevprops || session.info.Capabilities[capability], nil
 }
+
 func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) {
 	if !session.info.Youngest.IsValid() {
 		return session.legacyLatestRevision(ctx)
@@ -143,6 +146,7 @@ func (session *Session) LatestRevision(ctx context.Context) (svn.Revnum, error) 
 	}
 	return info.Youngest, nil
 }
+
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
 	// libsvn_ra_serf/serf.c: serf__rev_proplist. A labelled VCC
 	// PROPFIND returns the baseline's properties, not a checked-in href.
@@ -175,6 +179,7 @@ func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.
 	// discard DAV live metadata, even when authz hides the actual revprops.
 	return versionedProps(successfulProperties(responses[0]))
 }
+
 func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name string) ([]byte, bool, error) {
 	props, err := session.RevProps(ctx, revision)
 	if err != nil {
@@ -183,9 +188,11 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 	value, found := props[name]
 	return value, found, nil
 }
+
 func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	return session.changeRevProp(ctx, revision, name, value, oldValue, dontCare)
 }
+
 func (session *Session) CheckPath(ctx context.Context, name string, revision svn.Revnum) (svn.NodeKind, error) {
 	entry, err := session.Stat(ctx, name, revision)
 	if err == nil && entry == nil {
@@ -196,6 +203,7 @@ func (session *Session) CheckPath(ctx context.Context, name string, revision svn
 	}
 	return entry.Kind, nil
 }
+
 func (session *Session) Stat(ctx context.Context, name string, revision svn.Revnum) (*svn.Dirent, error) {
 	resource, _, err := session.revisionURL(ctx, revision, name)
 	if err != nil {
@@ -214,6 +222,7 @@ func (session *Session) Stat(ctx context.Context, name string, revision svn.Revn
 	}
 	return direntFromProperties(path.Base(strings.TrimSuffix(name, "/")), successfulProperties(responses[0]))
 }
+
 func (session *Session) GetDir(ctx context.Context, name string, revision svn.Revnum, fields svn.DirentFields) ([]svn.Dirent, svn.Revnum, svn.Props, error) {
 	resource, resolved, err := session.revisionURL(ctx, revision, name)
 	if err != nil {
@@ -247,6 +256,7 @@ func (session *Session) GetDir(ctx context.Context, name string, revision svn.Re
 	sortDirents(entries)
 	return entries, resolved, props, nil
 }
+
 func (session *Session) List(ctx context.Context, name string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
 	if depth == svn.DepthEmpty {
 		return nil
@@ -276,12 +286,15 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 	}
 	return walk(name)
 }
+
 func (session *Session) GetCommitEditor(_ context.Context, revprops svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
 	return session.startCommit(revprops, lockTokens, keepLocks, callback)
 }
+
 func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
 	return session.lock(ctx, pathRevisions, comment, steal, callback)
 }
+
 func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
 	return session.unlock(ctx, pathTokens, breakLock, callback)
 }

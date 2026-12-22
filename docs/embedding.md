@@ -56,7 +56,12 @@ For `svn://`, providers now receive Apache's `<svn://host:port> server realm`
 returned credentials is also set to the scoped value before saving.
 For compatibility, `Prompt.Simple` and `Prompt.AllowPlaintext` still receive
 the **bare** server realm, unlike Apache's scoped prompts. Do not use that
-argument alone as a cache key. DAV and tunnel authentication are unchanged.
+argument alone as a cache key. DAV and tunnel authentication are unchanged. For `svn+ssh://`, `rasvn` uses a
+built-in pure-Go SSHv2 transport (`!gosvn_no_ssh`) by default—verifying host
+keys against `known_hosts` and `auth.SSHServerTrust` (failing closed on unknown
+keys unless `Prompt.SSHServerTrust` accepts, and always failing closed on key
+mismatches)—unless `$SVN_SSH`, `[tunnels] ssh` (other than `builtin`), or
+`Callbacks.Tunnel` (such as `rasvn.NewSSHTunnel(...)`) overrides it.
 
 ## Concurrency and cancellation
 

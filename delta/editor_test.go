@@ -54,13 +54,16 @@ func TestComposeDrivesEveryEditor(t *testing.T) {
 	}
 }
 
-type countingEditor struct{ calls int }
-type countingDir struct{ owner *countingEditor }
+type (
+	countingEditor struct{ calls int }
+	countingDir    struct{ owner *countingEditor }
+)
 
 func (editor *countingEditor) SetTargetRevision(context.Context, svn.Revnum) error {
 	editor.calls++
 	return nil
 }
+
 func (editor *countingEditor) OpenRoot(context.Context, svn.Revnum) (DirEditor, error) {
 	editor.calls++
 	return &countingDir{owner: editor}, nil
@@ -71,30 +74,37 @@ func (directory *countingDir) DeleteEntry(context.Context, string, svn.Revnum) e
 	directory.owner.calls++
 	return nil
 }
+
 func (directory *countingDir) AddDirectory(context.Context, string, *CopySource) (DirEditor, error) {
 	directory.owner.calls++
 	return directory, nil
 }
+
 func (directory *countingDir) OpenDirectory(context.Context, string, svn.Revnum) (DirEditor, error) {
 	directory.owner.calls++
 	return directory, nil
 }
+
 func (directory *countingDir) ChangeProp(context.Context, string, []byte) error {
 	directory.owner.calls++
 	return nil
 }
+
 func (directory *countingDir) AbsentDirectory(context.Context, string) error {
 	directory.owner.calls++
 	return nil
 }
+
 func (directory *countingDir) AddFile(context.Context, string, *CopySource) (FileEditor, error) {
 	directory.owner.calls++
 	return noopFile{}, nil
 }
+
 func (directory *countingDir) OpenFile(context.Context, string, svn.Revnum) (FileEditor, error) {
 	directory.owner.calls++
 	return noopFile{}, nil
 }
+
 func (directory *countingDir) AbsentFile(context.Context, string) error {
 	directory.owner.calls++
 	return nil

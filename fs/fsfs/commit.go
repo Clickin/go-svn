@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/md5"
-
 	"fmt"
 	"maps"
 	"os"
@@ -171,7 +170,7 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 		}
 		delete(properties, "svn:client-date")
 		revpropPath := transaction.filesystem.unpackedRevpropPath(next)
-		if err := os.MkdirAll(filepath.Dir(revpropPath), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(revpropPath), 0o750); err != nil {
 			return err
 		}
 		if err := writeHashAtomic(revpropPath, properties); err != nil {

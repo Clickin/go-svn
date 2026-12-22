@@ -7,11 +7,13 @@ type token struct {
 	line int
 	key  string
 }
-type point struct{ x, y int }
-type snake struct {
-	point
-	middle point
-}
+type (
+	point struct{ x, y int }
+	snake struct {
+		point
+		middle point
+	}
+)
 
 // Wu-Manber-Myers, with the fp order and tie rule of lcs.c:110-123,340-351.
 // Carry the first point crossing the midpoint instead of retaining all paths.

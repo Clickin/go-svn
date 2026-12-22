@@ -143,7 +143,7 @@ func (d *DiskProvider) List(ctx context.Context) ([]CacheEntry, error) {
 
 // Walk visits validated disk records. Values may include plaintext secrets.
 func (d *DiskProvider) Walk(ctx context.Context, visit func(Kind, string, svn.Props) error) error {
-	for _, kind := range []Kind{Simple, Username, SSLServerTrust, SSLClientCert, SSLClientCertPassword} {
+	for _, kind := range []Kind{Simple, Username, SSLServerTrust, SSHServerTrust, SSLClientCert, SSLClientCertPassword} {
 		dir := filepath.Join(d.Directory, string(kind))
 		entries, err := os.ReadDir(dir)
 		if errors.Is(err, os.ErrNotExist) {

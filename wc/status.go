@@ -263,6 +263,7 @@ func (directory *statusDir) DeleteEntry(_ context.Context, name string, _ svn.Re
 	directory.editor.mark(name, svn.NodeUnknown, StatusDeleted)
 	return nil
 }
+
 func (directory *statusDir) AddDirectory(_ context.Context, name string, _ *delta.CopySource) (delta.DirEditor, error) {
 	if err := validateEditorPath(name); err != nil {
 		return nil, err
@@ -270,6 +271,7 @@ func (directory *statusDir) AddDirectory(_ context.Context, name string, _ *delt
 	directory.editor.mark(name, svn.NodeDir, StatusAdded)
 	return &statusDir{editor: directory.editor, path: name}, nil
 }
+
 func (directory *statusDir) OpenDirectory(_ context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
 	if err := validateEditorPath(name); err != nil {
 		return nil, err
@@ -293,6 +295,7 @@ func (directory *statusDir) AddFile(_ context.Context, name string, _ *delta.Cop
 	directory.editor.mark(name, svn.NodeFile, StatusAdded)
 	return &statusFile{editor: directory.editor, path: name}, nil
 }
+
 func (directory *statusDir) OpenFile(_ context.Context, name string, _ svn.Revnum) (delta.FileEditor, error) {
 	if err := validateEditorPath(name); err != nil {
 		return nil, err
@@ -311,6 +314,7 @@ func (file *statusFile) ApplyTextDelta(context.Context, *svn.Checksum) (delta.Wi
 	file.editor.mark(file.path, svn.NodeFile, StatusModified).RepositoryTextStatus = StatusModified
 	return delta.WindowHandlerFunc(func(*delta.Window) error { return nil }), nil
 }
+
 func (file *statusFile) ChangeProp(_ context.Context, name string, _ []byte) error {
 	if !svn.IsRegularProp(name) {
 		return nil
@@ -432,10 +436,12 @@ func (database *Database) addConflictVictims(ctx context.Context, target string,
 		if statuses[rel] != nil {
 			item = StatusUnversioned
 		}
-		statuses[rel] = &Status{Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel,
+		statuses[rel] = &Status{
+			Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel,
 			Kind: svn.NodeNone, Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum,
 			NodeStatus: item, TextStatus: StatusNone, PropertyStatus: StatusNone, RepositoryStatus: StatusNone,
-			Conflict: c, TreeConflicted: true, Conflicted: true}
+			Conflict: c, TreeConflicted: true, Conflicted: true,
+		}
 	}
 	return nil
 }

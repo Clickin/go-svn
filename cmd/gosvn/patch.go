@@ -40,6 +40,7 @@ func (cmd *command) patch(ctx context.Context, args []string) error {
 	}
 	return err
 }
+
 func (cmd *command) patchNotify(n notify.Notify) {
 	path := displayPath(n.Path)
 	switch n.Action {

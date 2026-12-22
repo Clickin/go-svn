@@ -281,7 +281,16 @@ func (driver *editorDriver) applyTextDelta(ctx context.Context, params []Item) e
 	stream := &deltaStream{writer: writer, done: make(chan error, 1)}
 	driver.deltas[token] = stream
 	go func() {
-		windows, err := delta.NewSvndiffReader(reader)
+		var err error
+		defer func() {
+			if recover() != nil {
+				err = errors.New("rasvn: textdelta handler panic")
+			}
+			_ = reader.CloseWithError(err)
+			stream.done <- err
+		}()
+		windows, openErr := delta.NewSvndiffReader(reader)
+		err = openErr
 		if err == nil {
 			for {
 				window, readErr := windows.NextWindow()
@@ -300,8 +309,6 @@ func (driver *editorDriver) applyTextDelta(ctx context.Context, params []Item) e
 		if err == nil {
 			err = handler.Close()
 		}
-		_ = reader.CloseWithError(err)
-		stream.done <- err
 	}()
 	return nil
 }

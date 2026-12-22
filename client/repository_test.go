@@ -37,7 +37,7 @@ func TestCrossWorkingCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(src, "f")
-	if err := os.WriteFile(file, []byte("local"), 0644); err != nil {
+	if err := os.WriteFile(file, []byte("local"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Copy(ctx, src, filepath.Join(dst, "copy")); err != nil {
@@ -75,7 +75,7 @@ func commitRepositoryRoot(t *testing.T, c *client.Client, rootURL string) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(wcPath, "file")
-	if err := os.WriteFile(file, []byte("test"), 0644); err != nil {
+	if err := os.WriteFile(file, []byte("test"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Add(ctx, file, wc.AddOptions{}); err != nil {
@@ -94,8 +94,8 @@ func TestCopyFromRepository(t *testing.T) {
 	}
 	c := client.New(nil)
 	src := t.TempDir()
-	if err := os.WriteFile(filepath.Join(src, "file"), []byte("original"), 0644); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(filepath.Join(src, "file"), []byte("original"), 0o644); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	log := svn.Props{props.Log: []byte("copy")}
 	if _, err := c.Import(ctx, src, repo.URL(), "src", client.ImportOptions{Depth: svn.DepthInfinity, RevisionProperties: log}); err != nil {
@@ -135,8 +135,8 @@ func TestCopyFromRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
-	if err := os.WriteFile(child, []byte("changed"), 0644); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(child, []byte("changed"), 0o644); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	if _, err := c.Commit(ctx, root, wc.CommitOptions{Depth: svn.DepthInfinity, RevisionProperties: log}); err != nil {
 		t.Fatal(err)
@@ -172,21 +172,21 @@ func TestCommitTargets(t *testing.T) {
 	}
 	a, b, other := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "other")
 	for _, name := range []string{a, b, other} {
-		if err := os.WriteFile(name, nil, 0644); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(name, nil, 0o644); writeErr != nil {
+			t.Fatal(writeErr)
 		}
-		if err := c.Add(ctx, name, wc.AddOptions{}); err != nil {
-			t.Fatal(err)
+		if addErr := c.Add(ctx, name, wc.AddOptions{}); addErr != nil {
+			t.Fatal(addErr)
 		}
 	}
 	opts := wc.CommitOptions{Depth: svn.DepthInfinity, RevisionProperties: svn.Props{props.Log: []byte("two targets")}}
-	if _, err := c.CommitTargets(ctx, []string{a, filepath.Join(root, "unknown")}, opts); err == nil {
+	if _, commitErr := c.CommitTargets(ctx, []string{a, filepath.Join(root, "unknown")}, opts); commitErr == nil {
 		t.Fatal("accepted an unversioned target")
 	}
 	opts.Notify = func(n notify.Notify) {
 		if n.Action == notify.ActionCommitCompleted {
-			if err := os.WriteFile(a, []byte("later"), 0644); err != nil {
-				t.Fatal(err)
+			if writeErr := os.WriteFile(a, []byte("later"), 0o644); writeErr != nil {
+				t.Fatal(writeErr)
 			}
 		}
 	}

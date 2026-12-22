@@ -104,6 +104,7 @@ func TestDiskProviderRoundTrip(t *testing.T) {
 		{Kind: Simple, Realm: "<https://example.com:443> repo", Username: "alice", Password: "secret"},
 		{Kind: Username, Realm: "realm", Username: "bob"},
 		{Kind: SSLServerTrust, Realm: "ssl", Certificate: "BASE64", Failures: 13},
+		{Kind: SSHServerTrust, Realm: "<svn+ssh://example.com:22>", Certificate: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA"},
 	}
 	for _, want := range tests {
 		if err := provider.Save(ctx, want); err != nil {
@@ -133,8 +134,8 @@ func TestWalkCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(filepath.Dir(name), CacheKey("wrong")), data, 0600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(filepath.Join(filepath.Dir(name), CacheKey("wrong")), data, 0o600); writeErr != nil { //nolint:gosec // test cache directory under t.TempDir()
+		t.Fatal(writeErr)
 	}
 	count := 0
 	err = provider.Walk(t.Context(), func(kind Kind, realm string, p svn.Props) error {

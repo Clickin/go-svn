@@ -2,7 +2,6 @@ package repos
 
 import (
 	"context"
-
 	"errors"
 	"fmt"
 	"maps"
@@ -152,7 +151,9 @@ func (repository *Repository) changeLocks(ctx context.Context, targets []lockTar
 	if paths.Len() == 0 {
 		return callbackErr
 	}
-	_, err := repository.RunHook(ctx, "post-"+action, []string{repository.path, user}, []byte(paths.String()))
+	postCtx, cancelPost := postHookContext(ctx)
+	defer cancelPost()
+	_, err := repository.RunHook(postCtx, "post-"+action, []string{repository.path, user}, []byte(paths.String()))
 	if err == nil {
 		return callbackErr
 	}

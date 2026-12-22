@@ -17,8 +17,10 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const hello = "( 2 ( edit-pipeline ) 12:svn://h/repo ) "
-const private = "anon-access = none\npassword-db = passwd\n"
+const (
+	hello   = "( 2 ( edit-pipeline ) 12:svn://h/repo ) "
+	private = "anon-access = none\npassword-db = passwd\n"
+)
 
 func TestCRAMClient(t *testing.T) {
 	s := newServer(t)

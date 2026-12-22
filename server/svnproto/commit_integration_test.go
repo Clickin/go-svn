@@ -42,7 +42,7 @@ func commitRun(t *testing.T, dir, stdin, tool string, args ...string) string {
 
 func commitWrite(t *testing.T, name, data string) {
 	t.Helper()
-	if err := os.WriteFile(name, []byte(data), 0700); err != nil {
+	if err := os.WriteFile(name, []byte(data), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }

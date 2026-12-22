@@ -193,6 +193,7 @@ func (e *diffEditor) temp() (*os.File, error) {
 	}
 	return f, err
 }
+
 func (e *diffEditor) release(f *os.File) {
 	if f != nil {
 		_ = f.Close()
@@ -200,6 +201,7 @@ func (e *diffEditor) release(f *os.File) {
 		delete(e.files, f)
 	}
 }
+
 func (e *diffEditor) cleanup() {
 	for f := range e.files {
 		e.release(f)
@@ -236,13 +238,15 @@ type diffItem struct {
 	changes  svn.Props
 	copyFrom *delta.CopySource
 }
-type diffDir struct{ diffItem }
-type diffFile struct {
-	diffItem
-	changed        bool
-	source, result *os.File
-	props          svn.Props
-}
+type (
+	diffDir  struct{ diffItem }
+	diffFile struct {
+		diffItem
+		changed        bool
+		source, result *os.File
+		props          svn.Props
+	}
+)
 
 func (d *diffDir) OpenDirectory(ctx context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
 	if d.e.merge != nil && d.e.directory {
@@ -253,6 +257,7 @@ func (d *diffDir) OpenDirectory(ctx context.Context, name string, _ svn.Revnum) 
 	}
 	return &diffDir{diffItem{e: d.e, name: name}}, nil
 }
+
 func (d *diffDir) AddDirectory(ctx context.Context, name string, c *delta.CopySource) (delta.DirEditor, error) {
 	// Create parents before the editor visits children; properties arrive at Close.
 	if d.e.merge != nil {
@@ -262,21 +267,26 @@ func (d *diffDir) AddDirectory(ctx context.Context, name string, c *delta.CopySo
 	}
 	return &diffDir{diffItem{e: d.e, name: name, added: true, copyFrom: c}}, nil
 }
+
 func (d *diffDir) OpenFile(_ context.Context, name string, _ svn.Revnum) (delta.FileEditor, error) {
 	return &diffFile{diffItem: diffItem{e: d.e, name: name}}, nil
 }
+
 func (d *diffDir) AddFile(_ context.Context, name string, c *delta.CopySource) (delta.FileEditor, error) {
 	return &diffFile{diffItem: diffItem{e: d.e, name: name, added: true, copyFrom: c}}, nil
 }
+
 func (d *diffDir) AbsentFile(ctx context.Context, name string) error {
 	return d.AbsentDirectory(ctx, name)
 }
+
 func (d *diffDir) AbsentDirectory(ctx context.Context, name string) error {
 	if m := d.e.merge; m != nil && d.e.directory {
 		return m.node(ctx, name, diffNode{}, diffNode{})
 	}
 	return nil
 }
+
 func (n *diffItem) ChangeProp(_ context.Context, key string, v []byte) error {
 	if svn.IsRegularProp(key) {
 		if n.changes == nil {
@@ -286,12 +296,14 @@ func (n *diffItem) ChangeProp(_ context.Context, key string, v []byte) error {
 	}
 	return nil
 }
+
 func (n *diffItem) basePath() (string, svn.Revnum) {
 	if n.copyFrom != nil {
 		return strings.TrimPrefix(n.copyFrom.Path, "/"), n.copyFrom.Rev
 	}
 	return path.Join(n.e.anchor, n.name), n.e.r1
 }
+
 func (n *diffItem) finish(ctx context.Context, kind svn.NodeKind, p svn.Props, old, next []byte, changed bool) error {
 	if n.e.wc == nil && !n.added && !changed && len(n.changes) == 0 {
 		return nil
@@ -322,6 +334,7 @@ func (n *diffItem) finish(ctx context.Context, kind svn.NodeKind, p svn.Props, o
 	}
 	return n.e.emit(ctx, n.name, before, after, changed)
 }
+
 func (d *diffDir) Close(ctx context.Context) error {
 	if d.e.wc != nil {
 		if err := d.e.localChildren(ctx, d.name); err != nil {
@@ -354,6 +367,7 @@ func (d *diffDir) Close(ctx context.Context) error {
 	}
 	return d.finish(ctx, svn.NodeDir, p, nil, nil, false)
 }
+
 func (f *diffFile) load(ctx context.Context, w io.Writer) error {
 	if f.added && f.copyFrom == nil {
 		return nil
@@ -368,6 +382,7 @@ func (f *diffFile) load(ctx context.Context, w io.Writer) error {
 	f.props = p
 	return err
 }
+
 func (f *diffFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
 	f.changed = true
 	if !f.e.text {
@@ -412,6 +427,7 @@ func (f *diffFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delt
 		return err
 	}), nil
 }
+
 func readDiffFile(file *os.File, sum *svn.Checksum) ([]byte, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return nil, err
@@ -425,6 +441,7 @@ func readDiffFile(file *os.File, sum *svn.Checksum) ([]byte, error) {
 	}
 	return data, nil
 }
+
 func (f *diffFile) Close(ctx context.Context, sum *svn.Checksum) error {
 	defer f.e.release(f.source)
 	defer f.e.release(f.result)
@@ -452,6 +469,7 @@ func (f *diffFile) Close(ctx context.Context, sum *svn.Checksum) error {
 	}
 	return f.finish(ctx, svn.NodeFile, f.props, old, next, f.changed)
 }
+
 func (d *diffDir) DeleteEntry(ctx context.Context, name string, _ svn.Revnum) error {
 	if d.e.wc != nil {
 		d.e.wc.deleted[name] = true
@@ -470,6 +488,7 @@ func (d *diffDir) DeleteEntry(ctx context.Context, name string, _ svn.Revnum) er
 	}
 	return d.e.deleted(ctx, name, kind, depth)
 }
+
 func (e *diffEditor) deleted(ctx context.Context, name string, kind svn.NodeKind, depth svn.Depth) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -517,6 +536,7 @@ func (e *diffEditor) deleted(ctx context.Context, name string, kind svn.NodeKind
 	}
 	return e.emit(ctx, name, node, diffNode{}, true)
 }
+
 func (e *diffEditor) emit(ctx context.Context, name string, a, b diffNode, changed bool) error {
 	if err := ctx.Err(); err != nil {
 		return err

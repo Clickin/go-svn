@@ -14,7 +14,6 @@ import (
 
 	"github.com/otuschhoff/go-svn/internal/diff"
 	internaldiff3 "github.com/otuschhoff/go-svn/internal/diff3"
-
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
@@ -147,7 +146,7 @@ func (client *Client) mergeRange(ctx context.Context, database *wc.Database, lef
 			return nil, err
 		}
 		if t.Revision.Kind == svn.RevisionUnspecified {
-			_, t.Revision, err = splitPegTarget(value)
+			_, t.Revision, err = SplitPegTarget(value)
 			if err != nil {
 				return nil, err
 			}
@@ -707,11 +706,11 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 			}
 			if after.kind == svn.NodeDir {
 				if !existingDir {
-					err = os.Mkdir(local, 0755)
+					err = os.Mkdir(local, 0o755) //nolint:gosec // working-copy directory respects user umask
 				}
 			} else {
 				var f *os.File
-				f, err = os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+				f, err = os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644) //nolint:gosec // working-copy merged file respects umask
 				if err == nil {
 					_, err = f.Write(after.content)
 					if closeErr := f.Close(); err == nil {
@@ -995,7 +994,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 						return err
 					}
 				}
-			} else if err := os.WriteFile(local, merged.Contents, 0644); err != nil {
+			} else if err := os.WriteFile(local, merged.Contents, 0o644); err != nil { //nolint:gosec // working-copy merged file respects user umask
 				return err
 			}
 		}
@@ -1028,7 +1027,7 @@ func (m *mergeDriver) node(ctx context.Context, name string, before, after diffN
 				return err
 			}
 			if !bytes.Equal(mine, translated) {
-				if err := os.WriteFile(local, translated, 0644); err != nil {
+				if err := os.WriteFile(local, translated, 0o644); err != nil { //nolint:gosec // working-copy merged file respects user umask
 					return err
 				}
 			}

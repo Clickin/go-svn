@@ -48,7 +48,7 @@ func reportFixture(t *testing.T, user string) (string, string) {
 alice = r
 [repo:/branch/sub]
 * =
-`), 0600); err != nil {
+`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -58,7 +58,7 @@ alice = r
 // Adapted from ra/ralocal/report_integration_test.go, with a nested subtree and multi-window file.
 func buildReportTree(t *testing.T, base, dir string) {
 	for name, contents := range map[string]string{"a": "first\n", "b": "second\n", "link": "link f"} {
-		if err := os.WriteFile(filepath.Join(base, name), []byte(contents), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(base, name), []byte(contents), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -73,7 +73,7 @@ func buildReportTree(t *testing.T, base, dir string) {
 			t.Fatalf("%v: %s", err, out)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(base, "large"), bytes.Repeat([]byte("0123456789\x00"), 120000), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(base, "large"), bytes.Repeat([]byte("0123456789\x00"), 120000), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	commit("mkdir", "trunk", "mkdir", "trunk/sub", "put", "a", "trunk/sub/nested", "put", "a", "trunk/f", "put", "a", "trunk/gone", "put", "link", "trunk/link", "propset", "svn:special", "*", "trunk/link")
@@ -366,10 +366,12 @@ type traceFile struct {
 func (e *reportTrace) log(format string, args ...any) {
 	e.calls = append(e.calls, fmt.Sprintf(format, args...))
 }
+
 func (e *reportTrace) SetTargetRevision(_ context.Context, r svn.Revnum) error {
 	e.log("target %d", r)
 	return nil
 }
+
 func (e *reportTrace) OpenRoot(_ context.Context, r svn.Revnum) (delta.DirEditor, error) {
 	e.log("root %d", r)
 	return &traceDir{e, ""}, nil
@@ -380,30 +382,37 @@ func (d *traceDir) DeleteEntry(_ context.Context, p string, r svn.Revnum) error 
 	d.log("delete %q %d", p, r)
 	return nil
 }
+
 func (d *traceDir) AddDirectory(_ context.Context, p string, c *delta.CopySource) (delta.DirEditor, error) {
 	d.log("add-dir %q %+v", p, c)
 	return &traceDir{d.reportTrace, p}, nil
 }
+
 func (d *traceDir) OpenDirectory(_ context.Context, p string, r svn.Revnum) (delta.DirEditor, error) {
 	d.log("open-dir %q %d", p, r)
 	return &traceDir{d.reportTrace, p}, nil
 }
+
 func (d *traceDir) AbsentDirectory(_ context.Context, p string) error {
 	d.log("absent-dir %q", p)
 	return nil
 }
+
 func (d *traceDir) AbsentFile(_ context.Context, p string) error {
 	d.log("absent-file %q", p)
 	return nil
 }
+
 func (d *traceDir) AddFile(_ context.Context, p string, c *delta.CopySource) (delta.FileEditor, error) {
 	d.log("add-file %q %+v", p, c)
 	return &traceFile{d.reportTrace, p}, nil
 }
+
 func (d *traceDir) OpenFile(_ context.Context, p string, r svn.Revnum) (delta.FileEditor, error) {
 	d.log("open-file %q %d", p, r)
 	return &traceFile{d.reportTrace, p}, nil
 }
+
 func (d *traceDir) ChangeProp(_ context.Context, k string, v []byte) error {
 	d.log("dir-prop %q %q %q nil=%t", d.name, k, v, v == nil)
 	return nil
@@ -413,10 +422,12 @@ func (f *traceFile) ChangeProp(_ context.Context, k string, v []byte) error {
 	f.log("file-prop %q %q %q nil=%t", f.name, k, v, v == nil)
 	return nil
 }
+
 func (f *traceFile) Close(_ context.Context, sum *svn.Checksum) error {
 	f.log("close-file %q %v", f.name, sum)
 	return nil
 }
+
 func (f *traceFile) ApplyTextDelta(_ context.Context, sum *svn.Checksum) (delta.WindowHandler, error) {
 	f.log("apply %q %v", f.name, sum)
 	var source []byte

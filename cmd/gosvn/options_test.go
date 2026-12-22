@@ -52,6 +52,7 @@ func TestPartialWCCopy(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
 func TestCleanupMissingTarget(t *testing.T) {
 	t.Chdir(t.TempDir())
 	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
@@ -64,6 +65,7 @@ func TestCleanupMissingTarget(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
 func TestRemoteExternalOverlap(t *testing.T) {
 	t.Chdir(t.TempDir())
 	create := func() string {
@@ -87,6 +89,7 @@ func TestRemoteExternalOverlap(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
 func TestSubtreeSyncGap(t *testing.T) {
 	t.Chdir(t.TempDir())
 	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
@@ -111,6 +114,7 @@ func TestSubtreeSyncGap(t *testing.T) {
 		t.Fatal(out.String())
 	}
 }
+
 func TestMergeDeleteReplacement(t *testing.T) {
 	t.Chdir(t.TempDir())
 	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
@@ -123,7 +127,7 @@ func TestMergeDeleteReplacement(t *testing.T) {
 	runCLI(t, "cp", r.URL()+"/a", r.URL()+"/b", "-mbranch")
 	runCLI(t, "up", "w")
 	runCLI(t, "rm", "w/b/d")
-	if err := os.WriteFile("w/b/d", []byte("new"), 0644); err != nil {
+	if err := os.WriteFile("w/b/d", []byte("new"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "add", "w/b/d")
@@ -138,6 +142,7 @@ func TestMergeDeleteReplacement(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
 func TestReplayMovedObstructions(t *testing.T) {
 	t.Chdir(t.TempDir())
 	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
@@ -166,6 +171,7 @@ func TestReplayMovedObstructions(t *testing.T) {
 		}
 	}
 }
+
 func TestInteractiveIncomingMove(t *testing.T) {
 	t.Chdir(t.TempDir())
 	r, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
@@ -175,7 +181,7 @@ func TestInteractiveIncomingMove(t *testing.T) {
 	runCLI(t, "co", r.URL(), "w")
 	runCLI(t, "mkdir", "w/a", "w/a/d")
 	write := func(name, text string) {
-		if err := os.WriteFile(name, []byte(text), 0644); err != nil {
+		if err := os.WriteFile(name, []byte(text), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -197,6 +203,7 @@ func TestInteractiveIncomingMove(t *testing.T) {
 		t.Fatal(string(data), err, out.String())
 	}
 }
+
 func TestWorkingCopyVersions(t *testing.T) {
 	t.Chdir(t.TempDir())
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
@@ -207,7 +214,7 @@ func TestWorkingCopyVersions(t *testing.T) {
 	runCLI(t, "co", url, "src")
 	write := func(t *testing.T, name, value string) {
 		t.Helper()
-		if err := os.WriteFile(name, []byte(value), 0644); err != nil {
+		if err := os.WriteFile(name, []byte(value), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -361,7 +368,7 @@ func TestRepositoryTargetsAndMoves(t *testing.T) {
 		}
 	})
 	runCLI(t, "co", b, "wc")
-	if err := os.MkdirAll("wc/d/child", 0755); err != nil {
+	if err := os.MkdirAll("wc/d/child", 0o755); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "mkdir", "--parents", "wc/d")
@@ -369,7 +376,7 @@ func TestRepositoryTargetsAndMoves(t *testing.T) {
 		t.Error(got)
 	}
 	runCLI(t, "mkdir", "wc/sub")
-	if err := os.WriteFile("wc/file", []byte("original"), 0644); err != nil {
+	if err := os.WriteFile("wc/file", []byte("original"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "add", "wc/file")
@@ -400,7 +407,7 @@ func TestImplicitFileMergeAndPegExport(t *testing.T) {
 	t.Chdir("wc")
 	runCLI(t, "mkdir", "a", "b")
 	for p, v := range map[string]string{"f": "old", "a/f": "old", "b/f": "new"} {
-		if err := os.WriteFile(p, []byte(v), 0644); err != nil {
+		if err := os.WriteFile(p, []byte(v), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		runCLI(t, "add", p)
@@ -471,7 +478,7 @@ func TestMergeChangedEOL(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCLI(t, "co", repo.URL(), "wc")
-	if err := os.WriteFile("wc/f", []byte("original\n"), 0644); err != nil {
+	if err := os.WriteFile("wc/f", []byte("original\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "add", "wc/f")
@@ -479,7 +486,7 @@ func TestMergeChangedEOL(t *testing.T) {
 	runCLI(t, "co", repo.URL(), "other")
 	runCLI(t, "ps", "svn:eol-style", "CRLF", "wc/f")
 	runCLI(t, "ci", "-meol", "wc")
-	if err := os.WriteFile("other/f", []byte("original\nlocal\n"), 0644); err != nil {
+	if err := os.WriteFile("other/f", []byte("original\nlocal\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "merge", "-c2", repo.URL(), "other")
@@ -496,7 +503,7 @@ func TestFileExternalRefresh(t *testing.T) {
 	}
 	runCLI(t, "co", repo.URL(), "wc")
 	for _, p := range []string{"a", "b"} {
-		if err := os.WriteFile("wc/"+p, []byte(p+"\n"), 0644); err != nil {
+		if err := os.WriteFile("wc/"+p, []byte(p+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		runCLI(t, "add", "wc/"+p)
@@ -504,7 +511,7 @@ func TestFileExternalRefresh(t *testing.T) {
 	runCLI(t, "ps", "svn:externals", "^/a x", "wc")
 	runCLI(t, "ci", "-mseed", "wc")
 	runCLI(t, "up", "wc")
-	if err := os.WriteFile("wc/x", []byte("mine\n"), 0644); err != nil {
+	if err := os.WriteFile("wc/x", []byte("mine\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "mkdir", "-mnext", repo.URL()+"/d")
@@ -554,7 +561,7 @@ func TestCheckoutAndDiffEdges(t *testing.T) {
 	url := repo.URL()
 	runCLI(t, "co", url, "wc")
 	runCLI(t, "mkdir", "wc/d")
-	if err := os.WriteFile("wc/d/f", []byte("a\n"), 0644); err != nil {
+	if err := os.WriteFile("wc/d/f", []byte("a\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "add", "wc/d/f")
@@ -563,7 +570,7 @@ func TestCheckoutAndDiffEdges(t *testing.T) {
 	t.Run("crop", func(t *testing.T) {
 		runCLI(t, "co", url, "crop")
 		for _, p := range []string{"crop/d/f", "crop/untracked"} {
-			if err := os.WriteFile(p, []byte("keep\n"), 0644); err != nil {
+			if err := os.WriteFile(p, []byte("keep\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -591,7 +598,7 @@ func TestCheckoutAndDiffEdges(t *testing.T) {
 		}
 	})
 	t.Run("shadow", func(t *testing.T) {
-		if err := os.MkdirAll("blocked/d", 0755); err != nil {
+		if err := os.MkdirAll("blocked/d", 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if got := runCLI(t, "co", url, "blocked"); !strings.Contains(got, "   A "+filepath.FromSlash("blocked/d/f")) {
@@ -646,8 +653,8 @@ func TestInterruptedUpdateAndAncestry(t *testing.T) {
 	runCLI(t, "co", r.URL(), "wc")
 	runCLI(t, "mkdir", "wc/d")
 	write := func(p, s string) {
-		if err := os.WriteFile(p, []byte(s), 0644); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(p, []byte(s), 0o644); writeErr != nil {
+			t.Fatal(writeErr)
 		}
 	}
 	write("wc/d/f", "first\n")
@@ -665,8 +672,8 @@ func TestInterruptedUpdateAndAncestry(t *testing.T) {
 	if err != nil || len(files) != 1 {
 		t.Fatalf("%v %v", files, err)
 	}
-	if err := os.Chmod(files[0], 0644); err != nil {
-		t.Fatal(err)
+	if chmodErr := os.Chmod(files[0], 0o600); chmodErr != nil {
+		t.Fatal(chmodErr)
 	}
 	write(files[0], "corrupt\n")
 	write("other/d/f", "local\n")
@@ -720,7 +727,7 @@ func TestMoveRevisionGap(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCLI(t, "co", r.URL(), "wc")
-	if err := os.WriteFile("wc/f", []byte("first\n"), 0644); err != nil {
+	if err := os.WriteFile("wc/f", []byte("first\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "add", "wc/f")
@@ -776,7 +783,7 @@ func TestReplacedSubtree(t *testing.T) {
 	runCLI(t, "co", r.URL(), "wc")
 	runCLI(t, "mkdir", "wc/d", "wc/d/a")
 	for _, p := range []string{"wc/d/a/f", "wc/d/a/g"} {
-		if err := os.WriteFile(p, []byte("one\n"), 0644); err != nil {
+		if err := os.WriteFile(p, []byte("one\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		runCLI(t, "add", p)
@@ -808,7 +815,7 @@ func TestUpdateExternalConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	tool := filepath.Join(t.TempDir(), "tool")
-	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho edited >> \"\u0024{4:-\u00241}\"\nexit 1\n"), 0700); err != nil {
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho edited >> \"\u0024{4:-\u00241}\"\nexit 1\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("SVN_EDITOR", "unused-editor")
@@ -816,7 +823,7 @@ func TestUpdateExternalConflict(t *testing.T) {
 	runCLI(t, "co", r.URL(), "wc")
 	const f = "wc/p; i"
 	write := func(p, v string) {
-		if err := os.WriteFile(p, []byte(v+"\n"), 0644); err != nil {
+		if err := os.WriteFile(p, []byte(v+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -827,7 +834,7 @@ func TestUpdateExternalConflict(t *testing.T) {
 	runCLI(t, "ci", "-mchange", "wc")
 	t.Run("diff tools", func(t *testing.T) {
 		diff := filepath.Join(t.TempDir(), "diff tool")
-		if err := os.WriteFile(diff, []byte("#!/bin/sh\necho external-result\n"), 0700); err != nil {
+		if err := os.WriteFile(diff, []byte("#!/bin/sh\necho external-result\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		if out := runCLI(t, "log", "--diff", "--diff-cmd", diff, "-r2", r.URL()); !strings.Contains(out, "external-result") {
@@ -974,7 +981,7 @@ func TestMovedOutOfDeletedTree(t *testing.T) {
 			runCLI(t, "revert", "-R", "dir/d")
 		}
 		if w == "wc" {
-			if err := os.WriteFile("wc/d", []byte("replacement"), 0644); err != nil {
+			if err := os.WriteFile("wc/d", []byte("replacement"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			runCLI(t, "add", "wc/d")
@@ -1032,8 +1039,8 @@ func TestCopyMetadataAndExternalDiff(t *testing.T) {
 	}
 	runCLI(t, "co", r.URL(), "wc")
 	runCLI(t, "mkdir", "wc/d", "wc/d/sub")
-	if err := os.WriteFile("wc/d/f", []byte("original\n"), 0644); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile("wc/d/f", []byte("original\n"), 0o644); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	runCLI(t, "add", "wc/d/f")
 	runCLI(t, "ci", "-mseed", "wc")
@@ -1048,7 +1055,7 @@ func TestCopyMetadataAndExternalDiff(t *testing.T) {
 		t.Error(s)
 	}
 	runCLI(t, "rm", "wc/d/sub")
-	if err := os.WriteFile("wc/d/f", []byte("changed\n"), 0644); err != nil {
+	if err := os.WriteFile("wc/d/f", []byte("changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if got := runCLI(t, "cp", "wc/d", r.URL()+"/tag", "-mtag"); !strings.Contains(got, "Deleting copy of") || !strings.Contains(got, "Transmitting file data .done") {
@@ -1057,7 +1064,7 @@ func TestCopyMetadataAndExternalDiff(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		return
 	}
-	if err := os.WriteFile("show", []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 1\n"), 0755); err != nil {
+	if err := os.WriteFile("show", []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	abs, _ := filepath.Abs("wc/d/f")
@@ -1077,7 +1084,7 @@ func TestLocalHistoryAndLockUpdate(t *testing.T) {
 	runCLI(t, "mkdir", "wc/a", "wc/b")
 	runCLI(t, "ps", "p", "old", "wc/a")
 	runCLI(t, "ps", "p", "new", "wc/b")
-	if err := os.WriteFile("wc/a/f", []byte("original\n"), 0644); err != nil {
+	if err := os.WriteFile("wc/a/f", []byte("original\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "add", "wc/a/f")
@@ -1109,7 +1116,7 @@ func TestLocalParity(t *testing.T) {
 	url := r.URL()
 	runCLI(t, "co", url, "wc")
 	runCLI(t, "mkdir", "wc/a", "wc/b", "wc/a/sub")
-	if err := os.WriteFile("wc/a/f", []byte("one\n"), 0644); err != nil {
+	if err := os.WriteFile("wc/a/f", []byte("one\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "add", "wc/a/f")
@@ -1150,7 +1157,7 @@ func TestLocalParity(t *testing.T) {
 		return
 	}
 	for _, op := range []string{"lock", "unlock"} {
-		if err := os.WriteFile(filepath.Join(r.Path(), "hooks", "post-"+op), []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
+		if err := os.WriteFile(filepath.Join(r.Path(), "hooks", "post-"+op), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if out := fail("post-"+op, op, "wc/a/f", "--username=alice", "--non-interactive"); !strings.Contains(out, op+"ed") {
@@ -1205,7 +1212,7 @@ func TestKeywordExportRevert(t *testing.T) {
 	runCLI(t, "co", repo.URL(), "wc")
 	runCLI(t, "mkdir", "wc/sub")
 	write := func(s string) {
-		if err := os.WriteFile("wc/sub/f", []byte(s), 0644); err != nil {
+		if err := os.WriteFile("wc/sub/f", []byte(s), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1248,7 +1255,7 @@ func TestClientParity(t *testing.T) {
 	runCLI(t, "co", url, "wc")
 	write := func(path, s string) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte(s), 0644); err != nil {
+		if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1296,7 +1303,7 @@ func TestClientParity(t *testing.T) {
 		if err := os.Remove("type/a"); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Mkdir("type/a", 0755); err != nil {
+		if err := os.Mkdir("type/a", 0o755); err != nil {
 			t.Fatal(err)
 		}
 		write("type/a/child", "local")
@@ -1408,7 +1415,7 @@ func TestClientParity(t *testing.T) {
 		runCLI(t, "add", "wc/new")
 		runCLI(t, "ps", "svn:needs-lock", "*", "wc/new")
 		st, err := os.Stat("wc/new")
-		if err != nil || st.Mode()&0200 == 0 {
+		if err != nil || st.Mode()&0o200 == 0 {
 			t.Fatalf("mode %v %v", st, err)
 		}
 	})
@@ -1483,7 +1490,7 @@ func TestExternalCommands(t *testing.T) {
 		}
 	})
 	t.Run("unversioned", func(t *testing.T) {
-		if err := os.WriteFile("wc/private", nil, 0644); err != nil {
+		if err := os.WriteFile("wc/private", nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		runCLI(t, "rm", "--force", "wc/private")
@@ -1504,7 +1511,7 @@ func TestUpdateMoveAndConflicts(t *testing.T) {
 	t.Chdir("wc")
 	write := func(p, s string) {
 		t.Helper()
-		if err := os.WriteFile(p, []byte(s), 0644); err != nil {
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1559,7 +1566,7 @@ func TestCommitNotifications(t *testing.T) {
 	runCLI(t, "co", repo.URL(), "wc")
 	t.Chdir("wc")
 	for _, name := range []string{"a", "b"} {
-		if err := os.WriteFile(name, []byte("text"), 0644); err != nil {
+		if err := os.WriteFile(name, []byte("text"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		runCLI(t, "add", name)
@@ -1568,7 +1575,7 @@ func TestCommitNotifications(t *testing.T) {
 		t.Fatal(got)
 	}
 	runCLI(t, "co", repo.URL(), "../stale")
-	if err := os.WriteFile("a", []byte("changed"), 0644); err != nil {
+	if err := os.WriteFile("a", []byte("changed"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	runCLI(t, "rm", "b")
@@ -1604,7 +1611,7 @@ func TestUpdateVictimKinds(t *testing.T) {
 	runCLI(t, "co", repo.URL(), "wc")
 	write := func(name string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join("wc", name), []byte("edit"), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join("wc", name), []byte("edit"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1636,7 +1643,7 @@ func TestSwitchKeywordEdit(t *testing.T) {
 	runCLI(t, "co", url+"/trunk", "wc")
 	write := func(value string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join("wc", "f"), []byte(value), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join("wc", "f"), []byte(value), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1663,7 +1670,7 @@ func TestMovedEditReplay(t *testing.T) {
 	runCLI(t, "mkdir", "wc/dir")
 	write := func(path, value string) {
 		t.Helper()
-		if err := os.WriteFile(path, []byte(value), 0644); err != nil {
+		if err := os.WriteFile(path, []byte(value), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1693,7 +1700,7 @@ func TestMovedFileReplaced(t *testing.T) {
 	}
 	runCLI(t, "co", repo.URL(), "wc")
 	for _, file := range []string{"a", "b"} {
-		if err := os.WriteFile("wc/"+file, []byte(file), 0644); err != nil {
+		if err := os.WriteFile("wc/"+file, []byte(file), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1721,10 +1728,10 @@ func TestParityEdges(t *testing.T) {
 	runCLI(t, "co", repo.URL(), "wc")
 	runCLI(t, "co", repo.URL(), "other")
 	for _, root := range []string{"wc", "other"} {
-		if err := os.Mkdir(filepath.Join(root, "dir"), 0755); err != nil {
+		if err := os.Mkdir(filepath.Join(root, "dir"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(root, "dir", "file"), []byte(root+"\n"), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(root, "dir", "file"), []byte(root+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		runCLI(t, "add", filepath.Join(root, "dir"))
@@ -1732,7 +1739,7 @@ func TestParityEdges(t *testing.T) {
 	runCLI(t, "ci", "wc", "-mseed")
 	t.Run("adds", func(t *testing.T) {
 		marker := "other/dir/file.mine"
-		if err := os.WriteFile(marker, []byte("original"), 0644); err != nil {
+		if err := os.WriteFile(marker, []byte("original"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		got := runCLI(t, "up", "--adds-as-modification", "other")
@@ -1758,7 +1765,7 @@ func TestParityEdges(t *testing.T) {
 		}
 	})
 	t.Run("ignore", func(t *testing.T) {
-		if err := os.WriteFile("wc/file.foo", nil, 0644); err != nil {
+		if err := os.WriteFile("wc/file.foo", nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if got := runCLI(t, "st", "--config-option", "config:miscellany:global-ignores=*.foo", "wc"); got != "" {
@@ -1770,7 +1777,7 @@ func TestParityEdges(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer os.Rename("saved", "wc/dir")
-		if err := os.WriteFile("wc/dir", nil, 0644); err != nil {
+		if err := os.WriteFile("wc/dir", nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		defer os.Remove("wc/dir")
@@ -1779,7 +1786,7 @@ func TestParityEdges(t *testing.T) {
 		}
 	})
 	t.Run("switch-add", func(t *testing.T) {
-		if err := os.WriteFile("wc/stub", nil, 0644); err != nil {
+		if err := os.WriteFile("wc/stub", nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		runCLI(t, "add", "wc/stub")
@@ -1869,8 +1876,11 @@ func TestQuiet(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
-		{"co", "-q", repo.URL(), "wc"}, {"mkdir", "wc/sub", "--quiet"},
-		{"ps", "key", "value", "wc/sub", "-q"}, {"ci", "wc", "-msecret", "--quiet"}, {"up", "wc", "-q"},
+		{"co", "-q", repo.URL(), "wc"},
+		{"mkdir", "wc/sub", "--quiet"},
+		{"ps", "key", "value", "wc/sub", "-q"},
+		{"ci", "wc", "-msecret", "--quiet"},
+		{"up", "wc", "-q"},
 	} {
 		if out := runCLI(t, args...); out != "" {
 			t.Errorf("%v: %q", args, out)

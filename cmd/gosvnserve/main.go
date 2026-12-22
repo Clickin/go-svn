@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/buildinfo"
 	"github.com/otuschhoff/go-svn/internal/cacheflags"
 	"github.com/otuschhoff/go-svn/server/svnproto"
 )
@@ -47,8 +48,6 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	return 0
 }
-
-const serverVersion = "0.1.0"
 
 // Subversion 1.15.0 svnserve.c: svnserve__options and sub_main.
 func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -135,7 +134,7 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		if !quiet {
 			fmt.Fprint(stdout, "gosvnserve, version ")
 		}
-		fmt.Fprintln(stdout, serverVersion)
+		fmt.Fprintln(stdout, buildinfo.String())
 		return nil
 	}
 	var optionErr error
@@ -219,12 +218,12 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		}
 	}
 	if *logFile != "" {
-		file, err := os.OpenFile(*logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-		if err != nil {
-			return err
+		logHandle, openErr := os.OpenFile(*logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if openErr != nil {
+			return fmt.Errorf("open log file: %w", openErr)
 		}
-		defer file.Close()
-		s.Logger = slog.New(&logHandler{out: file})
+		defer logHandle.Close()
+		s.Logger = slog.New(&logHandler{out: logHandle})
 	} else if once && !quiet {
 		s.Logger = slog.New(&logHandler{out: stderr})
 	}
@@ -287,6 +286,11 @@ func writePID(path string) error {
 func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, once bool, identity string, stdin io.Reader, stdout io.Writer) error {
 	done := make(chan error, 1)
 	go func() {
+		defer func() {
+			if recover() != nil {
+				done <- errors.New("gosvnserve: serve panic")
+			}
+		}()
 		if l != nil && !once {
 			done <- s.Serve(l)
 			return
@@ -301,7 +305,7 @@ func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, o
 				done <- err
 				return
 			}
-			l.Close()
+			_ = l.Close()
 			rw = conn
 		}
 		done <- s.ServeConn(ctx, rw, identity)

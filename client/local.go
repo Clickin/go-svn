@@ -69,9 +69,9 @@ func (client *Client) CopyToWCWithOptions(ctx context.Context, sources []string,
 				return err
 			}
 			source = strings.TrimSuffix(db.RepositoryRoot(), "/") + source[1:]
-			db.Close()
+			_ = db.Close()
 		}
-		raw, peg, err := splitPegTarget(source)
+		raw, peg, err := SplitPegTarget(source)
 		if err != nil {
 			return err
 		}
@@ -150,8 +150,9 @@ func applyPins(ctx context.Context, db *wc.Database, dst string, pins []Action) 
 func (client *Client) CopyURLToWC(ctx context.Context, source, destination string, revision svn.Revision, parents bool) error {
 	return client.copyURLToWC(ctx, source, destination, revision, parents, CopyURLOptions{})
 }
+
 func (client *Client) copyURLToWC(ctx context.Context, source, destination string, revision svn.Revision, parents bool, opts CopyURLOptions) error {
-	raw, peg, err := splitPegTarget(source)
+	raw, peg, err := SplitPegTarget(source)
 	if err != nil {
 		return err
 	}

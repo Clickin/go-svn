@@ -3,6 +3,8 @@ package wc
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"errors"
 	"fmt"
 	"io"
@@ -31,11 +33,18 @@ type CommitOptions struct {
 }
 
 type commitNode struct {
+	db               *Database
 	path             string
 	info             *Info
 	status           *Status
-	base             []byte
-	working          []byte
+	baseChecksum     *svn.Checksum
+	baseMD5          svn.Checksum
+	baseSHA1         svn.Checksum
+	baseSize         int64
+	stagedPath       string
+	workingMD5       svn.Checksum
+	workingSHA1      svn.Checksum
+	workingSize      int64
 	properties       svn.Props
 	replaceInherited bool
 }
@@ -126,6 +135,15 @@ func (database *Database) CommitTargets(ctx context.Context, session ra.Session,
 	edits := make(map[string]*commitNode)
 	directoryRevisions := map[string]svn.Revnum{"": baseInfo.Revision}
 	lockTokens := make(map[string]string)
+	defer func() {
+		for _, g := range groups {
+			for _, node := range g.nodes {
+				if node.stagedPath != "" {
+					_ = os.Remove(node.stagedPath)
+				}
+			}
+		}
+	}()
 	for _, g := range groups {
 		g.nodes = make(map[string]*commitNode)
 		for _, target := range g.paths {
@@ -349,7 +367,7 @@ func (database *Database) commitLocks(ctx context.Context, base string, targets 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	tokens := map[string]string{}
 	for rows.Next() {
 		var local, repos, token, cl string
@@ -388,9 +406,16 @@ func (database *Database) commitLocks(ctx context.Context, base string, targets 
 
 func (node *commitNode) checkBase() error {
 	info := node.info
-	if info.Checksum != nil && !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, node.base)) {
+	if info.Checksum == nil {
+		return nil
+	}
+	actual := node.baseMD5
+	if info.Checksum.Kind == svn.ChecksumSHA1 {
+		actual = node.baseSHA1
+	}
+	if !info.Checksum.Equal(actual) {
 		return svn.Wrap(svn.ErrWCCorruptTextBase, "Working copy text base is corrupt",
-			svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("Checksum mismatch for text base of '%s':\n   expected:  %s\n     actual:  %s", info.Path, info.Checksum.Hex(), svn.Sum(info.Checksum.Kind, node.base).Hex())))
+			svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("Checksum mismatch for text base of '%s':\n   expected:  %s\n     actual:  %s", info.Path, info.Checksum.Hex(), actual.Hex())))
 	}
 	return nil
 }
@@ -460,7 +485,7 @@ func (database *Database) driveCommitNode(ctx context.Context, parent delta.DirE
 				return nil, err
 			}
 		}
-		if err := sendTextDelta(ctx, file, node.base, node.working, !added || copySource != nil); err != nil {
+		if err := node.sendTextDelta(ctx, file, !added || copySource != nil); err != nil {
 			return nil, err
 		}
 	} else if err := file.Close(ctx, nil); err != nil {
@@ -507,23 +532,28 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath string, 
 		if err != nil {
 			return err
 		}
-		node := &commitNode{path: relpath, info: info, status: difference.Status, properties: difference.WorkingProperties.Clone()}
+		node := &commitNode{db: database, path: relpath, info: info, status: difference.Status, baseChecksum: difference.BaseChecksum, properties: difference.WorkingProperties.Clone()}
 		if info.Kind == svn.NodeFile && info.Schedule == ScheduleNormal && !bytes.Equal(info.BaseProperties[props.EOLStyle], node.properties[props.EOLStyle]) {
 			node.status.TextStatus = StatusModified
 		}
 		if difference.Base != nil {
-			node.base, err = io.ReadAll(difference.Base)
+			err = node.hashBase(difference.Base)
 			if err == nil && node.status.TextStatus != StatusModified {
 				err = node.checkBase()
 			}
 		}
-		if err == nil && difference.Working != nil {
-			node.working, err = canonicalWorking(info, difference.Working)
+		if err == nil && difference.Working != nil && info.Schedule != ScheduleDelete && (info.Kind == svn.NodeFile || info.Kind == svn.NodeSymlink) {
+			needsStage := info.Checksum == nil || node.status.TextStatus == StatusModified || node.status.NodeStatus == StatusAdded || node.status.NodeStatus == StatusReplaced
+			err = database.stageCanonicalWorking(node, difference.Working, needsStage)
 			if errors.Is(err, svn.ErrIOInconsistentEol) {
 				return fmt.Errorf("while preparing '%s' for commit: %w", info.Path, err)
 			}
 		}
 		if err != nil {
+			if node.stagedPath != "" {
+				_ = os.Remove(node.stagedPath)
+				node.stagedPath = ""
+			}
 			return err
 		}
 		nodes[relpath] = node
@@ -531,16 +561,83 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath string, 
 	})
 }
 
-func canonicalWorking(info *Info, source io.Reader) ([]byte, error) {
+func (node *commitNode) hashBase(source io.Reader) error {
+	md5Hash := md5.New()
+	sha1Hash := sha1.New()
+	written, err := io.Copy(io.MultiWriter(md5Hash, sha1Hash), source)
+	if err != nil {
+		return fmt.Errorf("hash base text: %w", err)
+	}
+	node.baseSize = written
+	node.baseMD5 = svn.Checksum{Kind: svn.ChecksumMD5, Digest: md5Hash.Sum(nil)}
+	node.baseSHA1 = svn.Checksum{Kind: svn.ChecksumSHA1, Digest: sha1Hash.Sum(nil)}
+	return nil
+}
+
+func (database *Database) stageCanonicalWorking(node *commitNode, source io.Reader, stageFile bool) error {
+	dest := io.Discard
+	var tempFile *os.File
+	if stageFile {
+		var err error
+		tempFile, err = os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "commit-")
+		if err != nil {
+			return fmt.Errorf("create staged commit file: %w", err)
+		}
+		node.stagedPath = tempFile.Name()
+		dest = tempFile
+	}
+	md5Hash := md5.New()
+	sha1Hash := sha1.New()
+	counted := &countingWriter{w: io.MultiWriter(dest, md5Hash, sha1Hash)}
+	err := writeCanonicalWorking(node.info, source, counted)
+	if tempFile != nil {
+		if closeErr := tempFile.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
+		return err
+	}
+	node.workingSize = counted.n
+	node.workingMD5 = svn.Checksum{Kind: svn.ChecksumMD5, Digest: md5Hash.Sum(nil)}
+	node.workingSHA1 = svn.Checksum{Kind: svn.ChecksumSHA1, Digest: sha1Hash.Sum(nil)}
+	return nil
+}
+
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	written, err := c.w.Write(p)
+	c.n += int64(written)
+	if err != nil {
+		return written, fmt.Errorf("write canonical working stream: %w", err)
+	}
+	return written, nil
+}
+
+func writeCanonicalWorking(info *Info, source io.Reader, output io.Writer) error {
 	if len(info.WorkingProperties[props.Special]) != 0 {
-		return io.ReadAll(source)
+		if _, err := io.Copy(output, source); err != nil {
+			return fmt.Errorf("copy special working text: %w", err)
+		}
+		return nil
 	}
 	keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
 		Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate, Path: info.RepositoryPath,
 		Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
 	})
+	if err := props.DetranslateFile(source, output, string(info.WorkingProperties[props.EOLStyle]), keywords, false); err != nil {
+		return fmt.Errorf("detranslate working text: %w", err)
+	}
+	return nil
+}
+
+func canonicalWorking(info *Info, source io.Reader) ([]byte, error) {
 	var output bytes.Buffer
-	err := props.DetranslateFile(source, &output, string(info.WorkingProperties[props.EOLStyle]), keywords, false)
+	err := writeCanonicalWorking(info, source, &output)
 	return output.Bytes(), err
 }
 
@@ -616,36 +713,42 @@ func sendPropertyChanges(ctx context.Context, change func(context.Context, strin
 	return nil
 }
 
-func sendTextDelta(ctx context.Context, file delta.FileEditor, base, working []byte, hasBase bool) error {
+func (node *commitNode) sendTextDelta(ctx context.Context, file delta.FileEditor, hasBase bool) error {
 	var baseChecksum *svn.Checksum
-	deltaBase := base
+	var baseReader io.Reader = bytes.NewReader(nil)
+	var baseCloser io.Closer
 	if hasBase {
-		checksum := svn.Sum(svn.ChecksumMD5, base)
+		checksum := node.baseMD5
 		baseChecksum = &checksum
-	} else {
-		deltaBase = nil
+		if node.baseSize > 0 && node.baseChecksum != nil {
+			pristine, err := node.db.OpenPristine(ctx, *node.baseChecksum)
+			if err != nil {
+				return err
+			}
+			baseReader = pristine
+			baseCloser = pristine
+		}
+	}
+	if baseCloser != nil {
+		defer func() { _ = baseCloser.Close() }()
+	}
+	var workingReader io.Reader = bytes.NewReader(nil)
+	if node.stagedPath != "" {
+		staged, err := os.Open(node.stagedPath)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = staged.Close() }()
+		workingReader = staged
 	}
 	handler, err := file.ApplyTextDelta(ctx, baseChecksum)
 	if err != nil {
 		return err
 	}
-	stream := delta.NewTxDeltaStream(bytes.NewReader(deltaBase), bytes.NewReader(working))
-	for {
-		window, err := stream.NextWindow()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if err := handler.Window(window); err != nil {
-			return err
-		}
+	if _, err := delta.SendStream(baseReader, workingReader, handler); err != nil {
+		return fmt.Errorf("send commit text delta: %w", err)
 	}
-	if err := handler.Close(); err != nil {
-		return err
-	}
-	result := svn.Sum(svn.ChecksumMD5, working)
+	result := node.workingMD5
 	return file.Close(ctx, &result)
 }
 
@@ -670,7 +773,7 @@ func (database *Database) installPristineBytes(ctx context.Context, contents []b
 func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes map[string]*commitNode, repositoryBase string, lockTokens map[string]string, committed *ra.CommitInfo, options CommitOptions) error {
 	checksums := make(map[string]svn.Checksum)
 	for _, node := range nodes {
-		if node.info.Kind != svn.NodeFile || node.status.NodeStatus == StatusDeleted {
+		if node.info.Kind != svn.NodeFile && node.info.Kind != svn.NodeSymlink || node.status.NodeStatus == StatusDeleted {
 			continue
 		}
 		// A property-only commit sends no text, even if translation rules changed.
@@ -678,7 +781,14 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 			checksums[node.path] = *node.info.Checksum
 			continue
 		}
-		sum, err := database.installPristineBytes(ctx, node.working)
+		if node.stagedPath != "" {
+			if err := database.installPristine(ctx, node.stagedPath, node.workingSHA1, node.workingMD5, node.workingSize); err != nil {
+				return err
+			}
+			checksums[node.info.RelativePath] = node.workingSHA1
+			continue
+		}
+		sum, err := database.installPristineBytes(ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -688,7 +798,7 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 	if err != nil {
 		return err
 	}
-	defer transaction.Rollback()
+	defer func() { _ = transaction.Rollback() }()
 	var committedDate int64
 	if !committed.Date.IsZero() {
 		committedDate = committed.Date.UnixMicro()

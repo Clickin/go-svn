@@ -5,9 +5,26 @@ import (
 	"compress/zlib"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/internal/lz4"
 )
+
+const (
+	minZlibCompressSize = 512
+	maxPooledZlibBufCap = MaxWindowSize * 2
+	zlibLevelCount      = zlib.BestCompression - zlib.HuffmanOnly + 1
+)
+
+//nolint:gochecknoglobals // process-wide sync.Pools for reusable zlib writers by compression level
+var zlibWriterPools [zlibLevelCount]sync.Pool
+
+//nolint:gochecknoglobals // process-wide sync.Pool for temporary svndiff1 compression buffers
+var zlibBufferPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 16<<10))
+	},
+}
 
 type Encoder struct {
 	writer      io.Writer
@@ -75,16 +92,21 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 		instructions = encodeLZ4Section(instructions)
 		newData = encodeLZ4Section(newData)
 	}
-	header := make([]byte, 0, 50)
-	header = appendVarint(header, uint64(window.SourceOffset))
-	header = appendVarint(header, uint64(window.SourceLength))
-	header = appendVarint(header, uint64(window.TargetLength))
+	var headerBuf [50]byte
+	header := headerBuf[:0]
+	header = appendVarint(header, uint64(window.SourceOffset)) //nolint:gosec // validated non-negative by window.Validate()
+	header = appendVarint(header, uint64(window.SourceLength)) //nolint:gosec // validated non-negative by window.Validate()
+	header = appendVarint(header, uint64(window.TargetLength)) //nolint:gosec // validated non-negative by window.Validate()
 	header = appendVarint(header, uint64(len(instructions)))
 	header = appendVarint(header, uint64(len(newData)))
-	for _, part := range [][]byte{header, instructions, newData} {
-		if _, err := encoder.writer.Write(part); err != nil {
-			return fmt.Errorf("write svndiff window: %w", err)
-		}
+	if _, err := encoder.writer.Write(header); err != nil {
+		return fmt.Errorf("write svndiff window: %w", err)
+	}
+	if _, err := encoder.writer.Write(instructions); err != nil {
+		return fmt.Errorf("write svndiff window: %w", err)
+	}
+	if _, err := encoder.writer.Write(newData); err != nil {
+		return fmt.Errorf("write svndiff window: %w", err)
 	}
 	return nil
 }
@@ -117,29 +139,53 @@ func encodeInstructions(operations []Op) []byte {
 	encoded := make([]byte, 0, len(operations)*2)
 	for _, operation := range operations {
 		first := byte(operation.Kind) << 6
-		if operation.Length < 64 {
+		if operation.Length >= 0 && operation.Length < 64 {
 			encoded = append(encoded, first|byte(operation.Length))
 		} else {
 			encoded = append(encoded, first)
-			encoded = appendVarint(encoded, uint64(operation.Length))
+			encoded = appendVarint(encoded, uint64(max(0, operation.Length)))
 		}
 		if operation.Kind != OpNew {
-			encoded = appendVarint(encoded, uint64(operation.Offset))
+			encoded = appendVarint(encoded, uint64(max(0, operation.Offset)))
 		}
 	}
 	return encoded
 }
 
 func encodeZlibSection(data []byte, compression int) ([]byte, error) {
-	result := appendVarint(nil, uint64(len(data)))
-	if len(data) < 512 {
+	result := appendVarint(make([]byte, 0, maxEncodedVarintLen+len(data)), uint64(len(data)))
+	if len(data) < minZlibCompressSize {
 		return append(result, data...), nil
 	}
-	var compressed bytes.Buffer
-	writer, err := zlib.NewWriterLevel(&compressed, compression)
-	if err != nil {
-		return nil, err
+	compressed, ok := zlibBufferPool.Get().(*bytes.Buffer)
+	if !ok || compressed == nil {
+		compressed = bytes.NewBuffer(make([]byte, 0, len(data)))
 	}
+	compressed.Reset()
+	defer func() {
+		if compressed.Cap() <= maxPooledZlibBufCap {
+			compressed.Reset()
+			zlibBufferPool.Put(compressed)
+		}
+	}()
+
+	poolIdx := compression - zlib.HuffmanOnly
+	var writer *zlib.Writer
+	if pooled, ok := zlibWriterPools[poolIdx].Get().(*zlib.Writer); ok && pooled != nil {
+		writer = pooled
+		writer.Reset(compressed)
+	} else {
+		var err error
+		writer, err = zlib.NewWriterLevel(compressed, compression)
+		if err != nil {
+			return nil, fmt.Errorf("create zlib writer: %w", err)
+		}
+	}
+	defer func() {
+		writer.Reset(io.Discard)
+		zlibWriterPools[poolIdx].Put(writer)
+	}()
+
 	if _, err := writer.Write(data); err != nil {
 		return nil, err
 	}

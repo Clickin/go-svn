@@ -22,6 +22,7 @@ import (
 func (a resource) stub() bool {
 	return a.kind == "txn" || a.kind == "vtxn" || a.kind == "act" || a.kind == "wbl"
 }
+
 func (q *request) writing() bool {
 	switch q.r.Method {
 	case "MKACTIVITY", "CHECKOUT":
@@ -37,6 +38,7 @@ func (q *request) writing() bool {
 	}
 	return false
 }
+
 func (q *request) allowed(p string, need authz.Access) bool {
 	return q.rules == nil || q.rules.Check(q.repo, p, q.authzUser, need)
 }
@@ -45,10 +47,11 @@ func (q *request) allowed(p string, need authz.Access) bool {
 func (q *request) activity(id string) string {
 	return filepath.Join(q.repository.Path(), "dav", "activities.d", fmt.Sprintf("%x", md5.Sum([]byte(id))))
 }
+
 func (q *request) storeActivity(id, name string) error {
 	file := q.activity(id)
 	dir := filepath.Dir(file)
-	if e := os.MkdirAll(dir, 0755); e != nil {
+	if e := os.MkdirAll(dir, 0o750); e != nil {
 		return e
 	}
 	f, e := os.CreateTemp(dir, "activity-")
@@ -189,6 +192,7 @@ func (q *request) openTxn() error {
 	}
 	return e
 }
+
 func (q *request) target(raw string) (resource, error) {
 	u, e := url.Parse(raw)
 	if e != nil || u.Host != "" && !strings.EqualFold(u.Host, q.r.Host) || strings.Contains(strings.ToLower(u.EscapedPath()), "%2f") {
@@ -204,6 +208,7 @@ func (q *request) target(raw string) (resource, error) {
 	}
 	return parseResource(p, "", q.youngest)
 }
+
 func (q *request) created() {
 	scheme := "http"
 	if q.r.TLS != nil {
@@ -383,6 +388,7 @@ func (q *request) writeRequest() error {
 	}
 	return nil
 }
+
 func (q *request) createdRev(p string) (svn.Revnum, error) {
 	root, ok := q.tree.(interface {
 		NodeCreatedRevision(context.Context, string) (svn.Revnum, error)

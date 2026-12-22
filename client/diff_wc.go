@@ -184,6 +184,7 @@ func (e *diffEditor) localChildren(ctx context.Context, parent string) error {
 	delete(w.children, parent)
 	return ctx.Err()
 }
+
 func (e *diffEditor) localNode(ctx context.Context, name string) error {
 	w := e.wc
 	s := w.pending[name]
@@ -231,6 +232,7 @@ func (e *diffEditor) localNode(ctx context.Context, name string) error {
 	}
 	return e.compareWorking(ctx, name, remote, copyBase)
 }
+
 func (e *diffEditor) compareWorking(ctx context.Context, name string, remote diffNode, copyBase bool) error {
 	w := e.wc
 	s := w.pending[name]

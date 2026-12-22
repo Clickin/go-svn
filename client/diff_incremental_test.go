@@ -41,8 +41,8 @@ func TestWorkingPairPatchLimit(t *testing.T) {
 	tooLarge := errors.New("patch exceeds 4 MiB")
 	diff := func(size int) (int, error) {
 		data := append(bytes.Repeat([]byte("x"), size), '\n')
-		if err := os.WriteFile(filepath.Join(right.Target, "file"), data, 0644); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(filepath.Join(right.Target, "file"), data, 0o644); writeErr != nil {
+			t.Fatal(writeErr)
 		}
 		var stage bytes.Buffer
 		err := c.Diff(ctx, left, right, diffSink(func(p []byte) (int, error) {

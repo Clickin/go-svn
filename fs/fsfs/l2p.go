@@ -2,6 +2,7 @@ package fsfs
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -29,20 +30,29 @@ type l2pHeader struct {
 type l2pPage struct{ offset, size, entries int64 }
 
 func (filesystem *FS) readIndex(file *revisionFile, path string, info os.FileInfo) error {
-	h, ok := filesystem.headers.get(path)
-	if !ok || h.info.Size() != info.Size() || !h.info.ModTime().Equal(info.ModTime()) || !os.SameFile(h.info, info) {
-		var err error
-		h, err = readHeader(file.reader, info.Size(), file.first, file.count)
-		if err != nil {
-			return err
+	if cached, ok := filesystem.headers.get(path); ok {
+		if cached.info.Size() == info.Size() && cached.info.ModTime().Equal(info.ModTime()) && os.SameFile(cached.info, info) {
+			file.index = cached
+			file.pages = &filesystem.pages
+			return nil
 		}
-		h.info = info
-		h.generation = new(byte)
-		cost := 512 + len(path) + 24*len(h.revisions)
-		for _, pages := range h.revisions {
+		filesystem.headers.remove(path)
+	}
+	h, err := filesystem.headers.getOrLoad(context.Background(), path, func(context.Context) (*l2pHeader, int, error) {
+		loaded, loadErr := readHeader(file.reader, info.Size(), file.first, file.count)
+		if loadErr != nil {
+			return nil, 0, loadErr
+		}
+		loaded.info = info
+		loaded.generation = new(byte)
+		cost := 512 + len(path) + 24*len(loaded.revisions)
+		for _, pages := range loaded.revisions {
 			cost += 24 * cap(pages)
 		}
-		filesystem.headers.put(path, h, cost)
+		return loaded, cost, nil
+	})
+	if err != nil {
+		return err
 	}
 	file.index = h
 	file.pages = &filesystem.pages
@@ -148,14 +158,15 @@ func (file *revisionFile) itemOffset(revision svn.Revnum, item int64) (int64, er
 	if rev >= 0 && int64(rev) < int64(len(h.revisions)) && item >= 0 && page < uint64(len(h.revisions[rev])) {
 		p := h.revisions[rev][page]
 		key := pageKey{h.generation, p.offset}
-		offsets, ok := file.pages.get(key)
-		if !ok {
-			var err error
-			offsets, err = h.readPage(file.reader, p)
-			if err != nil {
-				return 0, err
+		offsets, err := file.pages.getOrLoad(context.Background(), key, func(context.Context) ([]int64, int, error) {
+			loaded, readErr := h.readPage(file.reader, p)
+			if readErr != nil {
+				return nil, 0, readErr
 			}
-			file.pages.put(key, offsets, 192+8*cap(offsets))
+			return loaded, 192 + 8*cap(loaded), nil
+		})
+		if err != nil {
+			return 0, err
 		}
 		if n := uint64(item) % h.pageSize; n < uint64(len(offsets)) && offsets[n] >= 0 {
 			return offsets[n], nil

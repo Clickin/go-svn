@@ -71,7 +71,7 @@ func TestInetdReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, log := filepath.Join(root, "config"), filepath.Join(root, "log")
-	if err := os.WriteFile(cfg, []byte("[general]\nanon-access = write\n"), 0600); err != nil {
+	if err := os.WriteFile(cfg, []byte("[general]\nanon-access = write\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	input := "( 2 ( edit-pipeline svndiff1 ) 12:svn://h/repo ) ( ANONYMOUS ( ) ) ( get-latest-rev ( ) ) ( commit ( 3:msg ) ) "

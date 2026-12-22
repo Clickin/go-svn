@@ -90,14 +90,17 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	}
 	return nil
 }
+
 func (r *patchRun) send(n notify.Notify) {
 	if r.Notify != nil {
 		r.Notify(n)
 	}
 }
+
 func (r *patchRun) status(path string, text, property byte) {
 	r.send(notify.Notify{Action: notify.ActionUpdateUpdate, Path: path, ContentState: text, PropertyState: property})
 }
+
 func (r *patchRun) skip(path, reason string) error {
 	r.send(notify.Notify{Action: notify.ActionSkip, Path: path, SkipReason: reason})
 	return nil
@@ -295,7 +298,7 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 	}
 	gitLink := symlinkMode(p.oldMode) || symlinkMode(p.newMode)
 	var source string
-	mode := os.FileMode(0644)
+	mode := os.FileMode(0o644)
 	if link {
 		source, err = os.Readlink(path)
 		if !gitLink {
@@ -453,9 +456,9 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 				result = b.String()
 			}
 			if len(working[props.Executable]) > 0 {
-				mode |= 0111
+				mode |= 0o111
 			} else if len(info.WorkingProperties[props.Executable]) > 0 {
-				mode &^= 0111
+				mode &^= 0o111
 			}
 			if err := installPatched(dst, result, mode, special); err != nil {
 				return err
@@ -518,7 +521,7 @@ func (r *patchRun) apply(ctx context.Context, p filePatch) error {
 
 // Never overwrite a versioned file, a symlink or an earlier reject.
 func writePatchReject(path, body string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // working-copy patch reject file respects umask
 	if errors.Is(err, os.ErrExist) {
 		f, err = os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	}
@@ -591,6 +594,7 @@ func (r *patchRun) parents(ctx context.Context, path string) error {
 	}
 	return nil
 }
+
 func (r *patchRun) prune(ctx context.Context, path string) error {
 	r.deleted[path] = true
 	for d := filepath.Dir(path); d != r.root; d = filepath.Dir(d) {

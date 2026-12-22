@@ -63,12 +63,21 @@ func (out *hookOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+const postHookTimeout = 5 * time.Minute
+
+func postHookContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), postHookTimeout)
+}
+
 // Ported from subversion/libsvn_repos/hooks.c (1.15.0): run_hook_cmd, svn_repos__hooks_pre_revprop_change
 func (repository *Repository) RunHook(ctx context.Context, name string, arguments []string, stdin []byte) (string, error) {
 	switch name {
 	case "start-commit", "pre-commit", "post-commit", "pre-revprop-change", "post-revprop-change", "pre-lock", "post-lock", "pre-unlock", "post-unlock":
 	default:
 		return "", svn.NewError(svn.ErrReposBadArgs, "Invalid hook name")
+	}
+	if repository.hookRunner != nil {
+		return repository.hookRunner(ctx, name, arguments, stdin)
 	}
 	hookPath, err := checkHookCmd(filepath.Join(repository.path, "hooks", name))
 	if err != nil {

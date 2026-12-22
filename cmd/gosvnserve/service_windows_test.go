@@ -5,8 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/otuschhoff/go-svn/server/svnproto"
 	"golang.org/x/sys/windows/svc"
+
+	"github.com/otuschhoff/go-svn/server/svnproto"
 )
 
 func TestServiceHandler(t *testing.T) {

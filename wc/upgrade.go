@@ -251,6 +251,7 @@ UPDATE nodes SET presence = 'server-excluded' WHERE presence = 'absent';
 UPDATE nodes SET file_external=1 WHERE file_external IS NOT NULL;
 
 `
+
 const upgrade31 = `
 ALTER TABLE NODES ADD COLUMN inherited_props BLOB;
 

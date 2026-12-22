@@ -38,8 +38,8 @@ func TestCancelUnlockSVN(t *testing.T) {
 	path := filepath.Join(dir, "repo")
 	repo, err := repos.Create(t.Context(), path, repos.CreateOptions{})
 	check(t, err)
-	check(t, os.WriteFile(filepath.Join(path, "conf", "svnserve.conf"), []byte("[general]\nanon-access = write\n"), 0600))
-	check(t, os.WriteFile(filepath.Join(path, "hooks", "pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0755))
+	check(t, os.WriteFile(filepath.Join(path, "conf", "svnserve.conf"), []byte("[general]\nanon-access = write\n"), 0o600))
+	check(t, os.WriteFile(filepath.Join(path, "hooks", "pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	check(t, err)
 	s := svnproto.Server{Locator: server.Locator{Root: dir}}

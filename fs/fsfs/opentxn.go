@@ -18,8 +18,10 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
-var txnName = regexp.MustCompile(`^[0-9]+-[0-9a-z]+$`)
-var txnPart = regexp.MustCompile(`^(_[0-9a-z]+|[0-9a-z]+(-[0-9]+)?)$`)
+var (
+	txnName = regexp.MustCompile(`^[0-9]+-[0-9a-z]+$`)
+	txnPart = regexp.MustCompile(`^(_[0-9a-z]+|[0-9a-z]+(-[0-9]+)?)$`)
+)
 
 // OpenTxn resumes a transaction from its FSFS files, not from a process cache.
 // libsvn_fs_fs/transaction.c:4065-4104,1295-1315; tree.c:538-557.

@@ -23,8 +23,6 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
-const version = "0.1.0"
-
 type command struct {
 	stdin            io.Reader
 	stdout           io.Writer
@@ -502,6 +500,7 @@ func statusItem(s *wc.Status) wc.StatusKind {
 	}
 	return s.NodeStatus
 }
+
 func printStatus(output io.Writer, status *wc.Status, verbose, updates bool) {
 	line := []byte("       ")
 	line[0] = statusCode(statusItem(status))

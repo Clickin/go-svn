@@ -30,6 +30,8 @@ jobs:
       - run: go test -timeout 20m ./...
       - run: go build -tags gosvn_no_modernc ./...
       - run: go test -tags gosvn_no_modernc -run '^TestRepCache(MissingDefaultDriver|DefaultNameRoutesFileURL)$' ./ra/ralocal
+      - run: go build -tags gosvn_no_ssh ./...
+      - run: go test -tags gosvn_no_ssh ./rasvn
 
   race:
     name: Race detector (Linux)
@@ -60,6 +62,11 @@ jobs:
       - name: Check formatting
         shell: bash
         run: test -z "$(gofmt -l .)"
+      - name: Check GoReleaser configuration
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: "~> v2"
+          args: check
       - run: go vet ./...
       - run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
       - run: staticcheck ./...

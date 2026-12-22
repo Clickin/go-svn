@@ -84,8 +84,14 @@ func (session *Session) startCommit(ctx context.Context, revprops svn.Props, loc
 	editor.interruptOnCancel = conn.interruptOnCancel
 	editor.onEarlyAbort = conn.mu.Unlock
 	go func() {
-		_, err := conn.readResponse()
-		editor.response <- err
+		var err error
+		defer func() {
+			if recover() != nil {
+				err = errors.New("rasvn: commit response panic")
+			}
+			editor.response <- err
+		}()
+		_, err = conn.readResponse()
 	}()
 	return editor, nil
 }
@@ -156,7 +162,16 @@ func (editor *commitEditor) finish(ctx context.Context, command string) (resultE
 	}
 	defer stop()
 	written := make(chan error, 1)
-	go func() { written <- editor.writeCommand(command) }()
+	go func() {
+		var writeCmdErr error
+		defer func() {
+			if recover() != nil {
+				writeCmdErr = errors.New("rasvn: commit write panic")
+			}
+			written <- writeCmdErr
+		}()
+		writeCmdErr = editor.writeCommand(command)
+	}()
 	var writeErr, responseErr error
 	for written != nil || editor.response != nil {
 		select {

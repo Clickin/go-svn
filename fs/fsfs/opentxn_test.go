@@ -305,11 +305,11 @@ func TestOpenTxnApache(t *testing.T) {
 	repo := filepath.Join(dir, "repo")
 	txnTool(t, "svnadmin", "create", repo)
 	src := filepath.Join(dir, "src")
-	txnOK(t, os.WriteFile(src, []byte("old"), 0600))
+	txnOK(t, os.WriteFile(src, []byte("old"), 0o600))
 	txnTool(t, "svnmucc", "-m", "base", "-U", "file://"+repo, "mkdir", "a", "put", src, "a/b")
 	// Snapshot while pre-commit still owns the transaction, before RA aborts it.
-	txnOK(t, os.WriteFile(filepath.Join(repo, "hooks", "pre-commit"), []byte("#!/bin/sh\ncp -R \"$1\" \"$1.snap\"\nexit 1\n"), 0755))
-	txnOK(t, os.WriteFile(src, []byte("new"), 0600))
+	txnOK(t, os.WriteFile(filepath.Join(repo, "hooks", "pre-commit"), []byte("#!/bin/sh\ncp -R \"$1\" \"$1.snap\"\nexit 1\n"), 0o755))
+	txnOK(t, os.WriteFile(src, []byte("new"), 0o600))
 	if out, err := exec.Command("svnmucc", "-m", "edit", "-U", "file://"+repo, "cp", "1", "a", "c", "put", src, "c/b", "put", src, "c/new", "mkdir", "m", "propset", "x", "y", "m", "put", src, "m/g").CombinedOutput(); err == nil || !bytes.Contains(out, []byte("E165001")) {
 		t.Fatalf("hook: %v %s", err, out)
 	}

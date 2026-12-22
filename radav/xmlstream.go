@@ -12,15 +12,19 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const maxErrorResponseBytes = 1 << 20
+
 func responseError(response *http.Response) error {
-	data, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+	data, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorResponseBytes))
 	code := statusCode(response.StatusCode)
 	message := strings.TrimSpace(string(data))
 	var parsed davxml.Error
 	if xml.Unmarshal(data, &parsed) == nil && strings.TrimSpace(parsed.Human.Text) != "" {
 		message = strings.TrimSpace(parsed.Human.Text)
-		if number, err := strconv.ParseUint(parsed.Human.Code, 10, 32); err == nil {
-			code = svn.Code(number)
+		if parsed.Human.Code != "" {
+			if number, err := strconv.ParseUint(parsed.Human.Code, 10, 31); err == nil {
+				code = svn.Code(number)
+			}
 		}
 	}
 	if message == "" {

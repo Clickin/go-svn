@@ -29,8 +29,8 @@ func TestPatchWorkingCopy(t *testing.T) {
 	file := filepath.Join(root, "file")
 	write := func(s string) {
 		t.Helper()
-		if err := os.WriteFile(patch, []byte(s), 0600); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(patch, []byte(s), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
 		}
 	}
 	check := func(path, want string) {

@@ -2,8 +2,10 @@ package zlibcompat
 
 import "math/bits"
 
-type code struct{ width, value int }
-type tree []code
+type (
+	code struct{ width, value int }
+	tree []code
+)
 
 var fixedLit, fixedDist = func() (tree, tree) {
 	l, d := make(tree, 288), make(tree, 32)

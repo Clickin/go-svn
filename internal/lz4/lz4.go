@@ -6,8 +6,10 @@ import (
 	"sync"
 )
 
-const maxOffset = 65535
-const hashBits = 16
+const (
+	maxOffset = 65535
+	hashBits  = 16
+)
 
 var matchTables = sync.Pool{New: func() any { return new([1 << hashBits]int) }}
 

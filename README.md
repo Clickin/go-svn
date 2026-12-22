@@ -1,6 +1,7 @@
 # go-svn
 
 [![CI](https://github.com/otuschhoff/go-svn/actions/workflows/ci.yml/badge.svg)](https://github.com/otuschhoff/go-svn/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/otuschhoff/go-svn?include_prereleases&sort=semver)](https://github.com/otuschhoff/go-svn/releases)
 [![Go Reference](https://pkg.go.dev/badge/github.com/otuschhoff/go-svn.svg)](https://pkg.go.dev/github.com/otuschhoff/go-svn)
 [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go&logoColor=white)](go.mod)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -135,8 +136,11 @@ changing semantics.
 
 Runtime dependencies are kept small and pure Go. `modernc.org/sqlite` provides
 WC-NG and optional `rep-cache.db` SQLite access without cgo (custom SQLite
-drivers are supported via `-tags gosvn_no_modernc`); `golang.org/x/term` and
-`golang.org/x/sys` support terminal credential prompts and OS integration.
+drivers are supported via `-tags gosvn_no_modernc`); `golang.org/x/crypto`
+powers built-in pure-Go `svn+ssh://` transport and server `htpasswd` bcrypt
+verification (compile-time removable in `rasvn` via `-tags gosvn_no_ssh`);
+`golang.org/x/term` and `golang.org/x/sys` support terminal credential prompts
+and OS integration.
 Protocol, delta, repository, server, and working-copy behavior is implemented
 in this module. Dependencies are pinned in [go.mod](go.mod) and scanned with
 `govulncheck` in CI.

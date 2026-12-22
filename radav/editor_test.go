@@ -147,14 +147,17 @@ func (editor *recordingDAVEditor) SetTargetRevision(_ context.Context, revision 
 	editor.calls = append(editor.calls, "target:"+strconv.FormatInt(int64(revision), 10))
 	return nil
 }
+
 func (editor *recordingDAVEditor) OpenRoot(_ context.Context, revision svn.Revnum) (delta.DirEditor, error) {
 	editor.calls = append(editor.calls, "root:"+strconv.FormatInt(int64(revision), 10))
 	return &recordingDAVDir{editor: editor}, nil
 }
+
 func (editor *recordingDAVEditor) CloseEdit(context.Context) error {
 	editor.calls = append(editor.calls, "close-edit")
 	return nil
 }
+
 func (editor *recordingDAVEditor) AbortEdit(context.Context) error {
 	editor.calls = append(editor.calls, "abort")
 	return nil
@@ -166,10 +169,12 @@ func (dir *recordingDAVDir) DeleteEntry(context.Context, string, svn.Revnum) err
 	dir.editor.calls = append(dir.editor.calls, "delete")
 	return nil
 }
+
 func (dir *recordingDAVDir) AddDirectory(_ context.Context, name string, _ *delta.CopySource) (delta.DirEditor, error) {
 	dir.editor.calls = append(dir.editor.calls, "add-dir:"+name)
 	return &recordingDAVDir{editor: dir.editor}, nil
 }
+
 func (dir *recordingDAVDir) OpenDirectory(_ context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
 	dir.editor.calls = append(dir.editor.calls, "open-dir:"+name)
 	return &recordingDAVDir{editor: dir.editor}, nil
@@ -180,6 +185,7 @@ func (dir *recordingDAVDir) AddFile(_ context.Context, name string, _ *delta.Cop
 	dir.editor.calls = append(dir.editor.calls, "add-file:"+name)
 	return &recordingDAVFile{editor: dir.editor}, nil
 }
+
 func (dir *recordingDAVDir) OpenFile(_ context.Context, name string, _ svn.Revnum) (delta.FileEditor, error) {
 	dir.editor.calls = append(dir.editor.calls, "open-file:"+name)
 	return &recordingDAVFile{editor: dir.editor}, nil
@@ -202,10 +208,12 @@ func (file *recordingDAVFile) ApplyTextDelta(context.Context, *svn.Checksum) (de
 		return nil
 	}), nil
 }
+
 func (file *recordingDAVFile) ChangeProp(_ context.Context, name string, value []byte) error {
 	file.editor.calls = append(file.editor.calls, "prop:"+name+"="+string(value))
 	return nil
 }
+
 func (file *recordingDAVFile) Close(context.Context, *svn.Checksum) error {
 	file.editor.calls = append(file.editor.calls, "close-file")
 	return nil

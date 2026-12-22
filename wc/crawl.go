@@ -56,7 +56,7 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 		nodes = append(nodes, reportNode{row: row})
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return err
 	}
 	if err := rows.Close(); err != nil {
@@ -183,7 +183,7 @@ func (db *Database) restoreMissing(ctx context.Context, row *nodeRow, opts *Upda
 	}
 	switch {
 	case info.Kind == svn.NodeDir:
-		err = os.Mkdir(name, 0755)
+		err = os.Mkdir(name, 0o755) //nolint:gosec // working-copy directory respects user umask
 	case info.Checksum != nil:
 		err = db.installFile(ctx, row.relpath, "", opts.UseCommitTimes, true)
 	default:

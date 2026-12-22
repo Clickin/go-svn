@@ -16,7 +16,7 @@ import (
 
 // CheckoutAt follows the source's peg revision to the requested operative revision.
 func (client *Client) CheckoutAt(ctx context.Context, source, destination string, revision svn.Revision, options wc.UpdateOptions) (svn.Revnum, error) {
-	url, peg, err := splitPegTarget(source)
+	url, peg, err := SplitPegTarget(source)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
@@ -46,6 +46,7 @@ func (client *Client) Checkout(ctx context.Context, repositoryURL, destination s
 	defer session.Close()
 	return client.checkout(ctx, session, destination, revision, options)
 }
+
 func (client *Client) checkout(ctx context.Context, session ra.Session, destination string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
 	options.Notify = client.combineNotify(options.Notify)
 	if u := redirectedURL(session); u != "" {

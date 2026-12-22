@@ -21,14 +21,24 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+// HookFunc executes a repository hook in-process instead of spawning <repo>/hooks/* scripts.
+type HookFunc func(ctx context.Context, name string, arguments []string, stdin []byte) (string, error)
+
 type Repository struct {
 	path                            string
 	fs                              fs.FS
 	user                            *string
 	capabilities                    string
 	hooksEnv                        string
+	hookRunner                      HookFunc
 	skipPreRevprop, skipPostRevprop bool
 	readHistory                     func(context.Context, string) (bool, error)
+}
+
+// WithHookRunner returns a view that dispatches repository hooks to fn in-process.
+func (repository Repository) WithHookRunner(fn HookFunc) *Repository {
+	repository.hookRunner = fn
+	return &repository
 }
 
 // WithRevpropHooks returns a view selecting the pre- and post-revprop-change
@@ -197,7 +207,9 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 		return err
 	}
 	if !repository.skipPostRevprop {
-		_, err = repository.RunHook(ctx, "post-revprop-change", arguments, oldValue)
+		postCtx, cancel := postHookContext(ctx)
+		defer cancel()
+		_, err = repository.RunHook(postCtx, "post-revprop-change", arguments, oldValue)
 	}
 	return err
 }

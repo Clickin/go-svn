@@ -32,7 +32,7 @@ func (client *Client) Export(ctx context.Context, source, destination string, op
 	if options.Revision.Kind == svn.RevisionUnspecified {
 		options.Revision = options.PegRevision
 		if options.Revision.Kind == svn.RevisionUnspecified {
-			_, peg, err := splitPegTarget(source)
+			_, peg, err := SplitPegTarget(source)
 			if err != nil {
 				return svn.InvalidRevnum, err
 			}
@@ -159,10 +159,10 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 	} else {
 		flag |= os.O_EXCL
 	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0755); err != nil {
-		return err
+	if mkdirErr := os.MkdirAll(filepath.Dir(destination), 0o755); mkdirErr != nil { //nolint:gosec // exported working directory respects user umask
+		return fmt.Errorf("create export parent directory: %w", mkdirErr)
 	}
-	output, err := os.OpenFile(destination, flag, 0o644)
+	output, err := os.OpenFile(destination, flag, 0o644) //nolint:gosec // exported file respects user umask
 	if err != nil {
 		return err
 	}
@@ -195,7 +195,7 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 		return closeErr
 	}
 	if _, ok := properties[props.Executable]; ok {
-		if err := os.Chmod(destination, 0o755); err != nil {
+		if err := os.Chmod(destination, 0o755); err != nil { //nolint:gosec // svn:executable requires executable bits
 			return err
 		}
 	}
@@ -208,12 +208,18 @@ func makeExportDirectory(destination string, force bool) error {
 		if st, err := os.Lstat(destination); err == nil && !st.IsDir() {
 			return svn.ErrWCObstructedUpdate
 		}
-		return os.MkdirAll(destination, 0o755)
+		if err := os.MkdirAll(destination, 0o755); err != nil { //nolint:gosec // exported directory respects user umask
+			return fmt.Errorf("create export directory: %w", err)
+		}
+		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0755); err != nil {
-		return err
+	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil { //nolint:gosec // exported directory respects user umask
+		return fmt.Errorf("create export parent directory: %w", err)
 	}
-	return os.Mkdir(destination, 0o755)
+	if err := os.Mkdir(destination, 0o755); err != nil { //nolint:gosec // exported directory respects user umask
+		return fmt.Errorf("create export directory: %w", err)
+	}
+	return nil
 }
 
 func exportChild(depth *svn.Depth, nested, dir bool) bool {

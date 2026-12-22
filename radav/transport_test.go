@@ -27,7 +27,7 @@ func TestTrustRequiresEveryFailure(t *testing.T) {
 	v := certificateVerifier{host: "192.0.2.1", roots: x509.NewCertPool()}
 	err := v.verifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{server.Certificate()}})
 	var trust *certificateTrustError
-	if !errors.As(err, &trust) || trust.failures != sslCNMismatch|sslUnknownCA {
+	if !errors.As(err, &trust) || trust.failures != auth.SSLTrustCNMismatch|auth.SSLTrustUnknownCA {
 		t.Fatal(err)
 	}
 }
@@ -49,7 +49,7 @@ func TestTLSTrustPromptIsCachedForSession(t *testing.T) {
 	callbacks := &ra.Callbacks{}
 	callbacks.Auth.Prompt.SSLServerTrust = func(_ context.Context, _ string, failures uint32, certificate string, _ bool) (*auth.Credentials, error) {
 		prompts.Add(1)
-		if failures&sslUnknownCA == 0 || certificate == "" {
+		if failures&auth.SSLTrustUnknownCA == 0 || certificate == "" {
 			t.Fatalf("failures=%d certificate=%q", failures, certificate)
 		}
 		return &auth.Credentials{Failures: failures}, nil

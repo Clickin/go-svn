@@ -99,7 +99,6 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 		}
 		if base != nil {
 			header = fmt.Sprintf("DELTA %d %d %d\n", base.Revision, base.Item, base.Length)
-
 		}
 	}
 	if _, err := io.WriteString(out, header); err != nil {

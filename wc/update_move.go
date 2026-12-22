@@ -93,7 +93,7 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = db.sql.Exec("ROLLBACK")
+			_, _ = db.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}()
 	src := victim.RelativePath

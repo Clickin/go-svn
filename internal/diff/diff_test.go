@@ -34,6 +34,7 @@ func TestSnakeTie(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
 func TestLargeDiff(t *testing.T) {
 	tail := strings.Repeat("line\n", 20000)
 	a, b := []byte("a\n"+tail), []byte("b\n"+tail)

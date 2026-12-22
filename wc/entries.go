@@ -214,14 +214,14 @@ func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbac
 	cleanup := true
 	defer func() {
 		if cleanup {
-			os.RemoveAll(stage)
+			_ = os.RemoveAll(stage)
 		}
 	}()
 	db, err := Create(ctx, stage, CreateOptions{RepositoryRoot: repos, RepositoryUUID: uuid, RepositoryPath: rel, Revision: 0, Format: format})
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	if _, err := db.sql.ExecContext(ctx, "DELETE FROM NODES"); err != nil {
 		return err
 	}
@@ -246,7 +246,7 @@ func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbac
 	// back renames on failure; never remove a stage holding original metadata.
 	admin := filepath.Join(stage, ".svn")
 	backup := filepath.Join(stage, "legacy")
-	if err := os.Mkdir(backup, 0700); err != nil {
+	if err := os.Mkdir(backup, 0o700); err != nil {
 		return err
 	}
 	cleanup = false
@@ -259,7 +259,7 @@ func upgradeEntries(ctx context.Context, root string, format int, cb *ra.Callbac
 	}
 	for _, dir := range u.dirs {
 		src, dst := filepath.Join(dir, ".svn"), filepath.Join(backup, strings.TrimPrefix(dir, root), ".svn")
-		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return rollback(err)
 		}
 		if err := os.Rename(src, dst); err != nil {

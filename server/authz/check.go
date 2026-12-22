@@ -107,94 +107,19 @@ type node struct {
 
 const maxFilteredTrees = 256
 
-func (a *Authz) pushFront(e *filteredEntry) {
-	e.prev = nil
-	e.next = a.lruHead
-	if a.lruHead != nil {
-		a.lruHead.prev = e
-	} else {
-		a.lruTail = e
-	}
-	a.lruHead = e
-}
-
-func (a *Authz) unlink(e *filteredEntry) {
-	if e.prev != nil {
-		e.prev.next = e.next
-	} else {
-		a.lruHead = e.next
-	}
-	if e.next != nil {
-		e.next.prev = e.prev
-	} else {
-		a.lruTail = e.prev
-	}
-	e.prev, e.next = nil, nil
-}
-
 // Ported from subversion/libsvn_repos/authz.c (1.15.0): get_user_rules, filter_tree, create_user_authz, process_acl, insert_path
 func (a *Authz) tree(repo, user string) *filteredTree {
 	// authz.c:filter_tree also caches filtered rules by repository and user.
 	key := [2]string{repo, user}
-	a.mu.Lock()
-	if cached := a.filtered[key]; cached != nil {
-		if cached != a.lruHead {
-			a.unlink(cached)
-			a.pushFront(cached)
-		}
-		tree := cached.tree
-		a.mu.Unlock()
-		return tree
+	tree, err := a.filtered.Do(key, maxFilteredTrees, func() (*filteredTree, int, error) {
+		built := a.buildFilteredTree(repo, user)
+		return built, 1, nil
+	})
+	if err != nil || tree == nil {
+		// Safe fail-closed fallback if the leader panicked while building.
+		return &filteredTree{}
 	}
-	if call := a.inflight[key]; call != nil {
-		a.mu.Unlock()
-		<-call.done
-		if call.failed || call.tree == nil {
-			// Safe fail-closed fallback if the leader panicked while building.
-			return &filteredTree{}
-		}
-		return call.tree
-	}
-	if a.inflight == nil {
-		a.inflight = make(map[[2]string]*treeCall)
-	}
-	call := &treeCall{done: make(chan struct{})}
-	a.inflight[key] = call
-	a.mu.Unlock()
-
-	completed := false
-	defer func() {
-		a.mu.Lock()
-		delete(a.inflight, key)
-		if completed && call.tree != nil {
-			a.storeFilteredLocked(key, call.tree)
-		} else {
-			call.failed = true
-		}
-		a.mu.Unlock()
-		close(call.done)
-	}()
-
-	call.tree = a.buildFilteredTree(repo, user)
-	completed = true
-	return call.tree
-}
-
-func (a *Authz) storeFilteredLocked(key [2]string, tree *filteredTree) {
-	if a.filtered == nil {
-		a.filtered = make(map[[2]string]*filteredEntry)
-	}
-	if existing := a.filtered[key]; existing != nil {
-		a.unlink(existing)
-	}
-	for len(a.filtered) >= maxFilteredTrees && a.lruTail != nil {
-		old := a.lruTail
-		a.unlink(old)
-		delete(a.filtered, old.key)
-	}
-	entry := &filteredEntry{key: key, tree: tree}
-	a.pushFront(entry)
-	a.filtered[key] = entry
+	return tree
 }
 
 func (a *Authz) buildFilteredTree(repo, user string) *filteredTree {

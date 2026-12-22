@@ -5,9 +5,10 @@ import (
 	"errors"
 	"net"
 
-	"github.com/otuschhoff/go-svn/server/svnproto"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
+
+	"github.com/otuschhoff/go-svn/server/svnproto"
 )
 
 type serviceHandler struct {

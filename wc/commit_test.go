@@ -105,8 +105,8 @@ func TestCommitInMemoryRoundTrip(t *testing.T) {
 	}
 	defer other.Close()
 	child := filepath.Join(second, "directory", "child")
-	if err := os.WriteFile(child, []byte("other\n"), 0644); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(child, []byte("other\n"), 0o644); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	info, err := database.CommitTargets(ctx, session, []string{working, second}, CommitOptions{RevisionProperties: svn.Props{"svn:log": []byte("mixed")}, Depth: svn.DepthInfinity})
 	if err != nil {

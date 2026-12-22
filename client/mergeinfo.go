@@ -39,7 +39,7 @@ type automaticMerge struct {
 func (client *Client) findAutomaticMerge(ctx context.Context, source, target string) (automaticMerge, error) {
 	var s automaticMerge
 	resolve := func(value string) (*resolvedTarget, error) {
-		_, peg, err := splitPegTarget(value)
+		_, peg, err := SplitPegTarget(value)
 		if err != nil {
 			return nil, err
 		}

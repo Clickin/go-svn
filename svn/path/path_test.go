@@ -12,42 +12,96 @@ type canonicalCase struct {
 }
 
 var portableDirentCases = []canonicalCase{
-	{"", ""}, {".", ""}, {"/", "/"}, {"/.", "/"}, {"./", ""},
-	{"./.", ""}, {"//", "/"}, {"/////", "/"}, {"./././.", ""},
-	{"////././.", "/"}, {"foo", "foo"}, {".foo", ".foo"}, {"foo.", "foo."},
-	{"/foo", "/foo"}, {"foo/", "foo"}, {"foo./", "foo."},
-	{"foo./.", "foo."}, {"foo././/.", "foo."}, {"/foo/bar", "/foo/bar"},
-	{"foo/..", "foo/.."}, {"foo/../", "foo/.."}, {"foo/../.", "foo/.."},
-	{"foo//.//bar", "foo/bar"}, {"//foo", "/foo"}, {"///foo", "/foo"},
-	{"/.//./.foo", "/.foo"}, {".///.foo", ".foo"}, {"../foo", "../foo"},
-	{"../../foo/", "../../foo"}, {"../../foo/..", "../../foo/.."},
-	{"/../../", "/../.."}, {"X:/foo", "X:/foo"}, {"X:", "X:"},
-	{"X:foo", "X:foo"}, {"C:/folder/subfolder/file", "C:/folder/subfolder/file"},
+	{"", ""},
+	{".", ""},
+	{"/", "/"},
+	{"/.", "/"},
+	{"./", ""},
+	{"./.", ""},
+	{"//", "/"},
+	{"/////", "/"},
+	{"./././.", ""},
+	{"////././.", "/"},
+	{"foo", "foo"},
+	{".foo", ".foo"},
+	{"foo.", "foo."},
+	{"/foo", "/foo"},
+	{"foo/", "foo"},
+	{"foo./", "foo."},
+	{"foo./.", "foo."},
+	{"foo././/.", "foo."},
+	{"/foo/bar", "/foo/bar"},
+	{"foo/..", "foo/.."},
+	{"foo/../", "foo/.."},
+	{"foo/../.", "foo/.."},
+	{"foo//.//bar", "foo/bar"},
+	{"//foo", "/foo"},
+	{"///foo", "/foo"},
+	{"/.//./.foo", "/.foo"},
+	{".///.foo", ".foo"},
+	{"../foo", "../foo"},
+	{"../../foo/", "../../foo"},
+	{"../../foo/..", "../../foo/.."},
+	{"/../../", "/../.."},
+	{"X:/foo", "X:/foo"},
+	{"X:", "X:"},
+	{"X:foo", "X:foo"},
+	{"C:/folder/subfolder/file", "C:/folder/subfolder/file"},
 }
 
 var portableRelpathCases = []canonicalCase{
-	{"", ""}, {".", ""}, {"/", ""}, {"/.", ""}, {"./", ""},
-	{"./.", ""}, {"//", ""}, {"/////", ""}, {"./././.", ""},
-	{"////././.", ""}, {"foo", "foo"}, {".foo", ".foo"}, {"foo.", "foo."},
-	{"/foo", "foo"}, {"foo/", "foo"}, {"foo./", "foo."}, {"foo./.", "foo."},
-	{"foo././/.", "foo."}, {"/foo/bar", "foo/bar"}, {"foo/..", "foo/.."},
-	{"foo/../", "foo/.."}, {"foo/../.", "foo/.."}, {"foo//.//bar", "foo/bar"},
-	{"//foo", "foo"}, {"///foo", "foo"}, {"/.//./.foo", ".foo"},
-	{".///.foo", ".foo"}, {"../foo", "../foo"}, {"../../foo/", "../../foo"},
-	{"../../foo/..", "../../foo/.."}, {"/../../", "../.."},
-	{"http://hst", "http:/hst"}, {"http://hst/foo/../bar", "http:/hst/foo/../bar"},
-	{"http:///", "http:"}, {"svn+ssh:///", "svn+ssh:"},
+	{"", ""},
+	{".", ""},
+	{"/", ""},
+	{"/.", ""},
+	{"./", ""},
+	{"./.", ""},
+	{"//", ""},
+	{"/////", ""},
+	{"./././.", ""},
+	{"////././.", ""},
+	{"foo", "foo"},
+	{".foo", ".foo"},
+	{"foo.", "foo."},
+	{"/foo", "foo"},
+	{"foo/", "foo"},
+	{"foo./", "foo."},
+	{"foo./.", "foo."},
+	{"foo././/.", "foo."},
+	{"/foo/bar", "foo/bar"},
+	{"foo/..", "foo/.."},
+	{"foo/../", "foo/.."},
+	{"foo/../.", "foo/.."},
+	{"foo//.//bar", "foo/bar"},
+	{"//foo", "foo"},
+	{"///foo", "foo"},
+	{"/.//./.foo", ".foo"},
+	{".///.foo", ".foo"},
+	{"../foo", "../foo"},
+	{"../../foo/", "../../foo"},
+	{"../../foo/..", "../../foo/.."},
+	{"/../../", "../.."},
+	{"http://hst", "http:/hst"},
+	{"http://hst/foo/../bar", "http:/hst/foo/../bar"},
+	{"http:///", "http:"},
+	{"svn+ssh:///", "svn+ssh:"},
 }
 
 var portableURICases = []canonicalCase{
-	{"http://hst", "http://hst"}, {"http://hst/foo/../bar", "http://hst/foo/../bar"},
-	{"http://hst/", "http://hst"}, {"http:///", "http://"},
+	{"http://hst", "http://hst"},
+	{"http://hst/foo/../bar", "http://hst/foo/../bar"},
+	{"http://hst/", "http://hst"},
+	{"http:///", "http://"},
 	{"http:///example.com/", "http:///example.com"},
 	{"http:////example.com/", "http:///example.com"},
 	{"http://///////example.com/", "http:///example.com"},
-	{"https://", "https://"}, {"file:///", "file://"}, {"file://", "file://"},
-	{"svn:///", "svn://"}, {"svn+ssh:///", "svn+ssh://"},
-	{"http://HST/", "http://hst"}, {"http://HST/FOO/BaR", "http://hst/FOO/BaR"},
+	{"https://", "https://"},
+	{"file:///", "file://"},
+	{"file://", "file://"},
+	{"svn:///", "svn://"},
+	{"svn+ssh:///", "svn+ssh://"},
+	{"http://HST/", "http://hst"},
+	{"http://HST/FOO/BaR", "http://hst/FOO/BaR"},
 	{"svn+ssh://jens@10.0.1.1", "svn+ssh://jens@10.0.1.1"},
 	{"svn+ssh://j.raNDom@HST/BaR", "svn+ssh://j.raNDom@hst/BaR"},
 	{"svn+SSH://j.random:jRaY@HST/BaR", "svn+ssh://j.random:jRaY@hst/BaR"},
@@ -101,7 +155,8 @@ var portableURICases = []canonicalCase{
 	{"svn+ssh://b@[1:2::3]/s", "svn+ssh://b@[1:2::3]/s"},
 	{"file:///A%2f%2Fb%2fc", "file:///A/b/c"},
 	{"file:///A%2fb%2f%2Fc", "file:///A/b/c"},
-	{"file://./foo", "file://./foo"}, {"http://./foo", "http://./foo"},
+	{"file://./foo", "file://./foo"},
+	{"http://./foo", "http://./foo"},
 	{"http://server:81:81/", "http://server:81:81"},
 	{"http://server:81foo/", "http://server:81foo"},
 	{"http://server::/", "http://server::"},
@@ -145,9 +200,15 @@ func TestCanonicalizeReferenceTables(t *testing.T) {
 
 func TestSplitReferenceTables(t *testing.T) {
 	direntCases := []struct{ input, directory, basename string }{
-		{"/foo/bar", "/foo", "bar"}, {"/foo", "/", "foo"}, {"foo", "", "foo"},
-		{".bar", "", ".bar"}, {"foo./.bar", "foo.", ".bar"}, {"../foo", "..", "foo"},
-		{"", "", ""}, {"/", "/", ""}, {"X:foo/bar", "X:foo", "bar"},
+		{"/foo/bar", "/foo", "bar"},
+		{"/foo", "/", "foo"},
+		{"foo", "", "foo"},
+		{".bar", "", ".bar"},
+		{"foo./.bar", "foo.", ".bar"},
+		{"../foo", "..", "foo"},
+		{"", "", ""},
+		{"/", "/", ""},
+		{"X:foo/bar", "X:foo", "bar"},
 	}
 	for _, test := range direntCases {
 		directory, basename := DirentSplit(test.input)
@@ -158,8 +219,10 @@ func TestSplitReferenceTables(t *testing.T) {
 	uriCases := []struct{ input, directory, basename string }{
 		{"http://server/foo/bar", "http://server/foo", "bar"},
 		{"http://server/some%20dir/foo%20bar", "http://server/some%20dir", "foo bar"},
-		{"http://server/foo", "http://server", "foo"}, {"http://server", "http://server", ""},
-		{"file://", "file://", ""}, {"file:///a", "file://", "a"},
+		{"http://server/foo", "http://server", "foo"},
+		{"http://server", "http://server", ""},
+		{"file://", "file://", ""},
+		{"file:///a", "file://", "a"},
 	}
 	for _, test := range uriCases {
 		directory, basename := URISplit(test.input)
@@ -174,10 +237,16 @@ func TestAncestorReferenceTables(t *testing.T) {
 		parent, child, want string
 		related             bool
 	}{
-		{"", "", "", true}, {"", "foo", "foo", true}, {"", "/foo", "", false},
-		{"/", "/", "", true}, {"/", "/foo", "foo", true}, {"/foo", "/foot", "", false},
-		{"/foo", "/foo/bar", "bar", true}, {"foo", "foo/bar", "bar", true},
-		{"foo.", "foo./.bar", ".bar", true}, {"../foo", "..", "", false},
+		{"", "", "", true},
+		{"", "foo", "foo", true},
+		{"", "/foo", "", false},
+		{"/", "/", "", true},
+		{"/", "/foo", "foo", true},
+		{"/foo", "/foot", "", false},
+		{"/foo", "/foo/bar", "bar", true},
+		{"foo", "foo/bar", "bar", true},
+		{"foo.", "foo./.bar", ".bar", true},
+		{"../foo", "..", "", false},
 		{"/foo/bar/zig", "/foo/bar/zi", "", false},
 	}
 	for _, test := range tests {
@@ -284,9 +353,15 @@ func TestChildReferenceMatrices(t *testing.T) {
 
 func TestLongestAncestorReferenceTables(t *testing.T) {
 	direntCases := []struct{ first, second, want string }{
-		{"/foo", "/foo/bar", "/foo"}, {"/foo/bar", "foo/bar", ""}, {"/", "/foo", "/"},
-		{"foo/bar", "foo", "foo"}, {"/rif", "/raf", "/"}, {"foo", "bar", ""},
-		{"foo.", "foo./.bar", "foo."}, {"", "", ""}, {"X:foo", "Y:foo", ""},
+		{"/foo", "/foo/bar", "/foo"},
+		{"/foo/bar", "foo/bar", ""},
+		{"/", "/foo", "/"},
+		{"foo/bar", "foo", "foo"},
+		{"/rif", "/raf", "/"},
+		{"foo", "bar", ""},
+		{"foo.", "foo./.bar", "foo."},
+		{"", "", ""},
+		{"X:foo", "Y:foo", ""},
 	}
 	for _, test := range direntCases {
 		if got := DirentLongestAncestor(test.first, test.second); got != test.want {
@@ -312,8 +387,13 @@ func TestLongestAncestorReferenceTables(t *testing.T) {
 
 func TestJoinRootAndUnderRootReferenceTables(t *testing.T) {
 	joins := []struct{ base, component, want string }{
-		{"abc", "def", "abc/def"}, {"/", "d", "/d"}, {"/abc", "/def", "/def"},
-		{"", "/", "/"}, {"/", "", "/"}, {"", "abc", "abc"}, {"abc", "", "abc"},
+		{"abc", "def", "abc/def"},
+		{"/", "d", "/d"},
+		{"/abc", "/def", "/def"},
+		{"", "/", "/"},
+		{"/", "", "/"},
+		{"", "abc", "abc"},
+		{"abc", "", "abc"},
 	}
 	for _, test := range joins {
 		if got := DirentJoin(test.base, test.component); got != test.want {
@@ -324,11 +404,20 @@ func TestJoinRootAndUnderRootReferenceTables(t *testing.T) {
 		base, relative, want string
 		ok                   bool
 	}{
-		{"", "", "", true}, {"", "r", "r", true}, {"", "r/..", "", true},
-		{"", "r/../..", "", false}, {"", "..", "", false}, {"b", "r/..", "b", true},
-		{"b", "..", "", false}, {"/", "r", "/r", true}, {"/", "r/../..", "", false},
-		{"/b", "r/./bb", "/b/r/bb", true}, {"/b", "r/../bb", "/b/bb", true},
-		{"/b", "../bb", "", false}, {"/b", "/r", "", false}, {"b", "b", "b/b", true},
+		{"", "", "", true},
+		{"", "r", "r", true},
+		{"", "r/..", "", true},
+		{"", "r/../..", "", false},
+		{"", "..", "", false},
+		{"b", "r/..", "b", true},
+		{"b", "..", "", false},
+		{"/", "r", "/r", true},
+		{"/", "r/../..", "", false},
+		{"/b", "r/./bb", "/b/r/bb", true},
+		{"/b", "r/../bb", "/b/bb", true},
+		{"/b", "../bb", "", false},
+		{"/b", "/r", "", false},
+		{"b", "b", "b/b", true},
 	}
 	for _, test := range underRoot {
 		got, ok := DirentIsUnderRoot(test.base, test.relative)
@@ -340,8 +429,12 @@ func TestJoinRootAndUnderRootReferenceTables(t *testing.T) {
 		value string
 		want  bool
 	}{
-		{"file://", true}, {"file://a", false}, {"file:///a", false},
-		{"http://server", true}, {"http://server/file", false}, {"http://", true},
+		{"file://", true},
+		{"file://a", false},
+		{"file:///a", false},
+		{"http://server", true},
+		{"http://server/file", false},
+		{"http://", true},
 	}
 	for _, test := range rootCases {
 		if got := URIIsRoot(test.value); got != test.want {
@@ -355,9 +448,13 @@ func TestFileURLReferenceTables(t *testing.T) {
 		t.Skip("portable table contains POSIX file URL cases")
 	}
 	fromURL := []struct{ input, want string }{
-		{"file://", "/"}, {"file:///dir", "/dir"}, {"file:///dir/path", "/dir/path"},
-		{"file://localhost", "/"}, {"file://localhost/dir", "/dir"},
-		{"file:///A%7C%5Cdir", "/A|\\dir"}, {"file:///A:%5Cdir", "/A:\\dir"},
+		{"file://", "/"},
+		{"file:///dir", "/dir"},
+		{"file:///dir/path", "/dir/path"},
+		{"file://localhost", "/"},
+		{"file://localhost/dir", "/dir"},
+		{"file:///A%7C%5Cdir", "/A|\\dir"},
+		{"file:///A:%5Cdir", "/A:\\dir"},
 	}
 	for _, test := range fromURL {
 		got, err := URIToDirent(test.input)
@@ -366,7 +463,9 @@ func TestFileURLReferenceTables(t *testing.T) {
 		}
 	}
 	toURL := []struct{ input, want string }{
-		{"/a/b", "file:///a/b"}, {"/a", "file:///a"}, {"/", "file://"},
+		{"/a/b", "file:///a/b"},
+		{"/a", "file:///a"},
+		{"/", "file://"},
 		{"/File#$", "file:///File%23$"},
 	}
 	for _, test := range toURL {

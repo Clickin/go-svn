@@ -69,6 +69,7 @@ func (e replayEditor) SetTargetRevision(_ context.Context, n svn.Revnum) error {
 	_, err := fmt.Fprintf(e.b, `<S:target-revision rev="%d"/>`, n)
 	return err
 }
+
 func (e replayEditor) OpenRoot(_ context.Context, n svn.Revnum) (delta.DirEditor, error) {
 	_, err := fmt.Fprintf(e.b, `<S:open-root rev="%d"/>`, n)
 	return e, err
@@ -79,6 +80,7 @@ func (e replayEditor) open(tag, p string, n svn.Revnum) error {
 	_, err := fmt.Fprintf(e.b, `<S:%s name="%s" rev="%d"/>`, tag, escape(p), n)
 	return err
 }
+
 func (e replayEditor) add(kind, p string, c *delta.CopySource) error {
 	fmt.Fprintf(e.b, `<S:add-%s name="%s"`, kind, escape(p))
 	if c != nil {
@@ -87,18 +89,23 @@ func (e replayEditor) add(kind, p string, c *delta.CopySource) error {
 	_, err := e.b.WriteString("/>")
 	return err
 }
+
 func (e replayEditor) DeleteEntry(_ context.Context, p string, n svn.Revnum) error {
 	return e.open("delete-entry", p, n)
 }
+
 func (e replayEditor) OpenDirectory(_ context.Context, p string, n svn.Revnum) (delta.DirEditor, error) {
 	return e, e.open("open-directory", p, n)
 }
+
 func (e replayEditor) AddDirectory(_ context.Context, p string, c *delta.CopySource) (delta.DirEditor, error) {
 	return e, e.add("directory", p, c)
 }
+
 func (e replayEditor) OpenFile(_ context.Context, p string, n svn.Revnum) (delta.FileEditor, error) {
 	return replayFile{e}, e.open("open-file", p, n)
 }
+
 func (e replayEditor) AddFile(_ context.Context, p string, c *delta.CopySource) (delta.FileEditor, error) {
 	return replayFile{e}, e.add("file", p, c)
 }
@@ -120,29 +127,35 @@ func (e replayEditor) prop(kind, k string, v []byte) error {
 	_, err := fmt.Fprintf(e.b, "</S:change-%s-prop>", kind)
 	return err
 }
+
 func (e replayEditor) ChangeProp(_ context.Context, k string, v []byte) error {
 	return e.prop("dir", k, v)
 }
+
 func (e replayFile) ChangeProp(_ context.Context, k string, v []byte) error {
 	return e.prop("file", k, v)
 }
+
 func (e replayFile) checksum(sum *svn.Checksum) {
 	if sum != nil {
 		fmt.Fprintf(e.b, ` checksum="%s"`, sum.Hex())
 	}
 }
+
 func (e replayFile) ApplyTextDelta(_ context.Context, sum *svn.Checksum) (delta.WindowHandler, error) {
 	e.b.WriteString("<S:apply-textdelta")
 	e.checksum(sum)
 	e.b.WriteByte('>')
 	return textDelta(e.b, e.version, "</S:apply-textdelta>"), nil
 }
+
 func (e replayFile) Close(_ context.Context, sum *svn.Checksum) error {
 	e.b.WriteString("<S:close-file")
 	e.checksum(sum)
 	_, err := e.b.WriteString("/>")
 	return err
 }
+
 func (e replayEditor) Close(context.Context) error {
 	_, err := e.b.WriteString("<S:close-directory/>")
 	return err

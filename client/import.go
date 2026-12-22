@@ -1,10 +1,10 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -179,35 +179,34 @@ func importFileActions(filename, destination, basename string, options ImportOpt
 		}
 		return nil, fmt.Errorf("%w: unsupported filesystem node %s", svn.ErrNodeUnexpectedKind, filename)
 	}
-	var content []byte
 	properties := make(svn.Props)
 	if info.Mode()&os.ModeSymlink != 0 {
 		target, err := os.Readlink(filename)
 		if err != nil {
 			return nil, err
 		}
-		content = []byte("link " + target)
 		properties[props.Special] = []byte("*")
-	} else {
-		content, err = os.ReadFile(filename)
-		if err != nil {
+		content := []byte("link " + target)
+		return buildImportActions(destination, properties, Action{Kind: ActionPut, Path: destination, Content: content, RequireNew: true}), nil
+	}
+	sample, err := readImportSample(filename)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&0o100 != 0 {
+		properties[props.Executable] = []byte{}
+	}
+	if detected := props.DetectMIMEType("", sample); props.IsBinaryMIMEType(detected) {
+		properties[props.MIMEType] = []byte(detected)
+	}
+	if !options.NoAutoProps {
+		if err := wc.ApplyAutoProps(basename, properties, options.ConfigAutoProps, sources); err != nil {
 			return nil, err
 		}
-		if info.Mode()&0o100 != 0 {
-			properties[props.Executable] = []byte{}
-		}
-		if detected := props.DetectMIMEType("", content[:min(len(content), 8192)]); props.IsBinaryMIMEType(detected) {
-			properties[props.MIMEType] = []byte(detected)
-		}
-		if !options.NoAutoProps {
-			if err := wc.ApplyAutoProps(basename, properties, options.ConfigAutoProps, sources); err != nil {
-				return nil, err
-			}
-			for pattern, values := range options.AutoProps {
-				if matched, _ := path.Match(pattern, basename); matched {
-					for propertyName, value := range values {
-						properties[propertyName] = append([]byte(nil), value...)
-					}
+		for pattern, values := range options.AutoProps {
+			if matched, _ := path.Match(pattern, basename); matched {
+				for propertyName, value := range values {
+					properties[propertyName] = append([]byte(nil), value...)
 				}
 			}
 		}
@@ -216,19 +215,78 @@ func importFileActions(filename, destination, basename string, options ImportOpt
 	if style == "native" {
 		style = "LF"
 	}
-	if style != "" || len(properties[props.Keywords]) > 0 {
-		var normal bytes.Buffer
-		keywords := props.ParseKeywords(string(properties[props.Keywords]), props.KeywordContext{Basename: basename})
-		if err := props.DetranslateFile(bytes.NewReader(content), &normal, style, keywords, true); err != nil {
+	keywordSpec := string(properties[props.Keywords])
+	if style != "" {
+		// Validate inconsistent EOLs up front before opening a repository commit editor.
+		if err := validateImportEOL(filename, basename, style, keywordSpec); err != nil {
 			return nil, err
 		}
-		content = normal.Bytes()
 	}
-	actions := []Action{{Kind: ActionPut, Path: destination, Content: content, RequireNew: true}}
+	openFn := func() (io.ReadCloser, error) {
+		return openImportStream(filename, basename, style, keywordSpec)
+	}
+	return buildImportActions(destination, properties, Action{Kind: ActionPut, Path: destination, OpenContent: openFn, RequireNew: true}), nil
+}
+
+func buildImportActions(destination string, properties svn.Props, put Action) []Action {
+	actions := make([]Action, 0, 1+len(properties))
+	actions = append(actions, put)
 	for propertyName, value := range properties {
 		actions = append(actions, Action{Kind: ActionSetProperty, Path: destination, PropertyName: propertyName, PropertyValue: value})
 	}
-	return actions, nil
+	return actions
+}
+
+func readImportSample(filename string) ([]byte, error) {
+	const binarySniffBytes = 8192
+	f, err := os.Open(filename) //nolint:gosec // user-selected import source file
+	if err != nil {
+		return nil, fmt.Errorf("open import sample %s: %w", filename, err)
+	}
+	defer func() { _ = f.Close() }()
+	var buf [binarySniffBytes]byte
+	n, readErr := io.ReadFull(f, buf[:])
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return nil, fmt.Errorf("read import sample %s: %w", filename, readErr)
+	}
+	return append([]byte(nil), buf[:n]...), nil
+}
+
+func validateImportEOL(filename, basename, style, keywordSpec string) error {
+	f, err := os.Open(filename) //nolint:gosec // user-selected import source file
+	if err != nil {
+		return fmt.Errorf("open import file %s: %w", filename, err)
+	}
+	defer func() { _ = f.Close() }()
+	keywords := props.ParseKeywords(keywordSpec, props.KeywordContext{Basename: basename})
+	if err := props.DetranslateFile(f, io.Discard, style, keywords, true); err != nil {
+		return fmt.Errorf("detranslate import file %s: %w", filename, err)
+	}
+	return nil
+}
+
+func openImportStream(filename, basename, style, keywordSpec string) (io.ReadCloser, error) {
+	f, err := os.Open(filename) //nolint:gosec // user-selected import source file
+	if err != nil {
+		return nil, fmt.Errorf("open import stream %s: %w", filename, err)
+	}
+	if style == "" && keywordSpec == "" {
+		return f, nil
+	}
+	pr, pw := io.Pipe()
+	go func() {
+		var detranslateErr error
+		defer func() {
+			_ = f.Close()
+			if recover() != nil {
+				detranslateErr = errors.New("client: import detranslate panic")
+			}
+			_ = pw.CloseWithError(detranslateErr)
+		}()
+		keywords := props.ParseKeywords(keywordSpec, props.KeywordContext{Basename: basename})
+		detranslateErr = props.DetranslateFile(f, pw, style, keywords, true)
+	}()
+	return pr, nil
 }
 
 func importIgnored(name string, patterns []string) bool {

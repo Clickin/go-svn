@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/buildinfo"
 )
 
 func (cmd *command) help(targets []string) {
@@ -72,8 +73,9 @@ func plaintextWarning(cfg *config.Config) (bool, error) {
 
 func (cmd *command) printVersion() error {
 	out := cmd.stdout
+	ver := buildinfo.String()
 	if cmd.global.quiet {
-		fmt.Fprintln(out, version)
+		fmt.Fprintln(out, ver)
 		return nil
 	}
 	cfg := cmd.client.Callbacks.Config
@@ -90,7 +92,7 @@ This software consists of contributions made by many people;
 see the NOTICE file for more information.
 Subversion is open source software, see https://subversion.apache.org/
 
-`, programName(), version, runtime.Version(), host)
+`, programName(), ver, runtime.Version(), host)
 	if warn {
 		fmt.Fprint(out, "WARNING: Plaintext password storage is enabled!\n\n")
 	}
@@ -103,6 +105,7 @@ The following repository access (RA) modules are available:
 
 * ra_svn : Module for accessing a repository using the svn network protocol.
   - handles 'svn' scheme
+  - handles 'svn+ssh' scheme
 * ra_local : Module for accessing a repository on local disk.
   - handles 'file' scheme
 * ra_serf : Module for accessing a repository via WebDAV protocol using Go net/http.

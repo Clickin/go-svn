@@ -3,6 +3,7 @@ package radav
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -98,7 +99,7 @@ func (session *Session) replay(ctx context.Context, revision, lowWaterMark svn.R
 	})
 	if err != nil && editor != nil {
 		if abortErr := editor.AbortEdit(ctx); abortErr != nil {
-			return fmt.Errorf("%w; abort edit: %v", err, abortErr)
+			return errors.Join(err, fmt.Errorf("abort edit: %w", abortErr))
 		}
 	}
 	return err

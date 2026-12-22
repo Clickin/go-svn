@@ -66,7 +66,7 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 		node = parent
 	}
 	if kind == fsapi.ChangeAdd || text || nextCopy != t.nextCopy {
-		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0666); err != nil {
+		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0o666); err != nil { //nolint:gosec // repository-internal txn file respecting umask
 			return err
 		}
 	}
@@ -114,11 +114,14 @@ func (t *Transaction) putNode(node *txnNode, props bool) error {
 	if node.text != nil {
 		text = node.text
 	}
-	return os.WriteFile(file, t.nodeRecord(node, text, properties), 0666)
+	if err := os.WriteFile(file, t.nodeRecord(node, text, properties), 0o666); err != nil { //nolint:gosec // repository-internal txn node record respecting umask
+		return fmt.Errorf("write txn node record: %w", err)
+	}
+	return nil
 }
 
 func appendFile(name string, data []byte) error {
-	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0666)
+	f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o666) //nolint:gosec // repository-internal txn append respecting umask
 	if err != nil {
 		return err
 	}
@@ -177,7 +180,6 @@ func (node *txnNode) writeMergeinfoHeaders(record *bytes.Buffer) {
 	if node.baseNode.MergeinfoHere {
 		fmt.Fprintln(record, "minfo-here: true")
 	}
-
 }
 
 func (t *Transaction) appendIndexes(e p2lEntry) error {
@@ -193,7 +195,10 @@ func (t *Transaction) appendIndexes(e p2lEntry) error {
 	if err := appendFile(t.path("index.p2l"), p2l.Bytes()); err != nil {
 		return err
 	}
-	return os.WriteFile(t.path("itemidx"), []byte(strconv.FormatInt(e.item+1, 10)), 0666)
+	if err := os.WriteFile(t.path("itemidx"), []byte(strconv.FormatInt(e.item+1, 10)), 0o666); err != nil { //nolint:gosec // repository-internal txn itemidx respecting umask
+		return fmt.Errorf("write txn itemidx: %w", err)
+	}
+	return nil
 }
 
 func writeTxnHash(name string, values svn.Props) error {
@@ -202,5 +207,5 @@ func writeTxnHash(name string, values svn.Props) error {
 		return err
 	}
 	// transaction.c:1214: txn state needs atomic replacement, not durability.
-	return replaceFileAtomic(name, data.Bytes(), 0666, false)
+	return replaceFileAtomic(name, data.Bytes(), 0o666, false)
 }

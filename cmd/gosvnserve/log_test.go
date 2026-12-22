@@ -21,6 +21,7 @@ func (w *overlapWriter) Write(p []byte) (int, error) {
 	w.busy.Store(false)
 	return len(p), nil
 }
+
 func TestConcurrentLog(t *testing.T) {
 	logger := slog.New(&logHandler{out: &overlapWriter{t: t}})
 	var wg sync.WaitGroup

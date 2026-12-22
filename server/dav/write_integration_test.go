@@ -28,7 +28,7 @@ func TestCLICommit(t *testing.T) {
 	root := loadDumps(t)
 	u := startCLI(t, root, false) + "basic"
 	dir := t.TempDir()
-	if e := os.WriteFile(filepath.Join(dir, "f"), []byte("content"), 0644); e != nil {
+	if e := os.WriteFile(filepath.Join(dir, "f"), []byte("content"), 0o644); e != nil {
 		t.Fatal(e)
 	}
 	for _, args := range []string{"svn mkdir @/new -m mkdir", "svn import f @/new/f -m import", "svn cp @/new @/copy -m copy", "svn mv @/copy/f @/copy/g -m move", "svn rm @/copy -m delete", "svn checkout @/new wc", "svn propset custom:key val wc/f", "svn commit wc -m props", "svnmucc -m batch mkdir @/batch put f @/batch/f propset custom:p val @/batch/f"} {
@@ -39,7 +39,7 @@ func TestCLICommit(t *testing.T) {
 			t.Fatalf("%s: %v: %s", args, e, out)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(root, "basic/hooks/pre-commit"), []byte("#!/bin/sh\necho 'blocked <message> &' >&2\nexit 1\n"), 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "basic/hooks/pre-commit"), []byte("#!/bin/sh\necho 'blocked <message> &' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	c := exec.Command("svn", "mkdir", u+"/blocked", "-m", "blocked", "--non-interactive", "--username", "fixture", "--password", "fixture", "--config-dir", "cfg")
@@ -48,6 +48,7 @@ func TestCLICommit(t *testing.T) {
 		t.Fatalf("pre-commit: %v: %s", e, out)
 	}
 }
+
 func TestApacheCommit(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires POSIX hooks")
@@ -57,12 +58,12 @@ func TestApacheCommit(t *testing.T) {
 		if e != nil {
 			return e
 		}
-		return os.Chmod(p, i.Mode()|0666)
+		return os.Chmod(p, i.Mode()|0o666)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	rules := filepath.Join(t.TempDir(), "authz")
-	if err := os.WriteFile(rules, []byte("[/]\nfixture = rw\n[basic:/tags]\nfixture = r\n"), 0644); err != nil {
+	if err := os.WriteFile(rules, []byte("[/]\nfixture = rw\n[basic:/tags]\nfixture = r\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a := servers.StartDockerServers(t, roots[0], servers.DockerOptions{AuthzFile: rules})
@@ -160,11 +161,11 @@ func TestApacheCommit(t *testing.T) {
 		const tx = "/!svn/txr/$"
 		const patch = `<D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:set><D:prop><C:test>value</C:test></D:prop></D:set></D:propertyupdate>`
 		do("PROPPATCH", "/!svn/rev/4", patch)
-		if e = os.WriteFile(filepath.Join(repo, "hooks/pre-revprop-change"), []byte("#!/bin/sh\necho 'no <way> &' >&2\nexit 1\n"), 0755); e != nil {
+		if e = os.WriteFile(filepath.Join(repo, "hooks/pre-revprop-change"), []byte("#!/bin/sh\necho 'no <way> &' >&2\nexit 1\n"), 0o755); e != nil {
 			t.Fatal(e)
 		}
 		do("PROPPATCH", "/!svn/rev/4", patch)
-		if e = os.WriteFile(filepath.Join(repo, "hooks/pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0755); e != nil {
+		if e = os.WriteFile(filepath.Join(repo, "hooks/pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0o755); e != nil {
 			t.Fatal(e)
 		}
 		do("PROPPATCH", "/!svn/rev/4", patch)
@@ -261,7 +262,7 @@ func TestApacheCommit(t *testing.T) {
 		do("LOCK", file, lock, "If", strings.Repeat("(<opaquelocktoken:wrong>) ", 350))
 		for _, hook := range []string{"pre-lock", "post-lock", "pre-unlock", "post-unlock"} {
 			name := filepath.Join(repo, "hooks", hook)
-			if e = os.WriteFile(name, []byte("#!/bin/sh\necho rejected >&2\nexit 1\n"), 0755); e != nil {
+			if e = os.WriteFile(name, []byte("#!/bin/sh\necho rejected >&2\nexit 1\n"), 0o755); e != nil {
 				t.Fatal(e)
 			}
 			if strings.HasSuffix(hook, "-lock") {
@@ -269,11 +270,11 @@ func TestApacheCommit(t *testing.T) {
 			} else {
 				do("UNLOCK", file, "", "Lock-Token", "<#>")
 			}
-			if e = os.WriteFile(name, []byte("#!/bin/sh\nexit 0\n"), 0755); e != nil {
+			if e = os.WriteFile(name, []byte("#!/bin/sh\nexit 0\n"), 0o755); e != nil {
 				t.Fatal(e)
 			}
 		}
-		if e = os.WriteFile(filepath.Join(repo, "hooks/post-commit"), []byte("#!/bin/sh\necho warning >&2\nexit 1\n"), 0755); e != nil {
+		if e = os.WriteFile(filepath.Join(repo, "hooks/post-commit"), []byte("#!/bin/sh\necho warning >&2\nexit 1\n"), 0o755); e != nil {
 			t.Fatal(e)
 		}
 		do("POST", "/!svn/me", "(create-txn)", "Content-Type", post)
@@ -285,7 +286,7 @@ func TestApacheCommit(t *testing.T) {
 		txn = first
 		do("MERGE", "", merge+"</D:merge>")
 		do("DELETE", "/!svn/txn/$", "")
-		if e = os.WriteFile(filepath.Join(repo, "hooks/pre-commit"), []byte("#!/bin/sh\necho rejected >&2\nexit 1\n"), 0755); e != nil {
+		if e = os.WriteFile(filepath.Join(repo, "hooks/pre-commit"), []byte("#!/bin/sh\necho rejected >&2\nexit 1\n"), 0o755); e != nil {
 			t.Fatal(e)
 		}
 		do("POST", "/!svn/me", "(create-txn)", "Content-Type", post)

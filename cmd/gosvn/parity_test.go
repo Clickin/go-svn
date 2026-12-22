@@ -166,12 +166,12 @@ func TestParityOptions(t *testing.T) {
 		if run(context.Background(), args, nil, &bytes.Buffer{}, &stderr) == 0 || !strings.Contains(stderr.String(), "pre-revprop-change") {
 			t.Fatal(stderr.String())
 		}
-		if err := os.WriteFile(filepath.Join(repo.Path(), "hooks", "pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		if err := os.WriteFile(filepath.Join(repo.Path(), "hooks", "pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		runCLI(t, args...)
 		editor := filepath.Join(t.TempDir(), "editor")
-		if err := os.WriteFile(editor, []byte("#!/bin/sh\nprintf bar > \"$1\"\n"), 0700); err != nil {
+		if err := os.WriteFile(editor, []byte("#!/bin/sh\nprintf bar > \"$1\"\n"), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("SVN_EDITOR", editor)

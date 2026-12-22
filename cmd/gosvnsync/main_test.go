@@ -8,10 +8,22 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/internal/buildinfo"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
+
+func TestVersionFlag(t *testing.T) {
+	var out bytes.Buffer
+	if err := run(t.Context(), []string{"--version"}, &out); err != nil || out.String() != "gosvnsync, version "+buildinfo.String()+"\n" {
+		t.Fatalf("version output = %q, err = %v", out.String(), err)
+	}
+	out.Reset()
+	if err := run(t.Context(), []string{"--version", "-q"}, &out); err != nil || out.String() != buildinfo.String()+"\n" {
+		t.Fatalf("quiet version output = %q, err = %v", out.String(), err)
+	}
+}
 
 func TestRevisions(t *testing.T) {
 	for _, tc := range []struct {
@@ -41,7 +53,7 @@ func TestCommand(t *testing.T) {
 		if _, err := repos.Create(ctx, d, repos.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(d, "hooks/pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		if err := os.WriteFile(filepath.Join(d, "hooks/pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		url, err := svnpath.DirentToFileURL(d)

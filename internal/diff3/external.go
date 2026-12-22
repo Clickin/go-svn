@@ -2,6 +2,7 @@ package diff3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -20,8 +21,8 @@ func External(ctx context.Context, tool string, mine, base, theirs []byte, mineL
 	args := []string{"-E", "-m", "-L", mineLabel, "-L", baseLabel, "-L", theirsLabel}
 	for i, data := range [][]byte{mine, base, theirs} {
 		path := filepath.Join(dir, []string{"mine", "base", "theirs"}[i])
-		if err := os.WriteFile(path, data, 0600); err != nil {
-			return Result{}, err
+		if writeErr := os.WriteFile(path, data, 0o600); writeErr != nil {
+			return Result{}, fmt.Errorf("write diff3 input: %w", writeErr)
 		}
 		args = append(args, path)
 	}
@@ -30,8 +31,9 @@ func External(ctx context.Context, tool string, mine, base, theirs []byte, mineL
 		return Result{}, ctx.Err()
 	}
 	if err != nil {
-		if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 {
-			return Result{}, fmt.Errorf("%w: %s: %v", svn.ErrExternalProgram, tool, err)
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return Result{}, fmt.Errorf("%w: %s: %w", svn.ErrExternalProgram, tool, err)
 		}
 	}
 	return Result{Contents: out, Conflicted: err != nil}, nil

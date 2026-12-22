@@ -17,7 +17,7 @@ func TestConfiguredHooksEnv(t *testing.T) {
 	dir := configRepo(t).ReposRoot
 	writeConfig(t, filepath.Join(dir, "conf", "svnserve.conf"), "[general]\nanon-access = write\nhooks-env = custom\n")
 	writeConfig(t, filepath.Join(dir, "conf", "custom"), "[default]\nALLOW = yes\n")
-	if err := os.WriteFile(filepath.Join(dir, "hooks", "start-commit"), []byte("#!/bin/sh\ntest \"$ALLOW\" = yes\n"), 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "hooks", "start-commit"), []byte("#!/bin/sh\ntest \"$ALLOW\" = yes\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")

@@ -25,7 +25,7 @@ func RunReplayDAV(t *testing.T, run func(t *testing.T, root string, server *HTTP
 			if tc.tls {
 				rules = "[/]\nfixture = r\n[/tags]\nfixture =\n[/branches/feature/moved.txt]\nfixture =\n"
 				opts.AuthzFile = filepath.Join(t.TempDir(), "authz")
-				if err := os.WriteFile(opts.AuthzFile, []byte(rules), 0600); err != nil {
+				if err := os.WriteFile(opts.AuthzFile, []byte(rules), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -43,7 +43,7 @@ func RunReplayDAV(t *testing.T, run func(t *testing.T, root string, server *HTTP
 				}
 				t.Logf("native httpd unavailable (%s); trying Docker", reason)
 			}
-			if err := os.Chmod(root, 0755); err != nil {
+			if err := os.Chmod(root, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			s := StartDockerServers(t, root, DockerOptions{DisableV2: opts.DisableV2, TLS: opts.TLS, AuthzFile: opts.AuthzFile})

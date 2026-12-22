@@ -20,6 +20,7 @@ const (
 	Simple                Kind = "svn.simple"
 	Username              Kind = "svn.username"
 	SSLServerTrust        Kind = "svn.ssl.server"
+	SSHServerTrust        Kind = "svn.ssh.server"
 	SSLClientCert         Kind = "svn.ssl.client-cert"
 	SSLClientCertPassword Kind = "svn.ssl.client-passphrase"
 )
@@ -43,6 +44,7 @@ type Prompt struct {
 	Simple                func(context.Context, string, string, bool) (*Credentials, error)
 	Username              func(context.Context, string, string, bool) (*Credentials, error)
 	SSLServerTrust        func(context.Context, string, uint32, string, bool) (*Credentials, error)
+	SSHServerTrust        func(context.Context, string, string, string, string, bool) (*Credentials, error)
 	SSLClientCert         func(context.Context, string, bool) (*Credentials, error)
 	SSLClientCertPassword func(context.Context, string, bool) (*Credentials, error)
 	AllowPlaintext        func(context.Context, string) (bool, error)
@@ -54,6 +56,15 @@ const (
 	PlaintextNever PlaintextPolicy = iota
 	PlaintextAsk
 	PlaintextAlways
+)
+
+// SSL server certificate verification failure bitmasks (matching Subversion's SVN_AUTH_SSL_* flags).
+const (
+	SSLTrustNotYetValid uint32 = 1 << iota
+	SSLTrustExpired
+	SSLTrustCNMismatch
+	SSLTrustUnknownCA
+	SSLTrustOther uint32 = 0x40000000
 )
 
 type Baton struct {
@@ -198,6 +209,10 @@ func (baton *Baton) prompt(ctx context.Context, kind Kind, realm, username strin
 		if baton.Prompt.SSLServerTrust != nil {
 			return baton.Prompt.SSLServerTrust(ctx, realm, 0, "", maySave)
 		}
+	case SSHServerTrust:
+		if baton.Prompt.SSHServerTrust != nil {
+			return baton.Prompt.SSHServerTrust(ctx, realm, "", "", "", maySave)
+		}
 	case SSLClientCert:
 		if baton.Prompt.SSLClientCert != nil {
 			return baton.Prompt.SSLClientCert(ctx, realm, maySave)
@@ -243,6 +258,11 @@ func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferr
 			return nil, unavailable(kind, realm)
 		}
 		credentials.Failures = uint32(failures)
+	case SSHServerTrust:
+		if len(properties["public_key"]) == 0 {
+			return nil, unavailable(kind, realm)
+		}
+		credentials.Certificate = string(properties["public_key"])
 	case SSLClientCert:
 		credentials.Certificate = string(properties["cert"])
 	case SSLClientCertPassword:
@@ -285,6 +305,8 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 	case SSLServerTrust:
 		properties["ascii_cert"] = []byte(credentials.Certificate)
 		properties["failures"] = []byte(strconv.FormatUint(uint64(credentials.Failures), 10))
+	case SSHServerTrust:
+		properties["public_key"] = []byte(credentials.Certificate)
 	case SSLClientCert:
 		properties["cert"] = []byte(credentials.Certificate)
 	case SSLClientCertPassword:
@@ -301,7 +323,7 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 		return err
 	}
 	temporaryName := temporary.Name()
-	defer os.Remove(temporaryName)
+	defer func() { _ = os.Remove(temporaryName) }()
 	if err := temporary.Chmod(0o600); err != nil {
 		temporary.Close()
 		return err
@@ -332,7 +354,7 @@ func CacheKey(realm string) string { sum := md5.Sum([]byte(realm)); return hex.E
 
 func (provider *DiskProvider) cachePath(kind Kind, realm string) (string, error) {
 	switch kind {
-	case Simple, Username, SSLServerTrust, SSLClientCert, SSLClientCertPassword:
+	case Simple, Username, SSLServerTrust, SSHServerTrust, SSLClientCert, SSLClientCertPassword:
 		return filepath.Join(provider.Directory, string(kind), CacheKey(realm)), nil
 	default:
 		return "", unavailable(kind, realm)

@@ -56,13 +56,15 @@ func (file *revisionFile) readRange(start, end int64) ([]byte, error) {
 	if size := file.blockSize; size > 0 && start < end && start/size == (end-1)/size {
 		base := start / size * size
 		key := pageKey{file.index.generation, base}
-		block, ok := file.blocks.get(key)
-		if !ok {
-			block = make([]byte, min(size, file.size-base))
-			if _, err := file.reader.ReadAt(block, base); err != nil {
-				return nil, err
+		block, err := file.blocks.getOrLoad(context.Background(), key, func(context.Context) ([]byte, int, error) {
+			loaded := make([]byte, min(size, file.size-base))
+			if _, readErr := file.reader.ReadAt(loaded, base); readErr != nil {
+				return nil, 0, fmt.Errorf("read revision block: %w", readErr)
 			}
-			file.blocks.put(key, block, 192+len(block))
+			return loaded, 192 + len(loaded), nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		return block[start-base : end-base : end-base], nil
 	}
@@ -117,43 +119,63 @@ func (filesystem *FS) openRevisionData(revision svn.Revnum) (*revisionFile, os.F
 	if revision < 0 {
 		return nil, nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
 	}
-	minimum := filesystem.MinUnpackedRevision()
-	path, start, end, err := filesystem.revisionPath(revision)
-	if err != nil {
-		return nil, nil, err
-	}
-	// Keep this descriptor through index and payload reads: pack may unlink path.
-	reader, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			if revision >= minimum && filesystem.format.Layout == LayoutSharded && filesystem.format.Number >= 4 {
-				n, e := readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
-				if e != nil || n < 0 || n%filesystem.format.ShardSize != 0 {
-					return nil, nil, fmt.Errorf("%w: invalid min-unpacked-rev", svn.ErrFSCorrupt)
-				}
-				if int64(revision) < n {
-					filesystem.minUnpackedRev.CompareAndSwap(int64(minimum), n)
-					return filesystem.openRevisionData(revision)
-				}
-			}
-			return nil, nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+	for attempt := range 2 {
+		minimum := filesystem.MinUnpackedRevision()
+		path, start, end, err := filesystem.revisionPath(revision)
+		if err != nil {
+			return nil, nil, err
 		}
-		return nil, nil, err
+		// Keep this descriptor through index and payload reads: pack may unlink path.
+		reader, openErr := os.Open(path) //nolint:gosec // repository-internal revision file path
+		if openErr != nil {
+			retry, retryErr := filesystem.shouldRetryPackedOpen(revision, minimum, attempt, openErr)
+			if retry {
+				continue
+			}
+			return nil, nil, retryErr
+		}
+		info, statErr := reader.Stat()
+		if statErr != nil {
+			_ = reader.Close()
+			return nil, nil, fmt.Errorf("stat revision file: %w", statErr)
+		}
+		if end == 0 {
+			end = info.Size()
+		}
+		file := &revisionFile{reader: reader, size: info.Size(), start: start, end: end, first: revision, count: 1}
+		if filepath.Base(path) == "pack" {
+			file.count = filesystem.format.ShardSize
+			file.first = revision - revision%svn.Revnum(file.count)
+		}
+		return file, info, nil
 	}
-	info, err := reader.Stat()
-	if err != nil {
-		reader.Close()
-		return nil, nil, err
+	return nil, nil, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+}
+
+func (filesystem *FS) shouldRetryPackedOpen(revision, minimum svn.Revnum, attempt int, openErr error) (bool, error) {
+	if !errors.Is(openErr, os.ErrNotExist) {
+		return false, fmt.Errorf("open revision %d: %w", revision, openErr)
 	}
-	if end == 0 {
-		end = info.Size()
+	if attempt == 0 && revision >= minimum && filesystem.format.Layout == LayoutSharded && filesystem.format.Number >= 4 {
+		n, readErr := readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
+		if readErr != nil || n < 0 || n%filesystem.format.ShardSize != 0 {
+			return false, fmt.Errorf("%w: invalid min-unpacked-rev", svn.ErrFSCorrupt)
+		}
+		if int64(revision) < n {
+			filesystem.advanceMinUnpackedRev(n)
+			return true, nil
+		}
 	}
-	file := &revisionFile{reader: reader, size: info.Size(), start: start, end: end, first: revision, count: 1}
-	if filepath.Base(path) == "pack" {
-		file.count = filesystem.format.ShardSize
-		file.first = revision - revision%svn.Revnum(file.count)
+	return false, fmt.Errorf("%w: revision %d", svn.ErrFSNoSuchRevision, revision)
+}
+
+func (filesystem *FS) advanceMinUnpackedRev(next int64) {
+	for {
+		cur := filesystem.minUnpackedRev.Load()
+		if cur >= next || filesystem.minUnpackedRev.CompareAndSwap(cur, next) {
+			return
+		}
 	}
-	return file, info, nil
 }
 
 func (filesystem *FS) revisionPath(revision svn.Revnum) (string, int64, int64, error) {
@@ -162,34 +184,48 @@ func (filesystem *FS) revisionPath(revision svn.Revnum) (string, int64, int64, e
 		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), 0, 0, nil
 	}
 	shard := int64(revision) / filesystem.format.ShardSize
+	shardText := strconv.FormatInt(shard, 10)
 	if revision >= filesystem.MinUnpackedRevision() {
-		return filepath.Join(base, strconv.FormatInt(shard, 10), strconv.FormatInt(int64(revision), 10)), 0, 0, nil
+		return filepath.Join(base, shardText, strconv.FormatInt(int64(revision), 10)), 0, 0, nil
 	}
-	pack := filepath.Join(base, strconv.FormatInt(shard, 10)+".pack", "pack")
+	packDir := filepath.Join(base, shardText+".pack")
+	pack := filepath.Join(packDir, "pack")
 	if filesystem.format.Addressing == AddressingLogical {
 		return pack, 0, 0, nil
 	}
-	manifest, err := os.ReadFile(filepath.Join(base, strconv.FormatInt(shard, 10)+".pack", "manifest"))
+	offsets, err := filesystem.loadPackManifest(shardText, filepath.Join(packDir, "manifest"))
 	if err != nil {
 		return "", 0, 0, err
 	}
-	lines := strings.Fields(string(manifest))
 	index := int64(revision) % filesystem.format.ShardSize
-	if index < 0 || index >= int64(len(lines)) {
+	if index < 0 || index >= int64(len(offsets)) {
 		return "", 0, 0, fmt.Errorf("%w: revision %d missing from pack manifest", svn.ErrFSCorrupt, revision)
 	}
-	start, err := strconv.ParseInt(lines[index], 10, 64)
-	if err != nil {
-		return "", 0, 0, fmt.Errorf("%w: invalid pack manifest", svn.ErrFSCorrupt)
-	}
 	var end int64
-	if index+1 < int64(len(lines)) {
-		end, err = strconv.ParseInt(lines[index+1], 10, 64)
-		if err != nil {
-			return "", 0, 0, fmt.Errorf("%w: invalid pack manifest", svn.ErrFSCorrupt)
-		}
+	if index+1 < int64(len(offsets)) {
+		end = offsets[index+1]
 	}
-	return pack, start, end, nil
+	return pack, offsets[index], end, nil
+}
+
+func (filesystem *FS) loadPackManifest(shardText, manifestPath string) ([]int64, error) {
+	key := filesystem.cachePrefix + ":" + shardText
+	return filesystem.manifests.getOrLoad(context.Background(), key, func(context.Context) ([]int64, int, error) {
+		manifest, err := os.ReadFile(manifestPath) //nolint:gosec // repository-internal pack manifest path
+		if err != nil {
+			return nil, 0, fmt.Errorf("read pack manifest: %w", err)
+		}
+		fields := strings.Fields(string(manifest))
+		offsets := make([]int64, len(fields))
+		for i, field := range fields {
+			parsed, parseErr := strconv.ParseInt(field, 10, 64)
+			if parseErr != nil || parsed < 0 {
+				return nil, 0, fmt.Errorf("%w: invalid pack manifest", svn.ErrFSCorrupt)
+			}
+			offsets[i] = parsed
+		}
+		return offsets, 128 + len(key) + 8*cap(offsets), nil
+	})
 }
 
 func (file *revisionFile) physicalTrailer() (int64, int64, error) {

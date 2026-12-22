@@ -98,9 +98,11 @@ func (session *Session) Reparent(_ context.Context, rawURL string) error {
 	session.url, session.base = strings.TrimSuffix(rawURL, "/"), base
 	return nil
 }
+
 func (session *Session) RepositoryRoot(context.Context) (string, error) {
 	return session.repository.rootURL, nil
 }
+
 func (session *Session) UUID(context.Context) (string, error)               { return session.repository.uuid, nil }
 func (*Session) HasCapability(context.Context, ra.Capability) (bool, error) { return true, nil }
 
@@ -130,6 +132,7 @@ func (session *Session) RevProps(_ context.Context, revision svn.Revnum) (svn.Pr
 	}
 	return value.Props.Clone(), nil
 }
+
 func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name string) ([]byte, bool, error) {
 	props, err := session.RevProps(ctx, revision)
 	if err != nil {
@@ -138,6 +141,7 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 	value, ok := props[name]
 	return value, ok, nil
 }
+
 func (session *Session) ChangeRevProp(_ context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	session.repository.mu.Lock()
 	defer session.repository.mu.Unlock()
@@ -167,6 +171,7 @@ func (session *Session) CheckPath(_ context.Context, name string, revision svn.R
 	}
 	return node.Kind, nil
 }
+
 func (session *Session) Stat(_ context.Context, name string, revision svn.Revnum) (*svn.Dirent, error) {
 	node, _, err := session.node(name, revision)
 	if err != nil || node == nil {
@@ -174,6 +179,7 @@ func (session *Session) Stat(_ context.Context, name string, revision svn.Revnum
 	}
 	return (&[]svn.Dirent{nodeDirent(path.Base(name), node)}[0]), nil
 }
+
 func (session *Session) GetFile(_ context.Context, name string, revision svn.Revnum, destination io.Writer, wantProps bool) (svn.Revnum, svn.Props, error) {
 	node, resolved, err := session.node(name, revision)
 	if err != nil {
@@ -193,6 +199,7 @@ func (session *Session) GetFile(_ context.Context, name string, revision svn.Rev
 	}
 	return resolved, props, nil
 }
+
 func (session *Session) GetDir(_ context.Context, name string, revision svn.Revnum, fields svn.DirentFields) ([]svn.Dirent, svn.Revnum, svn.Props, error) {
 	node, resolved, err := session.node(name, revision)
 	if err != nil {
@@ -295,6 +302,7 @@ func (session *Session) GetLocations(_ context.Context, name string, _ svn.Revnu
 	}
 	return result, nil
 }
+
 func (session *Session) GetLocationSegments(ctx context.Context, name string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
 	latest, _ := session.LatestRevision(ctx)
 	start = resolveRevision(start, resolveRevision(peg, latest))
@@ -326,6 +334,7 @@ func (session *Session) GetLocationSegments(ctx context.Context, name string, pe
 	}
 	return nil
 }
+
 func (session *Session) GetFileRevs(ctx context.Context, name string, start, end svn.Revnum, _ bool, handler ra.FileRevHandler) error {
 	latest, _ := session.LatestRevision(ctx)
 	start, end = resolveRevision(start, 0), resolveRevision(end, latest)
@@ -380,6 +389,7 @@ func (session *Session) GetMergeinfo(_ context.Context, paths []string, revision
 	}
 	return result, nil
 }
+
 func (session *Session) GetInheritedProps(_ context.Context, name string, revision svn.Revnum) ([]ra.InheritedProps, error) {
 	parts := strings.Split(clean(name), "/")
 	result := make([]ra.InheritedProps, 0)
@@ -395,6 +405,7 @@ func (session *Session) GetInheritedProps(_ context.Context, name string, revisi
 	}
 	return result, nil
 }
+
 func (session *Session) GetDeletedRev(_ context.Context, name string, peg, end svn.Revnum) (svn.Revnum, error) {
 	for revision := peg + 1; revision <= end; revision++ {
 		node, _, err := session.node(name, revision)
@@ -411,6 +422,7 @@ func (session *Session) GetDeletedRev(_ context.Context, name string, peg, end s
 func (session *Session) DoUpdate(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, _ bool, _ bool, editor delta.Editor) (ra.Reporter, error) {
 	return session.newReporter(revision, target, join(session.base, target), depth, editor, false)
 }
+
 func (session *Session) DoSwitch(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, _ bool, _ bool, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.repository.rootURL, switchURL)
 	if !ok {
@@ -418,9 +430,11 @@ func (session *Session) DoSwitch(_ context.Context, revision svn.Revnum, target 
 	}
 	return session.newReporter(revision, target, source, depth, editor, true)
 }
+
 func (session *Session) DoStatus(_ context.Context, target string, revision svn.Revnum, depth svn.Depth, editor delta.Editor) (ra.Reporter, error) {
 	return session.newReporter(revision, target, join(session.base, target), depth, editor, false)
 }
+
 func (session *Session) DoDiff(_ context.Context, revision svn.Revnum, target string, depth svn.Depth, _ bool, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
 	source, ok := relativeURL(session.repository.rootURL, versusURL)
 	if !ok {
@@ -437,6 +451,7 @@ func (session *Session) DoDiff(_ context.Context, revision svn.Revnum, target st
 func (session *Session) GetCommitEditor(_ context.Context, props svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
 	return session.newCommitEditor(props, lockTokens, keepLocks, callback)
 }
+
 func (session *Session) Lock(_ context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
 	paths := make([]string, 0, len(pathRevisions))
 	for name := range pathRevisions {
@@ -471,6 +486,7 @@ func (session *Session) Lock(_ context.Context, pathRevisions map[string]svn.Rev
 	}
 	return nil
 }
+
 func (session *Session) Unlock(_ context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
 	paths := make([]string, 0, len(pathTokens))
 	for name := range pathTokens {
@@ -500,11 +516,13 @@ func (session *Session) Unlock(_ context.Context, pathTokens map[string]string, 
 	}
 	return nil
 }
+
 func (session *Session) GetLock(_ context.Context, name string) (*svn.Lock, error) {
 	session.repository.mu.RLock()
 	defer session.repository.mu.RUnlock()
 	return cloneLock(session.repository.locks["/"+join(session.base, name)]), nil
 }
+
 func (session *Session) GetLocks(_ context.Context, name string, depth svn.Depth) (map[string]*svn.Lock, error) {
 	session.repository.mu.RLock()
 	defer session.repository.mu.RUnlock()
@@ -518,6 +536,7 @@ func (session *Session) GetLocks(_ context.Context, name string, depth svn.Depth
 	}
 	return result, nil
 }
+
 func (session *Session) Replay(ctx context.Context, revision, _ svn.Revnum, _ bool, editor delta.Editor) error {
 	current, err := session.revision(revision)
 	if err != nil {
@@ -532,6 +551,7 @@ func (session *Session) Replay(ctx context.Context, revision, _ svn.Revnum, _ bo
 	}
 	return driveDiff(ctx, editor, previous.Root, current.Root, revision, true)
 }
+
 func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Revnum, send bool, begin func(svn.Revnum, svn.Props) (delta.Editor, error), finish func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	for revision := start; revision <= end; revision++ {
 		value, err := session.revision(revision)
@@ -564,6 +584,7 @@ func (session *Session) revision(number svn.Revnum) (Revision, error) {
 	}
 	return session.repository.revisions[number], nil
 }
+
 func (session *Session) node(name string, revision svn.Revnum) (*Node, svn.Revnum, error) {
 	value, err := session.revision(revision)
 	if err != nil {
@@ -602,10 +623,12 @@ func (session *Session) newReporter(revision svn.Revnum, target, source string, 
 	}
 	return &report{session: session, revision: revision, target: target, source: source, editor: editor, depth: depth, explicitSource: explicitSource, entries: make(map[string]reportEntry)}, nil
 }
+
 func (report *report) SetPath(_ context.Context, name string, revision svn.Revnum, depth svn.Depth, startEmpty bool, _ string) error {
 	report.entries[clean(name)] = reportEntry{revision: revision, source: join(join(report.session.base, report.target), name), depth: depth, empty: startEmpty}
 	return nil
 }
+
 func (report *report) LinkPath(_ context.Context, name, rawURL string, revision svn.Revnum, depth svn.Depth, startEmpty bool, _ string) error {
 	source, ok := relativeURL(report.session.repository.rootURL, rawURL)
 	if !ok {
@@ -614,10 +637,12 @@ func (report *report) LinkPath(_ context.Context, name, rawURL string, revision 
 	report.entries[clean(name)] = reportEntry{revision: revision, source: source, depth: depth, empty: startEmpty}
 	return nil
 }
+
 func (report *report) DeletePath(_ context.Context, name string) error {
 	report.entries[clean(name)] = reportEntry{deleted: true}
 	return nil
 }
+
 func (report *report) FinishReport(ctx context.Context) error {
 	if report.done {
 		return fmt.Errorf("%w: report complete", svn.ErrIncorrectParams)
@@ -760,6 +785,7 @@ func driveDiff(ctx context.Context, editor delta.Editor, old, current *Node, rev
 	}
 	return editor.CloseEdit(ctx)
 }
+
 func diffDir(ctx context.Context, output delta.DirEditor, old, current *Node, prefix string, revision svn.Revnum, text bool) error {
 	if old == nil {
 		old = Directory()
@@ -873,12 +899,14 @@ func changeProps(ctx context.Context, change func(context.Context, string, []byt
 	}
 	return nil
 }
+
 func fullDelta(content []byte) delta.WindowReader {
 	if len(content) == 0 {
 		return delta.Windows()
 	}
 	return delta.Windows(delta.Window{TargetLength: len(content), Ops: []delta.Op{{Kind: delta.OpNew, Length: len(content)}}, NewData: append([]byte(nil), content...)})
 }
+
 func checksumOf(node *Node) *svn.Checksum {
 	if node == nil {
 		return nil
@@ -886,12 +914,14 @@ func checksumOf(node *Node) *svn.Checksum {
 	checksum := svn.Sum(svn.ChecksumMD5, node.Content)
 	return &checksum
 }
+
 func propsOf(node *Node) svn.Props {
 	if node == nil {
 		return nil
 	}
 	return node.Props
 }
+
 func findNode(root *Node, name string) *Node {
 	if root == nil {
 		return nil
@@ -909,22 +939,26 @@ func findNode(root *Node, name string) *Node {
 	}
 	return current
 }
+
 func setNode(root *Node, name string, node *Node) {
 	parent, base := parentNode(root, name)
 	if parent != nil {
 		parent.Children[base] = node
 	}
 }
+
 func removeNode(root *Node, name string) {
 	parent, base := parentNode(root, name)
 	if parent != nil {
 		delete(parent.Children, base)
 	}
 }
+
 func parentNode(root *Node, name string) (*Node, string) {
 	parentName, base := path.Split(clean(name))
 	return findNode(root, strings.TrimSuffix(parentName, "/")), base
 }
+
 func clean(name string) string {
 	return strings.Trim(strings.TrimPrefix(path.Clean("/"+name), "/"), "/")
 }
@@ -939,6 +973,7 @@ func sortedChildren(node *Node) []string {
 	sort.Strings(names)
 	return names
 }
+
 func nodeDirent(name string, node *Node) svn.Dirent {
 	size := int64(0)
 	if node.Kind == svn.NodeFile {
@@ -946,6 +981,7 @@ func nodeDirent(name string, node *Node) svn.Dirent {
 	}
 	return svn.Dirent{Path: name, Kind: node.Kind, Size: size, HasProps: len(node.Props) > 0, CreatedRev: node.CreatedRev, Time: node.Time, LastAuthor: node.Author}
 }
+
 func maskDirent(value svn.Dirent, fields svn.DirentFields) svn.Dirent {
 	if fields&svn.DirentKind == 0 {
 		value.Kind = svn.NodeUnknown
@@ -967,12 +1003,14 @@ func maskDirent(value svn.Dirent, fields svn.DirentFields) svn.Dirent {
 	}
 	return value
 }
+
 func resolveRevision(value, fallback svn.Revnum) svn.Revnum {
 	if value.IsValid() {
 		return value
 	}
 	return fallback
 }
+
 func filterProps(props svn.Props, names []string) svn.Props {
 	if names == nil {
 		return props.Clone()
@@ -985,6 +1023,7 @@ func filterProps(props svn.Props, names []string) svn.Props {
 	}
 	return result
 }
+
 func logMatches(changes []svn.ChangedPath, paths []string) bool {
 	if len(paths) == 0 {
 		return true
@@ -1000,6 +1039,7 @@ func logMatches(changes []svn.ChangedPath, paths []string) bool {
 	}
 	return false
 }
+
 func collectMergeinfo(result map[string]mergeinfo.Mergeinfo, prefix string, node *Node) {
 	if node == nil {
 		return
@@ -1013,6 +1053,7 @@ func collectMergeinfo(result map[string]mergeinfo.Mergeinfo, prefix string, node
 		collectMergeinfo(result, path.Join(prefix, name), child)
 	}
 }
+
 func relativeURL(root, raw string) (string, bool) {
 	root = strings.TrimSuffix(root, "/")
 	raw = strings.TrimSuffix(raw, "/")
@@ -1024,9 +1065,11 @@ func relativeURL(root, raw string) (string, bool) {
 	}
 	return "", false
 }
+
 func cloneRevision(value Revision) Revision {
 	return Revision{Root: cloneNode(value.Root), Props: value.Props.Clone(), Time: value.Time, Changes: append([]svn.ChangedPath(nil), value.Changes...)}
 }
+
 func cloneNode(node *Node) *Node {
 	if node == nil {
 		return nil
@@ -1040,6 +1083,7 @@ func cloneNode(node *Node) *Node {
 	}
 	return copy
 }
+
 func stampMetadata(node *Node, revision svn.Revnum, date time.Time, author string) {
 	if node == nil {
 		return
@@ -1057,6 +1101,7 @@ func stampMetadata(node *Node, revision svn.Revnum, date time.Time, author strin
 		stampMetadata(child, revision, date, author)
 	}
 }
+
 func cloneLock(lock *svn.Lock) *svn.Lock {
 	if lock == nil {
 		return nil

@@ -37,6 +37,7 @@ type Action struct {
 	Source        string
 	Revision      svn.Revnum
 	Content       []byte
+	OpenContent   func() (io.ReadCloser, error)
 	PropertyName  string
 	PropertyValue []byte
 	NodeKind      svn.NodeKind
@@ -267,7 +268,7 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 					return nil, err
 				}
 			}
-			if err := sendMuccContent(ctx, file, action.Content); err != nil {
+			if err := sendMuccActionContent(ctx, file, action); err != nil {
 				return nil, err
 			}
 		case ActionDelete:
@@ -328,25 +329,24 @@ func driveMuccNode(ctx context.Context, parent delta.DirEditor, name string, bas
 	return directory, nil
 }
 
-func sendMuccContent(ctx context.Context, file delta.FileEditor, content []byte) error {
-	handler, err := file.ApplyTextDelta(ctx, nil)
-	if err != nil {
-		return err
-	}
-	windows := delta.NewTxDeltaStream(bytes.NewReader(nil), bytes.NewReader(content))
-	for {
-		window, err := windows.NextWindow()
-		if errors.Is(err, io.EOF) {
-			break
-		}
+func sendMuccActionContent(ctx context.Context, file delta.FileEditor, action Action) error {
+	var reader io.Reader = bytes.NewReader(action.Content)
+	if action.OpenContent != nil {
+		rc, err := action.OpenContent()
 		if err != nil {
 			return err
 		}
-		if err := handler.Window(window); err != nil {
-			return err
-		}
+		defer func() { _ = rc.Close() }()
+		reader = rc
 	}
-	return handler.Close()
+	handler, err := file.ApplyTextDelta(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("apply mucc text delta: %w", err)
+	}
+	if _, err = delta.SendStream(bytes.NewReader(nil), reader, handler); err != nil {
+		return fmt.Errorf("send mucc stream: %w", err)
+	}
+	return nil
 }
 
 func (client *Client) MkdirURL(ctx context.Context, repositoryURL string, paths []string, parents bool, revprops svn.Props) (*ra.CommitInfo, error) {

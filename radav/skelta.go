@@ -162,16 +162,24 @@ func (session *Session) startPrefetchWorkers(fetchCtx context.Context, batch []e
 				if idx >= len(batch) {
 					return
 				}
-				if err := fetchCtx.Err(); err != nil {
-					slots[idx].err = fmt.Errorf("prefetch canceled: %w", err)
-					close(slots[idx].done)
-					continue
-				}
-				slots[idx].prefetch(fetchCtx, session, batch[idx].checkedIn, batch[idx].deltaBase)
-				close(slots[idx].done)
+				session.runPrefetchSlot(fetchCtx, &slots[idx], batch[idx].checkedIn, batch[idx].deltaBase)
 			}
 		})
 	}
+}
+
+func (session *Session) runPrefetchSlot(fetchCtx context.Context, slot *prefetchedSkelta, href, deltaBase string) {
+	defer func() {
+		if recover() != nil {
+			slot.err = errors.New("radav: skelta prefetch panic")
+		}
+		close(slot.done)
+	}()
+	if err := fetchCtx.Err(); err != nil {
+		slot.err = fmt.Errorf("prefetch canceled: %w", err)
+		return
+	}
+	slot.prefetch(fetchCtx, session, href, deltaBase)
 }
 
 func (session *Session) flushBatchConcurrently(ctx context.Context, batch []editorNode) error {

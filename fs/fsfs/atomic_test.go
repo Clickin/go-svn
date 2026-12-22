@@ -14,10 +14,10 @@ func TestAtomicReplacementMode(t *testing.T) {
 		func() error { return writeHashAtomic(p, nil) },
 		func() error { return writeFileAtomic(p, nil, 0o666) },
 	} {
-		if err := os.WriteFile(p, nil, 0640); err != nil {
+		if err := os.WriteFile(p, nil, 0o640); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(p, 0640); err != nil {
+		if err := os.Chmod(p, 0o640); err != nil {
 			t.Fatal(err)
 		}
 		if err := write(); err != nil {
@@ -27,7 +27,7 @@ func TestAtomicReplacementMode(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0640 {
+		if info.Mode().Perm() != 0o640 {
 			t.Errorf("mode: %v", info.Mode())
 		}
 	}

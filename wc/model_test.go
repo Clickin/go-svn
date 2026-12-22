@@ -570,6 +570,7 @@ func (reporter *reportRecorder) FinishReport(context.Context) error {
 	reporter.finished = true
 	return nil
 }
+
 func (reporter *reportRecorder) AbortReport(context.Context) error {
 	reporter.aborted = true
 	return nil

@@ -272,7 +272,9 @@ func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options
 		}
 		return nil, fsErr
 	}
-	_, postCommitErr := repository.RunHook(ctx, "post-commit", []string{repository.path, fmt.Sprint(revision), txn.Name()}, nil)
+	postCtx, cancelPost := postHookContext(ctx)
+	_, postCommitErr := repository.RunHook(postCtx, "post-commit", []string{repository.path, fmt.Sprint(revision), txn.Name()}, nil)
+	cancelPost()
 
 	properties, err := repository.RevisionProps(context.WithoutCancel(ctx), revision)
 	if err != nil {

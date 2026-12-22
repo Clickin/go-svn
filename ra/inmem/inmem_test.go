@@ -29,15 +29,17 @@ func TestConformance(t *testing.T) {
 	}), svn.Props{"svn:mergeinfo": []byte("/branches:1-2"), "custom:inherited": []byte("yes")})})
 	repository.AddRevision(inmem.Revision{Root: second, Time: time.Unix(200, 0), Props: svn.Props{"svn:author": []byte("bob"), "svn:log": []byte("update")}, Changes: []svn.ChangedPath{{Path: "/trunk/README.txt", Action: svn.LogModified, NodeKind: svn.NodeFile}, {Path: "/trunk/old.txt", Action: svn.LogDeleted, NodeKind: svn.NodeFile}}})
 
-	conformance.Run(t, conformance.Fixture{Open: func(t *testing.T) interfaceSession {
-		session, err := repository.Open(rootURL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return session
-	}, RootURL: rootURL, UUID: uuid, Latest: 2, FilePath: "trunk/README.txt", OldContent: "first\n", Content: "first\nsecond\n", Deleted: "trunk/old.txt",
+	conformance.Run(t, conformance.Fixture{
+		Open: func(t *testing.T) interfaceSession {
+			session, err := repository.Open(rootURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return session
+		}, RootURL: rootURL, UUID: uuid, Latest: 2, FilePath: "trunk/README.txt", OldContent: "first\n", Content: "first\nsecond\n", Deleted: "trunk/old.txt",
 		LatestTime: time.Unix(200, 0), RevProp: "svn:author", RevValue: "bob",
-		MergePath: "trunk", InheritKey: "custom:inherited", InheritVal: "yes"})
+		MergePath: "trunk", InheritKey: "custom:inherited", InheritVal: "yes",
+	})
 }
 
 func TestWriteConformance(t *testing.T) {

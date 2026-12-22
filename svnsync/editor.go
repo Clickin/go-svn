@@ -44,6 +44,7 @@ func (e *editor) copyFrom(src *delta.CopySource) *delta.CopySource {
 	}
 	return &delta.CopySource{Path: strings.TrimSuffix(e.Destination.URL(), "/") + svnpath.URIEncode(src.Path), Rev: src.Rev}
 }
+
 func (d *dir) AddDirectory(ctx context.Context, n string, s *delta.CopySource) (delta.DirEditor, error) {
 	child, err := d.DirEditor.AddDirectory(ctx, n, d.e.copyFrom(s))
 	if err != nil {
@@ -51,6 +52,7 @@ func (d *dir) AddDirectory(ctx context.Context, n string, s *delta.CopySource) (
 	}
 	return &dir{child, d.e}, nil
 }
+
 func (d *dir) OpenDirectory(ctx context.Context, n string, r svn.Revnum) (delta.DirEditor, error) {
 	child, err := d.DirEditor.OpenDirectory(ctx, n, r)
 	if err != nil {
@@ -58,6 +60,7 @@ func (d *dir) OpenDirectory(ctx context.Context, n string, r svn.Revnum) (delta.
 	}
 	return &dir{child, d.e}, nil
 }
+
 func (d *dir) AddFile(ctx context.Context, n string, s *delta.CopySource) (delta.FileEditor, error) {
 	child, err := d.DirEditor.AddFile(ctx, n, d.e.copyFrom(s))
 	if err != nil {
@@ -65,6 +68,7 @@ func (d *dir) AddFile(ctx context.Context, n string, s *delta.CopySource) (delta
 	}
 	return &file{child, d.e}, nil
 }
+
 func (d *dir) OpenFile(ctx context.Context, n string, r svn.Revnum) (delta.FileEditor, error) {
 	child, err := d.DirEditor.OpenFile(ctx, n, r)
 	if err != nil {
@@ -72,6 +76,7 @@ func (d *dir) OpenFile(ctx context.Context, n string, r svn.Revnum) (delta.FileE
 	}
 	return &file{child, d.e}, nil
 }
+
 func (f *file) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
 	if !f.e.data {
 		f.e.notify("Transmitting file data ")
@@ -80,12 +85,15 @@ func (f *file) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delta.Wi
 	f.e.notify(".")
 	return f.FileEditor.ApplyTextDelta(ctx, base)
 }
+
 func (f *file) ChangeProp(ctx context.Context, k string, v []byte) error {
 	return f.e.change(ctx, k, v, f.FileEditor.ChangeProp)
 }
+
 func (d *dir) ChangeProp(ctx context.Context, k string, v []byte) error {
 	return d.e.change(ctx, k, v, d.DirEditor.ChangeProp)
 }
+
 func (e *editor) change(ctx context.Context, k string, v []byte, send func(context.Context, string, []byte) error) error {
 	if !svn.IsRegularProp(k) {
 		return nil
@@ -107,6 +115,7 @@ func (e *editor) change(ctx context.Context, k string, v []byte, send func(conte
 	}
 	return send(ctx, k, v)
 }
+
 func (e *editor) CloseEdit(ctx context.Context) error {
 	if !e.opened {
 		d, err := e.Editor.OpenRoot(ctx, e.base)

@@ -146,7 +146,7 @@ func ValidPropertyName(name string) bool {
 	}
 	for index := 1; index < len(name); index++ {
 		value := name[index]
-		if !isNameStart(value) && !(value >= '0' && value <= '9') && value != '-' && value != '.' {
+		if !isNameStart(value) && (value < '0' || value > '9') && value != '-' && value != '.' {
 			return false
 		}
 	}

@@ -29,7 +29,7 @@ func readFixture(t *testing.T) *Server {
 	s := newServer(t)
 	root := s.Locator.Root
 	for name, data := range map[string][]byte{"small": []byte("hello\n"), "large": bytes.Repeat([]byte("a\x00b"), 400001)} {
-		if err := os.WriteFile(filepath.Join(root, name), data, 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(root, name), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -193,7 +193,7 @@ func TestApacheReadWire(t *testing.T) {
 		t.Run(command, func(t *testing.T) { compareReadWire(t, s, command, "") })
 	}
 	configure(t, s, "authz-db = authz\n", "")
-	if err := os.WriteFile(filepath.Join(s.Locator.Root, "repo/conf/authz"), []byte("[repo:/]\n* = r\n[repo:/d/f]\n* =\n[repo:/d/sub]\n* =\n[repo:/d/sub/x]\n* = r\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.Locator.Root, "repo/conf/authz"), []byte("[repo:/]\n* = r\n[repo:/d/f]\n* =\n[repo:/d/sub]\n* =\n[repo:/d/sub/x]\n* = r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, user := range []string{"", "alice"} {

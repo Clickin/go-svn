@@ -17,7 +17,7 @@ func TestFilteredCache(t *testing.T) {
 	for i := range maxFilteredTrees + 50 {
 		a.tree("r", string(rune('a'+i)))
 	}
-	if len(a.filtered) > maxFilteredTrees {
+	if a.filtered.Len() > maxFilteredTrees {
 		t.Fatal("unbounded filtered tree cache")
 	}
 }

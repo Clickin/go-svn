@@ -295,3 +295,7 @@ linters:
           - forbidigo
           - forcetypeassert
           - unparam
+      - path: _test\.go
+        linters:
+          - gosec
+        text: '^(G301|G302|G306):'

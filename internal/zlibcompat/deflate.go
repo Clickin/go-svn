@@ -54,6 +54,7 @@ func (b *block) add(l, d symbol) {
 		b.dist[d.code]++
 	}
 }
+
 func (b *block) write(s *stream, l, d tree) {
 	for i := 0; i < len(b.tokens); i++ {
 		x := b.tokens[i]
@@ -94,8 +95,10 @@ func (b *block) flush(s *stream, raw []byte, last int) {
 	*b = block{tokens: b.tokens[:0]}
 }
 
-const window = 32768
-const maxDist = window - 262
+const (
+	window  = 32768
+	maxDist = window - 262
+)
 
 type matcher struct {
 	head, prev [window]int

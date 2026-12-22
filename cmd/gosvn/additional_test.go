@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/repos"
 )
 
@@ -61,10 +62,10 @@ func TestPasswordAndTrust(t *testing.T) {
 	if trust == nil {
 		t.Fatal("missing trust callback")
 	}
-	if _, err := trust(t.Context(), "r", sslUnknownCA, "", false); err != nil {
+	if _, err := trust(t.Context(), "r", auth.SSLTrustUnknownCA, "", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := trust(t.Context(), "r", sslUnknownCA|sslExpired, "", false); err == nil {
+	if _, err := trust(t.Context(), "r", auth.SSLTrustUnknownCA|auth.SSLTrustExpired, "", false); err == nil {
 		t.Fatal("accepted expired certificate")
 	}
 }
@@ -78,7 +79,7 @@ func TestOptionBehaviour(t *testing.T) {
 	url := r.URL()
 	write := func(name, data string) {
 		t.Helper()
-		if err := os.WriteFile(name, []byte(data), 0700); err != nil {
+		if err := os.WriteFile(name, []byte(data), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}

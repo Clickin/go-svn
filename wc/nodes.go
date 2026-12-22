@@ -100,8 +100,10 @@ func (database *Database) InfoIncludingConflicts(ctx context.Context, targetPath
 	if row == nil || row.conflict == nil || !row.conflict.Tree {
 		return nil, err
 	}
-	return &Info{Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel, Presence: PresenceNotPresent,
-		Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum, Kind: svn.NodeNone, Schedule: ScheduleNormal, Depth: svn.DepthUnknown, Conflict: row.conflict}, nil
+	return &Info{
+		Path: filepath.Join(database.wcRoot, filepath.FromSlash(rel)), RelativePath: rel, Presence: PresenceNotPresent,
+		Revision: svn.InvalidRevnum, ChangedRevision: svn.InvalidRevnum, Kind: svn.NodeNone, Schedule: ScheduleNormal, Depth: svn.DepthUnknown, Conflict: row.conflict,
+	}, nil
 }
 
 // WalkInfo includes excluded nodes and tree-conflict victims without a NODES row.

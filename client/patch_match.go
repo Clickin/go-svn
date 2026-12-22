@@ -72,7 +72,9 @@ func applyHunks(src string, exists bool, hunks []patchHunk, ignore bool) (string
 					break
 				} else {
 					for i := 1; i <= len(lines)+1; i++ {
-						if (m.line == 0 || distance(i, center) < distance(m.line, center) || m.line < previousEnd && i >= previousEnd && distance(i, center) == distance(m.line, center)) && fits(i) {
+						curDist := max(i-center, center-i)
+						bestDist := max(m.line-center, center-m.line)
+						if (m.line == 0 || curDist < bestDist || m.line < previousEnd && i >= previousEnd && curDist == bestDist) && fits(i) {
 							m.line = i
 						}
 					}
@@ -121,4 +123,3 @@ func applyHunks(src string, exists bool, hunks []patchHunk, ignore bool) (string
 	}
 	return out.String(), matches
 }
-func distance(a, b int) int { return max(a-b, b-a) }

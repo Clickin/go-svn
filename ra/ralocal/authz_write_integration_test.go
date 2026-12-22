@@ -24,7 +24,7 @@ func TestAuthzWritesSvnserve(t *testing.T) {
 	base := t.TempDir()
 	dir, localDir := filepath.Join(base, "repo"), filepath.Join(base, "local")
 	runCommand(t, base, admin, "create", dir)
-	hookCheck(t, os.WriteFile(filepath.Join(base, "data"), []byte("seed"), 0600))
+	hookCheck(t, os.WriteFile(filepath.Join(base, "data"), []byte("seed"), 0o600))
 	runCommand(t, base, "svnmucc", "-U", fileURL(dir), "-m", "seed",
 		"mkdir", "tree", "put", "data", "tree/hidden",
 		"mkdir", "partial", "put", "data", "partial/readonly",
@@ -86,7 +86,7 @@ alice = rw
 		if s.repository.Username() == "" {
 			const hook = "#!/bin/sh\necho \"$2:$3:$5\" >> \"$1/events\"\n"
 			for _, repo := range []string{dir, localDir} {
-				hookCheck(t, os.WriteFile(filepath.Join(repo, "hooks", "pre-unlock"), []byte(hook), 0755))
+				hookCheck(t, os.WriteFile(filepath.Join(repo, "hooks", "pre-unlock"), []byte(hook), 0o755))
 			}
 			compare("anonymous break", func(session ra.Session) error {
 				return session.Unlock(ctx, map[string]string{"locked": ""}, true, func(_ string, _ *svn.Lock, _ error) error { return nil })
@@ -98,13 +98,27 @@ alice = rw
 		}
 		compareLockWrites(t, local, remote, checkState)
 		for _, c := range []struct{ op, name, from string }{
-			{"add", "new", ""}, {"add", "forbidden", ""}, {"add", "closed/new", ""},
-			{"text", "file", ""}, {"text", "readonly", ""}, {"text", "secret", ""},
-			{"prop", "file", ""}, {"prop", "readonly", ""}, {"prop", "staff", ""},
-			{"dirprop", "tree", ""}, {"dirprop", "closed", ""},
-			{"copy", "dup", "readonly"}, {"copy", "bad", "secret"},
-			{"copydir", "branch", "plain"}, {"copydir", "bad", "tree"}, {"copydir", "restricted", "plain"},
-			{"delete", "partial", ""}, {"delete", "readonly", ""}, {"delete", "dup", ""}, {"delete", "branch", ""}, {"delete", "new", ""},
+			{"add", "new", ""},
+			{"add", "forbidden", ""},
+			{"add", "closed/new", ""},
+			{"text", "file", ""},
+			{"text", "readonly", ""},
+			{"text", "secret", ""},
+			{"prop", "file", ""},
+			{"prop", "readonly", ""},
+			{"prop", "staff", ""},
+			{"dirprop", "tree", ""},
+			{"dirprop", "closed", ""},
+			{"copy", "dup", "readonly"},
+			{"copy", "bad", "secret"},
+			{"copydir", "branch", "plain"},
+			{"copydir", "bad", "tree"},
+			{"copydir", "restricted", "plain"},
+			{"delete", "partial", ""},
+			{"delete", "readonly", ""},
+			{"delete", "dup", ""},
+			{"delete", "branch", ""},
+			{"delete", "new", ""},
 			{"token", "readonly", ""},
 		} {
 			rev, err := s.LatestRevision(ctx)

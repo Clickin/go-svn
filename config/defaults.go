@@ -13,7 +13,7 @@ interactive-conflicts = yes
 [auto-props]
 
 [tunnels]
-ssh = ssh -q --
+# ssh = $SVN_SSH ssh -q --
 `
 
 const DefaultServers = `### Subversion server configuration

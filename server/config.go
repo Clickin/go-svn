@@ -10,9 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/server/userdb"
@@ -92,117 +92,35 @@ func diskConfig(path string) (configData, error) {
 	return configData{data, configStamp{info.ModTime().UnixNano(), sha256.Sum256(data)}}, nil
 }
 
-type configCall[T any] struct {
-	done chan struct{}
-	val  *T
-	err  error
-}
-
-type configEntry[T any] struct {
-	prev, next *configEntry[T]
-	key        [2]configStamp
-	val        *T
-}
-
 // Cache immutable parse results only; each connection gets its own access flags.
 // Concurrent misses for the same stamp are coalesced so only one goroutine parses.
 type configPool[T any] struct {
-	mu         sync.Mutex
-	head, tail *configEntry[T]
-	entries    map[[2]configStamp]*configEntry[T]
-	inflight   map[[2]configStamp]*configCall[T]
+	shard flightlru.Shard[[2]configStamp, *T]
 }
 
-var errConfigParseAborted = errors.New("config parse aborted")
-
-func (p *configPool[T]) pushFront(e *configEntry[T]) {
-	e.prev = nil
-	e.next = p.head
-	if p.head != nil {
-		p.head.prev = e
-	} else {
-		p.tail = e
-	}
-	p.head = e
-}
-
-func (p *configPool[T]) unlink(e *configEntry[T]) {
-	if e.prev != nil {
-		e.prev.next = e.next
-	} else {
-		p.head = e.next
-	}
-	if e.next != nil {
-		e.next.prev = e.prev
-	} else {
-		p.tail = e.prev
-	}
-	e.prev, e.next = nil, nil
-}
+var errConfigParseAborted = flightlru.ErrAborted
 
 func (p *configPool[T]) get(file, groups configData, parse func() (*T, error)) (*T, error) {
 	key := [2]configStamp{file.stamp, groups.stamp}
-	p.mu.Lock()
-	if e := p.entries[key]; e != nil {
-		if e != p.head {
-			p.unlink(e)
-			p.pushFront(e)
+	val, err := p.shard.Do(key, maxConfigPoolEntries, func() (*T, int, error) {
+		parsed, parseErr := parse()
+		if parseErr != nil || parsed == nil {
+			return parsed, 0, parseErr
 		}
-		val := e.val
-		p.mu.Unlock()
-		return val, nil
+		return parsed, 1, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("config pool load: %w", err)
 	}
-	if call := p.inflight[key]; call != nil {
-		p.mu.Unlock()
-		<-call.done
-		return call.val, call.err
-	}
-	if p.inflight == nil {
-		p.inflight = make(map[[2]configStamp]*configCall[T])
-	}
-	call := &configCall[T]{done: make(chan struct{})}
-	p.inflight[key] = call
-	p.mu.Unlock()
-
-	completed := false
-	defer func() {
-		p.mu.Lock()
-		delete(p.inflight, key)
-		if !completed {
-			call.val = nil
-			call.err = errConfigParseAborted
-		} else if call.err == nil && call.val != nil {
-			p.storeLocked(key, call.val)
-		}
-		p.mu.Unlock()
-		close(call.done)
-	}()
-
-	call.val, call.err = parse()
-	completed = true
-	return call.val, call.err
+	return val, nil
 }
 
-func (p *configPool[T]) storeLocked(key [2]configStamp, val *T) {
-	if p.entries == nil {
-		p.entries = make(map[[2]configStamp]*configEntry[T])
-	}
-	if existing := p.entries[key]; existing != nil {
-		p.unlink(existing)
-	}
-	for len(p.entries) >= maxConfigPoolEntries && p.tail != nil {
-		old := p.tail
-		p.unlink(old)
-		delete(p.entries, old.key)
-	}
-	entry := &configEntry[T]{key: key, val: val}
-	p.pushFront(entry)
-	p.entries[key] = entry
-}
-
-var configs configPool[config.Document]
-var passwords configPool[userdb.DB]
-var rulesets configPool[authz.Authz]
+//nolint:gochecknoglobals // process-wide parsed configuration, password, and authz LRU pools
+var (
+	configs   configPool[config.Document]
+	passwords configPool[userdb.DB]
+	rulesets  configPool[authz.Authz]
+)
 
 // LoadRepoConfig loads configFile (--config-file) or the repository's optional
 // conf/svnserve.conf. Relative database paths use the config file's directory.

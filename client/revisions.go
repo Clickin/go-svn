@@ -105,9 +105,7 @@ func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []stri
 }
 
 // SplitPegTarget separates a trailing revision or the literal-at escape.
-func SplitPegTarget(value string) (string, svn.Revision, error) { return splitPegTarget(value) }
-
-func splitPegTarget(value string) (string, svn.Revision, error) {
+func SplitPegTarget(value string) (string, svn.Revision, error) {
 	index := strings.LastIndex(value, "@")
 	if index < 0 {
 		return value, svn.Revision{}, nil
@@ -117,7 +115,7 @@ func splitPegTarget(value string) (string, svn.Revision, error) {
 	}
 	peg, err := svn.ParseRevision(value[index+1:])
 	if err != nil {
-		return value, svn.Revision{}, nil
+		return value, svn.Revision{}, nil //nolint:nilerr // unparseable suffix after '@' is treated as a literal path character
 	}
 	return value[:index], peg, nil
 }
@@ -156,7 +154,7 @@ func resolveWCRevision(ctx context.Context, session ra.Session, info *wc.Info, r
 }
 
 func (client *Client) resolveTarget(ctx context.Context, value string, options InfoOptions) (*resolvedTarget, error) {
-	targetValue, parsedPeg, err := splitPegTarget(value)
+	targetValue, parsedPeg, err := SplitPegTarget(value)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +297,7 @@ func (client *Client) WorkingInfo(ctx context.Context, target string) (*Info, er
 
 // WalkInfo uses WC metadata unless a peg or operative revision requests the repository.
 func (client *Client) WalkInfo(ctx context.Context, target string, revision svn.Revision, depth svn.Depth, includeExternals bool, visit func(*Info) error) error {
-	base, peg, err := splitPegTarget(target)
+	base, peg, err := SplitPegTarget(target)
 	if err != nil {
 		return err
 	}
@@ -476,7 +474,7 @@ func joinRepositoryURL(root, repositoryPath string) string {
 
 // DiffSource resolves an explicit old/new source and optional relative child.
 func DiffSource(value, child string, revision svn.Revision, working bool) (DiffTarget, error) {
-	base, peg, err := splitPegTarget(value)
+	base, peg, err := SplitPegTarget(value)
 	if err != nil {
 		return DiffTarget{}, err
 	}

@@ -139,7 +139,7 @@ func deliverFileRevisionDelta(ctx context.Context, decoder *xml.Decoder, start x
 		return err
 	}
 	name := file.Name()
-	defer os.Remove(name)
+	defer func() { _ = os.Remove(name) }()
 	defer file.Close()
 	for {
 		token, err := decoder.Token()
@@ -158,7 +158,7 @@ func deliverFileRevisionDelta(ctx context.Context, decoder *xml.Decoder, start x
 				}
 				windowReader, err := delta.NewSvndiffReader(base64.NewDecoder(base64.StdEncoding, file))
 				if err != nil {
-					return fmt.Errorf("%w: %v", svn.ErrRADAVMalformedData, err)
+					return fmt.Errorf("%w: %w", svn.ErrRADAVMalformedData, err)
 				}
 				revision.Delta = windowReader
 				return handler(ctx, revision)

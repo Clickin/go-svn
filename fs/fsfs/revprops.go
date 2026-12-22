@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -13,10 +14,16 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
+
+const maxPackedRevpropBytes = 64 << 20
+
+//nolint:gochecknoglobals // process-wide sync.Pool reusing zlib readers for packed revprops
+var revpropZlibReaderPool = sync.Pool{}
 
 func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	if name == "" {
@@ -119,10 +126,12 @@ func (filesystem *FS) readRevpropPack(name string, revision svn.Revnum) (int64, 
 		return 0, nil, err
 	}
 	// Unlike immutable revisions these may change externally. Key by the
-	// exact on-disk generation, not just a revision or manifest filename.
+	// exact on-disk content digest, not just a revision or manifest filename.
 	cache := &filesystem.revprops
+	var digest [sha256.Size]byte
 	if cache.budget > 0 {
-		if p, ok := cache.get(string(packed)); ok && int64(revision) >= p.start && int64(revision)-p.start < int64(len(p.values)) {
+		digest = sha256.Sum256(packed)
+		if p, ok := cache.get(digest); ok && int64(revision) >= p.start && int64(revision)-p.start < int64(len(p.values)) {
 			return p.start, p.values, nil
 		}
 	}
@@ -132,7 +141,7 @@ func (filesystem *FS) readRevpropPack(name string, revision svn.Revnum) (int64, 
 	}
 	start, values, err := parseRevpropPack(data, revision)
 	if err == nil && cache.budget > 0 {
-		cache.put(string(packed), propPack{start, values}, 256+len(packed)+cap(data)+24*len(values))
+		cache.put(digest, propPack{start, values}, 256+sha256.Size+cap(data)+24*len(values))
 	}
 	return start, values, err
 }
@@ -167,7 +176,7 @@ func packEnds(values [][]byte, changed int, limit int64) []int {
 func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int64, values [][]byte, changed int) error {
 	ends := packEnds(values, changed, filesystem.config.RevPropPackSize)
 	if len(ends) == 1 {
-		return writeFileAtomic(name, encodeRevpropPack(start, values), 0444)
+		return writeFileAtomic(name, encodeRevpropPack(start, values), 0o444)
 	}
 	dir, old := filepath.Dir(name), filepath.Base(name)
 	_, suffix, _ := strings.Cut(old, ".")
@@ -197,7 +206,7 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 				return svn.ErrFSCorruptRevpropManifest
 			}
 		}
-		if err := writeFileAtomic(filepath.Join(dir, file), encodeRevpropPack(first, values[from:end]), 0444); err != nil {
+		if err := writeFileAtomic(filepath.Join(dir, file), encodeRevpropPack(first, values[from:end]), 0o444); err != nil {
 			return err
 		}
 		for i := from; i < end; i++ {
@@ -205,7 +214,7 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 		}
 		from = end
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "manifest"), []byte(strings.Join(manifest, "\n")+"\n"), 0444); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, "manifest"), []byte(strings.Join(manifest, "\n")+"\n"), 0o444); err != nil {
 		return err
 	}
 	return removeIfExists(name)
@@ -289,20 +298,42 @@ func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
 func decodePackedString(data []byte) ([]byte, error) {
 	reader := bytes.NewReader(data)
 	length, err := readPackedUint(reader)
-	if err != nil || length > uint64(^uint(0)>>1) || length > uint64(len(data))*1024 {
+	if err != nil || length > maxPackedRevpropBytes || length > uint64(len(data))*1024 {
 		return nil, fmt.Errorf("%w: invalid packed revprop length", svn.ErrFSPackedRevpropReadFailure)
 	}
+	origLen := int(length)
 	payload := data[len(data)-reader.Len():]
-	if uint64(len(payload)) == length {
+	if len(payload) == origLen {
 		return payload, nil
 	}
-	compressed, err := zlib.NewReader(bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("%w: invalid compressed packed revprops: %v", svn.ErrFSPackedRevpropReadFailure, err)
+	return inflatePackedRevprops(payload, origLen)
+}
+
+func inflatePackedRevprops(payload []byte, origLen int) ([]byte, error) {
+	payloadReader := bytes.NewReader(payload)
+	var compressed io.ReadCloser
+	if pooled, ok := revpropZlibReaderPool.Get().(io.ReadCloser); ok && pooled != nil {
+		resetter, isResetter := pooled.(zlib.Resetter)
+		if isResetter && resetter.Reset(payloadReader, nil) == nil {
+			compressed = pooled
+		} else {
+			revpropZlibReaderPool.Put(pooled)
+		}
 	}
-	defer compressed.Close()
-	result, err := io.ReadAll(io.LimitReader(compressed, int64(length)+1))
-	if err != nil || uint64(len(result)) != length {
+	if compressed == nil {
+		var err error
+		compressed, err = zlib.NewReader(payloadReader)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid compressed packed revprops: %w", svn.ErrFSPackedRevpropReadFailure, err)
+		}
+	}
+	result := make([]byte, origLen)
+	_, readErr := io.ReadFull(compressed, result)
+	var extra [1]byte
+	extraN, extraErr := compressed.Read(extra[:])
+	closeErr := compressed.Close()
+	revpropZlibReaderPool.Put(compressed)
+	if readErr != nil || closeErr != nil || extraN > 0 || (extraErr != nil && !errors.Is(extraErr, io.EOF)) {
 		return nil, fmt.Errorf("%w: packed revprop size mismatch", svn.ErrFSPackedRevpropReadFailure)
 	}
 	return result, nil

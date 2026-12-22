@@ -46,7 +46,8 @@ type Report struct {
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_begin_report3
 func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBase, target, switchPath string,
 	editor delta.Editor, textDeltas bool, depth svn.Depth, ignoreAncestry, sendCopyfrom bool,
-	authzRead func(ctx context.Context, path string) (bool, error)) (*Report, error) {
+	authzRead func(ctx context.Context, path string) (bool, error),
+) (*Report, error) {
 	if editor == nil {
 		return nil, svn.ErrIncorrectParams
 	}
@@ -65,9 +66,11 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	if switchPath != "" {
 		dest = path.Join("/", switchPath)
 	}
-	return &Report{repo: r, base: base, target: target, dest: dest, uuid: uuid, revision: revision,
+	return &Report{
+		repo: r, base: base, target: target, dest: dest, uuid: uuid, revision: revision,
 		editor: editor, text: textDeltas, depth: depth, ignore: ignoreAncestry, copyfrom: sendCopyfrom,
-		switching: switchPath != "", authz: authzRead, infos: make(map[svn.Revnum]svn.Props)}, nil
+		switching: switchPath != "", authz: authzRead, infos: make(map[svn.Revnum]svn.Props),
+	}, nil
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_set_path3

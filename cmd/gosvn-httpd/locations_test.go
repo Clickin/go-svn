@@ -22,8 +22,8 @@ func TestLocations(t *testing.T) {
 	write := func(name, data string) string {
 		t.Helper()
 		file := filepath.Join(dir, name)
-		if err := os.WriteFile(file, []byte(data), 0600); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(file, []byte(data), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
 		}
 		return file
 	}

@@ -63,11 +63,11 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 		t.Fatalf("reserve Docker httpd port: %v", err)
 	}
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0755); err != nil {
+	if err := os.Chmod(dir, 0o755); err != nil { //nolint:gosec // Docker bind-mount fixture directory must be world-traversable
 		t.Fatal(err)
 	}
 	write := func(name string, data []byte) {
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil { //nolint:gosec // Docker httpd fixture config must be readable by container user
 			t.Fatal(err)
 		}
 	}

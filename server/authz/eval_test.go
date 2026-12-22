@@ -130,7 +130,7 @@ func TestAccessOracle(t *testing.T) {
 			file := tc.name + ".golden"
 			if *updateAuthz {
 				data := strings.Join(live(t), "\n") + "\n"
-				if err := os.WriteFile(evalDir+file, []byte(data), 0644); err != nil {
+				if err := os.WriteFile(evalDir+file, []byte(data), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

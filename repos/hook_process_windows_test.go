@@ -21,7 +21,7 @@ func TestWindowsBatchCommand(t *testing.T) {
 
 func TestWindowsBatchHookEnvironment(t *testing.T) {
 	root := t.TempDir()
-	if err := os.Mkdir(filepath.Join(root, "hooks"), 0755); err != nil {
+	if err := os.Mkdir(filepath.Join(root, "hooks"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PARENT_ONLY", "inherited")
@@ -35,11 +35,11 @@ func TestWindowsBatchHookEnvironment(t *testing.T) {
 		}
 	}
 	check("parent:inherited")
-	if err := os.WriteFile(repo.hooksEnv, []byte("[pre-commit]\nOTHER=1\n"), 0600); err != nil {
+	if err := os.WriteFile(repo.hooksEnv, []byte("[pre-commit]\nOTHER=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	check("parent:inherited")
-	if err := os.WriteFile(repo.hooksEnv, []byte("[default]\nOTHER=1\n"), 0600); err != nil {
+	if err := os.WriteFile(repo.hooksEnv, []byte("[default]\nOTHER=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	check("parent:")
@@ -47,11 +47,11 @@ func TestWindowsBatchHookEnvironment(t *testing.T) {
 
 func TestWindowsBatchHooks(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "repo space")
-	if err := os.MkdirAll(filepath.Join(root, "hooks"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "hooks"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	env := filepath.Join(root, "env")
-	if err := os.WriteFile(env, []byte("[default]\nSELECTED=default\n[pre-lock]\nSELECTED=specific\n"), 0600); err != nil {
+	if err := os.WriteFile(env, []byte("[default]\nSELECTED=default\n[pre-lock]\nSELECTED=specific\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	repo := &Repository{path: root, hooksEnv: env}

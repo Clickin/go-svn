@@ -1,0 +1,111 @@
+version: 2
+
+project_name: go-svn
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: gosvn
+    main: ./cmd/gosvn
+    binary: gosvn
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/otuschhoff/go-svn/internal/buildinfo.Version={{.Version}}
+
+  - id: gosvnsync
+    main: ./cmd/gosvnsync
+    binary: gosvnsync
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/otuschhoff/go-svn/internal/buildinfo.Version={{.Version}}
+
+  - id: gosvnserve
+    main: ./cmd/gosvnserve
+    binary: gosvnserve
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/otuschhoff/go-svn/internal/buildinfo.Version={{.Version}}
+
+  - id: gosvn-httpd
+    main: ./cmd/gosvn-httpd
+    binary: gosvn-httpd
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/otuschhoff/go-svn/internal/buildinfo.Version={{.Version}}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - CHANGELOG.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+      - "^chore:"
+
+release:
+  github:
+    owner: otuschhoff
+    name: go-svn
+  prerelease: auto

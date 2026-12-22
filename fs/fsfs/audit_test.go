@@ -90,10 +90,10 @@ func TestLogicalIndexCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	data[int(footer.p2lOffset)+len("P2L-INDEX\n")] ^= 1
-	if err := os.Chmod(name, 0600); err != nil {
+	if err := os.Chmod(name, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(name, data, 0600); err != nil {
+	if err := os.WriteFile(name, data, 0o600); err != nil { //nolint:gosec // test corrupts temp repository file in t.TempDir()
 		t.Fatal(err)
 	}
 	if err := filesystem.Verify(t.Context(), 4, 4); !errors.Is(err, svn.ErrFSCorrupt) {

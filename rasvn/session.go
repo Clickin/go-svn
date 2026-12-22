@@ -591,13 +591,20 @@ func (session *Session) streamFileRevisionDelta(ctx context.Context, revision ra
 	pipeReader, pipeWriter := io.Pipe()
 	result := make(chan error, 1)
 	go func() {
-		windows, err := delta.NewSvndiffReader(pipeReader)
+		var err error
+		defer func() {
+			if recover() != nil {
+				err = errors.New("rasvn: file revision handler panic")
+			}
+			_ = pipeReader.CloseWithError(err)
+			result <- err
+		}()
+		windows, openErr := delta.NewSvndiffReader(pipeReader)
+		err = openErr
 		if err == nil {
 			revision.Delta = windows
 			err = handler(ctx, revision)
 		}
-		_ = pipeReader.CloseWithError(err)
-		result <- err
 	}()
 	writerOpen := true
 	if _, err := pipeWriter.Write(first); err != nil {
@@ -967,21 +974,27 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 	_, err := session.conn.command(ctx, "change-rev-prop", parameters...)
 	return err
 }
+
 func (session *Session) DoUpdate(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, sendCopyfrom, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	return session.startReport(ctx, "update", editor, optionalRevision(revision), String([]byte(target)), Word(boolWord(reportRecurse(depth))), Word(depth.String()), Word(boolWord(sendCopyfrom)), Word(boolWord(ignoreAncestry)))
 }
+
 func (session *Session) DoSwitch(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, switchURL string, sendCopyfrom, ignoreAncestry bool, editor delta.Editor) (ra.Reporter, error) {
 	return session.startReport(ctx, "switch", editor, optionalRevision(revision), String([]byte(target)), Word(boolWord(reportRecurse(depth))), String([]byte(switchURL)), Word(depth.String()), Word(boolWord(sendCopyfrom)), Word(boolWord(ignoreAncestry)))
 }
+
 func (session *Session) DoStatus(ctx context.Context, target string, revision svn.Revnum, depth svn.Depth, editor delta.Editor) (ra.Reporter, error) {
 	return session.startReport(ctx, "status", editor, String([]byte(target)), Word(boolWord(reportRecurse(depth))), optionalRevision(revision), Word(depth.String()))
 }
+
 func (session *Session) DoDiff(ctx context.Context, revision svn.Revnum, target string, depth svn.Depth, ignoreAncestry, textDeltas bool, versusURL string, editor delta.Editor) (ra.Reporter, error) {
 	return session.startReport(ctx, "diff", editor, optionalRevision(revision), String([]byte(target)), Word(boolWord(reportRecurse(depth))), Word(boolWord(ignoreAncestry)), String([]byte(versusURL)), Word(boolWord(textDeltas)), Word(depth.String()))
 }
+
 func (session *Session) GetCommitEditor(ctx context.Context, revprops svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
 	return session.startCommit(ctx, revprops, lockTokens, keepLocks, callback)
 }
+
 func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
 	paths := sortedRevisionPaths(pathRevisions)
 	if len(paths) == 0 {
@@ -1015,6 +1028,7 @@ func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.R
 	}
 	return nil
 }
+
 func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
 	paths := sortedStringPaths(pathTokens)
 	if len(paths) == 0 {
@@ -1040,6 +1054,7 @@ func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string
 	}
 	return nil
 }
+
 func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor) error {
 	return session.conn.streamCommand(ctx, "replay", func() error {
 		if err := session.conn.driveEditor(ctx, editor, true); err != nil {
@@ -1049,6 +1064,7 @@ func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.R
 		return err
 	}, Number(uint64(revision)), Number(uint64(lowWaterMark)), Word(boolWord(sendDeltas)))
 }
+
 func (session *Session) ReplayRange(ctx context.Context, start, end, lowWaterMark svn.Revnum, sendDeltas bool, startRevision func(svn.Revnum, svn.Props) (delta.Editor, error), finishRevision func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	if !start.IsValid() || end < start || !lowWaterMark.IsValid() || startRevision == nil || finishRevision == nil {
 		return fmt.Errorf("%w: invalid replay range", svn.ErrIncorrectParams)

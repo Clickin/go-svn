@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -310,13 +309,13 @@ func (cmd *command) commit(ctx context.Context, args []string) error {
 	var logMessage func() (string, error)
 	var logValue string
 	if cmd.global.messageFile != "" || cmd.global.messageSet {
-		value, err := cmd.logMessage()
+		value, err := cmd.logMessage(ctx)
 		if err != nil {
 			return err
 		}
 		logValue = value
 	} else {
-		logMessage = cmd.logMessage
+		logMessage = func() (string, error) { return cmd.logMessage(ctx) }
 	}
 	depth, err := svn.ParseDepth(*depthValue)
 	if err != nil {
@@ -423,7 +422,7 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 		return fmt.Errorf("delete requires a target")
 	}
 	if allURLs(flags.Args()) {
-		logMessage, err := cmd.logMessage()
+		logMessage, err := cmd.logMessage(ctx)
 		if err != nil {
 			return err
 		}
@@ -491,7 +490,7 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 	if !isURL(dst) {
 		return cmd.client.CopyToWCWithOptions(ctx, sources, dst, rev, *parents, move, client.CopyURLOptions{AllowMixedRevisions: *mixed, PinExternals: *pin, IgnoreExternals: *ignore})
 	}
-	msg, err := cmd.logMessage()
+	msg, err := cmd.logMessage(ctx)
 	if err != nil {
 		return err
 	}
@@ -518,7 +517,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 		return fmt.Errorf("mkdir requires a target")
 	}
 	if allURLs(flags.Args()) {
-		logMessage, err := cmd.logMessage()
+		logMessage, err := cmd.logMessage(ctx)
 		if err != nil {
 			return err
 		}
@@ -801,7 +800,7 @@ func (cmd *command) messageText(label string) (string, error) {
 	return cmd.normalizedText(value, strings.ToLower(label))
 }
 
-func (cmd *command) logMessage() (string, error) {
+func (cmd *command) logMessage(ctx context.Context) (string, error) {
 	if cmd.global.messageSet || cmd.global.messageFile != "" {
 		return cmd.messageText("Log message")
 	}
@@ -813,24 +812,9 @@ func (cmd *command) logMessage() (string, error) {
 	if strings.TrimSpace(editor) == "" {
 		return "", fmt.Errorf("no editor configured; use --message or --file")
 	}
-	temporary, err := os.CreateTemp("", "gosvn-commit-*.tmp")
+	contents, err := cmd.editValue(ctx, editor, "svn-commit.tmp", nil)
 	if err != nil {
-		return "", err
-	}
-	name := temporary.Name()
-	if err := temporary.Close(); err != nil {
-		return "", err
-	}
-	defer os.Remove(name)
-	parts := strings.Fields(editor)
-	process := exec.Command(parts[0], append(parts[1:], name)...)
-	process.Stdin, process.Stdout, process.Stderr = cmd.stdin, cmd.stdout, cmd.stderr
-	if err := process.Run(); err != nil {
 		return "", svn.NewError(svn.ErrExternalProgram, fmt.Sprintf("Commit failed (details follow): %v", err))
-	}
-	contents, err := os.ReadFile(name)
-	if err != nil {
-		return "", err
 	}
 	if strings.TrimSpace(string(contents)) == "" {
 		return "", fmt.Errorf("empty log message")

@@ -35,7 +35,7 @@ func newServer(t *testing.T) *Server {
 func configure(t *testing.T, s *Server, config, passwd string) {
 	t.Helper()
 	for name, data := range map[string]string{"svnserve.conf": "[general]\n" + config, "authz": "[repo:/]\n* =\n", "passwd": passwd} {
-		if err := os.WriteFile(filepath.Join(s.Locator.Root, "repo", "conf", name), []byte(data), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(s.Locator.Root, "repo", "conf", name), []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -36,8 +36,10 @@ func hookSession(t *testing.T) *Session {
 	return s
 }
 
-const hookFile = "a b"
-const hookToken = "opaquelocktoken:11111111-2222-4333-8444-555555555555"
+const (
+	hookFile  = "a b"
+	hookToken = "opaquelocktoken:11111111-2222-4333-8444-555555555555" //nolint:gosec // synthetic DAV lock token fixture, not a credential
+)
 
 func hookCommit(t *testing.T, s *Session, base svn.Revnum, tokens map[string]string) error {
 	t.Helper()
@@ -140,7 +142,7 @@ func installHookDump(t *testing.T, dir string) {
 		t.Skip("hook dump requires POSIX shell scripts")
 	}
 	t.Setenv("GO_SVN_HOOK_SECRET", "must-not-leak")
-	hookCheck(t, os.WriteFile(filepath.Join(dir, "conf", "hooks-env"), []byte("[default]\nDEFAULT_VAR=default\n[start-commit]\nCUSTOM_VAR=custom\n"), 0644))
+	hookCheck(t, os.WriteFile(filepath.Join(dir, "conf", "hooks-env"), []byte("[default]\nDEFAULT_VAR=default\n[start-commit]\nCUSTOM_VAR=custom\n"), 0o600))
 	for _, name := range []string{"start-commit", "pre-commit", "post-commit", "pre-revprop-change", "post-revprop-change", "pre-lock", "post-lock", "pre-unlock", "post-unlock"} {
 		script := `#!/bin/sh
 {
@@ -156,7 +158,7 @@ func installHookDump(t *testing.T, dir string) {
 		if name == "pre-lock" {
 			script += "printf '%s' '" + hookToken + "'\n"
 		}
-		hookCheck(t, os.WriteFile(filepath.Join(dir, "hooks", name), []byte(script), 0755))
+		hookCheck(t, os.WriteFile(filepath.Join(dir, "hooks", name), []byte(script), 0o700))
 	}
 }
 
@@ -262,7 +264,7 @@ func TestBatchPostHookFailures(t *testing.T) {
 	s.SetUser("bob")
 	dir := s.repository.Path()
 	for name, body := range map[string]string{"pre-lock": "printf 'opaquelocktoken:token '", "post-lock": "/bin/cat >> \"$1/events\"; exit 1", "post-unlock": "/bin/cat >> \"$1/events\"; exit 1"} {
-		hookCheck(t, os.WriteFile(filepath.Join(dir, "hooks", name), []byte("#!/bin/sh\n"+body+"\n"), 0755))
+		hookCheck(t, os.WriteFile(filepath.Join(dir, "hooks", name), []byte("#!/bin/sh\n"+body+"\n"), 0o700))
 	}
 	tokens := map[string]string{}
 	err := s.Lock(ctx, map[string]svn.Revnum{"a": 2, "hidden/b": 2}, "", true, func(name string, l *svn.Lock, err error) error {

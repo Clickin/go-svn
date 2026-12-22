@@ -24,8 +24,13 @@ type Range struct {
 	Inheritable bool
 }
 
+// Rangelist is an ordered list of revision ranges.
 type Rangelist []Range
+
+// Mergeinfo maps repository fspaths to their merged revision ranges.
 type Mergeinfo map[string]Rangelist
+
+// Catalog maps repository subpaths to their Mergeinfo properties.
 type Catalog map[string]Mergeinfo
 
 func Parse(value string) (Mergeinfo, error) {
@@ -226,9 +231,11 @@ func ToRevs(ranges Rangelist) []svn.Revnum {
 func Merge(first, second Mergeinfo) Mergeinfo {
 	return combineMergeinfo(first, second, MergeRangelists)
 }
+
 func Intersect(first, second Mergeinfo, considerInheritance bool) Mergeinfo {
 	return combineMergeinfo(first, second, func(a, b Rangelist) Rangelist { return IntersectRangelists(a, b, considerInheritance) })
 }
+
 func Remove(eraser, whiteboard Mergeinfo, considerInheritance bool) Mergeinfo {
 	return combineMergeinfo(whiteboard, eraser, func(a, b Rangelist) Rangelist { return RemoveRangelist(b, a, considerInheritance) })
 }
@@ -266,6 +273,7 @@ func ReverseMergeinfo(info Mergeinfo) Mergeinfo {
 	}
 	return result
 }
+
 func InheritableMergeinfo(info Mergeinfo) Mergeinfo {
 	result := make(Mergeinfo)
 	for path, ranges := range info {
@@ -275,6 +283,7 @@ func InheritableMergeinfo(info Mergeinfo) Mergeinfo {
 	}
 	return result
 }
+
 func MergeCatalogs(first, second Catalog) Catalog {
 	result := cloneCatalog(first)
 	for path, info := range second {

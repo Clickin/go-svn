@@ -15,8 +15,15 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const CurrentFormat = 31 // Default format for new working copies.
-const MaxFormat = 32
+// CurrentFormat and MaxFormat specify the supported WC-NG SQLite schema versions.
+const (
+	CurrentFormat = 31 // Default format for new working copies.
+	MaxFormat     = 32
+
+	sqliteErrCorrupt  = 11
+	sqliteErrCantOpen = 14
+	sqliteErrNotADB   = 26
+)
 
 type Options struct {
 	AllowNewerFormat bool
@@ -81,7 +88,7 @@ func OpenDatabase(ctx context.Context, databasePath string, options Options) (*D
 	handle.SetMaxIdleConns(1)
 	database := &Database{sql: handle, path: absolute, callbacks: options.Callbacks, statements: make(map[statement]*sql.Stmt), inherited: make(map[string][]InheritedProperties), writable: options.Writable}
 	if err := database.initialize(ctx, options); err != nil {
-		handle.Close()
+		_ = handle.Close()
 		return nil, err
 	}
 	return database, nil
@@ -122,7 +129,7 @@ func (database *Database) initialize(ctx context.Context, options Options) error
 			var sqliteErr interface{ Code() int }
 			if errors.As(err, &sqliteErr) {
 				switch sqliteErr.Code() & 0xff {
-				case 11, 14, 26: // SQLITE_CORRUPT, SQLITE_CANTOPEN, SQLITE_NOTADB
+				case sqliteErrCorrupt, sqliteErrCantOpen, sqliteErrNotADB:
 					return svn.NewError(svn.ErrWCCorrupt, fmt.Sprintf("The working copy database at '%s' is corrupt", filepath.Dir(filepath.Dir(database.path))))
 				}
 			}
@@ -158,15 +165,25 @@ func (database *Database) Format() int          { return database.format }
 
 func (database *Database) prepare(ctx context.Context, query statement) (*sql.Stmt, error) {
 	database.mu.Lock()
-	defer database.mu.Unlock()
 	if prepared := database.statements[query]; prepared != nil {
+		database.mu.Unlock()
 		return prepared, nil
 	}
+	database.mu.Unlock()
+
 	prepared, err := database.sql.PrepareContext(ctx, string(query))
 	if err != nil {
 		return nil, err
 	}
+
+	database.mu.Lock()
+	if existing := database.statements[query]; existing != nil {
+		database.mu.Unlock()
+		defer func() { _ = prepared.Close() }()
+		return existing, nil
+	}
 	database.statements[query] = prepared
+	database.mu.Unlock()
 	return prepared, nil
 }
 
@@ -175,13 +192,8 @@ func (database *Database) Close() error {
 	defer database.mu.Unlock()
 	var result error
 	for query, prepared := range database.statements {
-		if err := prepared.Close(); err != nil && result == nil {
-			result = err
-		}
+		result = errors.Join(result, prepared.Close())
 		delete(database.statements, query)
 	}
-	if err := database.sql.Close(); err != nil && result == nil {
-		result = err
-	}
-	return result
+	return errors.Join(result, database.sql.Close())
 }

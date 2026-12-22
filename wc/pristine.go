@@ -60,6 +60,7 @@ func (memoryBase) Close() error { return nil }
 func (database *Database) OpenPristine(ctx context.Context, checksum svn.Checksum) (io.ReadCloser, error) {
 	return database.openPristine(ctx, checksum)
 }
+
 func (database *Database) openPristine(ctx context.Context, checksum svn.Checksum) (pristineReader, error) {
 	if checksum.Kind != svn.ChecksumSHA1 || len(checksum.Digest) != 20 {
 		return nil, fmt.Errorf("%w: pristine key must be SHA-1", svn.ErrBadChecksumKind)
@@ -191,7 +192,7 @@ func (db *Database) syncPristines(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	for _, r := range refs {
 		q := "DELETE FROM TEXTBASE_REFS WHERE wc_id=? AND local_relpath=? AND op_depth=?"
 		if r.keep {
@@ -209,7 +210,7 @@ func (db *Database) syncPristines(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer evicted.Close()
+	defer func() { _ = evicted.Close() }()
 	for evicted.Next() {
 		var key string
 		if err := evicted.Scan(&key); err != nil {

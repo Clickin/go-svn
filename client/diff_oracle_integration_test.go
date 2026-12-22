@@ -103,7 +103,7 @@ func TestDiffMatchesReference(t *testing.T) {
 	runSVN(t, mucc, "-m", "replace", "rm", rootURL+"/trunk/replace", "mkdir", rootURL+"/trunk/replace", "cp", "1", rootURL+"/trunk/modified", rootURL+"/trunk/replace/file",
 		"rm", rootURL+"/trunk/all-space", "cp", "1", rootURL+"/trunk/deleted", rootURL+"/trunk/all-space")
 	authz := filepath.Join(t.TempDir(), "authz")
-	if err := os.WriteFile(authz, []byte("[/]\n* = r\n[/trunk/hidden]\n* =\n"), 0644); err != nil {
+	if err := os.WriteFile(authz, []byte("[/]\n* = r\n[/trunk/hidden]\n* =\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, transport := range []string{"file", "authenticated", "dav", "dav-bulk"} {
@@ -149,7 +149,7 @@ func TestURLWorkingDiff(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, n := range []string{"local", "same", "both"} {
-				if err := os.WriteFile(filepath.Join(work, n), []byte(n+"\n"), 0644); err != nil {
+				if err := os.WriteFile(filepath.Join(work, n), []byte(n+"\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}

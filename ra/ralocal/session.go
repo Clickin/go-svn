@@ -43,11 +43,15 @@ func init() { ra.Register("file", open) }
 // repository root and sessionURL must equal rootURL or be below it. The session does not take ownership of
 // repository; Close does not close it.
 func NewSession(repository *repos.Repository, rootURL, sessionURL string) (*Session, error) {
+	return newSessionWithContext(context.Background(), repository, rootURL, sessionURL)
+}
+
+func newSessionWithContext(ctx context.Context, repository *repos.Repository, rootURL, sessionURL string) (*Session, error) {
 	if repository == nil {
 		return nil, svn.ErrIncorrectParams
 	}
 	session := &Session{repository: repository, rootURL: strings.TrimSuffix(rootURL, "/")}
-	if err := session.Reparent(context.Background(), sessionURL); err != nil {
+	if err := session.Reparent(ctx, sessionURL); err != nil {
 		return nil, err
 	}
 	return session, nil
@@ -74,8 +78,9 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	repository = repository.WithClientCapabilities([]string{string(ra.CapabilityMergeinfo)})
 	rootURL := fileURL(repositoryPath)
 	base = filepath.ToSlash(base)
-	session, err := NewSession(repository, rootURL, rootURL+"/"+svnpath.URIEncode(base))
+	session, err := newSessionWithContext(ctx, repository, rootURL, rootURL+"/"+svnpath.URIEncode(base))
 	if err != nil {
+		_ = repository.Close()
 		return nil, "", err
 	}
 	if callbacks != nil {
@@ -172,6 +177,7 @@ func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 }
 
 func (session *Session) RepositoryRoot(context.Context) (string, error) { return session.rootURL, nil }
+
 func (session *Session) UUID(ctx context.Context) (string, error) {
 	return session.repository.UUID(ctx)
 }
@@ -631,8 +637,8 @@ func rootToTemporaryFile(ctx context.Context, root fs.Root, nodePath string) (*o
 func closeTemporaryFile(file *os.File) {
 	if file != nil {
 		name := file.Name()
-		file.Close()
-		os.Remove(name)
+		_ = file.Close()
+		_ = os.Remove(name)
 	}
 }
 

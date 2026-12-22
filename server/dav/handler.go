@@ -72,6 +72,7 @@ type request struct {
 	hideSignature, denyRecursiveRoot bool
 	v2, started                      bool
 	youngest                         svn.Revnum
+	logger                           *slog.Logger
 	resource
 }
 
@@ -113,6 +114,7 @@ func hasControl(s string) bool { return strings.IndexFunc(s, unicode.IsControl) 
 func valid(s string) bool {
 	return utf8.ValidString(s) && !hasControl(s) && (s == "" || path.Clean(s) == s && s != "." && s != ".." && !strings.HasPrefix(s, "../"))
 }
+
 func revision(s string) (svn.Revnum, error) {
 	n, e := strconv.ParseUint(s, 10, 63)
 	if e != nil {
@@ -337,7 +339,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.Close()
-	q := &request{Session: s, repository: repo, hideSignature: h.HideSignature, denyRecursiveRoot: h.DenyRecursiveRoot, ctx: ctx, r: r, w: w, root: root, repo: name, indexXSLT: h.IndexXSLT, v2: !h.DisableV2}
+	q := &request{Session: s, repository: repo, hideSignature: h.HideSignature, denyRecursiveRoot: h.DenyRecursiveRoot, ctx: ctx, r: r, w: w, root: root, repo: name, indexXSLT: h.IndexXSLT, v2: !h.DisableV2, logger: h.Logger}
 	q.youngest, e = s.LatestRevision(ctx)
 	if e == nil {
 		q.uuid, e = s.UUID(ctx)
@@ -507,6 +509,7 @@ func sendError(w http.ResponseWriter, status int, code svn.Code, message string)
 %s
 </m:human-readable></D:error>`, davxml.DAV, davxml.SVN, code, escape(message))
 }
+
 func (q *request) requestAllowed() bool {
 	p := "/" + q.name
 	switch q.kind {
@@ -559,6 +562,7 @@ func decodeXML(d *xml.Decoder, v any) error {
 	}
 	return nil
 }
+
 func (q *request) send(status int, typ string, b *bytes.Buffer) {
 	h := q.w.Header()
 	h.Set("Content-Type", typ)

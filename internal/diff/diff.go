@@ -105,6 +105,7 @@ func WriteUnified(ctx context.Context, w io.Writer, a, b []byte, oldLabel, newLa
 		return err
 	}, "@@", "file")
 }
+
 func unified(ctx context.Context, output io.Writer, a, b []byte, options Options, startHeader func() error, marker, noun string) error {
 	operations, err := operations(ctx, a, b, options)
 	if err != nil {
@@ -218,6 +219,7 @@ func CarryOrigins(oldData, newData []byte, oldOrigins []int, revision int, optio
 	result, _ := CarryOriginsContext(context.Background(), oldData, newData, oldOrigins, revision, options)
 	return result
 }
+
 func CarryOriginsContext(ctx context.Context, oldData, newData []byte, oldOrigins []int, revision int, options Options) ([]int, error) {
 	operations, err := operations(ctx, oldData, newData, options)
 	if err != nil {

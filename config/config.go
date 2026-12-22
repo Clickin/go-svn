@@ -4,12 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type Config struct {
@@ -109,16 +112,34 @@ func Parse(reader io.Reader) (*Document, error) {
 	return document, nil
 }
 
+//nolint:gochecknoglobals // pre-parsed immutable embedded INI templates cloned by New
+var parsedDefaultTemplates = sync.OnceValues(func() (*Document, *Document) {
+	cfg, cfgErr := Parse(strings.NewReader(DefaultConfig))
+	if cfgErr != nil || cfg == nil {
+		cfg = &Document{values: make(map[string]map[string]string)}
+	}
+	srv, srvErr := Parse(strings.NewReader(DefaultServers))
+	if srvErr != nil || srv == nil {
+		srv = &Document{values: make(map[string]map[string]string)}
+	}
+	return cfg, srv
+})
+
+func (document *Document) clone() *Document {
+	copied := &Document{
+		lines:  slices.Clone(document.lines),
+		values: make(map[string]map[string]string, len(document.values)),
+	}
+	for section, entries := range document.values {
+		copied.values[section] = maps.Clone(entries)
+	}
+	return copied
+}
+
+// New returns a fresh Config populated from the embedded default templates.
 func New() *Config {
-	config, err := Parse(strings.NewReader(DefaultConfig))
-	if err != nil {
-		panic("invalid embedded config template: " + err.Error())
-	}
-	servers, err := Parse(strings.NewReader(DefaultServers))
-	if err != nil {
-		panic("invalid embedded servers template: " + err.Error())
-	}
-	return &Config{files: map[string]*Document{"config": config, "servers": servers}}
+	cfg, srv := parsedDefaultTemplates()
+	return &Config{files: map[string]*Document{"config": cfg.clone(), "servers": srv.clone()}}
 }
 
 func DefaultDirectory() (string, error) {

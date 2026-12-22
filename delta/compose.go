@@ -17,10 +17,12 @@ func Compose(editors ...Editor) Editor {
 	return &composedEditor{editors: filtered}
 }
 
-type composedEditor struct{ editors []Editor }
-type composedDir struct{ editors []DirEditor }
-type composedFile struct{ editors []FileEditor }
-type composedWindows struct{ handlers []WindowHandler }
+type (
+	composedEditor  struct{ editors []Editor }
+	composedDir     struct{ editors []DirEditor }
+	composedFile    struct{ editors []FileEditor }
+	composedWindows struct{ handlers []WindowHandler }
+)
 
 func (editor *composedEditor) SetTargetRevision(ctx context.Context, revision svn.Revnum) error {
 	var result error

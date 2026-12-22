@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"log"
@@ -9,9 +10,9 @@ import (
 	"net/url"
 	"os"
 	"path"
-	"slices"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/server/dav"
 	"github.com/otuschhoff/go-svn/server/userdb"
 )
@@ -100,18 +101,46 @@ func configure(file string, base dav.Handler, passwords string, mount func(strin
 	return redirects(cfg.Redirects, next)
 }
 
+//nolint:gochecknoglobals // process-wide bounded LRU cache for parsed Apache group files
+var parsedGroupFiles flightlru.Shard[[sha256.Size]byte, map[string]map[string]struct{}]
+
 func member(file, group, user string) bool {
-	data, err := os.ReadFile(file)
+	const maxGroupFileBytes = 16 << 20
+	const maxCachedGroupFiles = 32
+	f, err := os.Open(file) //nolint:gosec // operator-configured locations.json group file
 	if err != nil {
 		return false
 	}
-	for line := range strings.Lines(string(data)) {
-		name, users, ok := strings.Cut(line, ":")
-		if ok && strings.TrimSpace(name) == group && slices.Contains(strings.Fields(users), user) {
-			return true
-		}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxGroupFileBytes+1))
+	_ = f.Close()
+	if readErr != nil || len(data) > maxGroupFileBytes {
+		return false
 	}
-	return false
+	digest := sha256.Sum256(data)
+	groups, err := parsedGroupFiles.Do(digest, maxCachedGroupFiles, func() (map[string]map[string]struct{}, int, error) {
+		parsed := make(map[string]map[string]struct{})
+		for line := range strings.Lines(string(data)) {
+			name, users, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			key := strings.TrimSpace(name)
+			set := parsed[key]
+			if set == nil {
+				set = make(map[string]struct{})
+				parsed[key] = set
+			}
+			for u := range strings.FieldsSeq(users) {
+				set[u] = struct{}{}
+			}
+		}
+		return parsed, 1, nil
+	})
+	if err != nil {
+		return false
+	}
+	_, ok := groups[group][user]
+	return ok
 }
 
 func plain(w http.ResponseWriter, r *http.Request) {

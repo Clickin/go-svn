@@ -150,6 +150,7 @@ func (q *request) author(s string) string {
 	}
 	return escape(s)
 }
+
 func etag(d *svn.Dirent, name string) string {
 	weak := ""
 	if d.Kind == svn.NodeDir {

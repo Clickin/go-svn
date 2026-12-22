@@ -66,7 +66,7 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = database.sql.Exec("ROLLBACK")
+			_, _ = database.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}()
 	// A file external switches independently of its defining directory.
@@ -131,6 +131,7 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 func ParseExternals(value string) ([]ExternalDefinition, error) {
 	return parseExternals(value, "")
 }
+
 func parseExternals(value, defining string) ([]ExternalDefinition, error) {
 	var definitions []ExternalDefinition
 	for lineNumber, rawLine := range strings.Split(value, "\n") {
@@ -300,7 +301,7 @@ func (database *Database) Externals(ctx context.Context) ([]External, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var result []External
 	for rows.Next() {
 		var external External
@@ -380,7 +381,7 @@ func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 		return err
 	}
 	if nested.RootPath() != targetPath {
-		nested.Close()
+		_ = nested.Close()
 		return svn.ErrWCObstructedUpdate
 	}
 	var paths []*Status

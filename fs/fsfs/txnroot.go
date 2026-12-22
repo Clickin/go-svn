@@ -342,7 +342,7 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	if checksum != nil && !bytes.Equal(digest.Sum(nil), checksum.Digest) {
 		return nil, fmt.Errorf("%w: base checksum", svn.ErrChecksumMismatch)
 	}
-	if err = os.WriteFile(h.target, nil, 0600); err != nil {
+	if err = os.WriteFile(h.target, nil, 0o600); err != nil {
 		return nil, err
 	}
 	if t.deltaBases == nil {

@@ -217,7 +217,7 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 	if destination == nil {
 		return fmt.Errorf("%w: nil cat destination", svn.ErrIncorrectParams)
 	}
-	name, peg, err := splitPegTarget(targetValue)
+	name, peg, err := SplitPegTarget(targetValue)
 	if err != nil {
 		return err
 	}
@@ -318,7 +318,7 @@ func (client *Client) list(ctx context.Context, targetValue string, options List
 		return fmt.Errorf("%w: nil list callback", svn.ErrIncorrectParams)
 	}
 	if options.Revision.Kind == svn.RevisionUnspecified {
-		_, peg, err := splitPegTarget(targetValue)
+		_, peg, err := SplitPegTarget(targetValue)
 		if err != nil {
 			return err
 		}
@@ -490,7 +490,7 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 		return fmt.Errorf("%w: nil log callback", svn.ErrIncorrectParams)
 	}
 	if options.Revision.Kind == svn.RevisionUnspecified {
-		_, peg, err := splitPegTarget(targetValue)
+		_, peg, err := SplitPegTarget(targetValue)
 		if err != nil {
 			return err
 		}
@@ -522,7 +522,7 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 	ranges := options.Ranges
 	if len(ranges) == 0 {
 		start := numericRevision(target.revision)
-		if _, peg, _ := splitPegTarget(targetValue); peg.Kind != svn.RevisionUnspecified {
+		if _, peg, _ := SplitPegTarget(targetValue); peg.Kind != svn.RevisionUnspecified {
 			start = peg
 		}
 		if options.PegRevision.Kind != svn.RevisionUnspecified {
@@ -849,11 +849,11 @@ func (client *Client) MergeinfoRevisions(ctx context.Context, sourceValue, targe
 
 func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, recursive bool, partial map[svn.Revnum]bool) ([]svn.Revnum, error) {
 	// svn/mergeinfo-cmd.c: the source defaults to HEAD even for a WC path.
-	_, sourcePeg, err := splitPegTarget(sourceValue)
+	_, sourcePeg, err := SplitPegTarget(sourceValue)
 	if err != nil {
 		return nil, err
 	}
-	_, targetPeg, err := splitPegTarget(targetValue)
+	_, targetPeg, err := SplitPegTarget(targetValue)
 	if err != nil {
 		return nil, err
 	}

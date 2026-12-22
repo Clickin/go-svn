@@ -798,9 +798,11 @@ func (directory recordingDir) DeleteEntry(context.Context, string, svn.Revnum) e
 	directory.editor.deleted++
 	return nil
 }
+
 func (directory recordingDir) AddDirectory(context.Context, string, *delta.CopySource) (delta.DirEditor, error) {
 	return directory, nil
 }
+
 func (directory recordingDir) OpenDirectory(context.Context, string, svn.Revnum) (delta.DirEditor, error) {
 	directory.editor.openedDirs++
 	return directory, nil
@@ -810,6 +812,7 @@ func (recordingDir) AbsentDirectory(context.Context, string) error    { return n
 func (directory recordingDir) AddFile(context.Context, string, *delta.CopySource) (delta.FileEditor, error) {
 	return recordingFile{}, nil
 }
+
 func (directory recordingDir) OpenFile(context.Context, string, svn.Revnum) (delta.FileEditor, error) {
 	directory.editor.openedFiles++
 	return recordingFile{}, nil

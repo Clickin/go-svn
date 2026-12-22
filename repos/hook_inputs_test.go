@@ -20,10 +20,10 @@ func TestHookEnvironmentSelection(t *testing.T) {
 	}
 	check("pre-commit")
 	dir := filepath.Join(repo.path, "conf")
-	if err := os.Mkdir(dir, 0755); err != nil {
+	if err := os.Mkdir(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "hooks-env"), []byte("[default]\nFallback=1\n[pre-commit]\nCustom: yes\n[post-commit]\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "hooks-env"), []byte("[default]\nFallback=1\n[pre-commit]\nCustom: yes\n[post-commit]\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	check("pre-commit", "Custom=yes")

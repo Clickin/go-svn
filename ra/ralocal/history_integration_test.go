@@ -80,7 +80,7 @@ func buildHistory(t *testing.T, base, dir string, load func([]byte)) {
 		runCommand(t, base, "svnmucc", append([]string{"-U", fileURL(dir), "--with-revprop", "test:id=custom", "-m", args[0]}, args...)...)
 	}
 	for _, name := range []string{"one", "two", "three"} {
-		if err := os.WriteFile(filepath.Join(base, name), []byte(name), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(base, name), []byte(name), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -217,10 +217,18 @@ func compareHistory(t *testing.T, a, b ra.Session, extra bool, denied ...string)
 		}
 		for _, o := range []ra.LogOptions{
 			{Start: head, End: 1, IncludeMerged: true, DiscoverChangedPaths: true},
-			{Start: 1, End: 2}, {Start: 0, End: head, DiscoverChangedPaths: true}, {Start: head, End: 0, DiscoverChangedPaths: true},
-			{Start: -1, End: 0, Limit: 1, StrictNodeHistory: true, RevProps: []string{}}, {Start: 0, End: -1, Limit: 2, RevProps: []string{"svn:author", "test:id"}},
-			{Start: head, End: 0, StrictNodeHistory: true}, {Start: head, End: head}, {Start: -1, End: -1}, {Start: head + 1, End: 0},
-			{Start: head, End: 0, IncludeMerged: true, DiscoverChangedPaths: true}, {Start: 0, End: head, IncludeMerged: true}, {Start: head, End: 0, IncludeMerged: true, Limit: 1},
+			{Start: 1, End: 2},
+			{Start: 0, End: head, DiscoverChangedPaths: true},
+			{Start: head, End: 0, DiscoverChangedPaths: true},
+			{Start: -1, End: 0, Limit: 1, StrictNodeHistory: true, RevProps: []string{}},
+			{Start: 0, End: -1, Limit: 2, RevProps: []string{"svn:author", "test:id"}},
+			{Start: head, End: 0, StrictNodeHistory: true},
+			{Start: head, End: head},
+			{Start: -1, End: -1},
+			{Start: head + 1, End: 0},
+			{Start: head, End: 0, IncludeMerged: true, DiscoverChangedPaths: true},
+			{Start: 0, End: head, IncludeMerged: true},
+			{Start: head, End: 0, IncludeMerged: true, Limit: 1},
 		} {
 			o.Paths = []string{p}
 			log(o)

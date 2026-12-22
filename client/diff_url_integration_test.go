@@ -59,7 +59,7 @@ func diffServer(t *testing.T, repo *repos.Repository, transport, authz string) (
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = os.WriteFile(conf, append(data, []byte("authz-db = "+authz+"\n")...), 0600); err != nil {
+			if err = os.WriteFile(conf, append(data, []byte("authz-db = "+authz+"\n")...), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}

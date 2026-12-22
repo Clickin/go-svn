@@ -54,12 +54,15 @@ func (builder *TreeBuilder) OpenRoot(context.Context, svn.Revnum) (DirEditor, er
 func (builder *TreeBuilder) CloseEdit(context.Context) error { builder.closed = true; return nil }
 func (builder *TreeBuilder) AbortEdit(context.Context) error { builder.aborted = true; return nil }
 
-type treeDir struct{ node *TreeNode }
-type treeFile struct {
-	node   *TreeNode
-	source []byte
-	target []byte
-}
+type (
+	treeDir  struct{ node *TreeNode }
+	treeFile struct {
+		node   *TreeNode
+		source []byte
+		target []byte
+	}
+)
+
 type treeWindows struct {
 	file   *treeFile
 	closed bool

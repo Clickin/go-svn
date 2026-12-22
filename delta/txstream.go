@@ -3,6 +3,7 @@ package delta
 import (
 	"bytes"
 	"crypto/md5"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -49,7 +50,7 @@ func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 	targetBuf := acquireWindowBuffer()
 	defer windowBuffers.Put(targetBuf)
 	target, targetErr := readWindowChunk(stream.target, targetBuf[:])
-	if targetErr != nil && targetErr != io.EOF {
+	if targetErr != nil && !errors.Is(targetErr, io.EOF) {
 		return nil, fmt.Errorf("read delta target: %w", targetErr)
 	}
 	if len(target) == 0 {
@@ -61,7 +62,7 @@ func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 	sourceBuf := acquireWindowBuffer()
 	defer windowBuffers.Put(sourceBuf)
 	source, sourceErr := readWindowChunk(stream.source, sourceBuf[:])
-	if sourceErr != nil && sourceErr != io.EOF {
+	if sourceErr != nil && !errors.Is(sourceErr, io.EOF) {
 		return nil, fmt.Errorf("read delta source: %w", sourceErr)
 	}
 	_, _ = stream.digest.Write(target)
@@ -83,7 +84,7 @@ func SendStream(source, target io.Reader, handler WindowHandler) (svn.Checksum, 
 	stream := newTxDeltaStream(source, target)
 	for {
 		window, err := stream.NextWindow()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

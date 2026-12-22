@@ -46,13 +46,21 @@ func TestListSearch(t *testing.T) {
 		pattern, name string
 		want          bool
 	}{
-		{"café", "cafe\u0301", true}, {"cafe\u0301", "CAFÉ", true},
-		{"STRASSE", "Straße", true}, {"Straße", "strasse", true},
-		{"한글", "한글", true}, {"한글", "한글", true},
-		{"한글", "한ᄀ\u0301ᅳᆯ", true}, {"한글", "ㅎㅏㄴㄱㅡㄹ", false},
+		{"café", "cafe\u0301", true},
+		{"cafe\u0301", "CAFÉ", true},
+		{"STRASSE", "Straße", true},
+		{"Straße", "strasse", true},
+		{"한글", "한글", true},
+		{"한글", "한글", true},
+		{"한글", "한ᄀ\u0301ᅳᆯ", true},
+		{"한글", "ㅎㅏㄴㄱㅡㄹ", false},
 		{"Σ*한글Ж", "dir/ςCafé한글ж", true},
-		{"?", "한", false}, {"???", "한", true}, {"[!a]", "B", true},
-		{"dir/*", "dir/file", false}, {"*", "\xff", false}, {"*", "\ufffd", true},
+		{"?", "한", false},
+		{"???", "한", true},
+		{"[!a]", "B", true},
+		{"dir/*", "dir/file", false},
+		{"*", "\xff", false},
+		{"*", "\ufffd", true},
 	} {
 		key, ok := SearchKey(tc.pattern)
 		if !ok || Matches([]string{key}, tc.name) != tc.want {

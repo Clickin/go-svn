@@ -53,7 +53,7 @@ func TestLegacyAllocation(t *testing.T) {
 	if err := reused.root.MakeDir(ctx, "/new"); err != nil {
 		t.Fatal(err)
 	}
-	if err := replaceFile(current, []byte("2 bad! 1\n"), 0666); err != nil {
+	if err := replaceFile(current, []byte("2 bad! 1\n"), 0o666); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := reused.Commit(ctx, nil, false); !errors.Is(err, svn.ErrFSCorrupt) {
@@ -132,7 +132,7 @@ func TestLegacyWrites(t *testing.T) {
 			}
 			u := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(filepath.ToSlash(ref), "/")}).String()
 			file := filepath.Join(dir, "file")
-			check(os.WriteFile(file, []byte("contents"), 0600))
+			check(os.WriteFile(file, []byte("contents"), 0o600))
 			f, err := Open(ctx, repo)
 			check(err)
 			for base := svn.Revnum(0); base < 3; base++ {

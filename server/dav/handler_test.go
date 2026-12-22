@@ -60,7 +60,8 @@ func runReads(t *testing.T, u string) {
 	conformance.Run(t, conformance.Fixture{
 		Open: open, RootURL: u, UUID: "00000000-0000-0000-0000-000000000001", Latest: 4,
 		FilePath: "trunk/README.txt", OldContent: "go-svn fixture\nsecond line\n", Content: "go-svn fixture\nsecond line\n", Deleted: "trunk/run.sh",
-		LatestTime: time.Date(2020, 1, 5, 0, 0, 0, 0, time.UTC), RevProp: "svn:log", RevValue: "delete executable"})
+		LatestTime: time.Date(2020, 1, 5, 0, 0, 0, 0, time.UTC), RevProp: "svn:log", RevValue: "delete executable",
+	})
 }
 
 func TestRevpropRequiresHook(t *testing.T) {
@@ -183,7 +184,7 @@ func TestPropfindBodyLimit(t *testing.T) {
 func TestResourceAccess(t *testing.T) {
 	root := fixture(t)
 	rules := filepath.Join(root, "authz")
-	if err := os.WriteFile(rules, []byte("[/]\n* = r\n[basic:/trunk]\n* =\nalice = r\n"), 0600); err != nil {
+	if err := os.WriteFile(rules, []byte("[/]\n* = r\n[basic:/trunk]\n* =\nalice = r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	h := Handler{RootPath: filepath.Join(root, "basic"), AuthzFile: rules}

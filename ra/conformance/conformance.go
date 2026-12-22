@@ -392,6 +392,7 @@ func (discardDir) DeleteEntry(context.Context, string, svn.Revnum) error { retur
 func (discardDir) AddDirectory(context.Context, string, *delta.CopySource) (delta.DirEditor, error) {
 	return discardDir{}, nil
 }
+
 func (discardDir) OpenDirectory(context.Context, string, svn.Revnum) (delta.DirEditor, error) {
 	return discardDir{}, nil
 }
@@ -400,6 +401,7 @@ func (discardDir) AbsentDirectory(context.Context, string) error    { return nil
 func (discardDir) AddFile(context.Context, string, *delta.CopySource) (delta.FileEditor, error) {
 	return discardFile{}, nil
 }
+
 func (discardDir) OpenFile(context.Context, string, svn.Revnum) (delta.FileEditor, error) {
 	return discardFile{}, nil
 }

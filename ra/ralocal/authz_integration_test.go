@@ -32,7 +32,7 @@ func TestAuthzSvnserve(t *testing.T) {
 	wc := filepath.Join(base, "wc")
 	write := func(name, value string) {
 		t.Helper()
-		if err := os.WriteFile(name, []byte(value), 0600); err != nil {
+		if err := os.WriteFile(name, []byte(value), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -117,7 +117,7 @@ func authzOracleAccess(t *testing.T, base, localDir, suffix, rules, anonAccess s
 		t.Fatal(err)
 	}
 	write := func(name, value string) {
-		if err := os.WriteFile(name, []byte(value), 0600); err != nil {
+		if err := os.WriteFile(name, []byte(value), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

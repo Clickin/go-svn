@@ -40,6 +40,7 @@ type layoutReporter struct {
 func (r *layoutReporter) SetPath(ctx context.Context, name string, rev svn.Revnum, depth svn.Depth, empty bool, lock string) error {
 	return r.LinkPath(ctx, name, "", rev, depth, empty, lock)
 }
+
 func (r *layoutReporter) LinkPath(_ context.Context, name, url string, rev svn.Revnum, depth svn.Depth, _ bool, _ string) error {
 	item := LayoutItem{Path: name, URL: url, RepositoryRoot: r.root.RepositoryRoot, Revision: rev, Depth: depth, Switched: url != ""}
 	if name == "" {
@@ -62,6 +63,7 @@ func (r *layoutReporter) LinkPath(_ context.Context, name, url string, rev svn.R
 	r.stack = append(r.stack, item)
 	return r.visit(item)
 }
+
 func (r *layoutReporter) DeletePath(_ context.Context, name string) error {
 	return r.visit(LayoutItem{Path: name, NotPresent: true})
 }

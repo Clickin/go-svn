@@ -37,7 +37,7 @@ func historyFixture(t *testing.T) *Server {
 		run("svnmucc", append([]string{"-U", u, "--username", "alice", "-m", msg}, args...)...)
 	}
 	commit("branch", "cp", "1", "d", "branch", "cp", "1", "d", "nested")
-	if err := os.WriteFile(filepath.Join(root, "small"), []byte("hello\nworld\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "small"), []byte("hello\nworld\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	commit("edit", "--with-revprop", "extra=custom", "put", "small", "d/f")
@@ -217,7 +217,7 @@ func TestApacheHistoryWire(t *testing.T) {
 		t.Run(cmd, func(t *testing.T) { compareReadWire(t, s, cmd, "") })
 	}
 	configure(t, s, "authz-db = authz\n", "")
-	if err := os.WriteFile(filepath.Join(s.Locator.Root, "repo/conf/authz"), []byte("[repo:/]\n* = r\n[repo:/branch/new]\n* =\nalice = r\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.Locator.Root, "repo/conf/authz"), []byte("[repo:/]\n* = r\n[repo:/branch/new]\n* =\nalice = r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, user := range []string{"", "alice"} {

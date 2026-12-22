@@ -3,8 +3,9 @@ package editcleanup
 
 import (
 	"context"
-	"github.com/otuschhoff/go-svn/delta"
 	"time"
+
+	"github.com/otuschhoff/go-svn/delta"
 )
 
 func Abort(ctx context.Context, editor delta.Editor) error {

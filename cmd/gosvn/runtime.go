@@ -24,14 +24,6 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const (
-	sslNotYetValid = 1 << iota
-	sslExpired
-	sslCNMismatch
-	sslUnknownCA
-	sslOther = 0x40000000
-)
-
 type globalOptions struct {
 	quiet            bool
 	verbose          bool
@@ -419,6 +411,7 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 			stdin = bufio.NewReader(stdin)
 		}
 		baton.Prompt.Simple = simplePrompt(stdin, stderr)
+		baton.Prompt.SSHServerTrust = sshServerTrustPrompt(stdin, stderr)
 		baton.Prompt.SSLServerTrust = func(_ context.Context, realm string, failures uint32, certificate string, maySave bool) (*auth.Credentials, error) {
 			der, err := base64.StdEncoding.DecodeString(certificate)
 			if err != nil {
@@ -481,11 +474,11 @@ func makeCallbacks(options globalOptions, stdin io.Reader, stdout, stderr io.Wri
 
 func parseTrustFailures(value string) (uint32, error) {
 	known := map[string]uint32{
-		"not-yet-valid": sslNotYetValid,
-		"expired":       sslExpired,
-		"cn-mismatch":   sslCNMismatch,
-		"unknown-ca":    sslUnknownCA,
-		"other":         sslOther,
+		"not-yet-valid": auth.SSLTrustNotYetValid,
+		"expired":       auth.SSLTrustExpired,
+		"cn-mismatch":   auth.SSLTrustCNMismatch,
+		"unknown-ca":    auth.SSLTrustUnknownCA,
+		"other":         auth.SSLTrustOther,
 	}
 	var failures uint32
 	for _, name := range strings.Split(value, ",") {
@@ -497,6 +490,28 @@ func parseTrustFailures(value string) (uint32, error) {
 		failures |= failure
 	}
 	return failures, nil
+}
+
+func sshServerTrustPrompt(stdin io.Reader, stderr io.Writer) func(context.Context, string, string, string, string, bool) (*auth.Credentials, error) {
+	return func(ctx context.Context, realm, keyType, fingerprint, publicKey string, maySave bool) (*auth.Credentials, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("ssh trust prompt canceled: %w", err)
+		}
+		fmt.Fprintf(stderr, "The authenticity of host '%s' can't be established.\n%s key fingerprint is %s.\n", realm, keyType, fingerprint)
+		prompt := "(R)eject or accept (t)emporarily? "
+		if maySave {
+			prompt = "(R)eject, accept (t)emporarily or accept (p)ermanently? "
+		}
+		answer, err := readPromptLine(stdin, stderr, prompt)
+		if err != nil {
+			return nil, fmt.Errorf("read ssh trust prompt: %w", err)
+		}
+		permanent := maySave && strings.EqualFold(answer, "p")
+		if !permanent && !strings.EqualFold(answer, "t") {
+			return nil, svn.ErrAuthnCredsUnavailable
+		}
+		return &auth.Credentials{Kind: auth.SSHServerTrust, Realm: realm, Certificate: publicKey, MaySave: permanent}, nil
+	}
 }
 
 func simplePrompt(stdin io.Reader, stderr io.Writer) func(context.Context, string, string, bool) (*auth.Credentials, error) {

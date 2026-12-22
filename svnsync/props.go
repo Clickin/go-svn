@@ -160,6 +160,7 @@ func (o *operation) copyProps(r svn.Revnum, sync bool) error {
 	o.copied(r, props)
 	return nil
 }
+
 func (o *operation) copied(r svn.Revnum, props svn.Props) {
 	suffix := ""
 	for k := range props {

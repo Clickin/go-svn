@@ -22,7 +22,9 @@ func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
 	rootURL := repository.URL()
 	instance := client.New(nil)
 	_, err = instance.Mucc(ctx, rootURL, []client.Action{
-		{Kind: client.ActionMkdir, Path: "other"}, {Kind: client.ActionMkdir, Path: "trunk"}, {Kind: client.ActionMkdir, Path: "trunk/child"},
+		{Kind: client.ActionMkdir, Path: "other"},
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "trunk/child"},
 		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: props.Mergeinfo, PropertyValue: []byte("/source:1-3,5*")},
 	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("seed")}})
 	if err != nil {

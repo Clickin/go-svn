@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/cmdsplit"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -485,13 +486,13 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 					return err
 				}
 			}
-			log, err := cmd.logMessage()
-			if err != nil {
-				return err
+			logText, logErr := cmd.logMessage(ctx)
+			if logErr != nil {
+				return logErr
 			}
-			commit, err := cmd.client.Mucc(ctx, info.RepositoryRoot, []client.Action{{Kind: client.ActionSetProperty, Path: info.URL, PropertyName: name, PropertyValue: value, NodeKind: info.Kind}}, client.MuccOptions{BaseRevision: info.Revision, RevisionProperties: revprops(log)})
-			if err != nil {
-				return err
+			commit, commitErr := cmd.client.Mucc(ctx, info.RepositoryRoot, []client.Action{{Kind: client.ActionSetProperty, Path: info.URL, PropertyName: name, PropertyValue: value, NodeKind: info.Kind}}, client.MuccOptions{BaseRevision: info.Revision, RevisionProperties: revprops(logText)})
+			if commitErr != nil {
+				return fmt.Errorf("commit property: %w", commitErr)
 			}
 			fmt.Fprintf(cmd.stdout, "Committing transaction...\nCommitted revision %d.\n", commit.Revision)
 		} else {
@@ -505,23 +506,30 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 }
 
 func (cmd *command) editValue(ctx context.Context, editor, filename string, old []byte) ([]byte, error) {
-	parts := strings.Fields(firstNonempty(editor, os.Getenv("SVN_EDITOR"), os.Getenv("VISUAL"), os.Getenv("EDITOR")))
+	parts, err := cmdsplit.Split(firstNonempty(editor, os.Getenv("SVN_EDITOR"), os.Getenv("VISUAL"), os.Getenv("EDITOR")))
+	if err != nil {
+		return nil, fmt.Errorf("parse editor command: %w", err)
+	}
 	if len(parts) == 0 {
 		return nil, fmt.Errorf("no editor configured; use --editor-cmd or SVN_EDITOR")
 	}
 	dir, err := os.MkdirTemp("", "gosvn-edit-*")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("create editor temp dir: %w", err)
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	name := filepath.Join(dir, filename)
-	if err = os.WriteFile(name, old, 0600); err != nil {
-		return nil, err
+	if err = os.WriteFile(name, old, 0o600); err != nil {
+		return nil, fmt.Errorf("write editor temp file: %w", err)
 	}
-	process := exec.CommandContext(ctx, parts[0], append(parts[1:], name)...)
+	process := exec.CommandContext(ctx, parts[0], append(parts[1:], name)...) //nolint:gosec // user-configured editor command
 	process.Stdin, process.Stdout, process.Stderr = cmd.stdin, cmd.stdout, cmd.stderr
 	if err = process.Run(); err != nil {
 		return nil, fmt.Errorf("%s: %w", process.String(), err)
 	}
-	return os.ReadFile(name)
+	edited, err := os.ReadFile(name) //nolint:gosec // temp file created in dir above
+	if err != nil {
+		return nil, fmt.Errorf("read edited value: %w", err)
+	}
+	return edited, nil
 }

@@ -97,22 +97,24 @@ func (cmd *command) listAuth(ctx context.Context, args []string) error {
 				label = "Password cache"
 			case "username":
 				label = "Username"
+			case "public_key":
+				label = "Public key"
 			case "failures":
 				bits, err := strconv.ParseUint(value, 10, 32)
 				if err != nil {
 					return err
 				}
-				if bits&(sslNotYetValid|sslExpired|sslCNMismatch|sslUnknownCA|sslOther) != 0 {
+				if bits&uint64(auth.SSLTrustNotYetValid|auth.SSLTrustExpired|auth.SSLTrustCNMismatch|auth.SSLTrustUnknownCA|auth.SSLTrustOther) != 0 {
 					fmt.Fprintln(cmd.stdout, "Automatic certificate validity check failed because:")
 					for _, failure := range []struct {
 						bit     uint64
 						message string
 					}{
-						{sslNotYetValid, "The certificate is not yet valid."},
-						{sslExpired, "The certificate has expired."},
-						{sslCNMismatch, "The certificate's Common Name (hostname) does not match the remote hostname."},
-						{sslUnknownCA, "The certificate issuer is unknown."},
-						{sslOther, "Unknown verification failure."},
+						{uint64(auth.SSLTrustNotYetValid), "The certificate is not yet valid."},
+						{uint64(auth.SSLTrustExpired), "The certificate has expired."},
+						{uint64(auth.SSLTrustCNMismatch), "The certificate's Common Name (hostname) does not match the remote hostname."},
+						{uint64(auth.SSLTrustUnknownCA), "The certificate issuer is unknown."},
+						{uint64(auth.SSLTrustOther), "Unknown verification failure."},
 					} {
 						if bits&failure.bit != 0 {
 							fmt.Fprintln(cmd.stdout, "  "+failure.message)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/url"
 	"strings"
@@ -221,10 +222,10 @@ func decodeFailure(items []Item) error {
 	var commandErr error
 	for index := len(items) - 1; index >= 0; index-- {
 		fields := items[index]
-		if fields.Kind != ListKind || len(fields.List) < 4 || fields.List[0].Kind != NumberKind || fields.List[1].Kind != StringKind {
+		if fields.Kind != ListKind || len(fields.List) < 4 || fields.List[0].Kind != NumberKind || fields.List[1].Kind != StringKind || fields.List[0].Number > math.MaxInt32 {
 			return malformed("invalid error response")
 		}
-		code := svn.Code(fields.List[0].Number)
+		code := svn.Code(fields.List[0].Number) //nolint:gosec // bounded by math.MaxInt32 above
 		if code == svn.ErrRASvnCmdErr {
 			commandErr = &svn.Error{Code: code, Message: string(fields.List[1].String)}
 			continue

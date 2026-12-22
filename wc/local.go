@@ -173,7 +173,7 @@ func (database *Database) scheduleAdd(ctx context.Context, relpath string, stat 
 			}
 		}
 		if stat.Mode().IsRegular() {
-			if stat.Mode()&0100 != 0 {
+			if stat.Mode()&0o100 != 0 {
 				properties[props.Executable] = []byte("*")
 			}
 			if style, ok := properties[props.EOLStyle]; ok {
@@ -273,7 +273,7 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 		if err != nil {
 			return err
 		}
-		defer dst.Close()
+		defer func() { _ = dst.Close() }()
 		if dst.RepositoryUUID() != database.RepositoryUUID() {
 			return svn.NewError(svn.ErrWCInvalidSchedule, fmt.Sprintf("Cannot copy to '%s', as it is not from repository '%s'", destinationPath, database.RepositoryRoot()))
 		}

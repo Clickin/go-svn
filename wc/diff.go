@@ -17,6 +17,7 @@ type Difference struct {
 	Kind              svn.NodeKind
 	Status            *Status
 	Base              io.Reader
+	BaseChecksum      *svn.Checksum
 	Working           io.Reader
 	BaseProperties    svn.Props
 	WorkingProperties svn.Props
@@ -73,6 +74,8 @@ func (database *Database) diff(ctx context.Context, targetPath string, depth svn
 				if err != nil {
 					return err
 				}
+				checksumCopy := *baseChecksum
+				difference.BaseChecksum = &checksumCopy
 				difference.Base = base
 			} else {
 				difference.Base = bytes.NewReader(nil)

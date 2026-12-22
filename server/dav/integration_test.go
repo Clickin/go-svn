@@ -62,10 +62,11 @@ func (x tree) canonical() string {
 	}
 	return fmt.Sprintf("%v%v%q{%s}", x.XMLName, attrs, x.Text, strings.Join(children, "\n"))
 }
+
 func loadDumps(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	if e := os.Chmod(root, 0755); e != nil {
+	if e := os.Chmod(root, 0o755); e != nil {
 		t.Fatal(e)
 	}
 	for _, name := range []string{"basic", "mergeinfo", "unicode", "props", "binary"} {
@@ -93,12 +94,14 @@ func loadDumps(t *testing.T) string {
 	return root
 }
 
-type probe struct{ method, path, body, depth string }
-type result struct {
-	status  int
-	headers http.Header
-	body    string
-}
+type (
+	probe  struct{ method, path, body, depth string }
+	result struct {
+		status  int
+		headers http.Header
+		body    string
+	}
+)
 
 func (p probe) run(t *testing.T, base string, anonymous bool, label string) result {
 	t.Helper()
@@ -159,6 +162,7 @@ func (p probe) run(t *testing.T, base string, anonymous bool, label string) resu
 	}
 	return result{resp.StatusCode, h, string(body)}
 }
+
 func TestApacheDAV(t *testing.T) {
 	root := loadDumps(t)
 	for _, v1 := range []bool{false, true} {
@@ -169,7 +173,7 @@ func TestApacheDAV(t *testing.T) {
 					rules := ""
 					if restricted {
 						rules = filepath.Join(t.TempDir(), "authz")
-						if e := os.WriteFile(rules, []byte("[/]\n* = r\n[basic:/tags]\n* =\n"), 0600); e != nil {
+						if e := os.WriteFile(rules, []byte("[/]\n* = r\n[basic:/tags]\n* =\n"), 0o600); e != nil {
 							t.Fatal(e)
 						}
 					}
@@ -273,10 +277,10 @@ func startCLI(t *testing.T, root string, v1 bool) string {
 	addr := l.Addr().String()
 	l.Close()
 	users, rules := bin+".users", bin+".authz"
-	if e = os.WriteFile(users, []byte("fixture:{SHA}Uc/zwfC8WfYYfnBAzBKk6bHsp6o=\n"), 0600); e != nil {
+	if e = os.WriteFile(users, []byte("fixture:{SHA}Uc/zwfC8WfYYfnBAzBKk6bHsp6o=\n"), 0o600); e != nil {
 		t.Fatal(e)
 	}
-	if e = os.WriteFile(rules, []byte("[/]\nfixture = rw\n"), 0600); e != nil {
+	if e = os.WriteFile(rules, []byte("[/]\nfixture = rw\n"), 0o600); e != nil {
 		t.Fatal(e)
 	}
 	cmd := exec.Command(bin, "--listen", addr, "--parent-path", root, "--authz-file", rules, "--password-file", users, fmt.Sprintf("--disable-v2=%t", v1))

@@ -14,6 +14,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/internal/buildinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
 	_ "github.com/otuschhoff/go-svn/radav"
@@ -76,7 +77,7 @@ const usage = `usage: svnsync SUBCOMMAND [ARGS & OPTIONS ...]
 
 func run(ctx context.Context, args []string, out io.Writer) error {
 	var m svnsync.Mirror
-	var quiet, allow, help, noCache bool
+	var quiet, allow, help, showVersion, noCache bool
 	var dir, rev string
 	var source, dest, both credentials
 	f := flag.NewFlagSet("svnsync", flag.ContinueOnError)
@@ -104,6 +105,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	f.BoolVar(&help, "help", false, "show help")
 	f.BoolVar(&help, "h", false, "show help")
+	f.BoolVar(&showVersion, "version", false, "show program version")
 	var positional []string
 	for len(args) > 0 {
 		if strings.HasPrefix(args[0], "-r") && len(args[0]) > 2 && args[0][2] != '=' {
@@ -117,6 +119,14 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			positional = append(positional, args[0])
 			args = args[1:]
 		}
+	}
+	if showVersion {
+		if quiet {
+			fmt.Fprintln(out, buildinfo.String())
+			return nil
+		}
+		fmt.Fprintf(out, "gosvnsync, version %s\n", buildinfo.String())
+		return nil
 	}
 	if help || len(positional) > 0 && positional[0] == "help" {
 		fmt.Fprintln(out, usage)
@@ -150,7 +160,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 			return errors.New(usage)
 		}
 	default:
-		//lint:ignore ST1005 Preserve CLI text; svnsync.c:2301-2306 exits without an SVN error.
+		//nolint:staticcheck // ST1005: preserve CLI text; svnsync.c:2301-2306 exits without an SVN error
 		return fmt.Errorf("Unknown command: '%s'", cmd)
 	}
 	if rev != "" && cmd != "copy-revprops" {
@@ -177,7 +187,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer m.Destination.Close()
+	defer func() { _ = m.Destination.Close() }()
 	if src == "" {
 		info, err := svnsync.Info(ctx, m.Destination)
 		if err != nil {
@@ -193,7 +203,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	defer m.Source.Close()
+	defer func() { _ = m.Source.Close() }()
 	switch cmd {
 	case "init", "initialize":
 		return m.Init(ctx, allow)

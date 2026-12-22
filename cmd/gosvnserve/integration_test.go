@@ -30,6 +30,7 @@ func command(ctx context.Context, dir, tool string, args ...string) (string, err
 	}
 	return string(out), nil
 }
+
 func mustRun(t *testing.T, dir, tool string, args ...string) string {
 	t.Helper()
 	out, err := command(t.Context(), dir, tool, args...)
@@ -38,12 +39,14 @@ func mustRun(t *testing.T, dir, tool string, args ...string) string {
 	}
 	return out
 }
+
 func write(t *testing.T, name, data string) {
 	t.Helper()
-	if err := os.WriteFile(name, []byte(data), 0700); err != nil {
+	if err := os.WriteFile(name, []byte(data), 0o700); err != nil {
 		t.Fatal(err)
 	}
 }
+
 func fixture(t *testing.T) string {
 	dir := t.TempDir()
 	t.Setenv("LC_ALL", "C")
@@ -117,7 +120,7 @@ func TestSoak(t *testing.T) {
 	dir := fixture(t)
 	t.Setenv("HOME", dir)
 	const clients = 4
-	if err := os.Mkdir(dir+"/seed", 0700); err != nil {
+	if err := os.Mkdir(dir+"/seed", 0o700); err != nil {
 		t.Fatal(err)
 	}
 	for i := range clients {
@@ -200,7 +203,7 @@ func exercise(ctx context.Context, dir, url string, i int, until time.Time) erro
 		if err := svn("lock", file); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(dir, file), []byte(strconv.Itoa(n)), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(strconv.Itoa(n)), 0o600); err != nil {
 			return err
 		}
 		if err := svn("commit", file, "-m", "change"); err != nil {

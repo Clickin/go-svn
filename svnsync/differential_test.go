@@ -37,6 +37,7 @@ func command(t *testing.T, input []byte, tool string, args ...string) []byte {
 	}
 	return data
 }
+
 func fileURL(t *testing.T, dir string) string {
 	t.Helper()
 	u, err := svnpath.DirentToFileURL(dir)
@@ -45,6 +46,7 @@ func fileURL(t *testing.T, dir string) string {
 	}
 	return u
 }
+
 func session(t *testing.T, url string, cb *ra.Callbacks) ra.Session {
 	t.Helper()
 	s, _, err := ra.Open(t.Context(), url, cb)
@@ -73,7 +75,7 @@ func TestDifferential(t *testing.T) {
 		t.Run(lane, func(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
-			if err := os.Chmod(root, 0755); err != nil {
+			if err := os.Chmod(root, 0o755); err != nil {
 				t.Fatal(err)
 			}
 			base := fileURL(t, root) + "/"
@@ -93,7 +95,7 @@ func TestDifferential(t *testing.T) {
 				opts := servers.DockerOptions{TLS: true}
 				if lane == "https-authz" {
 					opts.AuthzFile = filepath.Join(t.TempDir(), "authz")
-					if err := os.WriteFile(opts.AuthzFile, []byte("[/]\nfixture = r\n[/tags]\nfixture =\n[/branches/feature/moved.txt]\nfixture =\n"), 0600); err != nil {
+					if err := os.WriteFile(opts.AuthzFile, []byte("[/]\nfixture = r\n[/tags]\nfixture =\n[/branches/feature/moved.txt]\nfixture =\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -197,7 +199,7 @@ func compareParsed(t *testing.T, cmdline string, want, got []byte) {
 	t.Helper()
 	dir := t.TempDir()
 	for i, v := range [][]byte{want, got} {
-		if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), v, 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), v, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

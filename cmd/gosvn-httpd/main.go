@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/buildinfo"
 	"github.com/otuschhoff/go-svn/internal/cacheflags"
 	"github.com/otuschhoff/go-svn/server/dav"
 	"github.com/otuschhoff/go-svn/server/userdb"
@@ -24,6 +25,7 @@ import (
 
 func main() {
 	var h dav.Handler
+	showVersion := flag.Bool("version", false, "print program version and exit")
 	addr := flag.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	flag.StringVar(&h.ParentPath, "parent-path", "", "directory of repositories")
 	flag.StringVar(&h.MountPath, "mount-path", "", "decoded URL prefix, e.g. /svn")
@@ -43,6 +45,10 @@ func main() {
 	flag.Func("location", "repeatable /mount=parent:DIR or /mount=repo:DIR", func(s string) error { locations = append(locations, s); return nil })
 	buildCache := cacheflags.Register(flag.CommandLine)
 	flag.Parse()
+	if *showVersion {
+		_, _ = fmt.Fprintf(os.Stdout, "gosvn-httpd, version %s\n", buildinfo.String())
+		return
+	}
 	h.Cache = buildCache()
 	if *maxReq >= 1<<43 {
 		log.Fatal("--max-request-size out of range")

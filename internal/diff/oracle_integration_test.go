@@ -49,7 +49,7 @@ func TestApacheBatch(t *testing.T) {
 	}
 	write := func(side int) {
 		for name, p := range pairs {
-			if err := os.WriteFile(filepath.Join(root, "wc", name), []byte(p[side]), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(root, "wc", name), []byte(p[side]), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}

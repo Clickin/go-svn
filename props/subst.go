@@ -216,7 +216,7 @@ func translateKeyword(candidate []byte, values KeywordValues, expand bool) []byt
 		}
 		return []byte("$" + name + ":: " + value + strings.Repeat(" ", width-len(value)+1) + "$")
 	}
-	if colon && field != "" && !(strings.HasPrefix(field, " ") && strings.HasSuffix(field, " ")) {
+	if colon && field != "" && (!strings.HasPrefix(field, " ") || !strings.HasSuffix(field, " ")) {
 		return candidate
 	}
 	if !expand {

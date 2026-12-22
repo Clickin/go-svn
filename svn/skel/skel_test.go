@@ -86,8 +86,11 @@ func TestMarshalCanonicalAtomForms(t *testing.T) {
 		atom []byte
 		want string
 	}{
-		{[]byte("name"), "name"}, {nil, "0 "}, {[]byte("1mplicit"), "8 1mplicit"},
-		{[]byte("has space"), "9 has space"}, {[]byte("[bracket]"), "9 [bracket]"},
+		{[]byte("name"), "name"},
+		{nil, "0 "},
+		{[]byte("1mplicit"), "8 1mplicit"},
+		{[]byte("has space"), "9 has space"},
+		{[]byte("[bracket]"), "9 [bracket]"},
 		{bytes.Repeat([]byte{'a'}, 99), string(bytes.Repeat([]byte{'a'}, 99))},
 		{bytes.Repeat([]byte{'a'}, 100), "100 " + string(bytes.Repeat([]byte{'a'}, 100))},
 	}
@@ -139,7 +142,13 @@ func TestProplistConversion(t *testing.T) {
 
 func TestRejectsMalformedSkeletons(t *testing.T) {
 	tests := [][]byte{
-		nil, {'('}, {')'}, {'['}, {']'}, {' '}, []byte("Hello, World!"),
+		nil,
+		{'('},
+		{')'},
+		{'['},
+		{']'},
+		{' '},
+		[]byte("Hello, World!"),
 		[]byte("1mplicit"), []byte("1"), []byte("12"), []byte("-1 x"),
 		[]byte("(100 )"), []byte("())"), []byte("foo bar"),
 	}

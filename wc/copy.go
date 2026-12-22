@@ -56,7 +56,7 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = db.sql.Exec("ROLLBACK")
+			_, _ = db.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		}
 	}()
 	var events []notify.Notify
@@ -208,8 +208,9 @@ func (db *Database) AddMergeCopy(ctx context.Context, destination string, source
 	}
 	defer func() {
 		if err != nil {
-			_, _ = db.sql.Exec("ROLLBACK TO merge_copy")
-			_, _ = db.sql.Exec("RELEASE merge_copy")
+			noCancel := context.WithoutCancel(ctx)
+			_, _ = db.sql.ExecContext(noCancel, "ROLLBACK TO merge_copy")
+			_, _ = db.sql.ExecContext(noCancel, "RELEASE merge_copy")
 		}
 	}()
 	existing, err := db.Info(ctx, destination)
@@ -275,7 +276,7 @@ func (db *Database) prepareCopyDestination(ctx context.Context, dst string, pare
 			return fmt.Errorf("%w: %s", svn.ErrWCPathNotFound, file)
 		}
 		if stat == nil {
-			if err := os.Mkdir(file, 0755); err != nil {
+			if err := os.Mkdir(file, 0o755); err != nil { //nolint:gosec // working-copy directory respects user umask
 				return err
 			}
 		}

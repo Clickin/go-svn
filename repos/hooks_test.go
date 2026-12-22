@@ -95,7 +95,7 @@ func TestCommitHooks(t *testing.T) {
 func TestHookEnvironmentSectionNames(t *testing.T) {
 	repository := &Repository{path: t.TempDir()}
 	dir := filepath.Join(repository.path, "conf")
-	if err := os.Mkdir(dir, 0755); err != nil {
+	if err := os.Mkdir(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	for header, want := range map[string]string{
@@ -103,7 +103,7 @@ func TestHookEnvironmentSectionNames(t *testing.T) {
 		"[start-commit] ignored ]": "HOOK_OVERRIDE=selected",
 	} {
 		environment := "[default]\nHOOK_DEFAULT = inherited\nHOOK_OVERRIDE = default\n" + header + "\nHOOK_OVERRIDE = selected\n"
-		if err := os.WriteFile(filepath.Join(dir, "hooks-env"), []byte(environment), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "hooks-env"), []byte(environment), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		got, err := repository.hookEnvironment("start-commit")
@@ -155,5 +155,24 @@ func writeHook(t *testing.T, repositoryPath, name, contents string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(repositoryPath, "hooks", name), []byte(contents), 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWithHookRunnerInProcess(t *testing.T) {
+	repository, err := Create(t.Context(), filepath.Join(t.TempDir(), "repository"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var invoked []string
+	view := repository.WithHookRunner(func(_ context.Context, name string, _ []string, _ []byte) (string, error) {
+		invoked = append(invoked, name)
+		return "", nil
+	})
+	if err := commitHookFile(view, nil); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"start-commit", "pre-commit", "post-commit"}
+	if !slices.Equal(invoked, want) {
+		t.Fatalf("invoked hooks = %v, want %v", invoked, want)
 	}
 }

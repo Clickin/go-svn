@@ -8,13 +8,14 @@ import (
 	"github.com/otuschhoff/go-svn/internal/zlibcompat"
 )
 
-const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_" + "`" + "{|}~"
-const lengths = " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+const (
+	alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_" + "`" + "{|}~"
+	lengths  = " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
 
 // libsvn_diff/binary_diff.c:90-223,247-277: Git's alphabet (not ASCII85),
 // padded big-endian words and a single length letter per 52-byte line.
 func writeBinaryPatch(ctx context.Context, w io.Writer, old, next []byte) error {
-
 	if _, err := io.WriteString(w, "GIT binary patch"); err != nil {
 		return err
 	}

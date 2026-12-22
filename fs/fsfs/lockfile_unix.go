@@ -17,7 +17,6 @@ func lockFile(file *os.File) error {
 }
 
 func tryLockFile(file *os.File) error {
-
 	return unix.FcntlFlock(file.Fd(), unix.F_SETLK, &unix.Flock_t{Type: unix.F_WRLCK})
 }
 

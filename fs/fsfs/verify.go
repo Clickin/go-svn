@@ -53,9 +53,14 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 	if err := checkMD5(io.NewSectionReader(reader, f.l2pOffset, f.p2lOffset-f.l2pOffset), f.l2pDigest, "L2P"); err != nil {
 		return err
 	}
-	p2l, err := io.ReadAll(io.NewSectionReader(reader, f.p2lOffset, f.endOffset-f.p2lOffset))
-	if err != nil {
-		return err
+	const maxVerifyP2LBytes = 256 << 20
+	p2lLen := f.endOffset - f.p2lOffset
+	if p2lLen < 0 || p2lLen > maxVerifyP2LBytes {
+		return fmt.Errorf("%w: invalid P2L index section size %d", svn.ErrFSCorrupt, p2lLen)
+	}
+	p2l := make([]byte, int(p2lLen))
+	if _, readErr := io.ReadFull(io.NewSectionReader(reader, f.p2lOffset, p2lLen), p2l); readErr != nil {
+		return fmt.Errorf("read P2L section: %w", readErr)
 	}
 	if err := checkMD5(bytes.NewReader(p2l), f.p2lDigest, "P2L"); err != nil {
 		return err

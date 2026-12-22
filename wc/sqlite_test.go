@@ -71,7 +71,7 @@ func TestDamagedDatabase(t *testing.T) {
 			case "empty":
 				err = os.Truncate(db.path, 0)
 			default:
-				err = os.WriteFile(db.path, []byte("not a database file"), 0600)
+				err = os.WriteFile(db.path, []byte("not a database file"), 0o600)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -94,7 +94,7 @@ func TestCleanupLocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	file := filepath.Join(root, "unversioned")
-	if err := os.WriteFile(file, nil, 0600); err != nil {
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.CleanupWithOptions(ctx, CleanupOptions{RemoveUnversioned: true}); !errors.Is(err, svn.ErrWCLocked) {

@@ -9,10 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	_ "modernc.org/sqlite"
+
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/wc"
-	_ "modernc.org/sqlite"
 )
 
 func TestUpgradeRejectsIncompleteSchema(t *testing.T) {
@@ -42,12 +43,12 @@ func TestUpgradeEntries(t *testing.T) {
 			ctx := t.Context()
 			root := t.TempDir()
 			admin := filepath.Join(root, ".svn")
-			if err := os.MkdirAll(filepath.Join(admin, "text-base"), 0755); err != nil {
+			if err := os.MkdirAll(filepath.Join(admin, "text-base"), 0o755); err != nil {
 				t.Fatal(err)
 			}
 			write := func(path, value string) {
 				t.Helper()
-				if err := os.WriteFile(filepath.Join(root, path), []byte(value), 0644); err != nil {
+				if err := os.WriteFile(filepath.Join(root, path), []byte(value), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}

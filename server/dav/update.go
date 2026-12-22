@@ -139,13 +139,16 @@ type item struct {
 	tag, sha, base string
 	added, changed bool
 }
-type directory struct{ *item }
-type file struct{ *item }
+type (
+	directory struct{ *item }
+	file      struct{ *item }
+)
 
 func (ed *updateEditor) SetTargetRevision(_ context.Context, n svn.Revnum) error {
 	fmt.Fprintf(ed.b, `<S:target-revision rev="%d"/>`, n)
 	return nil
 }
+
 func (ed *updateEditor) OpenRoot(_ context.Context, n svn.Revnum) (delta.DirEditor, error) {
 	i, e := ed.open("", "directory", n, nil)
 	return directory{i}, e
@@ -215,36 +218,44 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 	fmt.Fprintf(ed.b, "><D:checked-in>%s</D:checked-in>", href(fmt.Sprintf("%s/!svn/%s/%d/%s", q.root, stub, created, uri(full))))
 	return i, nil
 }
+
 func (i *item) ChangeProp(_ context.Context, k string, v []byte) error {
 	if !i.added || i.inline || v == nil {
 		return prop(i.b, "set-prop", k, v)
 	}
 	return nil
 }
+
 func (d directory) DeleteEntry(_ context.Context, p string, n svn.Revnum) error {
 	fmt.Fprintf(d.b, `<S:delete-entry name="%s" rev="%d"/>`, escape(path.Base(p)), n)
 	return nil
 }
+
 func (d directory) AbsentDirectory(_ context.Context, p string) error {
 	fmt.Fprintf(d.b, `<S:absent-directory name="%s"/>`, escape(path.Base(p)))
 	return nil
 }
+
 func (d directory) AbsentFile(_ context.Context, p string) error {
 	fmt.Fprintf(d.b, `<S:absent-file name="%s"/>`, escape(path.Base(p)))
 	return nil
 }
+
 func (d directory) AddDirectory(_ context.Context, p string, c *delta.CopySource) (delta.DirEditor, error) {
 	i, e := d.open(p, "directory", -1, c)
 	return directory{i}, e
 }
+
 func (d directory) OpenDirectory(_ context.Context, p string, n svn.Revnum) (delta.DirEditor, error) {
 	i, e := d.open(p, "directory", n, nil)
 	return directory{i}, e
 }
+
 func (d directory) AddFile(_ context.Context, p string, c *delta.CopySource) (delta.FileEditor, error) {
 	i, e := d.open(p, "file", -1, c)
 	return file{i}, e
 }
+
 func (d directory) OpenFile(_ context.Context, p string, n svn.Revnum) (delta.FileEditor, error) {
 	i, e := d.open(p, "file", n, nil)
 	return file{i}, e
@@ -261,6 +272,7 @@ func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.Windo
 	fmt.Fprintf(f.b, "<S:txdelta%s>", f.base)
 	return textDelta(f.b, f.q.diffVersion(), "</S:txdelta>"), nil
 }
+
 func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
 	enc := base64.NewEncoder(base64.StdEncoding, b)
 	w := delta.NewSvndiffWriter(enc, version, -1)
@@ -278,6 +290,7 @@ func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
 		return e
 	})
 }
+
 func (f file) Close(_ context.Context, sum *svn.Checksum) error {
 	if !f.bulk && !f.added && f.changed {
 		fmt.Fprintf(f.b, "<S:fetch-file%s%s/>", f.base, f.sha)

@@ -85,7 +85,8 @@ customer = customer1, customer2
 		rules, repo, path, user string
 		required                Access
 	}{
-		{groups, "repo", "/", "userA", Write}, {groups, "repo", "/", "userB", Write},
+		{groups, "repo", "/", "userA", Write},
+		{groups, "repo", "/", "userB", Write},
 		{inherit, "project1", "/foo", "user1", Write | Recursive},
 	} {
 		a, err := Parse(strings.NewReader(tc.rules), nil)
@@ -148,9 +149,18 @@ func TestAPRMatch(t *testing.T) {
 		pattern, name string
 		want          bool
 	}{
-		{"[abc]", "b", true}, {"[!a-c]", "b", false}, {"[^a-c]", "d", true}, {"[]a]", "]", true},
-		{`[\]]`, "]", true}, {"[ab?", "[abc", true}, {`a\`, `a\`, true}, {`\*?`, "*a", true},
-		{"?", "é", false}, {"??", "é", true}, {"*a*b?", ".aabz", true}, {"a*b", "aB", false},
+		{"[abc]", "b", true},
+		{"[!a-c]", "b", false},
+		{"[^a-c]", "d", true},
+		{"[]a]", "]", true},
+		{`[\]]`, "]", true},
+		{"[ab?", "[abc", true},
+		{`a\`, `a\`, true},
+		{`\*?`, "*a", true},
+		{"?", "é", false},
+		{"??", "é", true},
+		{"*a*b?", ".aabz", true},
+		{"a*b", "aB", false},
 	} {
 		if apr.Match(tc.pattern, tc.name) != tc.want {
 			t.Errorf("%q vs %q want %t", tc.pattern, tc.name, tc.want)

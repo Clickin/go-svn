@@ -3,13 +3,13 @@ package wc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/props"
-
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
@@ -44,6 +44,9 @@ func (database *Database) RecordPropertyConflictWithSources(ctx context.Context,
 // libsvn_wc/conflicts.c:345-496. Markers are WC-relative, never overwrite
 // an unrelated file or follow an existing symlink at a suggested name.
 func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, left, right ConflictVersion, kind string, names []string, contents [][]byte, details ...*skel.Node) (err error) {
+	if len(names) != len(contents) {
+		return fmt.Errorf("%w: conflict marker names and contents length mismatch", svn.ErrIncorrectParams)
+	}
 	if left.Root == "" {
 		left.Root, left.UUID, left.Path, left.Kind = info.RepositoryRoot, info.RepositoryUUID, info.RepositoryPath, info.Kind
 		right.Root, right.UUID, right.Path, right.Kind = left.Root, left.UUID, left.Path, left.Kind
@@ -63,17 +66,19 @@ func (database *Database) recordMergeMarkers(ctx context.Context, info *Info, le
 	dir := filepath.Dir(info.Path)
 	if info.Kind == svn.NodeDir {
 		dir = info.Path
-		names[0] = "dir_conflicts.prej"
 	}
 	for i, name := range names {
+		if i == 0 && info.Kind == svn.NodeDir && name != "" {
+			name = "dir_conflicts.prej"
+		}
 		if name == "" {
 			markers.Children = append(markers.Children, skel.NewList())
 			continue
 		}
 		candidate := filepath.Join(dir, name)
-		f, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		f, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // working-copy conflict reject marker respects umask
 		for n := 1; errors.Is(err, os.ErrExist); n++ {
-			f, err = os.OpenFile(candidate+"."+strconv.Itoa(n), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+			f, err = os.OpenFile(candidate+"."+strconv.Itoa(n), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // working-copy conflict reject marker respects umask
 		}
 		if err != nil {
 			return err

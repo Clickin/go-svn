@@ -1244,8 +1244,8 @@ func TestUpdatePropertyConflictReferenceCompatible(t *testing.T) {
 	}
 	defer database.Close()
 	target := filepath.Join(working, "file")
-	if err := os.WriteFile(target+".prej", []byte("keep"), 0644); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(target+".prej", []byte("keep"), 0o644); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	if err := database.SetProperty(context.Background(), target, "custom", []byte("mine"), false); err != nil {
 		t.Fatal(err)

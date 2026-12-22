@@ -66,7 +66,7 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 			t.Fatal(err)
 		}
 		lib := filepath.Join(w, "vendor", "library")
-		if err := os.WriteFile(filepath.Join(lib, "private"), []byte("keep"), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(lib, "private"), []byte("keep"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if err := instance.SetProperty(ctx, w, "svn:externals", nil, false); err != nil {
@@ -88,7 +88,7 @@ func TestCheckoutProcessesDirectoryExternals(t *testing.T) {
 			t.Fatal(err)
 		}
 		added := filepath.Join(root, "added")
-		if err := os.Mkdir(added, 0755); err != nil {
+		if err := os.Mkdir(added, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := instance.Add(ctx, added, wc.AddOptions{Depth: svn.DepthEmpty}); err != nil {
@@ -178,7 +178,8 @@ func TestExportProcessesAndIgnoresExternals(t *testing.T) {
 	rootURL := repository.URL()
 	instance := client.New(nil)
 	_, err = instance.Mucc(ctx, rootURL, []client.Action{
-		{Kind: client.ActionMkdir, Path: "trunk"}, {Kind: client.ActionMkdir, Path: "library"},
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "library"},
 		{Kind: client.ActionPut, Path: "library/file", Content: []byte("external\n")},
 		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/library vendor\n^/library/file file-external\n")},
 	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("seed")}})
@@ -213,7 +214,8 @@ func TestCommitIncludesDirectoryExternal(t *testing.T) {
 	rootURL := repository.URL()
 	instance := client.New(nil)
 	_, err = instance.Mucc(ctx, rootURL, []client.Action{
-		{Kind: client.ActionMkdir, Path: "trunk"}, {Kind: client.ActionMkdir, Path: "library"},
+		{Kind: client.ActionMkdir, Path: "trunk"},
+		{Kind: client.ActionMkdir, Path: "library"},
 		{Kind: client.ActionPut, Path: "library/file", Content: []byte("one\n")},
 		{Kind: client.ActionSetProperty, Path: "trunk", PropertyName: "svn:externals", PropertyValue: []byte("^/library vendor\n")},
 	}, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("seed")}})

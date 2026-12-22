@@ -33,6 +33,7 @@ func check(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
+
 func memory(t *testing.T, id string, revisions ...svn.Props) ra.Session {
 	t.Helper()
 	url := "mem://" + id
@@ -67,9 +68,11 @@ func (s emptyReplay) ReplayRange(ctx context.Context, start, end, low svn.Revnum
 	}
 	return nil
 }
+
 func mirror(t *testing.T) Mirror {
 	return Mirror{Source: emptyReplay{memory(t, "source", svn.Props{"svn:log": []byte("a\rb"), "svn:author": []byte("alice"), "custom": {0xff}, lock: []byte("ignore")}, svn.Props{})}, Destination: memory(t, "dest")}
 }
+
 func prop(t *testing.T, s ra.Session, r svn.Revnum, k string) string {
 	t.Helper()
 	v, ok, err := s.RevProp(t.Context(), r, k)
@@ -214,6 +217,7 @@ func TestRecovery(t *testing.T) {
 type noCapabilities struct{ ra.Session }
 
 func (noCapabilities) HasCapability(context.Context, ra.Capability) (bool, error) { return false, nil }
+
 func TestCapabilitiesAndLocks(t *testing.T) {
 	ctx := t.Context()
 	m := mirror(t)

@@ -115,7 +115,7 @@ func TestStorageConfig(t *testing.T) {
 		t.Run(fmt.Sprint(linear), func(t *testing.T) {
 			f := concurrentRepo(t)
 			conf := fmt.Sprintf("[deltification]\ncompression-level = 0\nmax-deltification-walk = 2\nmax-linear-deltification = %d\nenable-dir-deltification = no\nenable-props-deltification = no\n", linear)
-			if err := os.WriteFile(filepath.Join(f.path, "db", "fsfs.conf"), []byte(conf), 0644); err != nil {
+			if err := os.WriteFile(filepath.Join(f.path, "db", "fsfs.conf"), []byte(conf), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			f, err := Open(ctx, f.path)

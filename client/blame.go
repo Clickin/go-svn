@@ -46,7 +46,7 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 	if callback == nil {
 		return fmt.Errorf("%w: nil blame callback", svn.ErrIncorrectParams)
 	}
-	_, peg, err := splitPegTarget(targetValue)
+	_, peg, err := SplitPegTarget(targetValue)
 	if err != nil {
 		return err
 	}

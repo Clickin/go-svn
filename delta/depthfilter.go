@@ -27,6 +27,7 @@ type depthDir struct {
 func (wrapper *depthEditor) SetTargetRevision(ctx context.Context, rev svn.Revnum) error {
 	return wrapper.editor.SetTargetRevision(ctx, rev)
 }
+
 func (wrapper *depthEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirEditor, error) {
 	child, err := wrapper.editor.OpenRoot(ctx, rev)
 	if err != nil {
@@ -34,9 +35,11 @@ func (wrapper *depthEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirEd
 	}
 	return &depthDir{editor: child, depth: wrapper.depth, target: wrapper.target, delegated: true}, nil
 }
+
 func (wrapper *depthEditor) CloseEdit(ctx context.Context) error {
 	return wrapper.editor.CloseEdit(ctx)
 }
+
 func (wrapper *depthEditor) AbortEdit(ctx context.Context) error {
 	return wrapper.editor.AbortEdit(ctx)
 }
@@ -47,12 +50,15 @@ func (wrapper *depthDir) DeleteEntry(ctx context.Context, path string, rev svn.R
 	}
 	return wrapper.editor.DeleteEntry(ctx, path, rev)
 }
+
 func (wrapper *depthDir) AddDirectory(ctx context.Context, path string, source *CopySource) (DirEditor, error) {
 	return wrapper.directory(ctx, path, func() (DirEditor, error) { return wrapper.editor.AddDirectory(ctx, path, source) })
 }
+
 func (wrapper *depthDir) OpenDirectory(ctx context.Context, path string, rev svn.Revnum) (DirEditor, error) {
 	return wrapper.directory(ctx, path, func() (DirEditor, error) { return wrapper.editor.OpenDirectory(ctx, path, rev) })
 }
+
 func (wrapper *depthDir) directory(_ context.Context, path string, open func() (DirEditor, error)) (DirEditor, error) {
 	if !wrapper.delegated || !allowsDirectory(wrapper.depth, relativeLevel(wrapper.target, path)) {
 		return noopDir{}, nil
@@ -63,36 +69,43 @@ func (wrapper *depthDir) directory(_ context.Context, path string, open func() (
 	}
 	return &depthDir{editor: child, depth: wrapper.depth, target: wrapper.target, delegated: true}, nil
 }
+
 func (wrapper *depthDir) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if !wrapper.delegated {
 		return nil
 	}
 	return wrapper.editor.ChangeProp(ctx, name, value)
 }
+
 func (wrapper *depthDir) AbsentDirectory(ctx context.Context, path string) error {
 	if !wrapper.delegated {
 		return nil
 	}
 	return wrapper.editor.AbsentDirectory(ctx, path)
 }
+
 func (wrapper *depthDir) AddFile(ctx context.Context, path string, source *CopySource) (FileEditor, error) {
 	return wrapper.file(ctx, path, func() (FileEditor, error) { return wrapper.editor.AddFile(ctx, path, source) })
 }
+
 func (wrapper *depthDir) OpenFile(ctx context.Context, path string, rev svn.Revnum) (FileEditor, error) {
 	return wrapper.file(ctx, path, func() (FileEditor, error) { return wrapper.editor.OpenFile(ctx, path, rev) })
 }
+
 func (wrapper *depthDir) file(_ context.Context, path string, open func() (FileEditor, error)) (FileEditor, error) {
 	if !wrapper.delegated || !allowsFile(wrapper.depth, relativeLevel(wrapper.target, path)) {
 		return noopFile{}, nil
 	}
 	return open()
 }
+
 func (wrapper *depthDir) AbsentFile(ctx context.Context, path string) error {
 	if !wrapper.delegated {
 		return nil
 	}
 	return wrapper.editor.AbsentFile(ctx, path)
 }
+
 func (wrapper *depthDir) Close(ctx context.Context) error {
 	if !wrapper.delegated {
 		return nil

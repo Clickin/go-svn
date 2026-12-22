@@ -1,5 +1,6 @@
 .DS_Store
 golangci-lint-report
+/dist
 /gosvn
 /gosvnserve
 /gosvn-httpd

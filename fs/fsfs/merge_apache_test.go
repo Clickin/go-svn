@@ -155,8 +155,8 @@ func TestMergeApacheRevision(t *testing.T) {
 			switch tc.name {
 			case "file":
 				file := filepath.Join(dir, "file")
-				if err := os.WriteFile(file, []byte("Apache"), 0600); err != nil {
-					t.Fatal(err)
+				if writeErr := os.WriteFile(file, []byte("Apache"), 0o600); writeErr != nil {
+					t.Fatal(writeErr)
 				}
 				run("svn", "import", "-m", "x", file, baseURL+tc.other)
 			case "property":

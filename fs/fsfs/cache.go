@@ -1,9 +1,14 @@
 package fsfs
 
 import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"hash/maphash"
 	"sync"
 
+	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -24,6 +29,7 @@ const repoMetaCacheBudget = 64 << 10
 // shared across multiple *FS handles opened with OpenWithCache.
 type Cache struct {
 	repos       readCache[string, cachedRepoMeta]
+	manifests   readCache[string, []int64]
 	headers     readCache[string, *l2pHeader]
 	pages       readCache[pageKey, []int64]
 	directories readCache[repKey, map[string]directoryEntry]
@@ -31,7 +37,7 @@ type Cache struct {
 	deltas      readCache[pageKey, []byte]
 	texts       readCache[repKey, []byte]
 	props       readCache[repKey, svn.Props]
-	revprops    readCache[string, propPack]
+	revprops    readCache[[sha256.Size]byte, propPack]
 	blocks      readCache[pageKey, []byte]
 }
 
@@ -53,6 +59,7 @@ func NewCache(cfg CacheConfig) *Cache {
 	// (libsvn_fs_fs/caching.c:442,474,519,534,628,681).
 	c := new(Cache)
 	c.repos.budget = repoMetaCacheBudget
+	c.manifests.budget = repoMetaCacheBudget
 	unit := min(size, int(^uint(0)>>1)>>20) << 20 / 16
 	c.headers.budget = 2 * unit
 	c.pages.budget = unit
@@ -90,21 +97,7 @@ type readCache[K comparable, V any] struct {
 	budget   int
 	seedOnce sync.Once
 	seed     maphash.Seed
-	shards   [cacheShards]cacheShard[K, V]
-}
-
-type cacheShard[K comparable, V any] struct {
-	mu         sync.Mutex
-	head, tail *cacheEntry[K, V]
-	entries    map[K]*cacheEntry[K, V]
-	used       int
-}
-
-type cacheEntry[K comparable, V any] struct {
-	prev, next *cacheEntry[K, V]
-	key        K
-	value      V
-	cost       int
+	shards   [cacheShards]flightlru.Shard[K, V]
 }
 
 func (c *readCache[K, V]) shardSpec() (uint64, int) {
@@ -118,7 +111,7 @@ func (c *readCache[K, V]) shardSpec() (uint64, int) {
 	}
 }
 
-func (c *readCache[K, V]) shardFor(key K) (*cacheShard[K, V], int) {
+func (c *readCache[K, V]) shardFor(key K) (*flightlru.Shard[K, V], int) {
 	mask, shardBudget := c.shardSpec()
 	if mask == 0 {
 		return &c.shards[0], shardBudget
@@ -131,10 +124,7 @@ func (c *readCache[K, V]) shardFor(key K) (*cacheShard[K, V], int) {
 func (c *readCache[K, V]) usedBytes() int {
 	total := 0
 	for i := range c.shards {
-		s := &c.shards[i]
-		s.mu.Lock()
-		total += s.used
-		s.mu.Unlock()
+		total += c.shards[i].Used()
 	}
 	return total
 }
@@ -142,78 +132,48 @@ func (c *readCache[K, V]) usedBytes() int {
 func (c *readCache[K, V]) entryCount() int {
 	total := 0
 	for i := range c.shards {
-		s := &c.shards[i]
-		s.mu.Lock()
-		total += len(s.entries)
-		s.mu.Unlock()
+		total += c.shards[i].Len()
 	}
 	return total
 }
 
-func (s *cacheShard[K, V]) pushFront(e *cacheEntry[K, V]) {
-	e.prev = nil
-	e.next = s.head
-	if s.head != nil {
-		s.head.prev = e
-	} else {
-		s.tail = e
-	}
-	s.head = e
-}
-
-func (s *cacheShard[K, V]) unlink(e *cacheEntry[K, V]) {
-	if e.prev != nil {
-		e.prev.next = e.next
-	} else {
-		s.head = e.next
-	}
-	if e.next != nil {
-		e.next.prev = e.prev
-	} else {
-		s.tail = e.prev
-	}
-	e.prev, e.next = nil, nil
-}
-
 func (c *readCache[K, V]) get(key K) (V, bool) {
-	s, _ := c.shardFor(key)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e := s.entries[key]; e != nil {
-		if e != s.head {
-			s.unlink(e)
-			s.pushFront(e)
-		}
-		return e.value, true
+	if c.budget <= 0 {
+		var zero V
+		return zero, false
 	}
-	var zero V
-	return zero, false
+	s, _ := c.shardFor(key)
+	return s.Get(key)
 }
 
 func (c *readCache[K, V]) put(key K, value V, cost int) {
-	s, shardBudget := c.shardFor(key)
-	if cost <= 0 || cost > shardBudget {
+	if c.budget <= 0 {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.entries == nil {
-		s.entries = make(map[K]*cacheEntry[K, V])
+	s, shardBudget := c.shardFor(key)
+	s.Put(key, value, cost, shardBudget)
+}
+
+func (c *readCache[K, V]) getOrLoad(ctx context.Context, key K, load func(context.Context) (V, int, error)) (V, error) {
+	if c.budget <= 0 {
+		val, _, err := load(ctx)
+		return val, err
 	}
-	if e := s.entries[key]; e != nil {
-		s.used -= e.cost
-		s.unlink(e)
+	s, shardBudget := c.shardFor(key)
+	val, err := s.DoContext(ctx, key, shardBudget, func() (V, int, error) {
+		return load(ctx)
+	})
+	if err != nil && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		retryVal, cost, retryErr := load(ctx)
+		if retryErr == nil && cost > 0 && cost <= shardBudget {
+			s.Put(key, retryVal, cost, shardBudget)
+		}
+		return retryVal, retryErr
 	}
-	entry := &cacheEntry[K, V]{key: key, value: value, cost: cost}
-	s.pushFront(entry)
-	s.entries[key] = entry
-	s.used += cost
-	for s.used > shardBudget && s.tail != nil {
-		old := s.tail
-		s.unlink(old)
-		delete(s.entries, old.key)
-		s.used -= old.cost
+	if err != nil {
+		return val, fmt.Errorf("fsfs cache load: %w", err)
 	}
+	return val, nil
 }
 
 func (c *readCache[K, V]) remove(key K) {
@@ -221,11 +181,5 @@ func (c *readCache[K, V]) remove(key K) {
 		return
 	}
 	s, _ := c.shardFor(key)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e := s.entries[key]; e != nil {
-		s.unlink(e)
-		delete(s.entries, key)
-		s.used -= e.cost
-	}
+	s.Remove(key)
 }

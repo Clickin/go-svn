@@ -92,8 +92,8 @@ func (p *parser) add(section, name, value string, loc location, global bool) err
 	} else if section == "aliases" {
 		kind = "Alias"
 	}
-	first := name[:min(1, len(name))]
-	if strings.Contains("@$&*~", first) {
+	if name == "" || strings.IndexByte("@$&*~", name[0]) >= 0 {
+		first := name[:min(1, len(name))]
 		return loc.wrap(invalid("%s name '%s' may not begin with '%s'", kind, name, first))
 	}
 	value, _, _ = strings.Cut(value, "\x00")

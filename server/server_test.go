@@ -19,7 +19,7 @@ import (
 func repositories(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "a/b"), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "a/b"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"proj", "a/b/nested"} {
@@ -27,7 +27,7 @@ func repositories(t *testing.T) string {
 			t.Fatal(err)
 		}
 	}
-	if err := os.Mkdir(filepath.Join(root, "a/b/nested/inner"), 0755); err != nil {
+	if err := os.Mkdir(filepath.Join(root, "a/b/nested/inner"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	return root

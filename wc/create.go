@@ -69,24 +69,24 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 		return nil, err
 	}
 	if _, err := handle.ExecContext(ctx, schema31); err != nil {
-		handle.Close()
+		_ = handle.Close()
 		return nil, fmt.Errorf("create working copy schema: %w", err)
 	}
 	transaction, err := handle.BeginTx(ctx, nil)
 	if err != nil {
-		handle.Close()
+		_ = handle.Close()
 		return nil, err
 	}
-	defer transaction.Rollback()
+	defer func() { _ = transaction.Rollback() }()
 	result, err := transaction.ExecContext(ctx, `INSERT INTO REPOSITORY (root, uuid) VALUES (?, ?)`, strings.TrimSuffix(options.RepositoryRoot, "/"), options.RepositoryUUID)
 	if err != nil {
-		handle.Close()
+		_ = handle.Close()
 		return nil, err
 	}
 	repositoryID, _ := result.LastInsertId()
 	result, err = transaction.ExecContext(ctx, `INSERT INTO WCROOT (local_abspath) VALUES (NULL)`)
 	if err != nil {
-		handle.Close()
+		_ = handle.Close()
 		return nil, err
 	}
 	wcID, _ := result.LastInsertId()
@@ -95,8 +95,8 @@ func Create(ctx context.Context, rootPath string, options CreateOptions) (*Datab
 			_, err = transaction.ExecContext(ctx, "UPDATE SETTINGS SET store_pristine=0 WHERE wc_id=?", wcID)
 		}
 		if err != nil {
-			transaction.Rollback()
-			handle.Close()
+			_ = transaction.Rollback()
+			_ = handle.Close()
 			return nil, err
 		}
 	}

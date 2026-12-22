@@ -133,7 +133,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	if err := os.WriteFile("tables.go", code, 0644); err != nil {
+	if err := os.WriteFile("tables.go", code, 0o644); err != nil {
 		panic(err)
 	}
 }

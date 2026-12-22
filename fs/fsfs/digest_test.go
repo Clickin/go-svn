@@ -73,10 +73,10 @@ func TestDigestIndex(t *testing.T) {
 	if got, e := f.GetLocks(ctx, "/", svn.DepthInfinity); e != nil || got["/else"] == nil {
 		t.Fatalf("disappearing child: %v %v", got, e)
 	}
-	if e := os.Chmod(f.lockPath(lockDigest("/else")), 0600); e != nil {
+	if e := os.Chmod(f.lockPath(lockDigest("/else")), 0o600); e != nil {
 		t.Fatal(e)
 	}
-	if e := os.WriteFile(f.lockPath(lockDigest("/else")), []byte("bad"), 0600); e != nil {
+	if e := os.WriteFile(f.lockPath(lockDigest("/else")), []byte("bad"), 0o600); e != nil {
 		t.Fatal(e)
 	}
 	if _, e := f.GetLocks(ctx, "/a", svn.DepthInfinity); e != nil {

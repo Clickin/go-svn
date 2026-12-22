@@ -87,7 +87,7 @@ func FindRoot(ctx context.Context, targetPath string) (string, error) {
 }
 
 func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) error {
-	prepared, err := database.prepare(ctx, stmtWCROOT)
+	prepared, err := database.prepare(ctx, stmtWCROOT) //nolint:sqlclosecheck // statement cached in Database.statements
 	if err != nil {
 		return err
 	}
@@ -104,7 +104,7 @@ func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) e
 	if configured.Valid && configured.String != "" {
 		database.wcRoot = filepath.Clean(configured.String)
 	}
-	prepared, err = database.prepare(ctx, stmtRepos)
+	prepared, err = database.prepare(ctx, stmtRepos) //nolint:sqlclosecheck // statement cached in Database.statements
 	if err != nil {
 		return err
 	}
@@ -128,7 +128,7 @@ func (database *Database) Relocate(ctx context.Context, repositoryRoot string) e
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO REPOSITORY(root,uuid) VALUES(?,?)`, repositoryRoot, database.repository.UUID); err != nil {
 		return err
 	}

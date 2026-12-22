@@ -54,8 +54,8 @@ func TestOpenUserDefaults(t *testing.T) {
 	if err := disk.Save(t.Context(), &auth.Credentials{Kind: auth.Simple, Realm: "realm", Username: "alice", Password: "secret", MaySave: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "config"), []byte("[auth]\nstore-auth-creds=no\n"), 0600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(filepath.Join(dir, "config"), []byte("[auth]\nstore-auth-creds=no\n"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
 	}
 	var got *Callbacks
 	Register("ra-defaults", func(_ context.Context, _ *url.URL, cb *Callbacks) (Session, string, error) {

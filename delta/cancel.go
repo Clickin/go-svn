@@ -40,6 +40,7 @@ func (wrapper *cancelEditor) SetTargetRevision(ctx context.Context, rev svn.Revn
 	}
 	return wrapper.editor.SetTargetRevision(ctx, rev)
 }
+
 func (wrapper *cancelEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirEditor, error) {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return nil, err
@@ -50,12 +51,14 @@ func (wrapper *cancelEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirE
 	}
 	return &cancelDir{ctx: wrapper.ctx, editor: child}, nil
 }
+
 func (wrapper *cancelEditor) CloseEdit(ctx context.Context) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
 	return wrapper.editor.CloseEdit(ctx)
 }
+
 func (wrapper *cancelEditor) AbortEdit(ctx context.Context) error {
 	return wrapper.editor.AbortEdit(ctx)
 }
@@ -66,6 +69,7 @@ func (wrapper *cancelDir) DeleteEntry(ctx context.Context, path string, rev svn.
 	}
 	return wrapper.editor.DeleteEntry(ctx, path, rev)
 }
+
 func (wrapper *cancelDir) AddDirectory(ctx context.Context, path string, source *CopySource) (DirEditor, error) {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return nil, err
@@ -76,6 +80,7 @@ func (wrapper *cancelDir) AddDirectory(ctx context.Context, path string, source 
 	}
 	return &cancelDir{ctx: wrapper.ctx, editor: child}, nil
 }
+
 func (wrapper *cancelDir) OpenDirectory(ctx context.Context, path string, rev svn.Revnum) (DirEditor, error) {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return nil, err
@@ -86,18 +91,21 @@ func (wrapper *cancelDir) OpenDirectory(ctx context.Context, path string, rev sv
 	}
 	return &cancelDir{ctx: wrapper.ctx, editor: child}, nil
 }
+
 func (wrapper *cancelDir) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
 	return wrapper.editor.ChangeProp(ctx, name, value)
 }
+
 func (wrapper *cancelDir) AbsentDirectory(ctx context.Context, path string) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
 	return wrapper.editor.AbsentDirectory(ctx, path)
 }
+
 func (wrapper *cancelDir) AddFile(ctx context.Context, path string, source *CopySource) (FileEditor, error) {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return nil, err
@@ -108,6 +116,7 @@ func (wrapper *cancelDir) AddFile(ctx context.Context, path string, source *Copy
 	}
 	return &cancelFile{ctx: wrapper.ctx, editor: child}, nil
 }
+
 func (wrapper *cancelDir) OpenFile(ctx context.Context, path string, rev svn.Revnum) (FileEditor, error) {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return nil, err
@@ -118,12 +127,14 @@ func (wrapper *cancelDir) OpenFile(ctx context.Context, path string, rev svn.Rev
 	}
 	return &cancelFile{ctx: wrapper.ctx, editor: child}, nil
 }
+
 func (wrapper *cancelDir) AbsentFile(ctx context.Context, path string) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
 	return wrapper.editor.AbsentFile(ctx, path)
 }
+
 func (wrapper *cancelDir) Close(ctx context.Context) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
@@ -141,24 +152,28 @@ func (wrapper *cancelFile) ApplyTextDelta(ctx context.Context, checksum *svn.Che
 	}
 	return &cancelWindows{ctx: wrapper.ctx, handler: handler}, nil
 }
+
 func (wrapper *cancelFile) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
 	return wrapper.editor.ChangeProp(ctx, name, value)
 }
+
 func (wrapper *cancelFile) Close(ctx context.Context, checksum *svn.Checksum) error {
 	if err := checkContexts(wrapper.ctx, ctx); err != nil {
 		return err
 	}
 	return wrapper.editor.Close(ctx, checksum)
 }
+
 func (wrapper *cancelWindows) Window(window *Window) error {
 	if err := wrapper.ctx.Err(); err != nil {
 		return err
 	}
 	return wrapper.handler.Window(window)
 }
+
 func (wrapper *cancelWindows) Close() error {
 	if err := wrapper.ctx.Err(); err != nil {
 		return err

@@ -8,10 +8,12 @@ import (
 
 func Noop() Editor { return noopEditor{} }
 
-type noopEditor struct{}
-type noopDir struct{}
-type noopFile struct{}
-type noopWindows struct{}
+type (
+	noopEditor  struct{}
+	noopDir     struct{}
+	noopFile    struct{}
+	noopWindows struct{}
+)
 
 func (noopEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
 func (noopEditor) OpenRoot(context.Context, svn.Revnum) (DirEditor, error) {
@@ -24,6 +26,7 @@ func (noopDir) DeleteEntry(context.Context, string, svn.Revnum) error { return n
 func (noopDir) AddDirectory(context.Context, string, *CopySource) (DirEditor, error) {
 	return noopDir{}, nil
 }
+
 func (noopDir) OpenDirectory(context.Context, string, svn.Revnum) (DirEditor, error) {
 	return noopDir{}, nil
 }
@@ -32,6 +35,7 @@ func (noopDir) AbsentDirectory(context.Context, string) error    { return nil }
 func (noopDir) AddFile(context.Context, string, *CopySource) (FileEditor, error) {
 	return noopFile{}, nil
 }
+
 func (noopDir) OpenFile(context.Context, string, svn.Revnum) (FileEditor, error) {
 	return noopFile{}, nil
 }

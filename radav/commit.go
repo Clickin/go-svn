@@ -144,7 +144,7 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	response, err := editor.session.transport.request(ctx, http.MethodPost, resource, body, http.Header{"Content-Type": []string{"application/vnd.svn-skel"}})
+	response, err := editor.session.transport.request(ctx, http.MethodPost, resource, body, http.Header{"Content-Type": []string{"application/vnd.svn-skel"}}) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
 	if err != nil {
 		return err
 	}
@@ -169,7 +169,7 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	editor.txnRootURL = appendURLPath(txnRoot, transactionName, editor.sessionAnchor())
+	editor.txnRootURL = appendURLPath(txnRoot, transactionName, editor.session.sessionAnchor())
 	editor.txnURL = appendURLPath(txn, transactionName)
 	editor.transaction = true
 	if !withProperties && len(editor.revprops) > 0 {
@@ -179,10 +179,6 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-func (editor *commitEditor) sessionAnchor() string {
-	return editor.session.sessionAnchor()
 }
 
 func (session *Session) sessionAnchor() string {
@@ -206,7 +202,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 	if !editor.keepLocks && len(editor.lockTokens) > 0 {
 		headers.Set("X-SVN-Options", "release-locks")
 	}
-	response, err := editor.session.transport.request(ctx, "MERGE", editor.session.url, body, headers)
+	response, err := editor.session.transport.request(ctx, "MERGE", editor.session.url, body, headers) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
 	if err != nil {
 		return err
 	}
@@ -248,7 +244,7 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 }
 
 func (editor *commitEditor) deleteTransaction(ctx context.Context) error {
-	response, err := editor.session.transport.request(ctx, http.MethodDelete, editor.txnURL, nil, nil)
+	response, err := editor.session.transport.request(ctx, http.MethodDelete, editor.txnURL, nil, nil) //nolint:bodyclose // closed via defer drainAndClose(response.Body)
 	if err != nil {
 		return err
 	}

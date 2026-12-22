@@ -27,7 +27,7 @@ func TestRepCacheInterop(t *testing.T) {
 	admin(t, nil, "create", path)
 	put := func(name string, data []byte) string {
 		file := filepath.Join(dir, name)
-		if err := os.WriteFile(file, data, 0644); err != nil {
+		if err := os.WriteFile(file, data, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		return file

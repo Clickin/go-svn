@@ -85,6 +85,12 @@ func (m Mirror) acquire(ctx context.Context) ([]byte, error) {
 	id[6] = id[6]&15 | 64
 	id[8] = id[8]&63 | 128
 	token := fmt.Appendf(nil, "%s:%x-%x-%x-%x-%x", host, id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for range 10 {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -95,10 +101,15 @@ func (m Mirror) acquire(ctx context.Context) ([]byte, error) {
 		}
 		if found && !m.StealLock {
 			m.notify("Failed to get lock on destination repos, currently held by '%s'\n", old)
+			if timer == nil {
+				timer = time.NewTimer(time.Second)
+			} else {
+				timer.Reset(time.Second)
+			}
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(time.Second):
+			case <-timer.C:
 				continue
 			}
 		}
@@ -171,7 +182,7 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 			}); ok && ctx.Err() != nil && releaseErr != nil {
 				fresh, e := reopen.Reopen(cleanup)
 				if e == nil {
-					defer fresh.Close()
+					defer func() { _ = fresh.Close() }()
 					releaseErr = fresh.ChangeRevProp(cleanup, 0, lock, nil, token, false)
 				} else {
 					releaseErr = errors.Join(releaseErr, e)
@@ -193,6 +204,7 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 	}
 	return err
 }
+
 func (o *operation) set(name string, v any) error {
 	return o.Destination.ChangeRevProp(o.ctx, 0, name, fmt.Append(nil, v), nil, true)
 }
@@ -316,6 +328,7 @@ func (o *operation) complete(r svn.Revnum) error {
 
 // Sync replays through source HEAD, resuming interrupted revisions (do_synchronize).
 func (m Mirror) Sync(ctx context.Context) error { return m.run(ctx, (*operation).sync) }
+
 func (o *operation) sync() error {
 	merged, err := o.checkpoint()
 	if err != nil {

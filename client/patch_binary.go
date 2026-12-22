@@ -71,6 +71,7 @@ func readBinaryBlock(lines []string) (binaryBlock, int, error) {
 	}
 	return block, i, nil
 }
+
 func (b binaryBlock) apply(src string) (string, error) {
 	if !b.delta {
 		return string(b.data), nil

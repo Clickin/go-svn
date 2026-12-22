@@ -209,7 +209,7 @@ func TestReplacedRevisionInvalidatesIndex(t *testing.T) {
 	// Same path, size and timestamp, different file identity and broken footer.
 	data[len(data)-1] = 0
 	replacement := path + ".new"
-	if err := os.WriteFile(replacement, data, 0600); err != nil {
+	if err := os.WriteFile(replacement, data, 0o600); err != nil { //nolint:gosec // test replaces temp repository file in t.TempDir()
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
@@ -251,11 +251,11 @@ func TestVerifyItemAgainstSVNAdmin(t *testing.T) {
 		t.Fatal(err)
 	}
 	data[100] ^= 1 // first file representation, not the root or either index
-	if err := os.Chmod(name, 0600); err != nil {
+	if err := os.Chmod(name, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(name, data, 0600); err != nil {
-		t.Fatal(err)
+	if writeErr := os.WriteFile(name, data, 0o600); writeErr != nil { //nolint:gosec // test corrupts temp repository file in t.TempDir()
+		t.Fatal(writeErr)
 	}
 	if _, err := f.RevisionRoot(ctx, 1); err != nil {
 		t.Fatalf("root lookup verified unrelated data: %v", err)

@@ -1,11 +1,12 @@
 package wc
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
@@ -16,6 +17,10 @@ func (database *Database) OpenTextBase(ctx context.Context, targetPath string) (
 	if err != nil {
 		return nil, err
 	}
+	return database.openTextBaseForInfo(ctx, targetPath, info)
+}
+
+func (database *Database) openTextBaseForInfo(ctx context.Context, targetPath string, info *Info) (io.ReadCloser, error) {
 	if info.Kind != svn.NodeFile && info.Kind != svn.NodeSymlink {
 		return nil, fmt.Errorf("%w: %s", svn.ErrWCNotFile, targetPath)
 	}
@@ -30,13 +35,13 @@ func (database *Database) OpenTranslatedTextBase(ctx context.Context, targetPath
 	if err != nil {
 		return nil, err
 	}
-	base, err := database.OpenTextBase(ctx, targetPath)
+	base, err := database.openTextBaseForInfo(ctx, targetPath, info)
 	if err != nil {
 		return nil, err
 	}
 	if len(info.BaseProperties[props.Special]) != 0 {
 		data, readErr := io.ReadAll(base)
-		base.Close()
+		_ = base.Close()
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -44,17 +49,23 @@ func (database *Database) OpenTranslatedTextBase(ctx context.Context, targetPath
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		return io.NopCloser(bytes.NewReader([]byte(target))), nil
+		return io.NopCloser(strings.NewReader(target)), nil
 	}
 	reader, writer := io.Pipe()
 	go func() {
-		defer base.Close()
+		var translateErr error
+		defer func() {
+			_ = base.Close()
+			if recover() != nil {
+				translateErr = errors.New("wc: textbase translate panic")
+			}
+			_ = writer.CloseWithError(translateErr)
+		}()
 		keywords := props.ParseKeywords(string(info.BaseProperties[props.Keywords]), props.KeywordContext{
 			Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate,
 			Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
 		})
-		err := props.Translate(base, writer, string(info.BaseProperties[props.EOLStyle]), keywords, true, true)
-		_ = writer.CloseWithError(err)
+		translateErr = props.Translate(base, writer, string(info.BaseProperties[props.EOLStyle]), keywords, true, true)
 	}()
 	return reader, nil
 }

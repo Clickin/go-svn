@@ -2,19 +2,7 @@
 // Derived from Apache Subversion 1.15.0 (Apache License 2.0).
 package authz
 
-import "sync"
-
-type treeCall struct {
-	done   chan struct{}
-	tree   *filteredTree
-	failed bool
-}
-
-type filteredEntry struct {
-	prev, next *filteredEntry
-	key        [2]string
-	tree       *filteredTree
-}
+import "github.com/otuschhoff/go-svn/internal/flightlru"
 
 // Authz is an immutable authorization model. ACLs are sorted by path and
 // repository; seq preserves definition order for resolving equivalent matches.
@@ -22,10 +10,7 @@ type Authz struct {
 	acls             []acl
 	anon, authn, neg *globalRights
 	users            map[string]*globalRights
-	mu               sync.Mutex
-	lruHead, lruTail *filteredEntry
-	filtered         map[[2]string]*filteredEntry
-	inflight         map[[2]string]*treeCall
+	filtered         flightlru.Shard[[2]string, *filteredTree]
 }
 
 type acl struct {
@@ -59,11 +44,13 @@ type grant struct {
 
 func (g *grant) add(x access) { g.set = true; g.bits |= x }
 
-type rights struct{ min, max access }
-type globalRights struct {
-	all, any rights
-	perRepo  map[string]rights
-}
+type (
+	rights       struct{ min, max access }
+	globalRights struct {
+		all, any rights
+		perRepo  map[string]rights
+	}
+)
 
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): init_rights, init_global_rights
 func newRights() *globalRights {

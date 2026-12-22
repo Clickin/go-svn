@@ -235,7 +235,7 @@ func TestRepCachePublication(t *testing.T) {
 	}
 	checkEmpty()
 	// Fail just before publication, after the commit builder collected its reps.
-	if err = os.Mkdir(f.unpackedRevisionPath(1), 0755); err != nil {
+	if err = os.Mkdir(f.unpackedRevisionPath(1), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = tx.Commit(ctx, nil, false); err == nil {
@@ -291,7 +291,7 @@ func TestRepCacheConcurrentApache(t *testing.T) {
 	ctx := t.Context()
 	cacheCommit(t, f, []byte("common"), "/seed")
 	file := filepath.Join(t.TempDir(), "content")
-	if err := os.WriteFile(file, []byte("common"), 0644); err != nil {
+	if err := os.WriteFile(file, []byte("common"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -330,7 +330,7 @@ func TestRepSharingDisabled(t *testing.T) {
 		t.Error("format 3 must not use rep sharing")
 	}
 	f := concurrentRepo(t)
-	if err := os.WriteFile(filepath.Join(f.path, "db", "fsfs.conf"), []byte("[rep-sharing]\nenable-rep-sharing = false\n"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(f.path, "db", "fsfs.conf"), []byte("[rep-sharing]\nenable-rep-sharing = false\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	f, err := Open(t.Context(), f.path)

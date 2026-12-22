@@ -19,7 +19,7 @@ func TestBasic(t *testing.T) {
 	}
 	rules := filepath.Join(dir, "authz")
 	handler := basic(dav.Handler{RootPath: root, AuthzFile: rules}, "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n", false)
-	if e := os.WriteFile(rules, []byte("[/]\n* = rw\n"), 0600); e != nil {
+	if e := os.WriteFile(rules, []byte("[/]\n* = rw\n"), 0o600); e != nil {
 		t.Fatal(e)
 	}
 	w := httptest.NewRecorder()
@@ -40,7 +40,7 @@ func TestBasic(t *testing.T) {
 	}{
 		{"* = r", "", "", 200}, {"alice = r", "", "", 401}, {"alice = r", "alice", "wrong", 401}, {"alice = r", "bob", "password", 401}, {"alice = r", "alice", "password", 200}, {"alice =", "alice", "password", 403},
 	} {
-		if e := os.WriteFile(rules, []byte("[/]\n"+tc.rules+"\n"), 0600); e != nil {
+		if e := os.WriteFile(rules, []byte("[/]\n"+tc.rules+"\n"), 0o600); e != nil {
 			t.Fatal(e)
 		}
 		w := httptest.NewRecorder()

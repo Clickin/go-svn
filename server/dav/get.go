@@ -3,8 +3,10 @@ package dav
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,6 +41,7 @@ func (q *request) diffVersion() int {
 	}
 	return best
 }
+
 func (q *request) relative(raw string) (string, error) {
 	u, e := url.Parse(raw)
 	if e != nil || !valid(u.Path) && !valid(strings.TrimSuffix(u.Path, "/")) {
@@ -59,7 +62,21 @@ func (q *request) relative(raw string) (string, error) {
 // Callers close the pipe even when the target ends before the source.
 func (q *request) fulltext(a resource) *io.PipeReader {
 	r, w := io.Pipe()
-	go func() { _, _, err := q.GetFile(q.ctx, a.name, a.rev, w, false); _ = w.CloseWithError(err) }()
+	go func() {
+		var err error
+		defer func() {
+			if recover() != nil {
+				logger := q.logger
+				if logger == nil {
+					logger = slog.Default()
+				}
+				logger.Error("dav: stream panic")
+				err = errors.New("dav: stream panic")
+			}
+			_ = w.CloseWithError(err)
+		}()
+		_, _, err = q.GetFile(q.ctx, a.name, a.rev, w, false)
+	}()
 	return r
 }
 

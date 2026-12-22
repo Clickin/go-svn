@@ -53,8 +53,8 @@ func renameOnce(from, to string) error {
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return err
 	}
-	if info != nil && info.Mode().IsRegular() && info.Mode().Perm()&0200 == 0 {
-		if err := os.Chmod(to, 0666); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if info != nil && info.Mode().IsRegular() && info.Mode().Perm()&0o200 == 0 {
+		if err := os.Chmod(to, 0o666); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}

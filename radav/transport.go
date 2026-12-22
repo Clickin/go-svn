@@ -54,6 +54,89 @@ func (transport *transport) origin() string {
 	return ""
 }
 
+const defaultMaxIdleConnsPerHost = max(8, skeltaPrefetchWorkers*2)
+
+type parsedTransportConfig struct {
+	proxyURL       *url.URL
+	timeout        time.Duration
+	maxConnections int
+	trustDefault   bool
+	authorityFiles []string
+}
+
+func parseProxyURL(servers *config.Config, host string) *url.URL {
+	proxyHost := servers.ServerOption(host, "http-proxy-host", "")
+	if proxyHost == "" {
+		proxyHost = servers.ServerOption(host, "proxy-host", "")
+	}
+	if proxyHost == "" || proxyExcluded(host, servers.ServerOption(host, "http-proxy-exceptions", "")) {
+		return nil
+	}
+	proxyPort := servers.ServerOption(host, "http-proxy-port", servers.ServerOption(host, "proxy-port", ""))
+	proxyURL := &url.URL{Scheme: "http", Host: proxyHost}
+	if proxyPort != "" {
+		proxyURL.Host = proxyHost + ":" + proxyPort
+	}
+	username := servers.ServerOption(host, "http-proxy-username", servers.ServerOption(host, "proxy-username", ""))
+	password := servers.ServerOption(host, "http-proxy-password", servers.ServerOption(host, "proxy-password", ""))
+	if username != "" {
+		proxyURL.User = url.UserPassword(username, password)
+	}
+	return proxyURL
+}
+
+func parseTransportConfig(servers *config.Config, host string) (parsedTransportConfig, error) {
+	if servers == nil {
+		servers = &config.Config{}
+	}
+	parsed := parsedTransportConfig{proxyURL: parseProxyURL(servers, host)}
+	if raw := servers.ServerOption(host, "http-timeout", ""); raw != "" {
+		seconds, err := strconv.Atoi(raw)
+		if err != nil || seconds < 0 {
+			return parsed, fmt.Errorf("%w: invalid http-timeout %q", svn.ErrRADAVInvalidConfigValue, raw)
+		}
+		parsed.timeout = time.Duration(seconds) * time.Second
+	}
+	if raw := servers.ServerOption(host, "http-max-connections", ""); raw != "" {
+		count, err := strconv.Atoi(raw)
+		if err != nil || count < 1 {
+			return parsed, fmt.Errorf("%w: invalid http-max-connections %q", svn.ErrRADAVInvalidConfigValue, raw)
+		}
+		parsed.maxConnections = count
+	}
+	var err error
+	parsed.trustDefault, err = parseConfigBool(servers.ServerOption(host, "ssl-trust-default-ca", "yes"))
+	if err != nil {
+		return parsed, fmt.Errorf("%w: %w", svn.ErrRADAVInvalidConfigValue, err)
+	}
+	parsed.authorityFiles = splitAuthorityFiles(servers.ServerOption(host, "ssl-authority-files", ""))
+	return parsed, nil
+}
+
+func (p parsedTransportConfig) requiresHTTPTransport(callbacks *ra.Callbacks) bool {
+	return p.proxyURL != nil || p.maxConnections > 0 || !p.trustDefault || len(p.authorityFiles) > 0 || hasSSLTrustProvider(callbacks)
+}
+
+func loadCertRoots(parsed parsedTransportConfig) (*x509.CertPool, error) {
+	var roots *x509.CertPool
+	if parsed.trustDefault {
+		roots, _ = x509.SystemCertPool()
+	}
+	if roots == nil {
+		roots = x509.NewCertPool()
+	}
+	for _, filename := range parsed.authorityFiles {
+		data, err := os.ReadFile(filename) //nolint:gosec // operator-configured ssl-authority-files path
+		if err != nil {
+			return nil, fmt.Errorf("read ssl authority file %s: %w", filename, err)
+		}
+		if !roots.AppendCertsFromPEM(data) {
+			return nil, fmt.Errorf("%w: no certificates in %s", svn.ErrRADAVInvalidConfigValue, filename)
+		}
+	}
+	return roots, nil
+}
+
 func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 	if callbacks != nil && callbacks.HTTP != nil {
 		copyClient := *callbacks.HTTP
@@ -69,69 +152,28 @@ func newTransport(callbacks *ra.Callbacks, host string) (*transport, error) {
 		return newCustomDefaultTransport(callbacks, host)
 	}
 	httpTransport := base.Clone()
+	httpTransport.MaxIdleConnsPerHost = max(httpTransport.MaxIdleConnsPerHost, defaultMaxIdleConnsPerHost)
 	client := &http.Client{Transport: httpTransport}
 	t := &transport{client: client, owned: httpTransport}
 	t.installRedirectPolicy(client)
 	if callbacks == nil {
 		return t, nil
 	}
-	servers := callbacks.Config
-	if servers == nil {
-		servers = &config.Config{}
-	}
-	proxyHost := servers.ServerOption(host, "http-proxy-host", "")
-	if proxyHost == "" {
-		proxyHost = servers.ServerOption(host, "proxy-host", "")
-	}
-	if proxyHost != "" {
-		proxyPort := servers.ServerOption(host, "http-proxy-port", servers.ServerOption(host, "proxy-port", ""))
-		proxyURL := &url.URL{Scheme: "http", Host: proxyHost}
-		if proxyPort != "" {
-			proxyURL.Host = proxyHost + ":" + proxyPort
-		}
-		username := servers.ServerOption(host, "http-proxy-username", servers.ServerOption(host, "proxy-username", ""))
-		password := servers.ServerOption(host, "http-proxy-password", servers.ServerOption(host, "proxy-password", ""))
-		if username != "" {
-			proxyURL.User = url.UserPassword(username, password)
-		}
-		if !proxyExcluded(host, servers.ServerOption(host, "http-proxy-exceptions", "")) {
-			httpTransport.Proxy = http.ProxyURL(proxyURL)
-		}
-	}
-	if raw := servers.ServerOption(host, "http-timeout", ""); raw != "" {
-		seconds, err := strconv.Atoi(raw)
-		if err != nil || seconds < 0 {
-			return nil, fmt.Errorf("%w: invalid http-timeout %q", svn.ErrRADAVInvalidConfigValue, raw)
-		}
-		client.Timeout = time.Duration(seconds) * time.Second
-	}
-	if raw := servers.ServerOption(host, "http-max-connections", ""); raw != "" {
-		count, err := strconv.Atoi(raw)
-		if err != nil || count < 1 {
-			return nil, fmt.Errorf("%w: invalid http-max-connections %q", svn.ErrRADAVInvalidConfigValue, raw)
-		}
-		httpTransport.MaxConnsPerHost = count
-		httpTransport.MaxIdleConnsPerHost = count
-	}
-	trustDefault, err := parseConfigBool(servers.ServerOption(host, "ssl-trust-default-ca", "yes"))
+	parsed, err := parseTransportConfig(callbacks.Config, host)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrRADAVInvalidConfigValue, err)
+		return nil, err
 	}
-	var roots *x509.CertPool
-	if trustDefault {
-		roots, _ = x509.SystemCertPool()
+	if parsed.proxyURL != nil {
+		httpTransport.Proxy = http.ProxyURL(parsed.proxyURL)
 	}
-	if roots == nil {
-		roots = x509.NewCertPool()
+	client.Timeout = parsed.timeout
+	if parsed.maxConnections > 0 {
+		httpTransport.MaxConnsPerHost = parsed.maxConnections
+		httpTransport.MaxIdleConnsPerHost = parsed.maxConnections
 	}
-	for _, filename := range splitAuthorityFiles(servers.ServerOption(host, "ssl-authority-files", "")) {
-		data, err := os.ReadFile(filename)
-		if err != nil {
-			return nil, err
-		}
-		if !roots.AppendCertsFromPEM(data) {
-			return nil, fmt.Errorf("%w: no certificates in %s", svn.ErrRADAVInvalidConfigValue, filename)
-		}
+	roots, err := loadCertRoots(parsed)
+	if err != nil {
+		return nil, err
 	}
 	httpTransport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}
 	if hasSSLTrustProvider(callbacks) {
@@ -156,22 +198,12 @@ func newCustomDefaultTransport(callbacks *ra.Callbacks, host string) (*transport
 	if callbacks == nil {
 		return t, nil
 	}
-	servers := callbacks.Config
-	if servers == nil {
-		servers = &config.Config{}
-	}
-	if raw := servers.ServerOption(host, "http-timeout", ""); raw != "" {
-		seconds, err := strconv.Atoi(raw)
-		if err != nil || seconds < 0 {
-			return nil, fmt.Errorf("%w: invalid http-timeout %q", svn.ErrRADAVInvalidConfigValue, raw)
-		}
-		client.Timeout = time.Duration(seconds) * time.Second
-	}
-	needsTransport, err := customDefaultNeedsTransport(callbacks, servers, host)
+	parsed, err := parseTransportConfig(callbacks.Config, host)
 	if err != nil {
 		return nil, err
 	}
-	if needsTransport {
+	client.Timeout = parsed.timeout
+	if parsed.requiresHTTPTransport(callbacks) {
 		return nil, fmt.Errorf("%w: custom http.DefaultTransport (%T) does not support per-host HTTP/TLS settings; supply an HTTP client via ra.Callbacks.HTTP", svn.ErrRADAVInvalidConfigValue, http.DefaultTransport)
 	}
 	if hasHTTPAuthProvider(callbacks) {
@@ -180,40 +212,9 @@ func newCustomDefaultTransport(callbacks *ra.Callbacks, host string) (*transport
 	return t, nil
 }
 
-func customDefaultNeedsTransport(callbacks *ra.Callbacks, servers *config.Config, host string) (bool, error) {
-	proxyHost := servers.ServerOption(host, "http-proxy-host", "")
-	if proxyHost == "" {
-		proxyHost = servers.ServerOption(host, "proxy-host", "")
-	}
-	needsTransport := proxyHost != "" && !proxyExcluded(host, servers.ServerOption(host, "http-proxy-exceptions", ""))
-	if raw := servers.ServerOption(host, "http-max-connections", ""); raw != "" {
-		count, err := strconv.Atoi(raw)
-		if err != nil || count < 1 {
-			return false, fmt.Errorf("%w: invalid http-max-connections %q", svn.ErrRADAVInvalidConfigValue, raw)
-		}
-		needsTransport = true
-	}
-	trustDefault, err := parseConfigBool(servers.ServerOption(host, "ssl-trust-default-ca", "yes"))
-	if err != nil {
-		return false, fmt.Errorf("%w: %w", svn.ErrRADAVInvalidConfigValue, err)
-	}
-	if !trustDefault || len(splitAuthorityFiles(servers.ServerOption(host, "ssl-authority-files", ""))) > 0 || hasSSLTrustProvider(callbacks) {
-		needsTransport = true
-	}
-	return needsTransport, nil
-}
-
 func hasHTTPAuthProvider(callbacks *ra.Callbacks) bool {
 	return callbacks != nil && (len(callbacks.Auth.Providers) > 0 || callbacks.Auth.Prompt.Simple != nil || callbacks.Auth.DefaultPassword != nil)
 }
-
-const (
-	sslNotYetValid = 1 << iota
-	sslExpired
-	sslCNMismatch
-	sslUnknownCA
-	sslOther = 0x40000000
-)
 
 type certificateTrustError struct {
 	cause       error
@@ -244,7 +245,7 @@ func hasSSLTrustProvider(callbacks *ra.Callbacks) bool {
 
 func (verifier *certificateVerifier) verifyConnection(state tls.ConnectionState) error {
 	if len(state.PeerCertificates) == 0 {
-		return &certificateTrustError{cause: errors.New("TLS peer sent no certificate"), failures: sslOther, host: state.ServerName}
+		return &certificateTrustError{cause: errors.New("TLS peer sent no certificate"), failures: auth.SSLTrustOther, host: state.ServerName}
 	}
 	leaf := state.PeerCertificates[0]
 	if state.ServerName == "" {
@@ -263,11 +264,11 @@ func (verifier *certificateVerifier) verifyConnection(state tls.ConnectionState)
 	var failures uint32
 	now := time.Now()
 	if now.Before(leaf.NotBefore) {
-		failures |= sslNotYetValid
+		failures |= auth.SSLTrustNotYetValid
 		opts.CurrentTime = leaf.NotBefore
 	}
 	if now.After(leaf.NotAfter) {
-		failures |= sslExpired
+		failures |= auth.SSLTrustExpired
 		opts.CurrentTime = leaf.NotAfter
 	}
 	_, err := leaf.Verify(opts)
@@ -275,7 +276,7 @@ func (verifier *certificateVerifier) verifyConnection(state tls.ConnectionState)
 		failures |= certificateFailures(err)
 	}
 	if mismatch := leaf.VerifyHostname(state.ServerName); mismatch != nil {
-		failures |= sslCNMismatch
+		failures |= auth.SSLTrustCNMismatch
 		if err == nil {
 			err = mismatch
 		}
@@ -314,7 +315,7 @@ func (roundTripper *trustRoundTripper) RoundTrip(request *http.Request) (*http.R
 	roundTripper.verifier.mutex.Lock()
 	roundTripper.verifier.accepted[key] = trustErr.failures
 	roundTripper.verifier.mutex.Unlock()
-	if credentials.MaySave && trustErr.failures&sslOther == 0 {
+	if credentials.MaySave && trustErr.failures&auth.SSLTrustOther == 0 {
 		credentials.Kind = auth.SSLServerTrust
 		credentials.Realm = realm
 		credentials.Certificate = certificate
@@ -333,7 +334,7 @@ func (roundTripper *trustRoundTripper) RoundTrip(request *http.Request) (*http.R
 func (roundTripper *trustRoundTripper) credentials(ctx context.Context, realm, certificate string, failures uint32) (*auth.Credentials, error) {
 	for _, provider := range roundTripper.verifier.auth.Providers {
 		credentials, err := provider.Get(ctx, auth.SSLServerTrust, realm, "")
-		if err == nil && failures&sslOther == 0 && credentials != nil && credentials.Certificate == certificate && credentials.Failures&failures == failures {
+		if err == nil && failures&auth.SSLTrustOther == 0 && credentials != nil && credentials.Certificate == certificate && credentials.Failures&failures == failures {
 			return credentials, nil
 		}
 		if err != nil && !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
@@ -341,7 +342,7 @@ func (roundTripper *trustRoundTripper) credentials(ctx context.Context, realm, c
 		}
 	}
 	if prompt := roundTripper.verifier.auth.Prompt.SSLServerTrust; prompt != nil {
-		return prompt(ctx, realm, failures, certificate, !roundTripper.verifier.auth.NoAuthCache && failures&sslOther == 0)
+		return prompt(ctx, realm, failures, certificate, !roundTripper.verifier.auth.NoAuthCache && failures&auth.SSLTrustOther == 0)
 	}
 	return nil, svn.ErrAuthnCredsUnavailable
 }
@@ -354,11 +355,11 @@ func certificateKey(host string, certificate *x509.Certificate) string {
 func certificateFailures(err error) uint32 {
 	var hostnameError x509.HostnameError
 	if errors.As(err, &hostnameError) {
-		return sslCNMismatch
+		return auth.SSLTrustCNMismatch
 	}
 	var unknownAuthority x509.UnknownAuthorityError
 	if errors.As(err, &unknownAuthority) {
-		return sslUnknownCA
+		return auth.SSLTrustUnknownCA
 	}
 	var invalid x509.CertificateInvalidError
 	if errors.As(err, &invalid) {
@@ -366,12 +367,12 @@ func certificateFailures(err error) uint32 {
 		case x509.Expired:
 			now := time.Now()
 			if now.Before(invalid.Cert.NotBefore) {
-				return sslNotYetValid
+				return auth.SSLTrustNotYetValid
 			}
-			return sslExpired
+			return auth.SSLTrustExpired
 		}
 	}
-	return sslOther
+	return auth.SSLTrustOther
 }
 
 func parseConfigBool(value string) (bool, error) {

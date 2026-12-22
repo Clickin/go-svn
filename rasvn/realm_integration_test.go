@@ -57,7 +57,7 @@ func TestApacheAuthRealm(t *testing.T) {
 		if err := hashfile.Write(&encoded, entry); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, encoded.Bytes(), 0600); err != nil {
+		if err := os.WriteFile(path, encoded.Bytes(), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

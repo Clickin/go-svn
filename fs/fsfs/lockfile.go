@@ -16,8 +16,11 @@ type lockGate struct {
 	refs int
 }
 
-var gatesMu sync.Mutex
-var lockGates = make(map[string]*lockGate)
+//nolint:gochecknoglobals // process-wide per-repository write-lock serialization gates
+var (
+	gatesMu   sync.Mutex
+	lockGates = make(map[string]*lockGate)
+)
 
 func (filesystem *FS) withDBLock(ctx context.Context, base string, action func() error) error {
 	return filesystem.withRepoLock(ctx, base, false, action)

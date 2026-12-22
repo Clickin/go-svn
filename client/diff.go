@@ -167,16 +167,16 @@ func runSameRepoDiff(ctx context.Context, a, b *resolvedTarget, left, right Diff
 	switch {
 	case !aw && !bw:
 		if a.workingInfo != nil {
-			o.display, _, _ = splitPegTarget(left.Target)
+			o.display, _, _ = SplitPegTarget(left.Target)
 		}
 		if b.workingInfo != nil {
-			o.display, _, _ = splitPegTarget(right.Target)
+			o.display, _, _ = SplitPegTarget(right.Target)
 		}
 		return repositoryDiff(ctx, a, b, out, o, summary)
 	case !aw:
 		display := right.Target
 		if summary != nil && a.workingInfo != nil && b.workingInfo.Copied {
-			display, _, _ = splitPegTarget(left.Target)
+			display, _, _ = SplitPegTarget(left.Target)
 		}
 		return workingDiff(ctx, a, b, display, false, left.Revision.Kind == svn.RevisionBase && left.Target == right.Target, out, o, summary)
 	default:

@@ -7,6 +7,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/fnv"
@@ -44,19 +45,23 @@ func (root *Root) NodeProps(ctx context.Context, nodePath string) (svn.Props, er
 	}
 	cache := &root.filesystem.props
 	key := repKey{root.filesystem.cachePrefix, *node.Properties}
-	if p, ok := cache.get(key); ok {
-		return p.Clone(), nil
-	}
-	var data bytes.Buffer
-	if err := root.filesystem.writeRepresentation(ctx, node.Properties, &data); err != nil {
+	props, err := cache.getOrLoad(ctx, key, func(loadCtx context.Context) (svn.Props, int, error) {
+		var data bytes.Buffer
+		if writeErr := root.filesystem.writeRepresentation(loadCtx, node.Properties, &data); writeErr != nil {
+			return nil, 0, writeErr
+		}
+		cost := key.cost() + data.Len()
+		parsed, readErr := hashfile.Read(&data)
+		if readErr != nil {
+			return nil, 0, fmt.Errorf("read node properties: %w", readErr)
+		}
+		cost += 96 * len(parsed)
+		return parsed, cost, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	cost := key.cost() + data.Len()
-	props, err := hashfile.Read(&data)
-	if cost += 96 * len(props); err == nil && cost <= cache.budget {
-		cache.put(key, props.Clone(), cost)
-	}
-	return props, err
+	return props.Clone(), nil
 }
 
 func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirEntry, error) {
@@ -110,19 +115,23 @@ func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.W
 		return root.filesystem.writeRepresentation(ctx, rep, writer)
 	}
 	key := repKey{root.filesystem.cachePrefix, *rep}
-	if data, ok := cache.get(key); ok {
-		if err := ctx.Err(); err != nil {
-			return err
+	data, err := cache.getOrLoad(ctx, key, func(loadCtx context.Context) ([]byte, int, error) {
+		buf := make([]byte, rep.ExpandedSize)
+		dst := textBuffer(buf)
+		if writeErr := root.filesystem.writeRepresentation(loadCtx, rep, &dst); writeErr != nil {
+			return nil, 0, writeErr
 		}
-		_, err := bytes.NewReader(data).WriteTo(writer)
+		return buf, key.cost() + len(buf), nil
+	})
+	if err != nil {
 		return err
 	}
-	data := make([]byte, rep.ExpandedSize)
-	dst := textBuffer(data)
-	if err := root.filesystem.writeRepresentation(ctx, rep, io.MultiWriter(writer, &dst)); err != nil {
-		return err
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("file contents canceled: %w", ctxErr)
 	}
-	cache.put(key, data, key.cost()+len(data))
+	if _, err = bytes.NewReader(data).WriteTo(writer); err != nil {
+		return fmt.Errorf("write cached file contents: %w", err)
+	}
 	return nil
 }
 
@@ -540,7 +549,16 @@ func (root *Root) GetFileDelta(ctx context.Context, source fsapi.Root, sourcePat
 	} else if source != nil {
 		pr, pw := io.Pipe()
 		reader.source = pr
-		go func() { pw.CloseWithError(source.FileContents(ctx, sourcePath, pw)) }()
+		go func() {
+			var pipeErr error
+			defer func() {
+				if recover() != nil {
+					pipeErr = errors.New("fsfs: source stream panic")
+				}
+				_ = pw.CloseWithError(pipeErr)
+			}()
+			pipeErr = source.FileContents(ctx, sourcePath, pw)
+		}()
 	}
 	reader.WindowReader = delta.NewTxDeltaStream(reader.source, dest)
 	return reader, nil
@@ -642,19 +660,17 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 	// libsvn_fs_fs/cached_data.c:2829-2833: immutable directory representation.
 	key := repKey{root.filesystem.cachePrefix, *node.Text}
 	cache := &root.filesystem.directories
-	if entries, ok := cache.get(key); ok {
-		return entries, nil
-	}
-	var data bytes.Buffer
-	if err := root.filesystem.writeRepresentation(ctx, node.Text, &data); err != nil {
-		return nil, err
-	}
-	entries, err := parseDirectoryEntries(data.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	cache.put(key, entries, key.cost()+data.Len()+160*len(entries))
-	return entries, nil
+	return cache.getOrLoad(ctx, key, func(loadCtx context.Context) (map[string]directoryEntry, int, error) {
+		var data bytes.Buffer
+		if err := root.filesystem.writeRepresentation(loadCtx, node.Text, &data); err != nil {
+			return nil, 0, err
+		}
+		entries, err := parseDirectoryEntries(data.Bytes())
+		if err != nil {
+			return nil, 0, err
+		}
+		return entries, key.cost() + data.Len() + 160*len(entries), nil
+	})
 }
 
 func parseDirectoryEntries(data []byte) (map[string]directoryEntry, error) {

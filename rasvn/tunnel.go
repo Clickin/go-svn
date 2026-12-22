@@ -1,19 +1,24 @@
 package rasvn
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/cmdsplit"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+const maxTunnelStderrBytes = 8 << 10
 
 func tunnelConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (*connection, error) {
 	tunnelName := strings.TrimPrefix(parsed.Scheme, "svn+")
@@ -21,74 +26,101 @@ func tunnelConnection(ctx context.Context, parsed *url.URL, callbacks *ra.Callba
 	if parsed.User != nil {
 		username = parsed.User.Username()
 	}
-	port := 0
-	if parsed.Port() != "" {
-		if _, err := fmt.Sscanf(parsed.Port(), "%d", &port); err != nil {
-			return nil, fmt.Errorf("%w: invalid tunnel port %q", svn.ErrRAIllegalURL, parsed.Port())
-		}
-	}
-	var stream io.ReadWriteCloser
-	var err error
-	if callbacks != nil && callbacks.Tunnel != nil {
-		stream, err = callbacks.Tunnel(ctx, tunnelName, username, port, parsed.Hostname())
-	} else {
-		stream, err = openTunnelProcess(tunnelName, parsed, callbacks)
-	}
+	port, err := parseTunnelPort(parsed.Port())
 	if err != nil {
 		return nil, err
+	}
+	var stream io.ReadWriteCloser
+	if callbacks != nil && callbacks.Tunnel != nil {
+		stream, err = callbacks.Tunnel(ctx, tunnelName, username, port, parsed.Hostname())
+		if err != nil {
+			return nil, fmt.Errorf("open custom %s tunnel: %w", tunnelName, err)
+		}
+	} else {
+		stream, err = openConfiguredTunnel(ctx, tunnelName, parsed, username, port, callbacks)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return newConnection(stream, callbacks, username, "", true), nil
 }
 
-func openTunnelProcess(tunnelName string, parsed *url.URL, callbacks *ra.Callbacks) (io.ReadWriteCloser, error) {
+func parseTunnelPort(rawPort string) (int, error) {
+	if rawPort == "" {
+		return 0, nil
+	}
+	port, err := strconv.Atoi(rawPort)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("%w: invalid tunnel port %q", svn.ErrRAIllegalURL, rawPort)
+	}
+	return port, nil
+}
+
+func openConfiguredTunnel(ctx context.Context, tunnelName string, parsed *url.URL, username string, port int, callbacks *ra.Callbacks) (io.ReadWriteCloser, error) {
 	commandLine := ""
 	if callbacks != nil && callbacks.Config != nil {
-		commandLine = callbacks.Config.Get("tunnels", tunnelName, "")
+		commandLine = strings.TrimSpace(callbacks.Config.Get("tunnels", tunnelName, ""))
 	}
 	if tunnelName == "ssh" {
-		if override := os.Getenv("SVN_SSH"); override != "" {
-			commandLine = override
+		explicitBuiltin := isBuiltinTunnelKeyword(commandLine)
+		if !explicitBuiltin {
+			if override := strings.TrimSpace(os.Getenv("SVN_SSH")); override != "" {
+				commandLine = override
+			}
 		}
-		if commandLine == "" {
-			commandLine = "ssh -q --"
+		if commandLine == "" || explicitBuiltin {
+			return openDefaultSSHTunnel(ctx, explicitBuiltin, parsed, username, port, callbacks)
 		}
+	}
+	return openTunnelProcessWithCommand(ctx, tunnelName, commandLine, parsed)
+}
+
+func isBuiltinTunnelKeyword(value string) bool {
+	return strings.EqualFold(value, "builtin") || strings.EqualFold(value, "internal")
+}
+
+func openTunnelProcessWithCommand(ctx context.Context, tunnelName, commandLine string, parsed *url.URL) (io.ReadWriteCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("tunnel canceled: %w", err)
 	}
 	commandLine, err := resolveTunnelCommand(commandLine)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrRACannotCreateTunnel, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrRACannotCreateTunnel, err)
 	}
 	if commandLine == "" {
 		return nil, fmt.Errorf("%w: undefined tunnel scheme %q", svn.ErrRACannotCreateTunnel, tunnelName)
 	}
 	arguments, err := splitCommand(commandLine)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrRACannotCreateTunnel, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrRACannotCreateTunnel, err)
 	}
 	if len(arguments) == 0 {
 		return nil, fmt.Errorf("%w: empty tunnel command", svn.ErrRACannotCreateTunnel)
 	}
 	host, err := tunnelHostInfo(parsed)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", svn.ErrRAIllegalURL, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrRAIllegalURL, err)
 	}
 	arguments = append(arguments, host, "svnserve", "-t")
-	command := exec.Command(arguments[0], arguments[1:]...)
+	command := exec.Command(arguments[0], arguments[1:]...) //nolint:gosec // user-configured [tunnels] or SVN_SSH command
+	command.WaitDelay = time.Second
 	stdin, err := command.StdinPipe()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open tunnel stdin: %w", err)
 	}
 	stdout, err := command.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
-		return nil, err
+		return nil, fmt.Errorf("open tunnel stdout: %w", err)
 	}
-	command.Stderr = os.Stderr
+	stderr := &cappedBuffer{limit: maxTunnelStderrBytes}
+	command.Stderr = stderr
 	if err := command.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
-		return nil, fmt.Errorf("%w: %v", svn.ErrRACannotCreateTunnel, err)
+		return nil, fmt.Errorf("%w: %w", svn.ErrRACannotCreateTunnel, err)
 	}
-	return &processStream{Reader: stdout, Writer: stdin, command: command}, nil
+	return &processStream{Reader: stdout, Writer: stdin, command: command, stderr: stderr}, nil
 }
 
 func tunnelHostInfo(parsed *url.URL) (string, error) {
@@ -131,55 +163,34 @@ func resolveTunnelCommand(commandLine string) (string, error) {
 }
 
 func splitCommand(command string) ([]string, error) {
-	var arguments []string
-	var current strings.Builder
-	var quote rune
-	escaped := false
-	flush := func() {
-		if current.Len() > 0 {
-			arguments = append(arguments, current.String())
-			current.Reset()
-		}
+	parts, err := cmdsplit.Split(command)
+	if err != nil {
+		return nil, fmt.Errorf("split command: %w", err)
 	}
-	for _, value := range command {
-		if escaped {
-			current.WriteRune(value)
-			escaped = false
-			continue
-		}
-		if value == '\\' && quote != '\'' {
-			escaped = true
-			continue
-		}
-		if quote != 0 {
-			if value == quote {
-				quote = 0
-			} else {
-				current.WriteRune(value)
-			}
-			continue
-		}
-		if value == '\'' || value == '"' {
-			quote = value
-			continue
-		}
-		if value == ' ' || value == '\t' || value == '\n' {
-			flush()
-			continue
-		}
-		current.WriteRune(value)
+	return parts, nil
+}
+
+type cappedBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	remaining := b.limit - b.buf.Len()
+	if remaining > 0 {
+		_, _ = b.buf.Write(p[:min(len(p), remaining)])
 	}
-	if escaped || quote != 0 {
-		return nil, fmt.Errorf("unterminated quote or escape in tunnel command")
-	}
-	flush()
-	return arguments, nil
+	return len(p), nil
 }
 
 type processStream struct {
 	io.Reader
 	io.Writer
 	command *exec.Cmd
+	stderr  *cappedBuffer
 	once    sync.Once
 	err     error
 }
@@ -193,7 +204,14 @@ func (stream *processStream) Close() error {
 			_ = closer.Close()
 		}
 		done := make(chan error, 1)
-		go func() { done <- stream.command.Wait() }()
+		go func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					done <- fmt.Errorf("tunnel wait panic")
+				}
+			}()
+			done <- stream.command.Wait()
+		}()
 		timer := time.NewTimer(time.Second)
 		defer timer.Stop()
 		select {

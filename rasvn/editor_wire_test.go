@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -352,6 +353,7 @@ type failingEditor struct {
 }
 
 func (editor *failingEditor) SetTargetRevision(context.Context, svn.Revnum) error { return editor.err }
+
 func (*failingEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, error) {
 	panic("unexpected callback")
 }
@@ -369,3 +371,64 @@ func (*closeFailingEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEdito
 }
 func (editor *closeFailingEditor) CloseEdit(context.Context) error { return editor.err }
 func (editor *closeFailingEditor) AbortEdit(context.Context) error { editor.aborts++; return nil }
+
+type panicWindowEditor struct {
+	delta.Editor
+}
+
+type panicDirEditor struct {
+	delta.DirEditor
+}
+
+type panicFileEditor struct {
+	delta.FileEditor
+}
+
+func (panicWindowEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
+func (panicWindowEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, error) {
+	return panicDirEditor{}, nil
+}
+func (panicWindowEditor) AbortEdit(context.Context) error { return nil }
+func (panicDirEditor) AddFile(context.Context, string, *delta.CopySource) (delta.FileEditor, error) {
+	return panicFileEditor{}, nil
+}
+
+func (panicFileEditor) ApplyTextDelta(context.Context, *svn.Checksum) (delta.WindowHandler, error) {
+	return delta.WindowHandlerFunc(func(*delta.Window) error {
+		panic("window handler boom")
+	}), nil
+}
+
+func TestDriveEditorRecoversTextDeltaWindowPanic(t *testing.T) {
+	var wire bytes.Buffer
+	w := NewWriter(&wire)
+	var svndiff bytes.Buffer
+	enc, err := delta.NewEncoder(&svndiff, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if writeErr := enc.WriteWindow(delta.Window{
+		TargetLength: 1,
+		Ops:          []delta.Op{{Kind: delta.OpNew, Length: 1}},
+		NewData:      []byte("a"),
+	}); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	for _, cmd := range []Item{
+		List(Word("open-root"), List(List(), String([]byte("d0")))),
+		List(Word("add-file"), List(String([]byte("f")), String([]byte("d0")), String([]byte("f0")), List())),
+		List(Word("apply-textdelta"), List(String([]byte("f0")), List())),
+		List(Word("textdelta-chunk"), List(String([]byte("f0")), String(svndiff.Bytes()))),
+		List(Word("textdelta-end"), List(String([]byte("f0")))),
+		List(Word("abort-edit"), List()),
+	} {
+		if writeErr := w.write(cmd); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+	var reply bytes.Buffer
+	err = DriveEditor(t.Context(), NewReader(&wire), NewWriter(&reply), panicWindowEditor{}, false)
+	if err == nil || !strings.Contains(err.Error(), "textdelta handler panic") {
+		t.Fatalf("DriveEditor error = %v, want textdelta handler panic", err)
+	}
+}

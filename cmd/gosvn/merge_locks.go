@@ -16,6 +16,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/cmdsplit"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -181,7 +182,7 @@ func (cmd *command) importPath(ctx context.Context, args []string) error {
 	if flags.NArg() != 2 {
 		return errors.New("import requires local source and repository URL")
 	}
-	logMessage, err := cmd.logMessage()
+	logMessage, err := cmd.logMessage(ctx)
 	if err != nil {
 		return err
 	}
@@ -643,7 +644,10 @@ func (cmd *command) externalConflictTool(c *client.ConflictDescription, mode str
 		tool = os.Getenv("SVN_MERGE")
 		args = []string{c.BasePath, c.TheirsPath, c.MinePath, c.Path, c.Path}
 	}
-	parts := strings.Fields(tool)
+	parts, err := cmdsplit.Split(tool)
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("%w: %w", svn.ErrExternalProgram, err)
+	}
 	if len(parts) == 0 {
 		return nil, nil, false, fmt.Errorf("%w", svn.NewError(svn.ErrExternalProgram, "No external conflict tool configured"))
 	}

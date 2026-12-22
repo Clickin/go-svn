@@ -55,7 +55,7 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 	}
 	seen := map[string]bool{}
 	for _, src := range sources {
-		raw, peg, err := splitPegTarget(src)
+		raw, peg, err := SplitPegTarget(src)
 		if err != nil {
 			return nil, err
 		}

@@ -29,6 +29,9 @@ format-check:
 		unformatted="$$(printf '%s\n' "$$files" | xargs $(GOFMT) -l)"; \
 		if [ -n "$$unformatted" ]; then printf 'unformatted files:\n%s\n' "$$unformatted"; exit 1; fi; \
 	fi
+	@if command -v golangci-lint >/dev/null 2>&1; then \
+		CGO_ENABLED=0 golangci-lint fmt --diff; \
+	fi
 
 lint: vet golangci-lint
 	@command -v staticcheck >/dev/null 2>&1 || { echo 'staticcheck is required for make lint'; exit 1; }
