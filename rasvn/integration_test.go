@@ -51,7 +51,7 @@ func TestReadSessionAgainstSvnserve(t *testing.T) {
 	server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{})
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	session, corrected, err := ra.Open(ctx, server.URL, nil)
 	if err != nil {
@@ -202,7 +202,7 @@ func TestReadSessionAgainstSvnserve(t *testing.T) {
 	}
 	conformance.Run(t, conformance.Fixture{
 		Open: func(t *testing.T) ra.Session {
-			opened, _, err := ra.Open(context.Background(), server.URL, nil)
+			opened, _, err := ra.Open(t.Context(), server.URL, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -216,7 +216,7 @@ func TestReadSessionAgainstSvnserve(t *testing.T) {
 
 func mustUUID(t *testing.T, session ra.Session) string {
 	t.Helper()
-	uuid, err := session.UUID(context.Background())
+	uuid, err := session.UUID(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestMergeinfoAndInheritedPropsAgainstSvnserve(t *testing.T) {
 			}
 			server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{})
 			defer server.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			session, _, err := ra.Open(ctx, server.URL, nil)
 			if err != nil {
@@ -296,7 +296,7 @@ func TestReadSessionThroughTunnel(t *testing.T) {
 	}
 	tunnel := servers.TunnelScript(t, repository)
 	t.Setenv("SVN_SSH", tunnel)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	session, _, err := ra.Open(ctx, "svn+ssh://example.invalid/", nil)
 	if err != nil {
@@ -327,7 +327,7 @@ func TestAuthenticatedReadSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	parsed.User = url.UserPassword(server.Username, server.Password)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	session, _, err := ra.Open(ctx, parsed.String(), nil)
 	if err != nil {
@@ -357,7 +357,7 @@ func TestWriteSessionAgainstSvnserve(t *testing.T) {
 		t.Fatal(err)
 	}
 	parsed.User = url.UserPassword(server.Username, server.Password)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	session, _, err := ra.Open(ctx, parsed.String(), nil)
 	if err != nil {
@@ -479,7 +479,7 @@ func TestWriteConformanceAgainstSvnserve(t *testing.T) {
 	parsed.User = url.UserPassword(server.Username, server.Password)
 	conformance.RunWrites(t, conformance.WriteFixture{
 		Open: func(t *testing.T) ra.Session {
-			session, _, err := ra.Open(context.Background(), parsed.String(), nil)
+			session, _, err := ra.Open(t.Context(), parsed.String(), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -512,7 +512,7 @@ func TestUpdateAndReplayAgainstSvnserve(t *testing.T) {
 	server := servers.StartSvnserve(t, repository, servers.SvnserveOptions{})
 	defer server.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	session, _, err := ra.Open(ctx, server.URL, nil)
 	if err != nil {

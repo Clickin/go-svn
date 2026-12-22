@@ -3,7 +3,7 @@ package rasvn
 import (
 	"context"
 	"errors"
-	"sort"
+	"slices"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -149,7 +149,7 @@ func sortedRevisionPaths(values map[string]svn.Revnum) []string {
 	for path := range values {
 		paths = append(paths, path)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	return paths
 }
 
@@ -158,6 +158,6 @@ func sortedStringPaths(values map[string]string) []string {
 	for path := range values {
 		paths = append(paths, path)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	return paths
 }

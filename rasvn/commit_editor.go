@@ -3,8 +3,7 @@ package rasvn
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sort"
+	"slices"
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -33,10 +32,10 @@ func (session *Session) startCommit(ctx context.Context, revprops svn.Props, loc
 	logMessage, hasLogMessage := revprops["svn:log"]
 	if !hasCommitRevprops {
 		if !hasLogMessage {
-			return nil, fmt.Errorf("%w: a log message is required by this server", svn.ErrBadPropertyValue)
+			return nil, svn.NewError(svn.ErrBadPropertyValue, "a log message is required by this server")
 		}
 		if len(revprops) > 1 {
-			return nil, fmt.Errorf("%w: server does not support commit revision properties", svn.ErrRANotImplemented)
+			return nil, svn.NewError(svn.ErrRANotImplemented, "server does not support commit revision properties")
 		}
 	}
 	props := cloneProps(revprops)
@@ -100,7 +99,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) (resultErr error) {
 	editor.mu.Lock()
 	defer editor.mu.Unlock()
 	if editor.done {
-		return fmt.Errorf("%w: commit editor is already complete", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "commit editor is already complete")
 	}
 	editor.done = true
 	unlocked := false
@@ -254,7 +253,7 @@ func propertyItems(props svn.Props) Item {
 	for name := range props {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	items := make([]Item, 0, len(names))
 	for _, name := range names {
 		items = append(items, List(String([]byte(name)), String(props[name])))
@@ -267,7 +266,7 @@ func lockTokenItems(tokens map[string]string) Item {
 	for path := range tokens {
 		paths = append(paths, path)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	items := make([]Item, 0, len(paths))
 	for _, path := range paths {
 		items = append(items, List(String([]byte(path)), String([]byte(tokens[path]))))

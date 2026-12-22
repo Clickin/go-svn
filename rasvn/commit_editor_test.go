@@ -37,7 +37,7 @@ func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 	}()
 
 	var info *ra.CommitInfo
-	editor, err := session.GetCommitEditor(context.Background(), svn.Props{
+	editor, err := session.GetCommitEditor(t.Context(), svn.Props{
 		"svn:log": []byte("add a"), "custom:ticket": []byte("42"),
 	}, map[string]string{"locked": "token"}, true, func(committed *ra.CommitInfo) error {
 		info = committed
@@ -46,15 +46,15 @@ func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := editor.OpenRoot(context.Background(), 1)
+	root, err := editor.OpenRoot(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	file, err := root.AddFile(context.Background(), "a", nil)
+	file, err := root.AddFile(t.Context(), "a", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	windows, err := file.ApplyTextDelta(context.Background(), nil)
+	windows, err := file.ApplyTextDelta(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,13 +69,13 @@ func TestCommitEditorStreamsDeltaAndCommitInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	checksum := svn.Sum(svn.ChecksumMD5, content)
-	if err := file.Close(context.Background(), &checksum); err != nil {
+	if err := file.Close(t.Context(), &checksum); err != nil {
 		t.Fatal(err)
 	}
-	if err := root.Close(context.Background()); err != nil {
+	if err := root.Close(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	closeErr := editor.CloseEdit(context.Background())
+	closeErr := editor.CloseEdit(t.Context())
 	serverErr := <-serverDone
 	if closeErr != nil || serverErr != nil {
 		t.Fatalf("close error=%v server error=%v", closeErr, serverErr)
@@ -233,14 +233,14 @@ func TestCommitEditorEarlyErrorSendsAbort(t *testing.T) {
 		}
 		done <- nil
 	}()
-	editor, err := session.GetCommitEditor(context.Background(), svn.Props{"svn:log": []byte("fail")}, nil, false, nil)
+	editor, err := session.GetCommitEditor(t.Context(), svn.Props{"svn:log": []byte("fail")}, nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := editor.OpenRoot(context.Background(), 1); err != nil {
+	if _, err := editor.OpenRoot(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := editor.CloseEdit(context.Background()); !errors.Is(err, svn.ErrReposHookFailure) {
+	if err := editor.CloseEdit(t.Context()); !errors.Is(err, svn.ErrReposHookFailure) {
 		t.Fatalf("close error=%v", err)
 	}
 	if err := <-done; err != nil {
@@ -288,14 +288,14 @@ func TestCommitAbortReleasesConnection(t *testing.T) {
 		}
 		done <- writeTestItem(writer, response("success", Number(7)))
 	}()
-	editor, err := session.GetCommitEditor(context.Background(), svn.Props{"svn:log": []byte("abort")}, nil, false, nil)
+	editor, err := session.GetCommitEditor(t.Context(), svn.Props{"svn:log": []byte("abort")}, nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := editor.AbortEdit(context.Background()); err != nil {
+	if err := editor.AbortEdit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if revision, err := session.LatestRevision(context.Background()); err != nil || revision != 7 {
+	if revision, err := session.LatestRevision(t.Context()); err != nil || revision != 7 {
 		t.Fatalf("revision=%d error=%v", revision, err)
 	}
 	if err := <-done; err != nil {

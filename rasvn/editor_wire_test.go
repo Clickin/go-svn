@@ -53,7 +53,7 @@ func TestEditorCallbackFailureDrainsThroughAbort(t *testing.T) {
 		}
 		serverDone <- nil
 	}()
-	if err := conn.driveEditor(context.Background(), editor, false); !errors.Is(err, want) {
+	if err := conn.driveEditor(t.Context(), editor, false); !errors.Is(err, want) {
 		t.Fatalf("drive error = %v", err)
 	}
 	clientStream.Close()
@@ -90,7 +90,7 @@ func TestCloseEditFailureDoesNotWaitForAbort(t *testing.T) {
 		}
 		serverDone <- nil
 	}()
-	if err := conn.driveEditor(context.Background(), editor, false); !errors.Is(err, want) {
+	if err := conn.driveEditor(t.Context(), editor, false); !errors.Is(err, want) {
 		t.Fatalf("drive error = %v", err)
 	}
 	if editor.aborts != 1 {
@@ -168,10 +168,10 @@ func TestReportCallbackFailureConsumesOuterResponse(t *testing.T) {
 
 	conn.mu.Lock()
 	reporter := &reporter{conn: conn, editor: &failingEditor{err: want}}
-	if err := reporter.FinishReport(context.Background()); !errors.Is(err, want) {
+	if err := reporter.FinishReport(t.Context()); !errors.Is(err, want) {
 		t.Fatalf("finish report error = %v", err)
 	}
-	items, err := conn.command(context.Background(), "get-latest-rev")
+	items, err := conn.command(t.Context(), "get-latest-rev")
 	if err != nil || len(items) != 1 || items[0].Number != 8 {
 		t.Fatalf("next command items=%v error=%v", items, err)
 	}
@@ -237,7 +237,7 @@ func TestReportRecurseMatchesLegacyDepthSemantics(t *testing.T) {
 
 func TestListRequiresCapability(t *testing.T) {
 	session := &Session{capabilities: map[string]bool{}}
-	err := session.List(context.Background(), "", 1, nil, svn.DepthInfinity, svn.DirentAll, func(string, *svn.Dirent) error { return nil })
+	err := session.List(t.Context(), "", 1, nil, svn.DepthInfinity, svn.DirentAll, func(string, *svn.Dirent) error { return nil })
 	if !errors.Is(err, svn.ErrUnsupportedFeature) {
 		t.Fatalf("list error = %v", err)
 	}
@@ -257,10 +257,10 @@ func TestDecodeWrapperOnlyFailure(t *testing.T) {
 
 func TestReporterRejectsInvalidRevision(t *testing.T) {
 	reporter := &reporter{}
-	if err := reporter.SetPath(context.Background(), "", svn.InvalidRevnum, svn.DepthInfinity, false, ""); !errors.Is(err, svn.ErrIncorrectParams) {
+	if err := reporter.SetPath(t.Context(), "", svn.InvalidRevnum, svn.DepthInfinity, false, ""); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("set path error=%v", err)
 	}
-	if err := reporter.LinkPath(context.Background(), "", "svn://example.invalid", svn.InvalidRevnum, svn.DepthInfinity, false, ""); !errors.Is(err, svn.ErrIncorrectParams) {
+	if err := reporter.LinkPath(t.Context(), "", "svn://example.invalid", svn.InvalidRevnum, svn.DepthInfinity, false, ""); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("link path error=%v", err)
 	}
 }
@@ -297,7 +297,7 @@ func TestFileRevisionDeltaDrainsWithoutConsumer(t *testing.T) {
 		if handler != nil {
 			first = []byte("SVN\x00")
 		}
-		if err := (&Session{conn: conn}).streamFileRevisionDelta(context.Background(), ra.FileRevision{}, first, handler); err != nil {
+		if err := (&Session{conn: conn}).streamFileRevisionDelta(t.Context(), ra.FileRevision{}, first, handler); err != nil {
 			t.Fatalf("handler nil=%v: %v", handler == nil, err)
 		}
 		item, err := conn.reader.Decode()
@@ -322,7 +322,7 @@ func TestServerAbortClosesActiveDeltas(t *testing.T) {
 		files:  make(map[string]delta.FileEditor),
 		deltas: map[string]*deltaStream{"token": {writer: writer, done: done}},
 	}
-	finished, err := driver.dispatch(context.Background(), "abort-edit", nil)
+	finished, err := driver.dispatch(t.Context(), "abort-edit", nil)
 	if err != nil || !finished || len(driver.deltas) != 0 {
 		t.Fatalf("finished=%v deltas=%d error=%v", finished, len(driver.deltas), err)
 	}

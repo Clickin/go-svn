@@ -1,6 +1,7 @@
 package rasvn
 
 import (
+	"cmp"
 	"context"
 	"crypto/md5"
 	"encoding/hex"
@@ -8,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
@@ -79,7 +80,7 @@ func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	current, currentErr := url.Parse(session.url)
 	if err != nil || currentErr != nil || parsed.Scheme != current.Scheme || parsed.Host == "" || parsed.Host != current.Host {
-		return fmt.Errorf("%w: %q", svn.ErrRAIllegalURL, rawURL)
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
 	}
 	if _, err := session.conn.command(ctx, "reparent", String([]byte(rawURL))); err != nil {
 		return err
@@ -124,7 +125,11 @@ func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.
 	return parseItemRevnum(items[0])
 }
 
+// RevProps returns all revision properties for a valid revision number.
 func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
+	if !revision.IsValid() {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid revision")
+	}
 	items, err := session.conn.command(ctx, "rev-proplist", Number(uint64(revision)))
 	if err != nil {
 		return nil, err
@@ -135,7 +140,11 @@ func (session *Session) RevProps(ctx context.Context, revision svn.Revnum) (svn.
 	return parseProps(items[0].List)
 }
 
+// RevProp returns one revision property for a valid revision number.
 func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name string) ([]byte, bool, error) {
+	if !revision.IsValid() {
+		return nil, false, svn.NewError(svn.ErrIncorrectParams, "invalid revision")
+	}
 	items, err := session.conn.command(ctx, "rev-prop", Number(uint64(revision)), String([]byte(name)))
 	if err != nil {
 		return nil, false, err
@@ -248,7 +257,7 @@ func (session *Session) GetFile(ctx context.Context, path string, revision svn.R
 			return err
 		}
 		if expectedChecksum != "" && !equalHex(expectedChecksum, checksum.Sum(nil)) {
-			return fmt.Errorf("%w: expected MD5 %s, got %x", svn.ErrChecksumMismatch, expectedChecksum, checksum.Sum(nil))
+			return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("expected MD5 %s, got %x", expectedChecksum, checksum.Sum(nil)))
 		}
 		return nil
 	}, String([]byte(path)), optionalRevision(revision), Word(boolWord(wantProps)), Word(boolWord(wantContents)))
@@ -301,7 +310,7 @@ func (session *Session) GetDir(ctx context.Context, path string, revision svn.Re
 	if err != nil {
 		return nil, svn.InvalidRevnum, nil, err
 	}
-	sort.Slice(entries, func(left, right int) bool { return entries[left].Path < entries[right].Path })
+	slices.SortFunc(entries, func(left, right svn.Dirent) int { return cmp.Compare(left.Path, right.Path) })
 	return entries, dirRev, props, nil
 }
 
@@ -394,7 +403,7 @@ func (session *Session) GetInheritedProps(ctx context.Context, path string, revi
 
 func (session *Session) List(ctx context.Context, path string, revision svn.Revnum, patterns []string, depth svn.Depth, fields svn.DirentFields, handler func(string, *svn.Dirent) error) error {
 	if !session.capabilities[string(ra.CapabilityList)] {
-		return fmt.Errorf("%w: server does not support list", svn.ErrUnsupportedFeature)
+		return svn.NewError(svn.ErrUnsupportedFeature, "server does not support list")
 	}
 	patternItems := make([]Item, 0, len(patterns))
 	for _, pattern := range patterns {
@@ -987,7 +996,7 @@ func parseLock(items []Item) (*svn.Lock, error) {
 
 func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	if !revision.IsValid() || name == "" {
-		return fmt.Errorf("%w: invalid revision property change", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid revision property change")
 	}
 	if session.capabilities[string(ra.CapabilityAtomicRevprops)] {
 		old := []Item{Word(boolWord(dontCare))}
@@ -998,7 +1007,7 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 		return err
 	}
 	if !dontCare {
-		return fmt.Errorf("%w: server does not support atomic revision property changes", svn.ErrRANotImplemented)
+		return svn.NewError(svn.ErrRANotImplemented, "server does not support atomic revision property changes")
 	}
 	parameters := []Item{Number(uint64(revision)), String([]byte(name))}
 	if value != nil {
@@ -1100,7 +1109,7 @@ func (session *Session) Replay(ctx context.Context, revision, lowWaterMark svn.R
 
 func (session *Session) ReplayRange(ctx context.Context, start, end, lowWaterMark svn.Revnum, sendDeltas bool, startRevision func(svn.Revnum, svn.Props) (delta.Editor, error), finishRevision func(svn.Revnum, svn.Props, delta.Editor) error) error {
 	if !start.IsValid() || end < start || !lowWaterMark.IsValid() || startRevision == nil || finishRevision == nil {
-		return fmt.Errorf("%w: invalid replay range", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid replay range")
 	}
 	return session.conn.streamCommand(ctx, "replay-range", func() error {
 		for revision := start; ; revision++ {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -136,26 +137,32 @@ func (decoder *Decoder) decode(first byte, depth int) (Item, error) {
 }
 
 func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
-	digits := []byte{first}
+	number := uint64(first - '0')
+	digits := 1
 	for {
 		value, err := decoder.reader.ReadByte()
 		if err != nil {
 			return Item{}, malformedCause(err, "unterminated number")
 		}
 		if value >= '0' && value <= '9' {
-			if len(digits) == 20 {
+			if digits == 20 {
 				return Item{}, malformed("number is larger than maximum")
 			}
-			digits = append(digits, value)
+			digit := uint64(value - '0')
+			if number > (math.MaxUint64-digit)/10 {
+				return Item{}, malformed("number is larger than maximum")
+			}
+			number = number*10 + digit
+			digits++
 			continue
 		}
-		number, err := strconv.ParseUint(string(digits), 10, 64)
-		if err != nil {
-			return Item{}, malformed("number is larger than maximum")
-		}
 		if value == ':' {
-			if decoder.limited != nil && number > uint64(decoder.limited.N+int64(decoder.reader.Buffered())) {
-				return Item{}, svn.ErrRASvnRequestSize
+			// Guard against signed-to-unsigned wrap when Buffered() exceeds limit.
+			if decoder.limited != nil {
+				avail := decoder.limited.N + int64(decoder.reader.Buffered())
+				if avail < 0 || number > uint64(avail) {
+					return Item{}, svn.ErrRASvnRequestSize
+				}
 			}
 			if number > MaxStringLength {
 				return Item{}, malformed("string length %d exceeds limit %d", number, MaxStringLength)
@@ -168,10 +175,12 @@ func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
 			}
 			// marshal.c: read_string grows only as payload arrives.
 			const chunk = 1 << 20
-			data := make([]byte, 0, min(int(number), chunk))
-			for len(data) < int(number) {
+			target := int(number)
+			data := make([]byte, 0, min(target, chunk))
+			for len(data) < target {
 				start := len(data)
-				data = append(data, make([]byte, min(int(number)-start, chunk))...)
+				step := min(target-start, chunk)
+				data = slices.Grow(data, step)[:start+step]
 				if _, err := io.ReadFull(decoder.reader, data[start:]); err != nil {
 					return Item{}, malformedCause(err, "short string")
 				}
@@ -189,23 +198,26 @@ func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
 }
 
 func (decoder *Decoder) decodeWord(first byte) (Item, error) {
-	word := []byte{first}
+	var buf [maxWordLength]byte
+	buf[0] = first
+	length := 1
 	for {
 		value, err := decoder.reader.ReadByte()
 		if err != nil {
 			return Item{}, malformedCause(err, "unterminated word")
 		}
 		if isAlpha(value) || value >= '0' && value <= '9' || value == '-' {
-			if len(word) == maxWordLength {
+			if length == maxWordLength {
 				return Item{}, malformed("word is too long")
 			}
-			word = append(word, value)
+			buf[length] = value
+			length++
 			continue
 		}
 		if !isWhitespace(value) {
 			return Item{}, malformed("word is not followed by whitespace")
 		}
-		return Word(string(word)), nil
+		return Word(string(buf[:length])), nil
 	}
 }
 

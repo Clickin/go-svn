@@ -56,7 +56,7 @@ func (editor *wireEditor) send(ctx context.Context, command string, parameters .
 		if command == "abort-edit" {
 			return nil
 		}
-		return fmt.Errorf("%w: commit editor is already complete", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "commit editor is already complete")
 	}
 	if editor.pending != nil {
 		if err := editor.pending(); err != nil {

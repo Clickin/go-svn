@@ -37,7 +37,7 @@ func TestApacheAuthRealm(t *testing.T) {
 	if err := cmd.Run(); err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	provider := auth.NewDiskProvider(filepath.Join(config, "auth"))
 	realm := "<svn://" + server.Address + "> " + opts.Realm
 	// Some Apache builds disable plaintext storage and write only the username.

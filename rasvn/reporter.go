@@ -3,7 +3,6 @@ package rasvn
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -20,7 +19,7 @@ type reporter struct {
 
 func (session *Session) startReport(ctx context.Context, command string, editor delta.Editor, parameters ...Item) (_ ra.Reporter, resultErr error) {
 	if editor == nil {
-		return nil, fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil editor")
 	}
 	conn := session.conn
 	conn.mu.Lock()
@@ -46,14 +45,14 @@ func (session *Session) startReport(ctx context.Context, command string, editor 
 
 func (reporter *reporter) SetPath(ctx context.Context, path string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
 	if !revision.IsValid() {
-		return fmt.Errorf("%w: invalid report revision", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid report revision")
 	}
 	return reporter.send(ctx, "set-path", String([]byte(path)), Number(uint64(revision)), Word(boolWord(startEmpty)), optionalString(lockToken), Word(depth.String()))
 }
 
 func (reporter *reporter) LinkPath(ctx context.Context, path, url string, revision svn.Revnum, depth svn.Depth, startEmpty bool, lockToken string) error {
 	if !revision.IsValid() {
-		return fmt.Errorf("%w: invalid report revision", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "invalid report revision")
 	}
 	return reporter.send(ctx, "link-path", String([]byte(path)), String([]byte(url)), Number(uint64(revision)), Word(boolWord(startEmpty)), optionalString(lockToken), Word(depth.String()))
 }
@@ -66,7 +65,7 @@ func (reporter *reporter) FinishReport(ctx context.Context) (resultErr error) {
 	reporter.mu.Lock()
 	defer reporter.mu.Unlock()
 	if reporter.done {
-		return fmt.Errorf("%w: report is already complete", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "report is already complete")
 	}
 	reporter.done = true
 	defer reporter.conn.mu.Unlock()
@@ -115,7 +114,7 @@ func (reporter *reporter) send(ctx context.Context, command string, parameters .
 	reporter.mu.Lock()
 	defer reporter.mu.Unlock()
 	if reporter.done {
-		return fmt.Errorf("%w: report is already complete", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "report is already complete")
 	}
 	defer func() { resultErr = normalizeContextError(ctx, resultErr) }()
 	stop, err := reporter.conn.interruptOnCancel(ctx)

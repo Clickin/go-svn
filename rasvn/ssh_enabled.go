@@ -85,7 +85,7 @@ func dialSSHTunnel(ctx context.Context, host string, port int, username, urlPass
 	methods, state, cleanupAgent := buildSSHAuthMethods(ctx, realm, sshUser, urlPassword, hasURLPassword, options)
 	defer cleanupAgent()
 	if len(methods) == 0 {
-		return nil, fmt.Errorf("%w: no SSH authentication methods available for %s", svn.ErrRANotAuthorized, realm)
+		return nil, svn.NewError(svn.ErrRANotAuthorized, fmt.Sprintf("no SSH authentication methods available for %s", realm))
 	}
 	dialFn := options.DialContext
 	if dialFn == nil {
@@ -118,7 +118,7 @@ func startSSHSession(ctx context.Context, rawConn net.Conn, address string, clie
 	session, err := client.NewSession()
 	if err != nil {
 		_ = client.Close()
-		return nil, fmt.Errorf("%w: open SSH session: %w", svn.ErrRACannotCreateTunnel, err)
+		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "open SSH session", err)
 	}
 	return startSSHCommand(session, client, options.RemoteCommand)
 }
@@ -131,14 +131,14 @@ func startSSHCommand(session *ssh.Session, client *ssh.Client, remoteCommand str
 	if err != nil {
 		_ = session.Close()
 		_ = client.Close()
-		return nil, fmt.Errorf("%w: open SSH stdin: %w", svn.ErrRACannotCreateTunnel, err)
+		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "open SSH stdin", err)
 	}
 	stdout, err := session.StdoutPipe()
 	if err != nil {
 		_ = stdin.Close()
 		_ = session.Close()
 		_ = client.Close()
-		return nil, fmt.Errorf("%w: open SSH stdout: %w", svn.ErrRACannotCreateTunnel, err)
+		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "open SSH stdout", err)
 	}
 	stderr := &cappedBuffer{limit: maxTunnelStderrBytes}
 	session.Stderr = stderr
@@ -146,20 +146,20 @@ func startSSHCommand(session *ssh.Session, client *ssh.Client, remoteCommand str
 		_ = stdin.Close()
 		_ = session.Close()
 		_ = client.Close()
-		return nil, fmt.Errorf("%w: start remote %q: %w", svn.ErrRACannotCreateTunnel, remoteCommand, err)
+		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, fmt.Sprintf("start remote %q", remoteCommand), err)
 	}
 	return &sshStream{Reader: stdout, stdin: stdin, session: session, client: client, stderr: stderr}, nil
 }
 
 func resolveSSHTarget(host string, port int) (string, string, error) {
 	if host == "" {
-		return "", "", fmt.Errorf("%w: empty SSH host", svn.ErrRAIllegalURL)
+		return "", "", svn.NewError(svn.ErrRAIllegalURL, "empty SSH host")
 	}
 	if port == 0 {
 		port = defaultSSHPort
 	}
 	if port < 1 || port > 65535 {
-		return "", "", fmt.Errorf("%w: invalid SSH port %d", svn.ErrRAIllegalURL, port)
+		return "", "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid SSH port %d", port))
 	}
 	address := net.JoinHostPort(host, strconv.Itoa(port))
 	return address, "<svn+ssh://" + address + ">", nil
@@ -180,7 +180,7 @@ func resolveSSHUsername(ctx context.Context, host, realm, explicit string, callb
 	if current, err := user.Current(); err == nil && current.Username != "" {
 		return current.Username, nil
 	}
-	return "", fmt.Errorf("%w: unable to determine SSH username for %s", svn.ErrAuthnNoProvider, realm)
+	return "", svn.NewError(svn.ErrAuthnNoProvider, fmt.Sprintf("unable to determine SSH username for %s", realm))
 }
 
 func resolveCallbackUsername(ctx context.Context, host, realm string, callbacks *ra.Callbacks) string {
@@ -213,7 +213,7 @@ func buildHostKeyCallback(ctx context.Context, realm string, options SSHTunnelOp
 		var err error
 		khCallback, err = knownhosts.New(files...)
 		if err != nil {
-			return nil, fmt.Errorf("%w: parse known_hosts: %w", svn.ErrRACannotCreateTunnel, err)
+			return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "parse known_hosts", err)
 		}
 	}
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
@@ -229,11 +229,11 @@ func verifySSHHostKey(ctx context.Context, khCallback ssh.HostKeyCallback, realm
 		}
 		var revokedErr *knownhosts.RevokedError
 		if errors.As(err, &revokedErr) {
-			return fmt.Errorf("%w: SSH host key revoked for %s: %w", svn.ErrRANotAuthorized, hostname, err)
+			return svn.Wrap(svn.ErrRANotAuthorized, fmt.Sprintf("SSH host key revoked for %s", hostname), err)
 		}
 		var keyErr *knownhosts.KeyError
 		if !errors.As(err, &keyErr) || len(keyErr.Want) > 0 {
-			return fmt.Errorf("%w: SSH host key mismatch for %s: %w", svn.ErrRANotAuthorized, hostname, err)
+			return svn.Wrap(svn.ErrRANotAuthorized, fmt.Sprintf("SSH host key mismatch for %s", hostname), err)
 		}
 	}
 	return verifyUnknownHostKey(ctx, realm, key, callbacks)
@@ -242,7 +242,7 @@ func verifySSHHostKey(ctx context.Context, khCallback ssh.HostKeyCallback, realm
 func verifyUnknownHostKey(ctx context.Context, realm string, key ssh.PublicKey, callbacks *ra.Callbacks) error {
 	fingerprint := ssh.FingerprintSHA256(key)
 	if callbacks == nil {
-		return fmt.Errorf("%w: unknown SSH host key for %s (%s)", svn.ErrRANotAuthorized, realm, fingerprint)
+		return svn.NewError(svn.ErrRANotAuthorized, fmt.Sprintf("unknown SSH host key for %s (%s)", realm, fingerprint))
 	}
 	encoded := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
 	matched, err := checkCachedSSHHostKey(ctx, realm, encoded, &callbacks.Auth)
@@ -251,14 +251,14 @@ func verifyUnknownHostKey(ctx context.Context, realm string, key ssh.PublicKey, 
 	}
 	prompt := callbacks.Auth.Prompt.SSHServerTrust
 	if prompt == nil {
-		return fmt.Errorf("%w: unknown SSH host key for %s (%s)", svn.ErrRANotAuthorized, realm, fingerprint)
+		return svn.NewError(svn.ErrRANotAuthorized, fmt.Sprintf("unknown SSH host key for %s (%s)", realm, fingerprint))
 	}
 	creds, promptErr := prompt(ctx, realm, key.Type(), fingerprint, encoded, !callbacks.Auth.NoAuthCache)
 	if promptErr != nil || creds == nil {
 		if promptErr != nil {
-			return fmt.Errorf("%w: SSH host key rejected for %s: %w", svn.ErrRANotAuthorized, realm, promptErr)
+			return svn.Wrap(svn.ErrRANotAuthorized, fmt.Sprintf("SSH host key rejected for %s", realm), promptErr)
 		}
-		return fmt.Errorf("%w: SSH host key rejected for %s", svn.ErrRANotAuthorized, realm)
+		return svn.NewError(svn.ErrRANotAuthorized, fmt.Sprintf("SSH host key rejected for %s", realm))
 	}
 	creds.Kind = auth.SSHServerTrust
 	creds.Realm = realm
@@ -283,7 +283,7 @@ func checkCachedSSHHostKey(ctx context.Context, realm, encoded string, baton *au
 		if subtle.ConstantTimeCompare([]byte(cached), []byte(encoded)) == 1 {
 			return true, nil
 		}
-		return false, fmt.Errorf("%w: cached SSH host key mismatch for %s", svn.ErrRANotAuthorized, realm)
+		return false, svn.NewError(svn.ErrRANotAuthorized, fmt.Sprintf("cached SSH host key mismatch for %s", realm))
 	}
 	return false, nil
 }
@@ -470,12 +470,12 @@ func normalizeSSHConnectError(ctx context.Context, err error) error {
 		return fmt.Errorf("ssh tunnel canceled: %w", ctxErr)
 	}
 	if strings.Contains(err.Error(), "unable to authenticate") {
-		return fmt.Errorf("%w: %w", svn.ErrRANotAuthorized, err)
+		return svn.Wrap(svn.ErrRANotAuthorized, "", err)
 	}
 	if errors.Is(err, svn.ErrRANotAuthorized) || errors.Is(err, svn.ErrRAIllegalURL) {
 		return err
 	}
-	return fmt.Errorf("%w: %w", svn.ErrRACannotCreateTunnel, err)
+	return svn.Wrap(svn.ErrRACannotCreateTunnel, "", err)
 }
 
 type sshStream struct {

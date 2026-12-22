@@ -77,7 +77,7 @@ func TestAnonymousHandshake(t *testing.T) {
 	}()
 
 	conn := newConnection(clientStream, &ra.Callbacks{}, "", "", false)
-	info, err := conn.handshake(context.Background(), "svn://host/repo/trunk")
+	info, err := conn.handshake(t.Context(), "svn://host/repo/trunk")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestCRAMMD5RFC2195Vector(t *testing.T) {
 		serverDone <- writeTestItem(writer, List(Word("success"), List()))
 	}()
 	conn := newConnection(clientStream, &ra.Callbacks{}, "tim", "tanstaaftanstaaf", false)
-	if err := conn.runSASL(context.Background(), []string{"CRAM-MD5"}, "realm"); err != nil {
+	if err := conn.runSASL(t.Context(), []string{"CRAM-MD5"}, "realm"); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-serverDone; err != nil {
@@ -262,7 +262,7 @@ func TestCRAMMD5RetriesNextCredential(t *testing.T) {
 		return &auth.Credentials{Username: "user", Password: "correct"}, nil
 	}}}}
 	conn := newConnection(clientStream, callbacks, "user", "wrong", false)
-	if err := conn.runSASL(context.Background(), []string{"CRAM-MD5"}, "realm"); err != nil {
+	if err := conn.runSASL(t.Context(), []string{"CRAM-MD5"}, "realm"); err != nil {
 		t.Fatal(err)
 	}
 	if prompted != 1 {
@@ -288,7 +288,7 @@ func TestSASLReturnsCredentialProviderError(t *testing.T) {
 		return nil, context.Canceled
 	}}}}
 	conn := newConnection(clientStream, callbacks, "user", "wrong", false)
-	if err := conn.runSASL(context.Background(), []string{"CRAM-MD5"}, "realm"); !errors.Is(err, context.Canceled) {
+	if err := conn.runSASL(t.Context(), []string{"CRAM-MD5"}, "realm"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("SASL error = %v", err)
 	}
 }
@@ -297,7 +297,7 @@ func TestHandshakeCancellationInterruptsRead(t *testing.T) {
 	clientStream, serverStream := net.Pipe()
 	defer serverStream.Close()
 	conn := newConnection(clientStream, &ra.Callbacks{}, "", "", false)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	_, err := conn.handshake(ctx, "svn://host/repo")
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -310,7 +310,7 @@ func TestCanceledReadsDoNotLeakGoroutines(t *testing.T) {
 	for range 20 {
 		clientStream, serverStream := net.Pipe()
 		conn := newConnection(clientStream, &ra.Callbacks{}, "", "", false)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
 		_, err := conn.handshake(ctx, "svn://host/repo")
 		cancel()
 		clientStream.Close()

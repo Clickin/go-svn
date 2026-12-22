@@ -1,7 +1,6 @@
 package rasvn
 
 import (
-	"context"
 	"errors"
 	"net"
 	"reflect"
@@ -34,7 +33,7 @@ func TestChangeRevProp2Wire(t *testing.T) {
 		}
 		done <- writeTestItem(writer, response("success"))
 	}()
-	if err := session.ChangeRevProp(context.Background(), 3, "custom:p", []byte("new"), []byte("old"), false); err != nil {
+	if err := session.ChangeRevProp(t.Context(), 3, "custom:p", []byte("new"), []byte("old"), false); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
@@ -66,7 +65,7 @@ func TestChangeRevProp2ExpectedAbsentWire(t *testing.T) {
 		}
 		done <- writeTestItem(writer, response("success"))
 	}()
-	if err := session.ChangeRevProp(context.Background(), 3, "custom:p", []byte("new"), nil, false); err != nil {
+	if err := session.ChangeRevProp(t.Context(), 3, "custom:p", []byte("new"), nil, false); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
@@ -109,7 +108,7 @@ func TestLockManyMixedResults(t *testing.T) {
 	}()
 	var paths []string
 	var callbackErrors []error
-	err := session.Lock(context.Background(), map[string]svn.Revnum{"b": 1, "a": 1}, "note", false, func(path string, lock *svn.Lock, err error) error {
+	err := session.Lock(t.Context(), map[string]svn.Revnum{"b": 1, "a": 1}, "note", false, func(path string, lock *svn.Lock, err error) error {
 		paths = append(paths, path)
 		callbackErrors = append(callbackErrors, err)
 		if path == "a" && (lock == nil || lock.Token != "token") {
@@ -159,7 +158,7 @@ func TestLockFallsBackToSingleCommand(t *testing.T) {
 		done <- writeTestItem(writer, response("success", lock))
 	}()
 	var got *svn.Lock
-	if err := session.Lock(context.Background(), map[string]svn.Revnum{"a": 1}, "", false, func(_ string, lock *svn.Lock, err error) error {
+	if err := session.Lock(t.Context(), map[string]svn.Revnum{"a": 1}, "", false, func(_ string, lock *svn.Lock, err error) error {
 		got = lock
 		return err
 	}); err != nil {
@@ -217,14 +216,14 @@ func TestUnlockManyAndCallbackErrorDrain(t *testing.T) {
 	}()
 	callbackErr := errors.New("stop callbacks")
 	calls := 0
-	err := session.Unlock(context.Background(), map[string]string{"b": "tb", "a": "ta"}, false, func(string, *svn.Lock, error) error {
+	err := session.Unlock(t.Context(), map[string]string{"b": "tb", "a": "ta"}, false, func(string, *svn.Lock, error) error {
 		calls++
 		return callbackErr
 	})
 	if !errors.Is(err, callbackErr) || calls != 1 {
 		t.Fatalf("unlock error=%v calls=%d", err, calls)
 	}
-	if revision, err := session.LatestRevision(context.Background()); err != nil || revision != 9 {
+	if revision, err := session.LatestRevision(t.Context()); err != nil || revision != 9 {
 		t.Fatalf("follow-up revision=%d error=%v", revision, err)
 	}
 	if err := <-done; err != nil {

@@ -3,7 +3,6 @@ package rasvn
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"net"
@@ -287,7 +286,7 @@ func normalizeContextError(ctx context.Context, err error) error {
 		return context.DeadlineExceeded
 	}
 	if errors.Is(err, net.ErrClosed) {
-		return fmt.Errorf("%w: %w", svn.ErrRASvnConnectionClosed, err)
+		return svn.Wrap(svn.ErrRASvnConnectionClosed, "", err)
 	}
 	return err
 }

@@ -35,6 +35,8 @@ func (conn *connection) driveEditor(ctx context.Context, editor delta.Editor, re
 	return DriveEditor(ctx, conn.reader, conn.writer, editor, replay)
 }
 
+const maxEditorCommandItems = 4096
+
 // DriveEditor reads ra_svn commands from r and drives editor through close-edit
 // or abort-edit, or finish-replay when forReplay is true. It writes status to w
 // and drains remaining commands after an editor failure. If DriveEditor returns
@@ -42,7 +44,7 @@ func (conn *connection) driveEditor(ctx context.Context, editor delta.Editor, re
 // callers must not write it again. Apache returns SVN_NO_ERROR in this case.
 func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor, forReplay bool) error {
 	if editor == nil {
-		return fmt.Errorf("%w: nil editor", svn.ErrIncorrectParams)
+		return svn.NewError(svn.ErrIncorrectParams, "nil editor")
 	}
 	driver := &editorDriver{
 		conn: w, editor: editor,
@@ -52,7 +54,12 @@ func DriveEditor(ctx context.Context, r *Reader, w *Writer, editor delta.Editor,
 	}
 	defer driver.abortDeltas(io.ErrUnexpectedEOF)
 	for {
-		item, err := r.DecodeLimited(4096, MaxStringLength)
+		if err := ctx.Err(); err != nil {
+			driver.abortDeltas(err)
+			_ = editcleanup.Abort(ctx, editor)
+			return err
+		}
+		item, err := r.DecodeLimited(maxEditorCommandItems, MaxStringLength)
 		if err == nil && (item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != WordKind || item.List[1].Kind != ListKind) {
 			err = malformed("invalid editor command")
 		}
@@ -106,7 +113,7 @@ func (driver *editorDriver) dispatch(ctx context.Context, command string, params
 			return false, malformed("invalid target-rev")
 		}
 		if setErr := driver.editor.SetTargetRevision(ctx, rev); setErr != nil {
-			return false, fmt.Errorf("set target revision: %w", setErr)
+			return false, setErr
 		}
 		return false, nil
 	case "open-root":

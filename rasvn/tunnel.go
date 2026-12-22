@@ -57,7 +57,7 @@ func parseTunnelPort(rawPort string) (int, error) {
 	}
 	port, err := strconv.Atoi(rawPort)
 	if err != nil || port < 1 || port > 65535 {
-		return 0, fmt.Errorf("%w: invalid tunnel port %q", svn.ErrRAIllegalURL, rawPort)
+		return 0, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid tunnel port %q", rawPort))
 	}
 	return port, nil
 }
@@ -91,21 +91,21 @@ func openTunnelProcessWithCommand(ctx context.Context, tunnelName, commandLine s
 	}
 	commandLine, err := resolveTunnelCommand(commandLine)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrRACannotCreateTunnel, err)
+		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "", err)
 	}
 	if commandLine == "" {
-		return nil, fmt.Errorf("%w: undefined tunnel scheme %q", svn.ErrRACannotCreateTunnel, tunnelName)
+		return nil, svn.NewError(svn.ErrRACannotCreateTunnel, fmt.Sprintf("undefined tunnel scheme %q", tunnelName))
 	}
 	arguments, err := splitCommand(commandLine)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrRACannotCreateTunnel, err)
+		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "", err)
 	}
 	if len(arguments) == 0 {
-		return nil, fmt.Errorf("%w: empty tunnel command", svn.ErrRACannotCreateTunnel)
+		return nil, svn.NewError(svn.ErrRACannotCreateTunnel, "empty tunnel command")
 	}
 	host, err := tunnelHostInfo(parsed)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", svn.ErrRAIllegalURL, err)
+		return nil, svn.Wrap(svn.ErrRAIllegalURL, "", err)
 	}
 	arguments = append(arguments, host, "svnserve", "-t")
 	command := exec.Command(arguments[0], arguments[1:]...) //nolint:gosec // user-configured [tunnels] or SVN_SSH command
@@ -124,7 +124,7 @@ func openTunnelProcessWithCommand(ctx context.Context, tunnelName, commandLine s
 	if err := command.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()
-		return nil, fmt.Errorf("%w: %w", svn.ErrRACannotCreateTunnel, err)
+		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "", err)
 	}
 	return &processStream{Reader: stdout, Writer: stdin, command: command, stderr: stderr}, nil
 }
