@@ -618,6 +618,9 @@ func (session *Session) sendFileRevisions(ctx context.Context, points []fileRevi
 	base := fileRevisionBase{props: make(svn.Props)}
 	defer func() { closeTemporaryFile(base.file) }()
 	for _, point := range points {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := session.sendFileRevision(ctx, point, &base, includeMerged, handler); err != nil {
 			return err
 		}

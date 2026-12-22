@@ -78,6 +78,7 @@ func (fixture Fixture) runMetadataTests(t *testing.T) {
 }
 
 func (fixture Fixture) checkReparent(t *testing.T, session ra.Session) {
+	t.Helper()
 	ctx := t.Context()
 	childURL := fixture.RootURL + "/" + path.Dir(fixture.FilePath)
 	if err := session.Reparent(ctx, childURL); err != nil || session.URL() != childURL {
@@ -92,6 +93,7 @@ func (fixture Fixture) checkReparent(t *testing.T, session ra.Session) {
 }
 
 func (fixture Fixture) checkRevProps(t *testing.T, session ra.Session) {
+	t.Helper()
 	ctx := t.Context()
 	if props, err := session.RevProps(ctx, 0); err != nil || props == nil {
 		t.Fatalf("r0 props=%v error=%v", props, err)
@@ -152,6 +154,7 @@ func (fixture Fixture) runTreeTests(t *testing.T) {
 }
 
 func (fixture Fixture) checkPaths(t *testing.T, session ra.Session) {
+	t.Helper()
 	ctx := t.Context()
 	if kind, err := session.CheckPath(ctx, fixture.Deleted, fixture.Latest); err != nil || kind != svn.NodeNone {
 		t.Fatalf("deleted kind=%v error=%v", kind, err)
@@ -177,6 +180,7 @@ func (fixture Fixture) checkPaths(t *testing.T, session ra.Session) {
 }
 
 func (fixture Fixture) checkDirectory(t *testing.T, session ra.Session) {
+	t.Helper()
 	ctx := t.Context()
 	entries, revision, _, err := session.GetDir(ctx, "", fixture.Latest, svn.DirentAll)
 	if err != nil || revision != fixture.Latest || len(entries) == 0 {
@@ -218,6 +222,7 @@ func checkMaskedFields(t *testing.T, fields svn.DirentFields, entry svn.Dirent) 
 }
 
 func (fixture Fixture) checkList(t *testing.T, session ra.Session) {
+	t.Helper()
 	ctx := t.Context()
 	listed := 0
 	if err := session.List(ctx, "", fixture.Latest, nil, svn.DepthInfinity, svn.DirentAll, func(string, *svn.Dirent) error { listed++; return nil }); err != nil || listed == 0 {
@@ -235,6 +240,7 @@ func (fixture Fixture) checkList(t *testing.T, session ra.Session) {
 }
 
 func (fixture Fixture) checkListDepths(t *testing.T, session ra.Session) {
+	t.Helper()
 	ctx := t.Context()
 	for _, depth := range []svn.Depth{svn.DepthEmpty, svn.DepthFiles, svn.DepthImmediates, svn.DepthInfinity} {
 		if err := session.List(ctx, "", fixture.Latest, nil, depth, svn.DirentKind, func(name string, _ *svn.Dirent) error {
@@ -254,6 +260,7 @@ func (fixture Fixture) checkListDepths(t *testing.T, session ra.Session) {
 }
 
 func (fixture Fixture) checkLog(t *testing.T, session ra.Session) {
+	t.Helper()
 	ctx := t.Context()
 	logs := 0
 	if err := session.Log(ctx, ra.LogOptions{Start: fixture.Latest, End: 0, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
@@ -285,6 +292,7 @@ func (fixture Fixture) checkLog(t *testing.T, session ra.Session) {
 }
 
 func (fixture Fixture) checkInheritedProps(t *testing.T, session ra.Session) {
+	t.Helper()
 	if fixture.InheritKey == "" {
 		return
 	}
@@ -385,6 +393,7 @@ func (fixture Fixture) runEditorTests(t *testing.T) {
 }
 
 func (fixture Fixture) checkUpdateAndReplay(t *testing.T, session ra.Session) {
+	t.Helper()
 	ctx := t.Context()
 	updated := delta.NewTreeBuilder()
 	reporter, err := session.DoUpdate(ctx, fixture.Latest, "", svn.DepthInfinity, true, false, updated)
@@ -411,6 +420,7 @@ func (fixture Fixture) checkUpdateAndReplay(t *testing.T, session ra.Session) {
 }
 
 func (fixture Fixture) checkReplayRange(t *testing.T, session ra.Session) {
+	t.Helper()
 	begun, finished := 0, 0
 	if err := session.ReplayRange(t.Context(), 1, fixture.Latest, 0, true, func(svn.Revnum, svn.Props) (delta.Editor, error) {
 		begun++

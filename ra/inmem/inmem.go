@@ -3,12 +3,13 @@ package inmem
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"path"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -248,7 +249,7 @@ func (session *Session) List(ctx context.Context, name string, revision svn.Revn
 		return err
 	}
 	if node == nil {
-		return fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
+		return svn.NewError(svn.ErrFSNotFound, name)
 	}
 	return walkList(ctx, node, "", depth, func(relative string, current *Node) error {
 		if relative == "" || !svnutf.Matches(patterns, relative) {
@@ -296,6 +297,9 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 	}
 	count := 0
 	for revision := start; options.Limit <= 0 || count < options.Limit; revision += step {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		value, err := session.revision(revision)
 		if err != nil {
 			return err
@@ -320,9 +324,12 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 }
 
 // GetLocations returns repository paths for revisions in which name exists.
-func (session *Session) GetLocations(_ context.Context, name string, _ svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
+func (session *Session) GetLocations(ctx context.Context, name string, _ svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
 	result := make(map[svn.Revnum]string)
 	for _, revision := range revisions {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		node, _, err := session.node(name, revision)
 		if err != nil {
 			return nil, err
@@ -341,6 +348,9 @@ func (session *Session) GetLocationSegments(ctx context.Context, name string, pe
 	end = resolveRevision(end, 0)
 	var active *ra.LocationSegment
 	for revision := start; revision >= end; revision-- {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		node, _, err := session.node(name, revision)
 		if err != nil {
 			return err
@@ -376,6 +386,9 @@ func (session *Session) GetFileRevs(ctx context.Context, name string, start, end
 	}
 	var previous []byte
 	for revision := start; ; revision += step {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		node, _, err := session.node(name, revision)
 		if err != nil {
 			return err
@@ -395,28 +408,40 @@ func (session *Session) GetFileRevs(ctx context.Context, name string, start, end
 }
 
 // GetMergeinfo looks up mergeinfo for each path, optionally including descendants.
-func (session *Session) GetMergeinfo(_ context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
+func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
 	result := make(map[string]mergeinfo.Mergeinfo)
 	for _, name := range paths {
-		node, _, err := session.node(name, revision)
-		for current := clean(name); err == nil && node != nil; current = path.Dir(current) {
-			if raw, ok := node.Props["svn:mergeinfo"]; ok {
-				result[name], err = mergeinfo.Parse(string(raw))
-				break
-			}
-			if inheritance == mergeinfo.InheritanceExplicit || current == "." || current == "" {
-				break
-			}
-			node, _, err = session.node(path.Dir(current), revision)
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+		node, parsed, found, err := session.pathMergeinfo(name, revision, inheritance)
 		if err != nil {
 			return nil, err
+		}
+		if found {
+			result[name] = parsed
 		}
 		if descendants {
 			collectMergeinfo(result, name, node)
 		}
 	}
 	return result, nil
+}
+
+func (session *Session) pathMergeinfo(name string, revision svn.Revnum, inheritance mergeinfo.Inheritance) (*Node, mergeinfo.Mergeinfo, bool, error) {
+	rootNode, _, err := session.node(name, revision)
+	node := rootNode
+	for current := clean(name); err == nil && node != nil; current = path.Dir(current) {
+		if raw, ok := node.Props["svn:mergeinfo"]; ok {
+			parsed, parseErr := mergeinfo.Parse(string(raw))
+			return rootNode, parsed, parseErr == nil, parseErr
+		}
+		if inheritance == mergeinfo.InheritanceExplicit || current == "." || current == "" {
+			break
+		}
+		node, _, err = session.node(path.Dir(current), revision)
+	}
+	return rootNode, nil, false, err
 }
 
 // GetInheritedProps returns properties on ancestors in order from the session base.
@@ -494,7 +519,7 @@ func (session *Session) Lock(_ context.Context, pathRevisions map[string]svn.Rev
 	for name := range pathRevisions {
 		paths = append(paths, name)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	for _, name := range paths {
 		fullPath := "/" + join(session.base, name)
 		session.repository.mu.Lock()
@@ -502,11 +527,11 @@ func (session *Session) Lock(_ context.Context, pathRevisions map[string]svn.Rev
 		var lock *svn.Lock
 		var itemErr error
 		if node == nil || node.Kind != svn.NodeFile {
-			itemErr = fmt.Errorf("%w: %s", svn.ErrFSNotFound, name)
+			itemErr = svn.NewError(svn.ErrFSNotFound, name)
 		} else if pathRevisions[name].IsValid() && node.CreatedRev > pathRevisions[name] {
-			itemErr = fmt.Errorf("%w: %s", svn.ErrFSOutOfDate, name)
+			itemErr = svn.NewError(svn.ErrFSOutOfDate, name)
 		} else if existing := session.repository.locks[fullPath]; existing != nil && !steal {
-			itemErr = fmt.Errorf("%w: %s", svn.ErrFSPathAlreadyLocked, name)
+			itemErr = svn.NewError(svn.ErrFSPathAlreadyLocked, name)
 		} else {
 			session.repository.nextLock++
 			lock = &svn.Lock{Path: fullPath, Token: fmt.Sprintf("opaquelocktoken:inmem-%d", session.repository.nextLock), Owner: "inmem", Comment: comment, CreationDate: time.Now().UTC()}
@@ -529,7 +554,7 @@ func (session *Session) Unlock(_ context.Context, pathTokens map[string]string, 
 	for name := range pathTokens {
 		paths = append(paths, name)
 	}
-	sort.Strings(paths)
+	slices.Sort(paths)
 	for _, name := range paths {
 		fullPath := "/" + join(session.base, name)
 		session.repository.mu.Lock()
@@ -537,9 +562,9 @@ func (session *Session) Unlock(_ context.Context, pathTokens map[string]string, 
 		var itemErr error
 		switch {
 		case lock == nil:
-			itemErr = fmt.Errorf("%w: %s", svn.ErrFSNoSuchLock, name)
+			itemErr = svn.NewError(svn.ErrFSNoSuchLock, name)
 		case !breakLock && pathTokens[name] != lock.Token:
-			itemErr = fmt.Errorf("%w: %s", svn.ErrFSBadLockToken, name)
+			itemErr = svn.NewError(svn.ErrFSBadLockToken, name)
 		default:
 			delete(session.repository.locks, fullPath)
 		}
@@ -753,7 +778,9 @@ func (report *report) childPaths() []string {
 			names = append(names, name)
 		}
 	}
-	sort.Slice(names, func(i, j int) bool { return strings.Count(names[i], "/") < strings.Count(names[j], "/") })
+	slices.SortFunc(names, func(a, b string) int {
+		return cmp.Compare(strings.Count(a, "/"), strings.Count(b, "/"))
+	})
 	return names
 }
 
@@ -1038,13 +1065,14 @@ func clean(name string) string {
 }
 func join(first, second string) string { return clean(path.Join(first, second)) }
 func sortedChildren(node *Node) []string {
-	names := make([]string, 0)
-	if node != nil {
-		for name := range node.Children {
-			names = append(names, name)
-		}
+	if node == nil {
+		return nil
 	}
-	sort.Strings(names)
+	names := make([]string, 0, len(node.Children))
+	for name := range node.Children {
+		names = append(names, name)
+	}
+	slices.Sort(names)
 	return names
 }
 

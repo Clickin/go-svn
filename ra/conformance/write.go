@@ -18,15 +18,20 @@ type WriteFixture struct {
 	RootURL string
 }
 
+const (
+	largePayloadSize    = 96 * 1024
+	largePayloadModulus = 251
+)
+
 // RunWrites checks commits, aborts, revision properties, and locks in one session.
 func RunWrites(t *testing.T, fixture WriteFixture) {
 	t.Helper()
 	session := open(t, Fixture{Open: fixture.Open})
 	defer testutil.Close(t, session)
 	ctx := t.Context()
-	large := make([]byte, 96*1024)
+	large := make([]byte, largePayloadSize)
 	for index := range large {
-		large[index] = byte(index % 251)
+		large[index] = byte(index % largePayloadModulus)
 	}
 
 	var firstInfo *ra.CommitInfo
@@ -113,6 +118,7 @@ func addReplaceFile(ctx context.Context, directory delta.DirEditor, content stri
 }
 
 func checkAbort(ctx context.Context, t *testing.T, session ra.Session) {
+	t.Helper()
 	editor, err := session.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("abort")}, nil, false, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -133,6 +139,7 @@ func checkAbort(ctx context.Context, t *testing.T, session ra.Session) {
 }
 
 func checkRevProps(ctx context.Context, t *testing.T, session ra.Session) {
+	t.Helper()
 	if err := session.ChangeRevProp(ctx, 2, "custom:cas", []byte("one"), nil, false); err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +152,7 @@ func checkRevProps(ctx context.Context, t *testing.T, session ra.Session) {
 }
 
 func checkLocks(ctx context.Context, t *testing.T, session ra.Session, large []byte) {
+	t.Helper()
 	var lock *svn.Lock
 	if err := session.Lock(ctx, map[string]svn.Revnum{"project/moved.bin": 2}, "conformance", false, func(_ string, value *svn.Lock, callbackErr error) error {
 		lock = value

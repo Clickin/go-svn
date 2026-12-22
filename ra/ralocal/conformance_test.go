@@ -619,8 +619,10 @@ func extractFixture(t *testing.T, number int) string {
 	return filepath.Join(destination, "format"+strconv.Itoa(number))
 }
 
+const maxFixtureBytes = 1 << 20 // Each checked-in fixture expands to less than 110 KiB.
+
 func unpackFixture(root *os.Root, reader *tar.Reader) error {
-	remaining := int64(1 << 20) // Each checked-in fixture expands to less than 110 KiB.
+	remaining := int64(maxFixtureBytes)
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
@@ -642,7 +644,7 @@ func unpackFixture(root *os.Root, reader *tar.Reader) error {
 		if header.Typeflag != tar.TypeReg {
 			return fmt.Errorf("unexpected fixture entry %q (type %q)", name, header.Typeflag)
 		}
-		if header.Size > remaining {
+		if header.Size < 0 || header.Size > remaining {
 			return fmt.Errorf("fixture exceeds 1 MiB at %q", name)
 		}
 		remaining -= header.Size
