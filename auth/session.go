@@ -3,6 +3,7 @@ package auth
 import (
 	"cmp"
 	"context"
+	"crypto/md5"
 	"errors"
 	"fmt"
 	"os"
@@ -158,6 +159,8 @@ func (d *DiskProvider) Walk(ctx context.Context, visit func(Kind, string, svn.Pr
 	return nil
 }
 
+const authCacheKeyHexLen = md5.Size * 2
+
 func (d *DiskProvider) walkKind(ctx context.Context, kind Kind, visit func(Kind, string, svn.Props) error) error {
 	dir := filepath.Join(d.Directory, string(kind))
 	entries, err := os.ReadDir(dir)
@@ -169,9 +172,9 @@ func (d *DiskProvider) walkKind(ctx context.Context, kind Kind, visit func(Kind,
 	}
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("walk auth cache: %w", err)
+			return err
 		}
-		if !entry.Type().IsRegular() || len(entry.Name()) != 32 {
+		if !entry.Type().IsRegular() || len(entry.Name()) != authCacheKeyHexLen {
 			continue
 		}
 		p, err := readAuthFile(filepath.Join(dir, entry.Name()))

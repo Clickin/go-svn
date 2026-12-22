@@ -67,10 +67,52 @@ const propertyColonEscape = "__svn_colon__"
 
 var invalidQualifiedProperty = regexp.MustCompile(`(<\/?[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*):([A-Za-z_][A-Za-z0-9_.-]*)`)
 
+func isXMLTagChar(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '.' || b == '-'
+}
+
+func tagColonCount(tag []byte) (int, int) {
+	colons, consumed := 0, 0
+	if len(tag) > 0 && tag[0] == '/' {
+		consumed = 1
+	}
+	for consumed < len(tag) {
+		b := tag[consumed]
+		if b == ':' {
+			colons++
+		} else if !isXMLTagChar(b) {
+			break
+		}
+		consumed++
+	}
+	return colons, consumed
+}
+
+// hasMultiplyQualifiedTag reports whether body contains an XML element tag
+// name with two or more colons (e.g. <C:matrix:root>), avoiding regexp
+// scanning and full-buffer copying on standard DAV XML payloads.
+func hasMultiplyQualifiedTag(body []byte) bool {
+	for len(body) > 0 {
+		lt := bytes.IndexByte(body, '<')
+		if lt < 0 {
+			return false
+		}
+		body = body[lt+1:]
+		colons, n := tagColonCount(body)
+		if colons >= 2 {
+			return true
+		}
+		body = body[n:]
+	}
+	return false
+}
+
 // PropertyDecoder accepts Apache custom tags like <C:matrix:root>,
 // which encoding/xml otherwise rejects as multiply qualified.
 func PropertyDecoder(body []byte) *xml.Decoder {
-	body = invalidQualifiedProperty.ReplaceAll(body, []byte("${1}"+propertyColonEscape+"${2}"))
+	if hasMultiplyQualifiedTag(body) {
+		body = invalidQualifiedProperty.ReplaceAll(body, []byte("${1}"+propertyColonEscape+"${2}"))
+	}
 	return xml.NewDecoder(bytes.NewReader(body))
 }
 
@@ -100,6 +142,9 @@ func EncodeValue(value []byte) (string, string) {
 	}
 	if !xmlSafe(value) {
 		return base64.StdEncoding.EncodeToString(value), "base64"
+	}
+	if !bytes.ContainsAny(value, "&<>'\"\t\n\r") {
+		return string(value), ""
 	}
 	var output strings.Builder
 	_ = xml.EscapeText(&output, value)

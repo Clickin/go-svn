@@ -14,6 +14,9 @@ import (
 // SearchKey implements libsvn_subr/utf8proc.c:102,149-174,238-249:
 // STABLE | DECOMPOSE | CASEFOLD | STRIPMARK, then STABLE | COMPOSE.
 func SearchKey(s string) (string, bool) {
+	if ascii, ok, handled := asciiSearchKey(s); handled {
+		return ascii, ok
+	}
 	if !utf8.ValidString(s) {
 		return "", false
 	}
@@ -43,6 +46,32 @@ func SearchKey(s string) (string, bool) {
 		out = compose(out, r)
 	}
 	return string(out), true
+}
+
+// asciiSearchKey handles pure-ASCII inputs without []rune expansion or table lookups.
+func asciiSearchKey(s string) (string, bool, bool) {
+	hasUpper := false
+	for i := range len(s) {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return "", false, false
+		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+		}
+	}
+	if !hasUpper {
+		return s, true, true
+	}
+	buf := make([]byte, len(s))
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	return string(buf), true, true
 }
 
 // After STRIPMARK only Hangul can compose (checked by the generator).

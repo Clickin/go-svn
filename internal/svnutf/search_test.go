@@ -76,3 +76,18 @@ func TestListSearch(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkSearchKeyASCII(b *testing.B) {
+	b.Run("Lowercase", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = SearchKey("handler_test.go")
+		}
+	})
+	b.Run("MixedCase", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = SearchKey("README.md")
+		}
+	})
+}

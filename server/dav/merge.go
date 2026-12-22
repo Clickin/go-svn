@@ -186,12 +186,12 @@ func (q *request) mergeResponse(info *ra.CommitInfo, brief bool) {
 		root, _, e := q.repository.Root(q.ctx, info.Revision)
 		if e == nil {
 			changes, _ := root.PathsChanged(q.ctx)
-			sent := map[string]bool{}
+			sent := make(map[string]struct{}, len(changes))
 			send := func(p string, dir bool) {
-				if sent[p] || !q.allowed(p, authz.Read) {
+				if _, ok := sent[p]; ok || !q.allowed(p, authz.Read) {
 					return
 				}
-				sent[p] = true
+				sent[p] = struct{}{}
 				typ := ""
 				if dir {
 					typ = "<D:collection/>"
