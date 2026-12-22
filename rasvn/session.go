@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -1038,7 +1039,7 @@ func (session *Session) GetCommitEditor(ctx context.Context, revprops svn.Props,
 }
 
 func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
-	paths := sortedRevisionPaths(pathRevisions)
+	paths := slices.Sorted(maps.Keys(pathRevisions))
 	if len(paths) == 0 {
 		return nil
 	}
@@ -1072,7 +1073,7 @@ func (session *Session) Lock(ctx context.Context, pathRevisions map[string]svn.R
 }
 
 func (session *Session) Unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
-	paths := sortedStringPaths(pathTokens)
+	paths := slices.Sorted(maps.Keys(pathTokens))
 	if len(paths) == 0 {
 		return nil
 	}

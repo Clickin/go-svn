@@ -13,6 +13,10 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// maxSASLAttempts bounds credential retries so a misbehaving server paired with
+// a non-exhausting provider cannot spin indefinitely.
+const maxSASLAttempts = 8
+
 func (conn *connection) runSASL(ctx context.Context, mechanisms []string, serverRealm string) error {
 	if conn.tunneled && slices.Contains(mechanisms, "EXTERNAL") {
 		_, err := conn.exchangeSASL("EXTERNAL", []byte{}, nil)
@@ -48,7 +52,10 @@ func (conn *connection) runSASL(ctx context.Context, mechanisms []string, server
 		return err
 	}
 	var rejected []*auth.Credentials
-	for {
+	for attempt := 0; attempt < maxSASLAttempts; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		var retry bool
 		if cram {
 			challenge := func(token []byte) string {
@@ -79,6 +86,7 @@ func (conn *connection) runSASL(ctx context.Context, mechanisms []string, server
 		credentials = next
 		conn.username, conn.password = credentials.Username, credentials.Password
 	}
+	return svn.NewError(svn.ErrRANotAuthorized, "too many SASL authentication attempts")
 }
 
 func (conn *connection) credentials(ctx context.Context, baton *auth.Baton, realm string) (*auth.Credentials, error) {

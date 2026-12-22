@@ -473,6 +473,9 @@ func assignTupleValue(item Item, code byte, values []any, valueIndex *int) error
 	}
 	destination := values[*valueIndex]
 	*valueIndex++
+	if isNilTupleDest(destination) {
+		return malformed("nil destination for tuple item %c", code)
+	}
 	switch code {
 	case 'c':
 		if item.Kind != StringKind {
@@ -589,6 +592,9 @@ func setMissingTupleValue(code byte, pattern string, patternIndex *int, values [
 	}
 	destination := values[*valueIndex]
 	*valueIndex++
+	if isNilTupleDest(destination) {
+		return malformed("nil destination for optional tuple item %c", code)
+	}
 	switch pointer := destination.(type) {
 	case *string:
 		*pointer = ""
@@ -608,6 +614,31 @@ func setMissingTupleValue(code byte, pattern string, patternIndex *int, values [
 		return malformed("unsupported optional destination %T", destination)
 	}
 	return nil
+}
+
+// isNilTupleDest detects both untyped nil and typed-nil pointer destinations
+// before ParseTuple dereferences them.
+func isNilTupleDest(destination any) bool {
+	switch p := destination.(type) {
+	case nil:
+		return true
+	case *string:
+		return p == nil
+	case *[]byte:
+		return p == nil
+	case *svn.Revnum:
+		return p == nil
+	case *uint64:
+		return p == nil
+	case *bool:
+		return p == nil
+	case *TriState:
+		return p == nil
+	case *[]Item:
+		return p == nil
+	default:
+		return false
+	}
 }
 
 func buildTuple(pattern string, values []any) ([]Item, bool, error) {

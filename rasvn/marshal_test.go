@@ -264,6 +264,18 @@ func walkTranscriptWords(item Item, words map[string]bool) {
 	}
 }
 
+func TestParseTupleRejectsNilDestinations(t *testing.T) {
+	t.Parallel()
+	var nilStr *string
+	if err := ParseTuple([]Item{String([]byte("hi"))}, "c", nilStr); !errors.Is(err, svn.ErrRASvnMalformedData) {
+		t.Fatalf("required typed-nil error = %v, want malformed", err)
+	}
+	var nilRev *svn.Revnum
+	if err := ParseTuple(nil, "?r", nilRev); !errors.Is(err, svn.ErrRASvnMalformedData) {
+		t.Fatalf("optional typed-nil error = %v, want malformed", err)
+	}
+}
+
 func FuzzItemRoundTrip(fuzz *testing.F) {
 	fuzz.Add([]byte("payload"))
 	fuzz.Add([]byte{0, 1, '\n', 0xff})

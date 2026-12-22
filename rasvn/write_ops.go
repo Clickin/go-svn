@@ -3,7 +3,6 @@ package rasvn
 import (
 	"context"
 	"errors"
-	"slices"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -142,22 +141,4 @@ func (session *Session) unlockMany(ctx context.Context, paths []string, breakLoc
 		}
 	}
 	return errors.Join(callbackErr, finalErr)
-}
-
-func sortedRevisionPaths(values map[string]svn.Revnum) []string {
-	paths := make([]string, 0, len(values))
-	for path := range values {
-		paths = append(paths, path)
-	}
-	slices.Sort(paths)
-	return paths
-}
-
-func sortedStringPaths(values map[string]string) []string {
-	paths := make([]string, 0, len(values))
-	for path := range values {
-		paths = append(paths, path)
-	}
-	slices.Sort(paths)
-	return paths
 }
