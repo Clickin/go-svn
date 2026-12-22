@@ -1,7 +1,7 @@
 package radav
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -43,7 +43,7 @@ func applyEncodedDelta(ctx context.Context, file delta.FileEditor, baseChecksum,
 	}
 	handler, err := file.ApplyTextDelta(ctx, base)
 	if err != nil {
-		return fmt.Errorf("apply inline text delta: %w", err)
+		return err
 	}
 	reader := base64.NewDecoder(base64.StdEncoding, strings.NewReader(strings.TrimSpace(encoded)))
 	return streamSvndiffDelta(ctx, reader, handler)
@@ -104,7 +104,7 @@ func applyDeltaBody(ctx context.Context, file delta.FileEditor, baseChecksum, co
 	}
 	handler, err := file.ApplyTextDelta(ctx, base)
 	if err != nil {
-		return fmt.Errorf("apply text delta: %w", err)
+		return err
 	}
 	mediaType, _, _ := strings.Cut(contentType, ";")
 	if !strings.EqualFold(strings.TrimSpace(mediaType), davxml.Svndiff) {
@@ -142,13 +142,13 @@ func (session *Session) startPrefetchWorkers(fetchCtx context.Context, batch []e
 
 func (session *Session) runPrefetchSlot(fetchCtx context.Context, slot *prefetchedSkelta, href, deltaBase string) {
 	defer func() {
-		if recover() != nil {
-			slot.err = errors.New("radav: skelta prefetch panic")
+		if r := recover(); r != nil {
+			slot.err = fmt.Errorf("radav: skelta prefetch panic: %v", r)
 		}
 		close(slot.done)
 	}()
 	if err := fetchCtx.Err(); err != nil {
-		slot.err = fmt.Errorf("prefetch canceled: %w", err)
+		slot.err = err
 		return
 	}
 	slot.prefetch(fetchCtx, session, href, deltaBase)
@@ -183,13 +183,17 @@ func (session *Session) flushBatchConcurrently(ctx context.Context, batch []edit
 			slots[i].close()
 			return fmt.Errorf("open prefetched skelta: %w", err)
 		}
-		err = applyDeltaBody(ctx, node.file, node.baseChecksum, slots[i].contentType, reader)
+		var src io.Reader = reader
+		if slots[i].buf.Spilled() {
+			src = bufio.NewReader(reader)
+		}
+		err = applyDeltaBody(ctx, node.file, node.baseChecksum, slots[i].contentType, src)
 		slots[i].close()
 		if err != nil {
 			return err
 		}
 		if closeErr := node.file.Close(ctx, nil); closeErr != nil {
-			return fmt.Errorf("close fetched file: %w", closeErr)
+			return closeErr
 		}
 	}
 	return nil
@@ -223,11 +227,11 @@ func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowH
 	buffer := *bufPtr
 	for {
 		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("fetch file canceled: %w", err)
+			return err
 		}
 		count, readErr := body.Read(buffer)
 		if count > 0 {
-			window := &delta.Window{TargetLength: count, Ops: []delta.Op{{Kind: delta.OpNew, Length: count}}, NewData: bytes.Clone(buffer[:count])}
+			window := &delta.Window{TargetLength: count, Ops: []delta.Op{{Kind: delta.OpNew, Length: count}}, NewData: buffer[:count]}
 			if winErr := handler.Window(window); winErr != nil {
 				return fmt.Errorf("write plain delta window: %w", winErr)
 			}

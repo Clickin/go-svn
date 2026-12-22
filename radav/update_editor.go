@@ -111,7 +111,7 @@ func (session *Session) DoDiff(ctx context.Context, revision svn.Revnum, target 
 
 func (session *Session) startReport(ctx context.Context, r *updateReporter) (ra.Reporter, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("start %s report: %w", r.operation, err)
+		return nil, err
 	}
 	if r.editor == nil {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "nil editor")
@@ -128,10 +128,10 @@ func (session *Session) startReport(ctx context.Context, r *updateReporter) (ra.
 
 func (reporter *updateReporter) checkActive(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("report canceled: %w", err)
+		return err
 	}
 	if err := reporter.abortErr(); err != nil {
-		return fmt.Errorf("report canceled: %w", err)
+		return err
 	}
 	if reporter.done {
 		return svn.NewError(svn.ErrIncorrectParams, "report complete")
@@ -194,10 +194,7 @@ func (reporter *updateReporter) AbortReport(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("abort report: %w", err)
-	}
-	return nil
+	return ctx.Err()
 }
 
 func (reporter *updateReporter) FinishReport(ctx context.Context) error {
