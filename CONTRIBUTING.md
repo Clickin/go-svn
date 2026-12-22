@@ -55,13 +55,20 @@ make benchmark
 
 ### Error Handling
 
-Our goal is clean, idiomatic Go errors with minimal heap overhead and accurate Subversion diagnostics:
+Our goal is clean, idiomatic Go errors with minimal heap overhead and accurate Subversion diagnostics. Follow this three-tier hierarchy:
 
-- **Propagate internal and sentinel errors directly (zero allocations):** Return errors from other `go-svn` packages (`svn`, `fs`, `wc`, `ra`, `repos`, `delta`, etc.), `ctx.Err()`, `io.EOF`, and caller-supplied `io.Reader`/`io.Writer`/`delta.Editor` callbacks directly when you have no new context to add. Avoid redundant re-wrapping across internal layers.
-- **Wrap at real external boundaries:** Use standard `fmt.Errorf("<operation>: %w", err)` when crossing OS, filesystem, network, SQL, or third-party boundaries where the added context helps operators or callers diagnose the failure.
-- **Use `svn.Error` and `svn.Wrap` for Subversion protocol/CLI diagnostics:** When a failure maps to an Apache Subversion error code, use `svn.Code`, `svn.NewError`, or `svn.Wrap(code, msg, err)` so callers can inspect codes via `errors.Is`/`errors.As` and `svn.ErrorCode` without altering wire or CLI messages.
+1. **Zero allocations (hot paths, expected errors, and internal propagation):**
+   - **Pass through directly:** Return errors from other `go-svn` packages (`svn`, `fs`, `wc`, `ra`, `repos`, `delta`, etc.), `ctx.Err()`, `io.EOF`, and caller-supplied `io.Reader`/`io.Writer`/`delta.Editor` callbacks directly when you have no new context to add. Avoid redundant re-wrapping across internal layers.
+   - **Prefer sentinels and bare `svn.Code` over static `fmt.Errorf`:** Never use `fmt.Errorf("static message")` with no format verbs. Use package-level `var errX = errors.New("...")` sentinels (especially in parsers, decoders, and hot loops) or return a bare `svn.Code` (e.g. `svn.ErrFSNotFound`) for zero-allocation error paths.
+2. **One allocation, lazy formatting (SVN domain errors with detail):**
+   - When a failure maps to an Apache Subversion error code and needs a custom message or wrapped cause, prefer `svn.NewError(code, msg)` or `svn.Wrap(code, msg, err)` over `fmt.Errorf("%w: ...", svn.ErrCode)`. `svn.Error` preserves wire/CLI messages, avoids eager string formatting when callers only check `errors.Is`/`svn.ErrorCode`, and exposes causes via `Unwrap()`.
+3. **Standard `fmt.Errorf("<operation>: %w", err)` (real external boundaries):**
+   - Use standard `fmt.Errorf` with `%w` when crossing OS, filesystem, network, SQL, compression, or third-party boundaries where dynamic context (paths, offsets, keys) genuinely helps diagnose failures.
+
+Additional rules:
+
 - **Avoid custom `fmt.Formatter` (`%+v`) error wrappers:** Production paths (`slog`, CLI output, and DAV/`svn://` encoders) use `.Error()` / `%v`, not `%+v`. Do not introduce wrapper types that only hide context behind `%+v` or exist solely to satisfy `wrapcheck`.
-- **Linter alignment:** `.golangci.yml` configures `wrapcheck` to ignore internal `github.com/otuschhoff/go-svn/*` packages, `.Err()`, streaming `io`/`bufio` helpers, and pass-through editor/I/O interfaces so you never need boilerplate wrappers or `//nolint:wrapcheck` comments on clean pass-through code.
+- **Linter alignment:** [`.golangci.yml`](.golangci.yml) configures `wrapcheck` to ignore internal `github.com/otuschhoff/go-svn/*` packages, `.Err()`, streaming `io`/`bufio` helpers, and pass-through editor/I/O interfaces so you never need boilerplate wrappers or `//nolint:wrapcheck` comments on clean pass-through code.
 
 ## Pull Requests
 
