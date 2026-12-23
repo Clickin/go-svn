@@ -105,8 +105,13 @@ func UnifiedProperty(oldData, newData []byte) []byte {
 	return out.Bytes()
 }
 
+const (
+	fileHunkMarker     = "@@"
+	propertyHunkMarker = "##"
+)
+
 func WriteProperty(ctx context.Context, w io.Writer, a, b []byte) error {
-	return unified(ctx, w, a, b, Options{}, nil, "##", "property")
+	return unified(ctx, w, a, b, Options{}, nil, propertyHunkMarker, "property")
 }
 
 // WriteUnified calls start only when a hunk survives normalization.
@@ -119,7 +124,7 @@ func WriteUnified(ctx context.Context, w io.Writer, a, b []byte, oldLabel, newLa
 		}
 		_, err := fmt.Fprintf(w, "--- %s\n+++ %s\n", oldLabel, newLabel)
 		return err
-	}, "@@", "file")
+	}, fileHunkMarker, "file")
 }
 
 func unified(ctx context.Context, output io.Writer, a, b []byte, options Options, startHeader func() error, marker, noun string) error {

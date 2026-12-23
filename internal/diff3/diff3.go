@@ -136,6 +136,13 @@ func advanceTouchingHunks(next int, mineHunks []hunk, mineStart int, theirHunks 
 	}
 }
 
+const (
+	conflictMarkerMine   = "<<<<<<< "
+	conflictMarkerBase   = "||||||| "
+	conflictMarkerSep    = "=======\n"
+	conflictMarkerTheirs = ">>>>>>> "
+)
+
 func renderHunkChoice(output *bytes.Buffer, baseSlice, mineResult, theirResult []string, mineChanged, theirsChanged bool, mineLabel, oldLabel, newLabel string, favor Favor) bool {
 	switch {
 	case !mineChanged:
@@ -151,17 +158,17 @@ func renderHunkChoice(output *bytes.Buffer, baseSlice, mineResult, theirResult [
 		writeLines(output, theirResult)
 		return true
 	default:
-		output.WriteString("<<<<<<< ")
+		output.WriteString(conflictMarkerMine)
 		output.WriteString(mineLabel)
 		output.WriteByte('\n')
 		writeLines(output, mineResult)
-		output.WriteString("||||||| ")
+		output.WriteString(conflictMarkerBase)
 		output.WriteString(oldLabel)
 		output.WriteByte('\n')
 		writeLines(output, baseSlice)
-		output.WriteString("=======\n")
+		output.WriteString(conflictMarkerSep)
 		writeLines(output, theirResult)
-		output.WriteString(">>>>>>> ")
+		output.WriteString(conflictMarkerTheirs)
 		output.WriteString(newLabel)
 		output.WriteByte('\n')
 		return true
