@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/xml"
@@ -73,25 +74,42 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
 		return 1
 	}
-	cmd := &command{stdin: stdin, stdout: stdout, stderr: stderr, global: options}
+	const stdoutBufBytes = 32 << 10
+	var bufferedStdout *bufio.Writer
+	cmdStdout := stdout
 	if options.quiet && remaining[0] != "version" {
-		cmd.stdout = io.Discard
-	} else {
+		cmdStdout = io.Discard
+	} else if stdout != nil {
+		bufferedStdout = bufio.NewWriterSize(stdout, stdoutBufBytes)
+		cmdStdout = bufferedStdout
+	}
+	cmd := &command{stdin: stdin, stdout: cmdStdout, stderr: stderr, global: options}
+	if !options.quiet || remaining[0] == "version" {
 		callbacks.Notify = cmd.notify
 	}
 	cmd.client = client.New(callbacks)
-	if err := cmd.execute(ctx, remaining); err != nil {
-		if errors.Is(err, svn.ErrWCUpgradeRequired) {
-			fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
+	execErr := cmd.execute(ctx, remaining)
+	if bufferedStdout != nil {
+		if flushErr := bufferedStdout.Flush(); execErr == nil && flushErr != nil {
+			execErr = fmt.Errorf("flush stdout: %w", flushErr)
 		}
-		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
-		var e *svn.Error
-		if errors.As(err, &e) && (e.Code == svn.ErrRACannotCreateSession || e.Code == svn.ErrMergeinfoParseError || e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
-			fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
-		}
+	}
+	if execErr != nil {
+		reportRunError(stderr, execErr)
 		return 1
 	}
 	return 0
+}
+
+func reportRunError(stderr io.Writer, err error) {
+	if errors.Is(err, svn.ErrWCUpgradeRequired) {
+		fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
+	}
+	fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(err), err)
+	var e *svn.Error
+	if errors.As(err, &e) && (e.Code == svn.ErrRACannotCreateSession || e.Code == svn.ErrMergeinfoParseError || e.Code == svn.ErrWCNotUpToDate || e.Code == svn.ErrWCCorruptTextBase || e.Code == svn.ErrReposPostLockHookFailed || e.Code == svn.ErrReposPostUnlockHookFailed) && e.Child != nil {
+		fmt.Fprintf(stderr, "%s: E%06d: %v\n", diagnosticName(), errorCode(e.Child), e.Child)
+	}
 }
 
 func (cmd *command) execute(ctx context.Context, args []string) error {

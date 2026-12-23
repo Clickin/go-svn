@@ -75,6 +75,9 @@ func (r *interactiveResolver) resolve(ctx context.Context, d client.ConflictDesc
 			return wc.ConflictPostpone, err
 		}
 		r.printPrompt(d)
+		if flusher, ok := r.cmd.stdout.(interface{ Flush() error }); ok {
+			_ = flusher.Flush()
+		}
 		line, err := r.reader.ReadString('\n')
 		if err != nil && !errors.Is(err, io.EOF) {
 			return wc.ConflictPostpone, fmt.Errorf("read conflict choice: %w", err)

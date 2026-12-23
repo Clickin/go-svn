@@ -60,7 +60,16 @@ const (
 	stmtLock             statement = `SELECT lock_token, COALESCE(lock_owner, ''), lock_comment, lock_date FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`
 	stmtWorkQueueBatch   statement = `SELECT id, work FROM WORK_QUEUE ORDER BY id LIMIT ?`
 	stmtWorkQueueDelete  statement = `DELETE FROM WORK_QUEUE WHERE id = ?`
+	stmtInsertWorkQueue  statement = `INSERT INTO WORK_QUEUE (work) VALUES (?)`
+	stmtInsertPristine   statement = `INSERT OR IGNORE INTO PRISTINE (checksum, compression, size, refcount, md5_checksum) VALUES (?, NULL, ?, 0, ?)`
 	stmtSaveFileInfo     statement = `UPDATE NODES SET translated_size = ?, last_mod_time = ? WHERE wc_id = ? AND local_relpath = ? AND op_depth = (SELECT MAX(op_depth) FROM NODES WHERE wc_id = ? AND local_relpath = ?)`
+	stmtUpsertFileNode   statement = `INSERT INTO NODES
+		(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind, properties, checksum, changed_revision, changed_date, changed_author)
+		VALUES (?, ?, 0, ?, ?, ?, ?, 'normal', 'file', ?, ?, COALESCE(?, ?), ?, ?)
+		ON CONFLICT(wc_id, local_relpath, op_depth) DO UPDATE SET repos_id=excluded.repos_id, repos_path=excluded.repos_path,
+		revision=excluded.revision, presence='normal', kind='file', properties=excluded.properties, checksum=excluded.checksum,
+		changed_revision=COALESCE(?, NODES.changed_revision), changed_date=COALESCE(excluded.changed_date, NODES.changed_date),
+		changed_author=COALESCE(excluded.changed_author, NODES.changed_author), translated_size=NULL, last_mod_time=NULL`
 	stmtHasWorkingLayers statement = `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id = ? AND op_depth > 0)`
 	// Fast-path subtree query when no op_depth > 0 working layers exist: avoids
 	// NODES_CURRENT's per-row correlated MAX(op_depth) subquery and the NODES_BASE self-join.

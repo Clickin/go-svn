@@ -105,7 +105,11 @@ func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, 
 	if err != nil {
 		return 0, fmt.Errorf("encode work item: %w", err)
 	}
-	result, err := database.sql.ExecContext(ctx, `INSERT INTO WORK_QUEUE (work) VALUES (?)`, data)
+	prepared, err := database.prepare(ctx, stmtInsertWorkQueue) //nolint:sqlclosecheck // statement cached in Database.statements
+	if err != nil {
+		return 0, err
+	}
+	result, err := prepared.ExecContext(ctx, data)
 	if err != nil {
 		return 0, fmt.Errorf("enqueue work item: %w", err)
 	}
@@ -540,7 +544,9 @@ func prepareWorkingFile(info *Info, relpath string, source io.ReadCloser, tempor
 	case special:
 		target, symlink, err = writeSpecialFile(source, temporary)
 	case len(info.WorkingProperties[props.Keywords]) == 0 && len(info.WorkingProperties[props.EOLStyle]) == 0:
-		_, err = io.Copy(temporary, source)
+		bufPtr := acquireCopyBuf()
+		_, err = io.CopyBuffer(temporary, source, *bufPtr)
+		releaseCopyBuf(bufPtr)
 	default:
 		keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
 			Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate,

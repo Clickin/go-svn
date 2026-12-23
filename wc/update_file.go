@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/diff"
@@ -646,13 +647,11 @@ func (file *updateFile) writeNode(ctx context.Context, checksum *svn.Checksum) e
 	if checksum != nil {
 		serialized = checksum.Serialize()
 	}
-	_, err := file.editor.database.sql.ExecContext(ctx, `INSERT INTO NODES
-		(wc_id, local_relpath, op_depth, parent_relpath, repos_id, repos_path, revision, presence, kind, properties, checksum, changed_revision, changed_date, changed_author)
-		VALUES (?, ?, 0, ?, ?, ?, ?, 'normal', 'file', ?, ?, COALESCE(?, ?), ?, ?)
-		ON CONFLICT(wc_id, local_relpath, op_depth) DO UPDATE SET repos_id=excluded.repos_id, repos_path=excluded.repos_path,
-		revision=excluded.revision, presence='normal', kind='file', properties=excluded.properties, checksum=excluded.checksum,
-		changed_revision=COALESCE(?, NODES.changed_revision), changed_date=COALESCE(excluded.changed_date, NODES.changed_date),
-		changed_author=COALESCE(excluded.changed_author, NODES.changed_author), translated_size=NULL, last_mod_time=NULL`, file.editor.database.wcID, relpath, parent,
+	prepared, err := file.editor.database.prepare(ctx, stmtUpsertFileNode) //nolint:sqlclosecheck // statement cached in Database.statements
+	if err != nil {
+		return err
+	}
+	_, err = prepared.ExecContext(ctx, file.editor.database.wcID, relpath, parent,
 		file.editor.database.repository.ID, file.editor.repositoryPath(file.path), file.editor.target, propertyBytes(file.props), serialized, file.entry.revision, file.editor.target, file.entry.date, file.entry.author, file.entry.revision)
 	if err != nil {
 		return fmt.Errorf("write file node %s: %w", relpath, err)
@@ -663,7 +662,30 @@ func (file *updateFile) writeNode(ctx context.Context, checksum *svn.Checksum) e
 const (
 	pristineDirMode  os.FileMode = 0o755
 	pristineFileMode os.FileMode = 0o444
+	wcCopyBufSize                = 32 << 10
 )
+
+//nolint:gochecknoglobals // process-wide sync.Pool for 32 KiB file copy buffers during checkout/install
+var wcCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, wcCopyBufSize)
+		return &buf
+	},
+}
+
+func acquireCopyBuf() *[]byte {
+	if bufPtr, ok := wcCopyBufPool.Get().(*[]byte); ok && bufPtr != nil && len(*bufPtr) == wcCopyBufSize {
+		return bufPtr
+	}
+	buf := make([]byte, wcCopyBufSize)
+	return &buf
+}
+
+func releaseCopyBuf(bufPtr *[]byte) {
+	if bufPtr != nil && len(*bufPtr) == wcCopyBufSize {
+		wcCopyBufPool.Put(bufPtr)
+	}
+}
 
 type sqlExecer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
@@ -685,7 +707,15 @@ func (database *Database) installPristineOn(ctx context.Context, exec sqlExecer,
 			return err
 		}
 	}
-	_, err := exec.ExecContext(ctx, `INSERT OR IGNORE INTO PRISTINE (checksum, compression, size, refcount, md5_checksum) VALUES (?, NULL, ?, 0, ?)`, sha1Checksum.Serialize(), size, md5Checksum.Serialize())
+	var err error
+	if exec == database.sql {
+		var prepared *sql.Stmt
+		if prepared, err = database.prepare(ctx, stmtInsertPristine); err == nil { //nolint:sqlclosecheck // statement cached in Database.statements
+			_, err = prepared.ExecContext(ctx, sha1Checksum.Serialize(), size, md5Checksum.Serialize())
+		}
+	} else {
+		_, err = exec.ExecContext(ctx, string(stmtInsertPristine), sha1Checksum.Serialize(), size, md5Checksum.Serialize())
+	}
 	if err == nil && database.optional {
 		_, err = exec.ExecContext(ctx, "UPDATE PRISTINE SET hydrated=1 WHERE checksum=?", sha1Checksum.Serialize())
 	}
@@ -702,7 +732,9 @@ func checksumsForFile(name string) (svn.Checksum, svn.Checksum, int64, error) {
 	}
 	defer file.Close()
 	sha1Hash, md5Hash := sha1.New(), md5.New()
-	size, err := io.Copy(io.MultiWriter(sha1Hash, md5Hash), file)
+	bufPtr := acquireCopyBuf()
+	size, err := io.CopyBuffer(io.MultiWriter(sha1Hash, md5Hash), file, *bufPtr)
+	releaseCopyBuf(bufPtr)
 	if err != nil {
 		return svn.Checksum{}, svn.Checksum{}, 0, fmt.Errorf("checksum %s: %w", name, err)
 	}
@@ -719,7 +751,9 @@ func copyFile(source, destination string, mode os.FileMode) error {
 	if err != nil {
 		return fmt.Errorf("create destination %s: %w", destination, err)
 	}
-	_, copyErr := io.Copy(output, input)
+	bufPtr := acquireCopyBuf()
+	_, copyErr := io.CopyBuffer(output, input, *bufPtr)
+	releaseCopyBuf(bufPtr)
 	closeErr := output.Close()
 	if copyErr != nil {
 		return fmt.Errorf("copy to %s: %w", destination, copyErr)
