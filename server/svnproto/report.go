@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
@@ -246,7 +248,8 @@ func (p *editPeer) pending() error {
 func (p *editPeer) readStatus() (err error) {
 	// This read runs outside ServeConn's recovery frame.
 	defer func() {
-		if recover() != nil {
+		if r := recover(); r != nil {
+			p.c.logEvent(p.c.ctx, slog.LevelError, fmt.Sprintf("panic in edit peer status read: %v", r), int(svn.ErrRASvnConnectionClosed))
 			err = svn.ErrRASvnConnectionClosed
 		}
 	}()
@@ -265,7 +268,7 @@ func (p *editPeer) readStatus() (err error) {
 		for i := len(params) - 1; i >= 0; i-- {
 			var code, line uint64
 			var message, file string
-			if params[i].Kind != rasvn.ListKind || rasvn.ParseTuple(params[i].List, "nccn", &code, &message, &file, &line) != nil || code > 1<<31-1 {
+			if params[i].Kind != rasvn.ListKind || rasvn.ParseTuple(params[i].List, "nccn", &code, &message, &file, &line) != nil || code > math.MaxInt32 {
 				return svn.ErrRASvnMalformedData
 			}
 			child = &svn.Error{Code: svn.Code(code), Message: message, Child: child}

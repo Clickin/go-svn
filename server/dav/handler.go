@@ -15,7 +15,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -175,7 +174,18 @@ type httpError int
 
 func (s httpError) Error() string { return http.StatusText(int(s)) }
 
-var validRepoSegment = regexp.MustCompile(`^[^\x00-\x1f\x7f/\\]+$`)
+func isValidRepoSegment(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		if b <= 0x1f || b == 0x7f || b == '/' || b == '\\' {
+			return false
+		}
+	}
+	return true
+}
 
 func htmlStatusDetail(status int, method, escapedExtra string) string {
 	switch status {
@@ -328,7 +338,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		name, p, _ = strings.Cut(p, "/")
-		if !filepath.IsLocal(name) || name == "." || !validRepoSegment.MatchString(name) {
+		if !filepath.IsLocal(name) || name == "." || !isValidRepoSegment(name) {
 			http.NotFound(w, r)
 			return
 		}

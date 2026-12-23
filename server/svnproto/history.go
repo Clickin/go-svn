@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strconv"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/props"
@@ -118,13 +117,32 @@ func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
 	return o, err
 }
 
-func boolean(b bool) rasvn.Item { return rasvn.Word(strconv.FormatBool(b)) }
+func boolean(b bool) rasvn.Item {
+	if b {
+		return rasvn.Word("true")
+	}
+	return rasvn.Word("false")
+}
 
 func optionalValue(value []byte) rasvn.Item {
 	if value == nil {
 		return rasvn.List()
 	}
 	return rasvn.List(rasvn.String(value))
+}
+
+func extraLogPropItems(revProps svn.Props) []rasvn.Item {
+	if len(revProps) == 0 {
+		return nil
+	}
+	items := make([]rasvn.Item, 0, len(revProps))
+	for name, value := range revProps {
+		if name == revPropAuthor || name == props.Date || name == props.Log {
+			continue
+		}
+		items = append(items, rasvn.List(str(name), rasvn.String(value)))
+	}
+	return items
 }
 
 // serve.c: path_change_receiver, revision_receiver. ralocal emits balanced
@@ -149,12 +167,10 @@ func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
 		}
 		revProps := entry.RevProps
 		author, date, msg := revProps[revPropAuthor], revProps[props.Date], revProps[props.Log]
-		delete(revProps, revPropAuthor)
-		delete(revProps, props.Date)
-		delete(revProps, props.Log)
+		extra := extraLogPropItems(revProps)
 		return c.writer.Encode(rasvn.List(rasvn.List(changes...), rasvn.Number(uint64(max(entry.Revision, 0))),
 			optionalValue(author), optionalValue(date), optionalValue(msg), boolean(entry.HasChildren), boolean(!entry.Revision.IsValid()),
-			rasvn.Number(uint64(len(revProps))), rasvn.List(propItems(revProps)...), boolean(entry.SubtractiveMerge)))
+			rasvn.Number(uint64(len(extra))), rasvn.List(extra...), boolean(entry.SubtractiveMerge)))
 	})
 	return c.done(c.historyError(ctx, err, o.Start, o.End, ""))
 }
