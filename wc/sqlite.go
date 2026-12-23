@@ -74,6 +74,14 @@ const (
 		EXISTS(SELECT 1 FROM NODES WHERE wc_id = ? AND op_depth > 0),
 		EXISTS(SELECT 1 FROM ACTUAL_NODE WHERE wc_id = ?),
 		EXISTS(SELECT 1 FROM LOCK)`
+	// Lean 9-column query for non-verbose Status/diff/commit on pure-BASE
+	// working copies (no working layers, ACTUAL_NODE, LOCK, or WC_LOCK rows).
+	stmtStatusPureBase statement = `SELECT
+		local_relpath, COALESCE(repos_path, ''), kind, presence,
+		COALESCE(properties, X''), COALESCE(translated_size, -1), COALESCE(last_mod_time, 0), COALESCE(file_external, 0)
+		FROM NODES
+		WHERE wc_id = ? AND op_depth = 0
+		ORDER BY local_relpath`
 	// Fastest subtree query when no working layers, ACTUAL_NODE rows, or LOCK
 	// rows exist: scans NODES op_depth=0 directly with zero JOINs.
 	stmtSubtreePureBase statement = `SELECT
@@ -186,22 +194,20 @@ func sqliteDSNForOS(name, mode, goos string) string {
 }
 
 func (database *Database) initialize(ctx context.Context, options Options) error {
-	pragmas := []string{
-		"PRAGMA foreign_keys = OFF",
-		"PRAGMA locking_mode = NORMAL",
-		"PRAGMA journal_mode = DELETE",
-		"PRAGMA synchronous = NORMAL",
-		"PRAGMA case_sensitive_like = ON",
-		"PRAGMA temp_store = MEMORY",
-		"PRAGMA busy_timeout = 10000",
-	}
+	pragmaBatch := "PRAGMA foreign_keys = OFF;" +
+		"PRAGMA locking_mode = NORMAL;" +
+		"PRAGMA journal_mode = DELETE;" +
+		"PRAGMA synchronous = NORMAL;" +
+		"PRAGMA case_sensitive_like = ON;" +
+		"PRAGMA temp_store = MEMORY;" +
+		"PRAGMA busy_timeout = 10000;" +
+		"PRAGMA cache_size = -16384;" +
+		"PRAGMA mmap_size = 67108864;"
 	if !options.Writable {
-		pragmas = append(pragmas, "PRAGMA query_only = ON")
+		pragmaBatch += "PRAGMA query_only = ON;"
 	}
-	for _, pragma := range pragmas {
-		if _, err := database.sql.ExecContext(ctx, pragma); err != nil {
-			return database.configurationError(err)
-		}
+	if _, err := database.sql.ExecContext(ctx, pragmaBatch); err != nil {
+		return database.configurationError(err)
 	}
 	if err := database.sql.QueryRowContext(ctx, "PRAGMA user_version").Scan(&database.format); err != nil {
 		return fmt.Errorf("read working copy format: %w", err)

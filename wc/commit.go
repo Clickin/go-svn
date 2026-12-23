@@ -1076,10 +1076,11 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 }
 
 func (database *Database) installPristineInlineOn(ctx context.Context, exec sqlExecer, data []byte, sha1Value, md5Value svn.Checksum) error {
-	if database.StorePristine() {
-		if err := database.writePristineFileInline(sha1Value, data); err != nil {
-			return err
-		}
+	// Always stage the pristine file on disk even when !StorePristine()
+	// (format 32): work-queue file-install reads it before CloseEdit's
+	// syncPristines evicts unneeded optional text bases.
+	if err := database.writePristineFileInline(sha1Value, data); err != nil {
+		return err
 	}
 	return database.recordPristineRowOn(ctx, exec, sha1Value, md5Value, int64(len(data)))
 }

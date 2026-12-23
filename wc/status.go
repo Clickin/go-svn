@@ -135,6 +135,9 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	if err != nil {
 		return err
 	}
+	if handled, fastErr := database.tryPureBaseStatus(ctx, targetRelpath, &options, callback); handled || fastErr != nil {
+		return fastErr
+	}
 	statuses, cache, targetBelowDelete, err := database.versionedStatus(ctx, targetRelpath, &options)
 	if err != nil {
 		return err
@@ -199,6 +202,274 @@ type statusWalkCache struct {
 	locks           []wcLockRow
 	pendingFileInfo []pendingFileInfoUpdate
 	precomputedFS   map[string]precomputedFSStatus
+}
+
+type leanStatusRow struct {
+	relpath        string
+	reposPath      string
+	kind           string
+	presence       string
+	properties     string
+	translatedSize int64
+	lastModTime    int64
+	fileExternal   bool
+}
+
+// tryPureBaseStatus handles non-verbose Status/diff/commit on pure-BASE working
+// copies (no working layers, ACTUAL_NODE, LOCK, or WC_LOCK rows) by scanning
+// only 8 columns and parallel-probing os.Lstat, constructing full Info/Status
+// objects only for nodes that are modified, switched, special, or missing.
+func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath string, options *StatusOptions, callback func(*Status) error) (bool, error) {
+	if !canUsePureBaseStatus(options) {
+		return false, nil
+	}
+	ok, err := database.isPureBaseStatusEligible(ctx, targetRelpath)
+	if err != nil || !ok {
+		return false, err
+	}
+	rows, rootReposPath, ok, err := database.scanLeanStatusRows(ctx, targetRelpath, options.Depth)
+	if err != nil || !ok {
+		return false, err
+	}
+	dirty, versionedSet, dirs := database.probeLeanStatusRows(ctx, rows, rootReposPath, targetRelpath, options)
+	statuses, cache, dirs, err := database.resolveDirtyLeanRows(ctx, rows, dirty, dirs, targetRelpath, options)
+	if err != nil {
+		return true, err
+	}
+	if !options.skipUnversioned {
+		if err := database.addUnversionedFromDirs(ctx, targetRelpath, dirs, versionedSet, options, statuses, cache); err != nil {
+			return true, err
+		}
+	}
+	return true, reportStatuses(ctx, statuses, targetRelpath, false, options, callback)
+}
+
+func canUsePureBaseStatus(options *StatusOptions) bool {
+	return !options.Verbose && !options.ShowUpdates && !options.IncludeNotPresent &&
+		options.Excluded == nil && !options.IncludeHiddenDeletes
+}
+
+func (database *Database) isPureBaseStatusEligible(ctx context.Context, targetRelpath string) (bool, error) {
+	state, err := database.subtreeTableState(ctx)
+	if err != nil || state.hasWorking || state.hasActual || state.hasLock {
+		return false, err
+	}
+	locks, err := database.readWCLocks(ctx, targetRelpath)
+	if err != nil || len(locks) != 0 {
+		return false, err
+	}
+	return true, nil
+}
+
+func (database *Database) resolveDirtyLeanRows(ctx context.Context, rows []leanStatusRow, dirty []int, dirs []*Status, targetRelpath string, options *StatusOptions) (map[string]*Status, *statusWalkCache, []*Status, error) {
+	statuses := make(map[string]*Status, len(dirty)+1)
+	cache := &statusWalkCache{
+		infos:      make(map[string]*Info, len(dirty)+len(dirs)+1),
+		dirIgnores: make(map[string][]string),
+	}
+	shallow := options.Depth == svn.DepthFiles || options.Depth == svn.DepthImmediates
+	for _, idx := range dirty {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, nil, ctxErr
+		}
+		info, infoErr := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(rows[idx].relpath)))
+		if infoErr != nil {
+			return nil, nil, nil, infoErr
+		}
+		cache.infos[info.RelativePath] = info
+		st, stErr := database.statusForInfoCached(ctx, info, cache)
+		if stErr != nil {
+			return nil, nil, nil, stErr
+		}
+		if shouldScanUnversionedDir(st, targetRelpath, shallow, options.skipUnversioned) {
+			dirs = append(dirs, st)
+		}
+		if !isCleanStatusForFilter(st, options) {
+			statuses[st.RelativePath] = st
+		}
+	}
+	if err := database.flushStatusFileInfo(ctx, cache.pendingFileInfo); err != nil {
+		return nil, nil, nil, err
+	}
+	return statuses, cache, dirs, nil
+}
+
+func shouldScanUnversionedDir(st *Status, targetRelpath string, shallow, skipUnversioned bool) bool {
+	if skipUnversioned || st.Kind != svn.NodeDir {
+		return false
+	}
+	if st.NodeStatus == StatusMissing || st.NodeStatus == StatusObstructed || st.NodeStatus == StatusDeleted {
+		return false
+	}
+	return !shallow || st.RelativePath == targetRelpath
+}
+
+func (database *Database) scanLeanStatusRows(ctx context.Context, target string, depth svn.Depth) ([]leanStatusRow, string, bool, error) {
+	prepared, err := database.prepare(ctx, stmtStatusPureBase) //nolint:sqlclosecheck // statement cached in Database.statements
+	if err != nil {
+		return nil, "", false, err
+	}
+	sqlRows, err := prepared.QueryContext(ctx, database.wcID)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("query pure base status: %w", err)
+	}
+	defer func() { _ = sqlRows.Close() }()
+	rows := make([]leanStatusRow, 0, 64)
+	rootReposPath := ""
+	hasRoot := false
+	hasTarget := false
+	for sqlRows.Next() {
+		var r leanStatusRow
+		if scanErr := sqlRows.Scan(&r.relpath, &r.reposPath, &r.kind, &r.presence, &r.properties, &r.translatedSize, &r.lastModTime, &r.fileExternal); scanErr != nil {
+			return nil, "", false, fmt.Errorf("scan pure base status: %w", scanErr)
+		}
+		if r.relpath == "" {
+			rootReposPath = r.reposPath
+			hasRoot = true
+		}
+		if r.relpath == target {
+			hasTarget = true
+		}
+		if withinDepth(target, r.relpath, depth, r.kind != svn.NodeDir.String()) {
+			rows = append(rows, r)
+		}
+	}
+	if err := sqlRows.Err(); err != nil {
+		return nil, "", false, fmt.Errorf("iterate pure base status: %w", err)
+	}
+	if err := sqlRows.Close(); err != nil {
+		return nil, "", false, fmt.Errorf("close pure base status: %w", err)
+	}
+	// If target is not in NODES (e.g. unversioned target), fall back to full path.
+	if !hasRoot || !hasTarget || len(rows) < statusParallelThreshold {
+		return nil, "", false, nil
+	}
+	return rows, rootReposPath, true, nil
+}
+
+func (database *Database) probeLeanStatusRows(ctx context.Context, rows []leanStatusRow, rootReposPath, target string, options *StatusOptions) ([]int, map[string]bool, []*Status) {
+	isDirty := database.markDirtyLeanRows(ctx, rows, rootReposPath)
+	dirty := make([]int, 0, 16)
+	var versionedSet map[string]bool
+	var dirs []*Status
+	shallow := options.Depth == svn.DepthFiles || options.Depth == svn.DepthImmediates
+	if !options.skipUnversioned {
+		versionedSet = make(map[string]bool, len(rows))
+		dirs = make([]*Status, 0, 64)
+	}
+	for i := range rows {
+		r := &rows[i]
+		if versionedSet != nil {
+			versionedSet[r.relpath] = true
+		}
+		if isDirty[i] {
+			dirty = append(dirty, i)
+			continue
+		}
+		if versionedSet != nil && r.kind == svn.NodeDir.String() && (!shallow || r.relpath == target) {
+			dirs = append(dirs, &Status{
+				Path:         filepath.Join(database.wcRoot, filepath.FromSlash(r.relpath)),
+				RelativePath: r.relpath,
+				Kind:         svn.NodeDir,
+				NodeStatus:   StatusNormal,
+			})
+		}
+	}
+	return dirty, versionedSet, dirs
+}
+
+func (database *Database) markDirtyLeanRows(ctx context.Context, rows []leanStatusRow, rootReposPath string) []bool {
+	isDirty := make([]bool, len(rows))
+	workers := min(runtime.GOMAXPROCS(0), maxStatusWorkers)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(rows) {
+					return
+				}
+				if !isLeanRowClean(database.wcRoot, rootReposPath, &rows[idx]) {
+					isDirty[idx] = true
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return isDirty
+}
+
+func isLeanRowClean(wcRoot, rootReposPath string, r *leanStatusRow) bool {
+	if r.presence != string(PresenceNormal) || r.fileExternal {
+		return false
+	}
+	if r.relpath != "" {
+		expected := r.relpath
+		if rootReposPath != "" {
+			expected = rootReposPath + "/" + r.relpath
+		}
+		if r.reposPath != expected {
+			return false
+		}
+	}
+	if r.properties != "" && r.properties != "()" && strings.Contains(r.properties, props.Special) {
+		return false
+	}
+	st, err := os.Lstat(filepath.Join(wcRoot, filepath.FromSlash(r.relpath)))
+	if err != nil {
+		return false
+	}
+	if r.kind == svn.NodeDir.String() {
+		return st.IsDir()
+	}
+	if !st.Mode().IsRegular() {
+		return false
+	}
+	return r.translatedSize >= 0 && r.lastModTime != 0 &&
+		st.Size() == r.translatedSize && st.ModTime().UnixMicro() == r.lastModTime
+}
+
+func (database *Database) addUnversionedFromDirs(ctx context.Context, target string, dirs []*Status, versionedSet map[string]bool, options *StatusOptions, statuses map[string]*Status, cache *statusWalkCache) error {
+	if len(dirs) == 0 || options.Depth == svn.DepthEmpty || options.Depth == svn.DepthExclude {
+		return nil
+	}
+	results := readDirsParallel(ctx, dirs)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, res := range results {
+		if res.err != nil {
+			if errors.Is(res.err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("walk working copy %q: %w", target, res.err)
+		}
+		if err := database.recordLeanUnversionedEntries(ctx, target, res.dir, res.entries, versionedSet, options, statuses, cache); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (database *Database) recordLeanUnversionedEntries(ctx context.Context, target string, dir *Status, entries []os.DirEntry, versionedSet map[string]bool, options *StatusOptions, statuses map[string]*Status, cache *statusWalkCache) error {
+	for _, entry := range entries {
+		if entry.IsDir() && strings.EqualFold(entry.Name(), adminDirName) {
+			continue
+		}
+		relpath := entry.Name()
+		if dir.RelativePath != "" {
+			relpath = dir.RelativePath + "/" + entry.Name()
+		}
+		if versionedSet[relpath] || statuses[relpath] != nil {
+			continue
+		}
+		localPath := filepath.Join(dir.Path, entry.Name())
+		if err := database.visitStatusPath(ctx, target, localPath, entry, options, statuses, cache); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (database *Database) prepareStatusWalk(ctx context.Context, targetRelpath string, options *StatusOptions) ([]*Info, *statusWalkCache, error) {

@@ -80,21 +80,21 @@ Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py 
 
 | Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
 | --- | ---: | ---: | ---: |
-| `checkout` (20,000 files, `file://`)* | 17,712.7 ms | **6,880.7 ms** | **0.39×** |
-| `checkout` (20,000 files, `svn://`)* | 17,017.6 ms | **6,079.3 ms** | **0.36×** |
-| `checkout` (20,000 files, `http://` `gosvn-httpd`)* | 17,555.2 ms | **6,437.3 ms** | **0.37×** |
-| `status` (clean, 20,000 files) | **96.8 ms** | 114.1 ms | 1.18× |
-| `status` (200 modified / 20,000 files) | **108.9 ms** | 114.1 ms | 1.05× |
-| `info -R` (20,000 files) | 901.9 ms | **470.7 ms** | **0.52×** |
-| `log -l 200` (`file://`) | 24.6 ms | **21.3 ms** | **0.86×** |
-| `log -l 200` (`svn://`) | 56.8 ms | **16.2 ms** | **0.29×** |
-| `log -l 200` (`http://` `gosvn-httpd`) | 33.9 ms | **25.3 ms** | **0.75×** |
-| `diff` (200 modified / 20,000 files) | 198.5 ms | **181.0 ms** | **0.91×** |
-| `export` (20,000 files, `file://`) | 5,916.8 ms | **1,354.1 ms** | **0.23×** |
-| `export` (20,000 files, `svn://`) | 5,079.2 ms | **1,675.9 ms** | **0.33×** |
-| `export` (20,000 files, `http://` `gosvn-httpd`) | 5,057.5 ms | **1,786.8 ms** | **0.35×** |
-| `commit` (200 modified, `file://`)* | **967.9 ms** | 1,080.8 ms | 1.12× |
-| `update` (200 modified, `file://`)* | 1,004.6 ms | **674.5 ms** | **0.67×** |
+| `checkout` (20,000 files, `file://`)* | 18,657.4 ms | **7,258.5 ms** | **0.39×** |
+| `checkout` (20,000 files, `svn://`)* | 17,052.9 ms | **5,918.5 ms** | **0.35×** |
+| `checkout` (20,000 files, `http://` `gosvn-httpd`)* | 16,999.3 ms | **6,302.9 ms** | **0.37×** |
+| `status` (clean, 20,000 files) | 97.9 ms | **63.9 ms** | **0.65×** |
+| `status` (200 modified / 20,000 files) | 106.6 ms | **84.3 ms** | **0.79×** |
+| `info -R` (20,000 files) | 935.4 ms | **472.8 ms** | **0.51×** |
+| `log -l 200` (`file://`) | 26.2 ms | **21.5 ms** | **0.82×** |
+| `log -l 200` (`svn://`) | 51.6 ms | **16.4 ms** | **0.32×** |
+| `log -l 200` (`http://` `gosvn-httpd`) | 36.8 ms | **23.2 ms** | **0.63×** |
+| `diff` (200 modified / 20,000 files) | 202.0 ms | **169.1 ms** | **0.84×** |
+| `export` (20,000 files, `file://`) | 5,829.6 ms | **1,366.8 ms** | **0.23×** |
+| `export` (20,000 files, `svn://`) | 4,826.2 ms | **1,595.1 ms** | **0.33×** |
+| `export` (20,000 files, `http://` `gosvn-httpd`) | 4,964.1 ms | **1,765.5 ms** | **0.36×** |
+| `commit` (200 modified, `file://`)* | **980.0 ms** | 1,051.2 ms | 1.07× |
+| `update` (200 modified, `file://`)* | 998.5 ms | **668.4 ms** | **0.67×** |
 
 ### Performance Baseline
 
