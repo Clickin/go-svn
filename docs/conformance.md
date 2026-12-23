@@ -67,9 +67,11 @@ set of remaining CLI edge cases:
 
 - **`diff`:** A small subset of complex local kind-change copy/replacement + property/ancestry flag combinations can differ from `svn 1.15.0` header formatting (note that on a file replaced by a copied directory, `gosvn` succeeds where Apache `svn 1.15.0` errors with `E145001`).
 - **`mergeinfo`:** Mergeinfo on subtrees of a renamed target can differ by one revision in rare multi-rename histories.
-- **Interactive conflict resolution:** Interactive resolver menus and uncommon
-  legacy CLI flags are not yet implemented; non-interactive `--accept` modes
-  are supported.
+- **Interactive conflict resolution:** `gosvn resolve` supports line-oriented
+  interactive menus (`p`, `df`, `e`, `m`, `r`, `mc`, `tc`, `mf`, `tf`, `base`,
+  `q`, `s`) for text, property, and tree conflicts; some advanced multi-option
+  tree-conflict resolver sub-menus and uncommon legacy CLI flags are not yet
+  implemented.
 
 ## Reproducible Verification Methodology
 

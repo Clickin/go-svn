@@ -622,25 +622,42 @@ func (cmd *command) revert(ctx context.Context, args []string) error {
 	return nil
 }
 
-func (cmd *command) resolve(ctx context.Context, args []string) error {
+func (cmd *command) resolve(ctx context.Context, args []string, deprecated bool) error {
 	flags := newFlagSet("resolve", cmd.stderr)
-	acceptValue := flags.String("accept", "working", "conflict choice")
+	acceptValue := flags.String("accept", "", "conflict choice")
 	depthValue := flags.String("depth", "empty", "operation depth")
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("parse resolve flags: %w", err)
 	}
-	switch *acceptValue {
-	case "postpone", "edit", "launch":
-		return svn.NewError(svn.ErrCLArgParsingError, "invalid 'accept' ARG")
-	}
 	if flags.NArg() == 0 {
 		return errors.New("resolve requires a target")
 	}
-	choice, err := parseAccept(*acceptValue)
+	depth, err := svn.ParseDepth(*depthValue)
 	if err != nil {
 		return err
 	}
-	depth, err := svn.ParseDepth(*depthValue)
+	if deprecated {
+		*acceptValue = "working"
+	}
+	if *acceptValue == "" {
+		interactive, intErr := cmd.isInteractive()
+		if intErr != nil {
+			return intErr
+		}
+		if interactive {
+			return cmd.resolveInteractive(ctx, flags.Args(), depth)
+		}
+		*acceptValue = "working"
+	}
+	return cmd.resolveAutomatic(ctx, flags.Args(), *acceptValue, depth)
+}
+
+func (cmd *command) resolveAutomatic(ctx context.Context, targets []string, acceptValue string, depth svn.Depth) error {
+	switch acceptValue {
+	case "postpone", "edit", "launch":
+		return svn.NewError(svn.ErrCLArgParsingError, "invalid 'accept' ARG")
+	}
+	choice, err := parseAccept(acceptValue)
 	if err != nil {
 		return err
 	}
@@ -655,7 +672,7 @@ func (cmd *command) resolve(ctx context.Context, args []string) error {
 			fn(n)
 		}
 	}
-	for _, target := range flags.Args() {
+	for _, target := range targets {
 		var victim string
 		err := cmd.client.ResolveConflicts(ctx, target, depth, func(_ context.Context, d client.ConflictDescription) (wc.ConflictChoice, error) {
 			victim = d.Path

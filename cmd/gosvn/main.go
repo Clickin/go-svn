@@ -153,8 +153,10 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 		return cmd.propset(ctx, args[1:], true)
 	case "revert":
 		return cmd.revert(ctx, args[1:])
-	case "resolve", "resolved":
-		return cmd.resolve(ctx, args[1:])
+	case "resolve":
+		return cmd.resolve(ctx, args[1:], false)
+	case "resolved":
+		return cmd.resolve(ctx, args[1:], true)
 	case "cleanup":
 		return cmd.cleanup(ctx, args[1:])
 	case "upgrade":
