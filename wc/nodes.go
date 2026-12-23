@@ -218,8 +218,28 @@ func (database *Database) readSubtreeInfos(ctx context.Context, target string, d
 	return infos, nil
 }
 
+func (database *Database) hasWorkingLayers(ctx context.Context) (bool, error) {
+	prepared, err := database.prepare(ctx, stmtHasWorkingLayers) //nolint:sqlclosecheck // statement cached in Database.statements
+	if err != nil {
+		return false, err
+	}
+	var hasWorking bool
+	if scanErr := prepared.QueryRowContext(ctx, database.wcID).Scan(&hasWorking); scanErr != nil {
+		return false, fmt.Errorf("check working layers: %w", scanErr)
+	}
+	return hasWorking, nil
+}
+
 func (database *Database) scanSubtreeRows(ctx context.Context, target string, depth svn.Depth, hidden bool) ([]joinedSubtreeRow, error) {
-	prepared, err := database.prepare(ctx, stmtSubtreeNodes) //nolint:sqlclosecheck // statement cached in Database.statements
+	hasWorking, err := database.hasWorkingLayers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query, scanRow := stmtSubtreeBaseOnly, scanBaseOnlySubtreeRow
+	if hasWorking {
+		query, scanRow = stmtSubtreeNodes, scanJoinedSubtreeRow
+	}
+	prepared, err := database.prepare(ctx, query) //nolint:sqlclosecheck // statement cached in Database.statements
 	if err != nil {
 		return nil, err
 	}
@@ -233,17 +253,13 @@ func (database *Database) scanSubtreeRows(ctx context.Context, target string, de
 	files := map[string]bool{}
 	for rows.Next() {
 		var r joinedSubtreeRow
-		if scanErr := scanJoinedSubtreeRow(rows, &r); scanErr != nil {
+		if scanErr := scanRow(rows, &r); scanErr != nil {
 			return nil, scanErr
 		}
 		candidate := r.current.relpath
 		// A replacement file hides deleted descendants of the old directory.
-		if i := strings.LastIndexByte(candidate, '/'); i >= 0 && files[candidate[:i]] {
-			files[candidate] = true
+		if hasWorking && isHiddenByReplacementFile(candidate, r.current.kind, hidden, files) {
 			continue
-		}
-		if !hidden && r.current.kind == svn.NodeFile.String() {
-			files[candidate] = true
 		}
 		if withinDepth(target, candidate, depth, r.current.kind != svn.NodeDir.String()) {
 			scanned = append(scanned, r)
@@ -256,6 +272,17 @@ func (database *Database) scanSubtreeRows(ctx context.Context, target string, de
 		return nil, fmt.Errorf("close subtree nodes: %w", closeErr)
 	}
 	return scanned, nil
+}
+
+func isHiddenByReplacementFile(candidate, kind string, hidden bool, files map[string]bool) bool {
+	if i := strings.LastIndexByte(candidate, '/'); i >= 0 && files[candidate[:i]] {
+		files[candidate] = true
+		return true
+	}
+	if !hidden && kind == svn.NodeFile.String() {
+		files[candidate] = true
+	}
+	return false
 }
 
 func (database *Database) infoFromJoinedRow(ctx context.Context, r *joinedSubtreeRow) (*Info, error) {
@@ -280,6 +307,25 @@ func (database *Database) infoFromJoinedRow(ctx context.Context, r *joinedSubtre
 		preloadedLock = buildLock(reposPath, r.lockToken, r.lockOwner, r.lockComment, r.lockDate)
 	}
 	return database.infoFromRowsWithLock(ctx, &r.current, basePtr, actualPtr, true, preloadedLock)
+}
+
+func scanBaseOnlySubtreeRow(rows *sql.Rows, r *joinedSubtreeRow) error {
+	if err := rows.Scan(
+		&r.current.relpath, &r.current.opDepth, &r.current.reposID, &r.current.reposPath,
+		&r.current.revision, &r.current.presence, &r.current.movedHere, &r.current.movedTo, &r.current.kind,
+		&r.current.properties, &r.current.depth, &r.current.checksum, &r.current.symlinkTarget,
+		&r.current.changedRevision, &r.current.changedDate, &r.current.changedAuthor,
+		&r.current.translatedSize, &r.current.lastModified, &r.current.fileExternal,
+		&r.hasActual,
+		&r.actualProps, &r.oldPath, &r.newPath, &r.workingPath, &r.propertyPath, &r.changelist, &r.treeData, &r.conflictData,
+		&r.hasLock,
+		&r.lockToken, &r.lockOwner, &r.lockComment, &r.lockDate,
+	); err != nil {
+		return fmt.Errorf("scan base subtree node: %w", err)
+	}
+	r.hasBase = true
+	r.base = r.current
+	return nil
 }
 
 func scanJoinedSubtreeRow(rows *sql.Rows, r *joinedSubtreeRow) error {

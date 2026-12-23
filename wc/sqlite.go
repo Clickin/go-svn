@@ -61,7 +61,25 @@ const (
 	stmtWorkQueueBatch   statement = `SELECT id, work FROM WORK_QUEUE ORDER BY id LIMIT ?`
 	stmtWorkQueueDelete  statement = `DELETE FROM WORK_QUEUE WHERE id = ?`
 	stmtSaveFileInfo     statement = `UPDATE NODES SET translated_size = ?, last_mod_time = ? WHERE wc_id = ? AND local_relpath = ? AND op_depth = (SELECT MAX(op_depth) FROM NODES WHERE wc_id = ? AND local_relpath = ?)`
-	stmtSubtreeNodes     statement = `SELECT
+	stmtHasWorkingLayers statement = `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id = ? AND op_depth > 0)`
+	// Fast-path subtree query when no op_depth > 0 working layers exist: avoids
+	// NODES_CURRENT's per-row correlated MAX(op_depth) subquery and the NODES_BASE self-join.
+	stmtSubtreeBaseOnly statement = `SELECT
+		c.local_relpath, c.op_depth, COALESCE(c.repos_id, 0), COALESCE(c.repos_path, ''),
+		COALESCE(c.revision, -1), c.presence, COALESCE(c.moved_here, 0), COALESCE(c.moved_to, ''), c.kind,
+		COALESCE(c.properties, X''), COALESCE(c.depth, ''), COALESCE(c.checksum, ''), COALESCE(c.symlink_target, ''),
+		COALESCE(c.changed_revision, -1), COALESCE(c.changed_date, 0), COALESCE(c.changed_author, ''),
+		COALESCE(c.translated_size, -1), COALESCE(c.last_mod_time, 0), COALESCE(c.file_external, 0),
+		a.local_relpath IS NOT NULL,
+		a.properties, a.conflict_old, a.conflict_new, a.conflict_working, a.prop_reject, a.changelist, a.tree_conflict_data, a.conflict_data,
+		l.lock_token IS NOT NULL,
+		COALESCE(l.lock_token, ''), COALESCE(l.lock_owner, ''), l.lock_comment, l.lock_date
+		FROM NODES c
+		LEFT JOIN ACTUAL_NODE a ON a.wc_id = c.wc_id AND a.local_relpath = c.local_relpath
+		LEFT JOIN LOCK l ON l.repos_id = COALESCE(c.repos_id, 0) AND l.repos_relpath = COALESCE(c.repos_path, '')
+		WHERE c.wc_id = ? AND c.op_depth = 0
+		ORDER BY c.local_relpath`
+	stmtSubtreeNodes statement = `SELECT
 		c.local_relpath, c.op_depth, COALESCE(c.repos_id, 0), COALESCE(c.repos_path, ''),
 		COALESCE(c.revision, -1), c.presence, COALESCE(c.moved_here, 0), COALESCE(c.moved_to, ''), c.kind,
 		COALESCE(c.properties, X''), COALESCE(c.depth, ''), COALESCE(c.checksum, ''), COALESCE(c.symlink_target, ''),

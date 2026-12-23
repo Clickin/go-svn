@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/otuschhoff/go-svn/auth"
@@ -29,6 +30,11 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+type entryRevPropCache struct {
+	mu    sync.Mutex
+	props map[svn.Revnum]svn.Props
+}
+
 // Session provides repository access relative to a URL within a local repository.
 type Session struct {
 	repository     *repos.Repository
@@ -38,6 +44,7 @@ type Session struct {
 	authz          AuthzFunc
 	credentials    *auth.Baton
 	ownsRepository bool
+	entryRevProps  *entryRevPropCache // short-lived cache for client-owned file:// sessions
 }
 
 func init() { ra.Register("file", open) }
@@ -73,10 +80,13 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	if err != nil {
 		return nil, "", err
 	}
-	// Use Apache's default 16 MiB FSFS read cache for file:// sessions so
-	// multi-file exports, checkouts, and commits reuse directory and L2P pages.
+	// Use Apache's default 16 MiB FSFS read cache (with RevProps enabled) for
+	// file:// sessions so multi-file exports, checkouts, and commits reuse
+	// directory, L2P index, and revprop pages.
+	cacheCfg := fsfs.DefaultCacheConfig()
+	cacheCfg.RevProps = true
 	repository, err := repos.OpenWithOptions(ctx, repositoryPath, repos.OpenOptions{
-		Cache: fsfs.NewCache(fsfs.DefaultCacheConfig()),
+		Cache: fsfs.NewCache(cacheCfg),
 	})
 	if err != nil {
 		return nil, "", err
@@ -94,6 +104,7 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 		session.credentials = &callbacks.Auth
 	}
 	session.ownsRepository = true
+	session.entryRevProps = &entryRevPropCache{props: make(map[svn.Revnum]svn.Props)}
 	// Historically file sessions expose the decoded child path in their URL.
 	if base != "" && !strings.ContainsAny(base, "#?") {
 		session.url = rootURL + "/" + base
@@ -257,10 +268,16 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 	if err != nil {
 		return err
 	}
-	if err := session.getUsername(ctx); err != nil {
-		return err
+	if userErr := session.getUsername(ctx); userErr != nil {
+		return userErr
 	}
-	return session.history().ChangeRevisionProp(ctx, resolved, name, value, oldValue, dontCare)
+	err = session.history().ChangeRevisionProp(ctx, resolved, name, value, oldValue, dontCare)
+	if err == nil && session.entryRevProps != nil {
+		session.entryRevProps.mu.Lock()
+		delete(session.entryRevProps.props, resolved)
+		session.entryRevProps.mu.Unlock()
+	}
+	return err
 }
 
 // CheckPath returns the node kind at name, or svn.NodeNone if it is absent.

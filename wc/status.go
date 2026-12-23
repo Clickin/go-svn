@@ -908,14 +908,28 @@ func (database *Database) addUnversionedCached(ctx context.Context, target strin
 	return nil
 }
 
-func (database *Database) visitStatusPath(ctx context.Context, target, localPath string, entry os.DirEntry, options *StatusOptions, statuses map[string]*Status, cache *statusWalkCache) error {
+func (database *Database) statusRelpath(localPath string) (string, error) {
+	if localPath == database.wcRoot {
+		return "", nil
+	}
+	if trimmed, ok := strings.CutPrefix(localPath, database.wcRoot+string(filepath.Separator)); ok {
+		return filepath.ToSlash(trimmed), nil
+	}
 	relative, err := filepath.Rel(database.wcRoot, localPath)
 	if err != nil {
-		return fmt.Errorf("make status path relative: %w", err)
+		return "", fmt.Errorf("make status path relative: %w", err)
 	}
 	relpath := filepath.ToSlash(relative)
 	if relpath == "." {
-		relpath = ""
+		return "", nil
+	}
+	return relpath, nil
+}
+
+func (database *Database) visitStatusPath(ctx context.Context, target, localPath string, entry os.DirEntry, options *StatusOptions, statuses map[string]*Status, cache *statusWalkCache) error {
+	relpath, err := database.statusRelpath(localPath)
+	if err != nil {
+		return err
 	}
 	var skip error
 	if entry.IsDir() {

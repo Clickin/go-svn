@@ -101,7 +101,7 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 	if kind == svn.NodeDir {
 		return client.exportRepositoryDir(ctx, target, name, repositoryPath, nodeURL, exportRoot, relDest, displayDest, options, visited)
 	}
-	return client.exportRepositoryFile(ctx, target, repositoryPath, nodeURL, exportRoot, relDest, displayDest, kind, options)
+	return client.exportRepositoryFile(ctx, target, repositoryPath, nodeURL, exportRoot, relDest, displayDest, kind, name != "", options)
 }
 
 func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedTarget, name, repositoryPath, nodeURL string, exportRoot *os.Root, relDest, displayDest string, options ExportOptions, visited map[string]bool) error {
@@ -192,7 +192,7 @@ func (client *Client) exportSingleExternal(ctx context.Context, repositoryRoot, 
 	return client.exportRepositoryNode(ctx, resolved, "", exportRoot, localRel, localDisplay, kind, options, visited)
 }
 
-func (client *Client) exportRepositoryFile(ctx context.Context, target *resolvedTarget, repositoryPath, nodeURL string, exportRoot *os.Root, relDest, displayDest string, kind svn.NodeKind, options ExportOptions) error {
+func (client *Client) exportRepositoryFile(ctx context.Context, target *resolvedTarget, repositoryPath, nodeURL string, exportRoot *os.Root, relDest, displayDest string, kind svn.NodeKind, parentCreated bool, options ExportOptions) error {
 	contents := spillbuf.Buffer{Pattern: "gosvn-export-*"}
 	defer func() { _ = contents.Close() }()
 
@@ -214,7 +214,7 @@ func (client *Client) exportRepositoryFile(ctx context.Context, target *resolved
 	if err != nil {
 		return fmt.Errorf("open staged export buffer: %w", err)
 	}
-	if err := writeExportedFile(exportRoot, relDest, reader, properties, keywords, options); err != nil {
+	if err := writeExportedFile(exportRoot, relDest, reader, properties, keywords, parentCreated, options); err != nil {
 		return err
 	}
 	client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: kind})
@@ -244,7 +244,7 @@ func tryExportSymlink(exportRoot *os.Root, relDest string, contents *spillbuf.Bu
 	return true, nil
 }
 
-func openExportFile(exportRoot *os.Root, relDest string, force bool) (*os.File, error) {
+func openExportFile(exportRoot *os.Root, relDest string, parentCreated, force bool) (*os.File, error) {
 	flag := os.O_WRONLY | os.O_CREATE
 	if force {
 		if dst, statErr := exportRoot.Lstat(relDest); statErr == nil && !dst.Mode().IsRegular() {
@@ -254,9 +254,11 @@ func openExportFile(exportRoot *os.Root, relDest string, force bool) (*os.File, 
 	} else {
 		flag |= os.O_EXCL
 	}
-	if dir := filepath.Dir(relDest); dir != "." {
-		if mkdirErr := exportRoot.MkdirAll(dir, 0o755); mkdirErr != nil {
-			return nil, fmt.Errorf("create export parent directory: %w", mkdirErr)
+	if !parentCreated {
+		if dir := filepath.Dir(relDest); dir != "." {
+			if mkdirErr := exportRoot.MkdirAll(dir, 0o755); mkdirErr != nil {
+				return nil, fmt.Errorf("create export parent directory: %w", mkdirErr)
+			}
 		}
 	}
 	output, err := exportRoot.OpenFile(relDest, flag, 0o644)
@@ -266,8 +268,8 @@ func openExportFile(exportRoot *os.Root, relDest string, force bool) (*os.File, 
 	return output, nil
 }
 
-func writeExportedFile(exportRoot *os.Root, relDest string, reader io.Reader, properties svn.Props, keywords props.KeywordValues, options ExportOptions) error {
-	output, err := openExportFile(exportRoot, relDest, options.Force)
+func writeExportedFile(exportRoot *os.Root, relDest string, reader io.Reader, properties svn.Props, keywords props.KeywordValues, parentCreated bool, options ExportOptions) error {
+	output, err := openExportFile(exportRoot, relDest, parentCreated, options.Force)
 	if err != nil {
 		return err
 	}
@@ -275,7 +277,12 @@ func writeExportedFile(exportRoot *os.Root, relDest string, reader io.Reader, pr
 	if eol == "native" && options.NativeEOL != "" {
 		eol = options.NativeEOL
 	}
-	writeErr := props.Translate(reader, output, eol, keywords, true, true)
+	var writeErr error
+	if len(keywords) == 0 && eol == "" {
+		_, writeErr = io.Copy(output, reader)
+	} else {
+		writeErr = props.Translate(reader, output, eol, keywords, true, true)
+	}
 	closeErr := output.Close()
 	if writeErr != nil {
 		return fmt.Errorf("translate export file %s: %w", relDest, writeErr)

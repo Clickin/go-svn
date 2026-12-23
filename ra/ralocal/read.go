@@ -90,7 +90,7 @@ func (session *Session) entryProps(ctx context.Context, root fs.Root, full strin
 	if err != nil {
 		return nil, err
 	}
-	info, err := session.repository.RevisionProps(ctx, created)
+	info, err := session.cachedEntryRevProps(ctx, created)
 	if err != nil {
 		return nil, err
 	}
@@ -110,4 +110,28 @@ func (session *Session) entryProps(ctx context.Context, root fs.Root, full strin
 		entryProps[svn.EntryLastAuthor] = author
 	}
 	return entryProps, nil
+}
+
+// cachedEntryRevProps avoids re-opening db/revprops/0/<rev> on every file during
+// client-owned file:// tree walks (e.g. export, checkout) while keeping shared
+// server sessions uncached so external revprop edits are immediately visible.
+func (session *Session) cachedEntryRevProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
+	cache := session.entryRevProps
+	if cache == nil {
+		return session.repository.RevisionProps(ctx, revision)
+	}
+	cache.mu.Lock()
+	if cached, ok := cache.props[revision]; ok {
+		cache.mu.Unlock()
+		return cached, nil
+	}
+	cache.mu.Unlock()
+	loaded, err := session.repository.RevisionProps(ctx, revision)
+	if err != nil {
+		return nil, err
+	}
+	cache.mu.Lock()
+	cache.props[revision] = loaded
+	cache.mu.Unlock()
+	return loaded, nil
 }
