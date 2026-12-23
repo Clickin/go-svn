@@ -10,6 +10,43 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func TestFileChecksumFNV1a32(t *testing.T) {
+	t.Parallel()
+	f := concurrentRepo(t)
+	ctx := t.Context()
+	txn, err := f.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.MakeFile(ctx, "/hello.txt"); err != nil {
+		t.Fatal(err)
+	}
+	const payload = "hello fnv1a32"
+	if err = r.ApplyText(ctx, "/hello.txt", strings.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	rev, err := txn.Commit(ctx, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revRoot, err := f.RevisionRoot(ctx, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := revRoot.FileChecksum(ctx, "/hello.txt", svn.ChecksumFNV1a32)
+	if err != nil {
+		t.Fatalf("FileChecksum(FNV1a32): %v", err)
+	}
+	want := svn.Sum(svn.ChecksumFNV1a32, []byte(payload))
+	if !got.Equal(want) {
+		t.Fatalf("FNV1a32 = %s, want %s", got.Hex(), want.Hex())
+	}
+}
+
 func TestDigestIndex(t *testing.T) {
 	t.Parallel()
 	f := concurrentRepo(t)

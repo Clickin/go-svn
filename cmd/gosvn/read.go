@@ -51,7 +51,13 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 	if len(targets) == 0 {
 		targets = []string{"."}
 	}
-	if *limit <= 0 && slices.ContainsFunc(args, func(arg string) bool { return strings.HasPrefix(arg, "--limit=") }) {
+	limitSet := false
+	flags.Visit(func(fl *flag.Flag) {
+		if fl.Name == "limit" || fl.Name == "l" {
+			limitSet = true
+		}
+	})
+	if limitSet && *limit <= 0 {
 		return svn.NewError(svn.ErrIncorrectParams, "Argument to --limit must be positive")
 	}
 	ranges, err := parseRevisionRanges(strings.Join(revisions, ","))

@@ -22,7 +22,10 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
-const maxPackedRevpropBytes = 64 << 20
+const (
+	maxPackedRevpropBytes             = 64 << 20
+	revpropFileMode       os.FileMode = 0o444
+)
 
 //nolint:gochecknoglobals // process-wide sync.Pool reusing zlib readers for packed revprops
 var revpropZlibReaderPool = sync.Pool{}
@@ -61,7 +64,7 @@ func (filesystem *FS) writeRevisionProps(revision svn.Revnum, properties svn.Pro
 		return err
 	}
 	if manifest == nil {
-		return writeFileAtomic(filename, encoded.Bytes(), 0o444)
+		return writeFileAtomic(filename, encoded.Bytes(), revpropFileMode)
 	}
 	packed, err := svnio.ReadFile(filename)
 	if err != nil {
@@ -72,6 +75,9 @@ func (filesystem *FS) writeRevisionProps(revision svn.Revnum, properties svn.Pro
 		return err
 	}
 	index := int(int64(revision) - start)
+	if index < 0 || index >= len(values) {
+		return svn.ErrFSCorruptRevpropManifest
+	}
 	values = slices.Clone(values)
 	values[index] = encoded.Bytes()
 	return filesystem.writeRevpropPack(filename, manifest, start, values, index)
@@ -177,12 +183,12 @@ func packEnds(values [][]byte, changed int, limit int64) []int {
 func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int64, values [][]byte, changed int) error {
 	ends := packEnds(values, changed, filesystem.config.RevPropPackSize)
 	if len(ends) == 1 {
-		return writeFileAtomic(name, encodeRevpropPack(start, values), 0o444)
+		return writeFileAtomic(name, encodeRevpropPack(start, values), revpropFileMode)
 	}
 	dir, old := filepath.Dir(name), filepath.Base(name)
 	_, suffix, _ := strings.Cut(old, ".")
 	tag, err := strconv.ParseUint(suffix, 10, 63)
-	if err != nil || tag == 1<<63-1 {
+	if err != nil || tag == math.MaxInt64 {
 		return svn.ErrFSCorruptRevpropManifest
 	}
 	offset, err := filesystem.revpropManifestOffset(manifest, old, start, len(values))
@@ -199,7 +205,7 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 		if slices.Contains(manifest, file) {
 			return svn.ErrFSCorruptRevpropManifest
 		}
-		if err := writeFileAtomic(filepath.Join(dir, file), encodeRevpropPack(first, values[from:end]), 0o444); err != nil {
+		if err := writeFileAtomic(filepath.Join(dir, file), encodeRevpropPack(first, values[from:end]), revpropFileMode); err != nil {
 			return err
 		}
 		for i := from; i < end; i++ {
@@ -207,7 +213,7 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 		}
 		from = end
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "manifest"), []byte(strings.Join(manifest, "\n")+"\n"), 0o444); err != nil {
+	if err := writeFileAtomic(filepath.Join(dir, "manifest"), []byte(strings.Join(manifest, "\n")+"\n"), revpropFileMode); err != nil {
 		return err
 	}
 	return removeIfExists(name)

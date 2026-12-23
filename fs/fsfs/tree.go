@@ -124,7 +124,8 @@ func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.W
 		if writeErr := root.filesystem.writeRepresentation(loadCtx, rep, &dst); writeErr != nil {
 			return nil, 0, writeErr
 		}
-		return buf, key.cost() + len(buf), nil
+		written := buf[:len(buf)-len(dst)]
+		return written, key.cost() + cap(written), nil
 	})
 	if err != nil {
 		return err
@@ -132,7 +133,7 @@ func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.W
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	_, err = io.Copy(writer, bytes.NewReader(data))
+	_, err = writer.Write(data)
 	return err
 }
 
@@ -187,9 +188,13 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 		checksum := svn.Sum(kind, nil)
 		return &checksum, nil
 	}
-	value := node.Text.MD5
-	if kind == svn.ChecksumSHA1 {
+	var value string
+	switch kind {
+	case svn.ChecksumMD5:
+		value = node.Text.MD5
+	case svn.ChecksumSHA1:
 		value = node.Text.SHA1
+	case svn.ChecksumFNV1a32:
 	}
 	if value != "" {
 		checksum, parseErr := svn.ParseChecksumHex(kind, value)

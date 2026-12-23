@@ -73,6 +73,9 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation, shardSiz
 	shards := 1
 	last := rep.Revision / shardSize
 	for r, n := rep, int64(1); r != nil; n++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if n >= 2*fs.config.MaxLinearDeltification+2 || n >= maxRepresentationDepth {
 			return nil, nil
 		}
@@ -127,7 +130,8 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	}
 	rep := &Representation{Revision: svn.InvalidRevnum, Length: data.count, ExpandedSize: expanded.count, MD5: digest}
 	if kind != p2lDirRepresentation && t.filesystem.format.Number >= 4 {
-		rep.SHA1 = hex.EncodeToString(sha.Sum(nil))
+		var shaSum [sha1.Size]byte
+		rep.SHA1 = hex.EncodeToString(sha.Sum(shaSum[:0]))
 		rep.Uniquifier = t.name + "/_" + strconv.FormatInt(t.nextNode, 36)
 		t.nextNode++
 	}
@@ -140,7 +144,8 @@ func (t *Transaction) writeRepPayload(ctx context.Context, plain bool, base *Rep
 		if _, err := io.Copy(io.MultiWriter(data, h), target); err != nil {
 			return "", err
 		}
-		return hex.EncodeToString(h.Sum(nil)), nil
+		var mdSum [md5.Size]byte
+		return hex.EncodeToString(h.Sum(mdSum[:0])), nil
 	}
 	cfg := t.filesystem.config
 	var version int
