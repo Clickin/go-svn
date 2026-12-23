@@ -19,6 +19,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/mergeinfo"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -513,7 +514,7 @@ func (root *Root) collectMergeinfo(ctx context.Context, nodePath string, descend
 	if err != nil {
 		return err
 	}
-	if raw, found := props["svn:mergeinfo"]; found {
+	if raw, found := props[svnprops.Mergeinfo]; found {
 		parsed, parseErr := mergeinfo.Parse(string(raw))
 		if parseErr != nil {
 			return parseErr

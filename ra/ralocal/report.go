@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -122,7 +123,7 @@ func (session *Session) ReplayRange(ctx context.Context, start, end, low svn.Rev
 			continue
 		}
 		if editor != nil {
-			_ = editor.AbortEdit(context.WithoutCancel(ctx))
+			_ = editcleanup.Abort(ctx, editor)
 		}
 		return err
 	}

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
@@ -512,7 +513,7 @@ func (q *request) addNonCollectionTypeAndSize(pc *propCollector) {
 		pc.children = nil
 	}
 	pc.live("getcontentlength", length)
-	typ := string(pc.props["svn:mime-type"])
+	typ := string(pc.props[props.MIMEType])
 	if typ == "" {
 		typ = xmlType
 		if strings.HasPrefix(q.r.UserAgent(), "SVN/") {

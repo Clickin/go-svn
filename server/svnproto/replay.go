@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -63,7 +64,7 @@ func (c *connection) replayRevision(ctx context.Context, rev, low svn.Revnum, se
 }
 
 func (c *connection) abortReplay(ctx context.Context, editor delta.Editor, rev svn.Revnum, err error) error {
-	if e := editor.AbortEdit(context.WithoutCancel(ctx)); e != nil {
+	if e := editcleanup.Abort(ctx, editor); e != nil {
 		return e
 	}
 	if e := c.writer.Flush(); e != nil {

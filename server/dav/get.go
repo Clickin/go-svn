@@ -416,7 +416,7 @@ func (q *request) getDelta(base string) (bool, error) {
 }
 
 func (q *request) contentType(props svn.Props, svnClient bool) string {
-	typ := string(props["svn:mime-type"])
+	typ := string(props[subst.MIMEType])
 	if typ == "" && !svnClient {
 		typ = mappedType(q.name)
 	}
@@ -435,7 +435,7 @@ func (q *request) getFile(d *svn.Dirent, props svn.Props, expand bool) error {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Content-Security-Policy", "sandbox")
 	}
-	if spec := string(props["svn:keywords"]); spec != "" && expand {
+	if spec := string(props[subst.Keywords]); spec != "" && expand {
 		return q.getExpanded(d, spec)
 	}
 	h.Set("Content-Length", fmt.Sprint(d.Size))

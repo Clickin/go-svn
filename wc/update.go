@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -407,12 +408,12 @@ func (op *updateDrive) report(ctx context.Context, db *Database, anchor string) 
 		reporter, err = op.session.DoSwitch(ctx, op.revision, options.switchTarget, options.Depth, op.switchURL, false, options.IgnoreAncestry, editor)
 	}
 	if err != nil {
-		_ = editor.AbortEdit(context.WithoutCancel(ctx))
+		_ = editcleanup.Abort(ctx, editor)
 		return err
 	}
 	if err = db.crawl(ctx, op.targetPath, options.Depth, reporter, options); err != nil {
 		_ = reporter.AbortReport(context.WithoutCancel(ctx))
-		_ = editor.AbortEdit(context.WithoutCancel(ctx))
+		_ = editcleanup.Abort(ctx, editor)
 		return err
 	}
 	return nil

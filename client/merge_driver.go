@@ -31,6 +31,7 @@ type mergeDriver struct {
 	start, end, gapEnd            svn.Revnum
 	driveStart, driveEnd          svn.Revnum
 	pendingDeletes, resolved      []notify.Notify
+	pendingDeleteIdx              map[string]int
 	newMergeinfo                  []string
 	addedHistory                  map[string]mergeinfo.Rangelist
 	paths                         map[string]*mergePath
@@ -97,16 +98,18 @@ func (m *mergeDriver) notify(n notify.Notify) {
 		}
 	}
 	if n.Action == notify.ActionUpdateDelete {
+		if m.pendingDeleteIdx == nil {
+			m.pendingDeleteIdx = make(map[string]int)
+		}
+		m.pendingDeleteIdx[n.Path] = len(m.pendingDeletes)
 		m.pendingDeletes = append(m.pendingDeletes, n)
 		return
 	}
 	if n.Action == notify.ActionUpdateAdd {
-		for i, d := range m.pendingDeletes {
-			if d.Path == n.Path {
-				n.Action = notify.ActionUpdateReplace
-				m.pendingDeletes = slices.Delete(m.pendingDeletes, i, i+1)
-				break
-			}
+		if idx, ok := m.pendingDeleteIdx[n.Path]; ok {
+			delete(m.pendingDeleteIdx, n.Path)
+			m.pendingDeletes[idx].Action = 0
+			n.Action = notify.ActionUpdateReplace
 		}
 	}
 	m.emit(n)
@@ -599,9 +602,12 @@ func (m *mergeDriver) drive(ctx context.Context, c *Client, a, b *resolvedTarget
 			}
 		}
 		for _, d := range m.pendingDeletes {
-			m.emit(d)
+			if d.Action != 0 {
+				m.emit(d)
+			}
 		}
 		m.pendingDeletes = nil
+		clear(m.pendingDeleteIdx)
 		// merge.c:6006,9630. A subtree start splits our reports, not Apache's range.
 		if !ends[m.end] {
 			continue

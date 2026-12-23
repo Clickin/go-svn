@@ -9,6 +9,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -221,7 +222,7 @@ func (b *Report) editReport(ctx context.Context, rev svn.Revnum, info *pathInfo)
 		return err
 	}
 	if err = b.drive(ctx, rev, info); err != nil {
-		if abort := b.editor.AbortEdit(context.WithoutCancel(ctx)); abort != nil {
+		if abort := editcleanup.Abort(ctx, b.editor); abort != nil {
 			return errors.Join(err, abort)
 		}
 		return err

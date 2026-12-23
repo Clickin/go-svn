@@ -15,6 +15,7 @@ import (
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/mergeinfo"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -546,7 +547,7 @@ func nodeMergeinfo(ctx context.Context, root fs.Root, nodePath string) (mergeinf
 	if err != nil {
 		return nil, err
 	}
-	raw, found := props["svn:mergeinfo"]
+	raw, found := props[svnprops.Mergeinfo]
 	if !found {
 		return nil, nil
 	}
@@ -896,7 +897,7 @@ func mergeinfoForPath(ctx context.Context, root fs.Root, target string, inherita
 		if err != nil {
 			return nil, err
 		}
-		raw, ok := props["svn:mergeinfo"]
+		raw, ok := props[svnprops.Mergeinfo]
 		if ok && (current != target || inheritance != mergeinfo.InheritanceNearestAncestor) {
 			return parsePathMergeinfo(raw, current, target)
 		}

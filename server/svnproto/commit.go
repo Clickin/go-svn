@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
@@ -145,7 +146,7 @@ func (c *connection) commit(ctx context.Context, params []rasvn.Item) error {
 		return c.failure(err)
 	}
 	if err = c.reply("w()", "success"); err != nil {
-		_ = editor.AbortEdit(context.WithoutCancel(ctx))
+		_ = editcleanup.Abort(ctx, editor)
 		return err
 	}
 	// DriveEditor writes the close/abort status or the editor failure itself.
@@ -223,7 +224,7 @@ func (e commitEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (delta.DirEd
 }
 
 func (e commitEditor) AbortEdit(ctx context.Context) error {
-	return e.Editor.AbortEdit(context.WithoutCancel(ctx))
+	return editcleanup.Abort(ctx, e.Editor)
 }
 
 func (e *commitEditor) CloseEdit(ctx context.Context) error {
