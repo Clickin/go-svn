@@ -3,6 +3,7 @@ package fsfs
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
@@ -35,6 +36,9 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 		err = verifyIndexes(ctx, file.reader, file.size, file.first, file.count)
 		_ = file.reader.Close()
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			return fmt.Errorf("r%d: %w", rev, err)
 		}
 		if end-file.first < svn.Revnum(file.count) {
@@ -77,7 +81,7 @@ func verifyIndexes(ctx context.Context, reader io.ReaderAt, size int64, first sv
 }
 
 func (h *l2pHeader) readLocations(ctx context.Context, reader io.ReaderAt) (map[svn.Revnum][]int64, error) {
-	locations := make(map[svn.Revnum][]int64)
+	locations := make(map[svn.Revnum][]int64, len(h.revisions))
 	for i, group := range h.revisions {
 		rev := h.first + svn.Revnum(i)
 		for _, p := range group {

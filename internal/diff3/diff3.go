@@ -4,7 +4,6 @@ package diff3
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"slices"
 
 	"github.com/otuschhoff/go-svn/internal/diff"
@@ -27,6 +26,9 @@ func TranslateEOL(style string, texts ...*[]byte) error {
 		return nil
 	}
 	for _, data := range texts {
+		if data == nil {
+			continue
+		}
 		var buf bytes.Buffer
 		if err := props.Translate(bytes.NewReader(*data), &buf, style, nil, false, true); err != nil {
 			return err
@@ -73,11 +75,12 @@ func MergeWithFavorContext(ctx context.Context, base, mine, theirs []byte, mineL
 	if err != nil {
 		return Result{}, err
 	}
-	return mergeHunks(baseLines, mineHunks, theirHunks, mineLabel, oldLabel, newLabel, favor), nil
+	return mergeHunks(baseLines, mineHunks, theirHunks, len(base), mineLabel, oldLabel, newLabel, favor), nil
 }
 
-func mergeHunks(baseLines []string, mineHunks, theirHunks []hunk, mineLabel, oldLabel, newLabel string, favor Favor) Result {
+func mergeHunks(baseLines []string, mineHunks, theirHunks []hunk, sizeHint int, mineLabel, oldLabel, newLabel string, favor Favor) Result {
 	var output bytes.Buffer
+	output.Grow(sizeHint)
 	position, mineIndex, theirIndex := 0, 0, 0
 	conflicted := false
 	for mineIndex < len(mineHunks) || theirIndex < len(theirHunks) {
@@ -148,7 +151,9 @@ func renderHunkChoice(output *bytes.Buffer, baseSlice, mineResult, theirResult [
 		writeLines(output, theirResult)
 		return true
 	default:
-		output.WriteString("<<<<<<< " + mineLabel + "\n")
+		output.WriteString("<<<<<<< ")
+		output.WriteString(mineLabel)
+		output.WriteByte('\n')
 		writeLines(output, mineResult)
 		output.WriteString("||||||| ")
 		output.WriteString(oldLabel)
@@ -187,7 +192,7 @@ func apply(base []string, start, end int, changes []hunk) []string {
 func differences(ctx context.Context, base, target []byte, options diff.Options, baseLines, local []string) ([]hunk, error) {
 	ops, err := diff.OperationsContext(ctx, base, target, options)
 	if err != nil {
-		return nil, fmt.Errorf("diff3 operations: %w", err)
+		return nil, err
 	}
 	var hunks []hunk
 	pos := 0

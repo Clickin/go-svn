@@ -18,13 +18,15 @@ import (
 )
 
 const (
-	aprEINVAL svn.Code = 22 // APR_EINVAL (svnsync.c:491,809,818,853,1366,1486,1524,1654).
-	prefix             = "svn:sync-"
-	fromURL            = prefix + "from-url"
-	fromUUID           = prefix + "from-uuid"
-	last               = prefix + "last-merged-rev"
-	copying            = prefix + "currently-copying"
-	lock               = prefix + "lock"
+	aprEINVAL              svn.Code = 22 // APR_EINVAL (svnsync.c:491,809,818,853,1366,1486,1524,1654).
+	prefix                          = "svn:sync-"
+	fromURL                         = prefix + "from-url"
+	fromUUID                        = prefix + "from-uuid"
+	last                            = prefix + "last-merged-rev"
+	copying                         = prefix + "currently-copying"
+	lock                            = prefix + "lock"
+	maxLockAcquireAttempts          = 10
+	lockReleaseTimeout              = 30 * time.Second
 )
 
 // Mirror binds two distinct sessions. Only svnsync should write to Destination,
@@ -50,13 +52,16 @@ type Metadata struct {
 func revision(v []byte) (svn.Revnum, error) {
 	n, err := strconv.ParseUint(string(v), 10, 63)
 	if err != nil {
-		return 0, fmt.Errorf("invalid synchronization revision %q", v)
+		return 0, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid synchronization revision %q", v))
 	}
 	return svn.Revnum(n), nil
 }
 
 // Info reads the revision-zero metadata without opening the source (info_cmd).
 func Info(ctx context.Context, dst ra.Session) (Metadata, error) {
+	if dst == nil {
+		return Metadata{}, svn.ErrIncorrectParams
+	}
 	p, err := dst.RevProps(ctx, 0)
 	if err != nil {
 		return Metadata{}, err
@@ -91,7 +96,7 @@ func (m Mirror) acquire(ctx context.Context) ([]byte, error) {
 			timer.Stop()
 		}
 	}()
-	for range 10 {
+	for range maxLockAcquireAttempts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -173,7 +178,7 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) (err error) 
 			return e
 		}
 		defer func() {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockReleaseTimeout)
 			defer cancel()
 			releaseErr := dst.ChangeRevProp(cleanup, 0, lock, nil, token, false)
 			// svn:// cancellation interrupts the stream. Retry only the token-guarded deletion.
