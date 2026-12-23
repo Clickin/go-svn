@@ -1,0 +1,97 @@
+name: Apache SVN Conformance
+
+on:
+  schedule:
+    - cron: "11 4 * * *"
+  workflow_dispatch:
+    inputs:
+      svn_version:
+        description: "Apache Subversion version to build and validate against"
+        required: false
+        default: "1.15.0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  conformance:
+    name: Apache SVN ${{ inputs.svn_version || '1.15.0' }} conformance
+    runs-on: ubuntu-latest
+    env:
+      CGO_ENABLED: "0"
+      SVN_VERSION: ${{ inputs.svn_version || '1.15.0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+          cache: true
+
+      - name: Install build and Apache httpd runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            apache2 apache2-dev build-essential curl bzip2 \
+            libapr1-dev libaprutil1-dev libsqlite3-dev zlib1g-dev \
+            libserf-dev pkg-config python3
+
+      - name: Cache built Apache Subversion binaries
+        id: svn-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.local/apache-svn-${{ env.SVN_VERSION }}
+          key: apache-svn-${{ runner.os }}-${{ runner.arch }}-${{ env.SVN_VERSION }}-v1
+
+      - name: Build Apache Subversion ${{ env.SVN_VERSION }} from official tarball
+        if: steps.svn-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          prefix="${HOME}/.local/apache-svn-${SVN_VERSION}"
+          mkdir -p "${prefix}"
+          work="$(mktemp -d)"
+          trap 'rm -rf "${work}"' EXIT
+          url="https://archive.apache.org/dist/subversion/subversion-${SVN_VERSION}.tar.bz2"
+          curl -fsSL "${url}" -o "${work}/subversion.tar.bz2"
+          curl -fsSL "${url}.sha512" -o "${work}/subversion.tar.bz2.sha512"
+          (cd "${work}" && awk '{print $1 "  subversion.tar.bz2"}' subversion.tar.bz2.sha512 | sha512sum -c -)
+          tar -xjf "${work}/subversion.tar.bz2" -C "${work}"
+          cd "${work}/subversion-${SVN_VERSION}"
+          ./configure \
+            --prefix="${prefix}" \
+            --with-apxs=/usr/bin/apxs \
+            --with-apache-libexecdir="${prefix}/modules" \
+            --with-lz4=internal \
+            --with-utf8proc=internal \
+            --without-swig \
+            --without-javahl \
+            --without-kwallet \
+            --without-gnome-keyring
+          make -j"$(nproc)"
+          make install
+
+      - name: Configure Apache Subversion PATH and report version
+        run: |
+          prefix="${HOME}/.local/apache-svn-${SVN_VERSION}"
+          echo "${prefix}/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=${prefix}/lib" >> "$GITHUB_ENV"
+          echo "GOSVN_HTTPD_MODULE_DIR=${prefix}/modules" >> "$GITHUB_ENV"
+          {
+            echo "### Apache Subversion Conformance Target"
+            echo ""
+            echo '```text'
+            LD_LIBRARY_PATH="${prefix}/lib" "${prefix}/bin/svn" --version | head -n 3
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run CLI differential parity test (gosvn vs svn)
+        run: go test -tags integration -v -run '^TestCLIParityWithSVN$' ./cmd/gosvn
+
+      - name: Run full integration & oracle suite against Apache SVN ${{ env.SVN_VERSION }}
+        run: go test -tags integration -timeout 20m ./...
