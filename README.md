@@ -122,6 +122,8 @@ changing semantics.
 
 ## Documentation
 
+- [Conformance & Deviations](docs/conformance.md) — Apache Subversion 1.14.x / 1.15.x compatibility matrix, deviations, and verification methodology
+- [Conformance & Performance Results](docs/conformance-results.md) — tracked integration test runs and benchmark baselines
 - [Embedding Guide](docs/embedding.md) — client lifecycle, credentials, concurrency, private local mirrors
 - [RA Cookbook](docs/ra-cookbook.md) — lower-level `ra.Session` and `delta.Editor` examples
 - [Performance](docs/perf.md) — benchmark methodology and baselines
