@@ -103,7 +103,7 @@ func (baton *Baton) GetCredentials(ctx context.Context, kind Kind, realm, userna
 // providers that return the same username and secret.
 func (baton *Baton) GetCredentialsAfter(ctx context.Context, kind Kind, realm, username string, rejected ...*Credentials) (*Credentials, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("get credentials: %w", err)
+		return nil, err
 	}
 	if baton.DefaultUsername != "" && kind.usesUsername() {
 		username = baton.DefaultUsername
@@ -134,6 +134,9 @@ func (baton *Baton) GetCredentialsAfter(ctx context.Context, kind Kind, realm, u
 // A disk record without a usable secret can still supply a username for the next provider or prompt.
 func (baton *Baton) providerCredentials(ctx context.Context, kind Kind, realm, username string, rejected []*Credentials) (*Credentials, string, error) {
 	for _, provider := range baton.Providers {
+		if provider == nil {
+			continue
+		}
 		var credentials *Credentials
 		var err error
 		if disk, ok := provider.(*DiskProvider); ok && kind.usesUsername() {

@@ -8,8 +8,14 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 )
 
+const abortTimeout = 5 * time.Second
+
+// Abort invokes editor.AbortEdit under a bounded, non-canceled context.
 func Abort(ctx context.Context, editor delta.Editor) error {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	if editor == nil {
+		return nil
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
 	defer cancel()
 	return editor.AbortEdit(cleanup)
 }

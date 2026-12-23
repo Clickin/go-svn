@@ -2,9 +2,11 @@
 package cmdsplit
 
 import (
-	"fmt"
+	"errors"
 	"strings"
 )
+
+var errUnterminatedQuoteOrEscape = errors.New("unterminated quote or escape in command")
 
 // Split parses single-quoted, double-quoted, and backslash-escaped tokens.
 func Split(command string) ([]string, error) {
@@ -13,7 +15,7 @@ func Split(command string) ([]string, error) {
 		state.step(r)
 	}
 	if state.escaped || state.quote != 0 {
-		return nil, fmt.Errorf("unterminated quote or escape in command")
+		return nil, errUnterminatedQuoteOrEscape
 	}
 	state.flush()
 	return state.arguments, nil
