@@ -388,6 +388,9 @@ func validateTargets(command string, targets, flags []string) error {
 
 // targetOperands returns the part of a parsed command line that names targets.
 func targetOperands(args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
 	command, operands := canonicalCommand(args[0]), args[1:]
 	fromFile := false
 	if i := slices.Index(operands, "--"); i >= 0 { // parseOptions ends the flags, if any, with it

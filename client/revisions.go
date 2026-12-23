@@ -72,13 +72,13 @@ func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []stri
 		return err
 	}
 	isRelative := func(target string) bool { return strings.HasPrefix(target, "^/") }
-	if !slices.ContainsFunc(targets, isRelative) {
+	firstIdx := slices.IndexFunc(targets, isRelative)
+	if firstIdx < 0 {
 		return nil
 	}
 	root, err := client.commonRoot(ctx, slices.DeleteFunc(slices.Clone(targets), isRelative))
 	if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrWCNotWorkingCopy) {
-		first := targets[slices.IndexFunc(targets, isRelative)]
-		return svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("Resolving '%s': no repository root found in the target arguments or in the current directory", first))
+		return svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("Resolving '%s': no repository root found in the target arguments or in the current directory", targets[firstIdx]))
 	}
 	if err != nil {
 		return err
@@ -124,7 +124,11 @@ func (client *Client) commonRoot(ctx context.Context, targets []string) (string,
 // noRepositoryRoot reports whether a target, such as a path that a command
 // creates, does not take part in finding the root.
 func noRepositoryRoot(err error) bool {
-	return slices.ContainsFunc([]error{svn.ErrWCPathNotFound, svn.ErrWCNotWorkingCopy, svn.ErrUnversionedResource, svn.ErrFSNotFound, svn.ErrRACannotCreateSession}, func(target error) bool { return errors.Is(err, target) })
+	return errors.Is(err, svn.ErrWCPathNotFound) ||
+		errors.Is(err, svn.ErrWCNotWorkingCopy) ||
+		errors.Is(err, svn.ErrUnversionedResource) ||
+		errors.Is(err, svn.ErrFSNotFound) ||
+		errors.Is(err, svn.ErrRACannotCreateSession)
 }
 
 // SplitPegTarget separates a trailing revision or the literal-at escape.

@@ -85,7 +85,7 @@ func addStandardKeywords(values KeywordValues, name, revision string, context Ke
 	case strings.EqualFold(name, "Rev") || name == "Revision" || name == "LastChangedRevision":
 		values["Rev"], values["Revision"], values["LastChangedRevision"] = revision, revision, revision
 	case strings.EqualFold(name, "Date") || name == "LastChangedDate":
-		date := expandKeywordFormat("%D", context, revision)
+		date := formatKeywordDate(context.Date.Local(), keywordLongDateLayout)
 		values["Date"], values["LastChangedDate"] = date, date
 	case strings.EqualFold(name, "Author") || name == "LastChangedBy":
 		values["Author"], values["LastChangedBy"] = context.Author, context.Author
@@ -394,6 +394,11 @@ func expandKeywordFormat(format string, context KeywordContext, revision string)
 	return result.String()
 }
 
+const (
+	keywordShortDateLayout = "2006-01-02 15:04:05Z"
+	keywordLongDateLayout  = "2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"
+)
+
 func keywordFormatSpecifier(code byte, context KeywordContext, revision string) (string, bool) {
 	switch code {
 	case 'a':
@@ -401,9 +406,9 @@ func keywordFormatSpecifier(code byte, context KeywordContext, revision string) 
 	case 'b':
 		return context.Basename, true
 	case 'd':
-		return formatKeywordDate(context.Date.UTC(), "2006-01-02 15:04:05Z"), true
+		return formatKeywordDate(context.Date.UTC(), keywordShortDateLayout), true
 	case 'D':
-		return formatKeywordDate(context.Date.Local(), "2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"), true
+		return formatKeywordDate(context.Date.Local(), keywordLongDateLayout), true
 	case 'H':
 		return expandKeywordFormat("%P %r %d %a", context, revision), true
 	case 'I':

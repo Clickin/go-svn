@@ -147,16 +147,17 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 }
 
 func (o *propReader) writeXML() error {
+	if o.get || o.verbose {
+		return writeXML(o.cmd.stdout, o.result)
+	}
 	var output bytes.Buffer
 	if err := writeXML(&output, o.result); err != nil {
 		return err
 	}
-	text := output.String()
-	if !o.get && !o.verbose { // names only
-		text = strings.NewReplacer("></property>", "/>", "></inherited_property>", "/>").Replace(text)
+	if _, err := xmlSelfCloseProp.WriteString(o.cmd.stdout, output.String()); err != nil {
+		return fmt.Errorf("write property xml: %w", err)
 	}
-	_, err := io.WriteString(o.cmd.stdout, text)
-	return err
+	return nil
 }
 
 func (o *propReader) readRevision(ctx context.Context, target string) error {

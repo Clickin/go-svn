@@ -9,10 +9,13 @@ import (
 	"strings"
 )
 
+const xmlTagAgainst = "against"
+
 //nolint:gochecknoglobals // immutable escaping tables, as in libsvn_subr/xml.c
 var (
-	xmlText      = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\r", "&#13;")
-	xmlAttribute = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;", "\r", "&#13;", "\n", "&#10;", "\t", "&#9;")
+	xmlText          = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\r", "&#13;")
+	xmlAttribute     = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;", "\r", "&#13;", "\n", "&#10;", "\t", "&#9;")
+	xmlSelfCloseProp = strings.NewReplacer("></property>", "/>", "></inherited_property>", "/>")
 )
 
 // writeXML writes a document in the layout of svn.
@@ -32,6 +35,7 @@ func writeXMLElements(output io.Writer, value any) error {
 	}
 	decoder := xml.NewDecoder(bytes.NewReader(data))
 	var layout xmlLayout
+	layout.out.Grow(len(data))
 	for {
 		token, tokenErr := decoder.Token()
 		if errors.Is(tokenErr, io.EOF) {
@@ -59,14 +63,19 @@ func (l *xmlLayout) write(token xml.Token) {
 		if l.open {
 			l.out.WriteByte('\n')
 		}
-		l.out.WriteString("<" + token.Name.Local)
+		l.out.WriteByte('<')
+		l.out.WriteString(token.Name.Local)
 		for _, attribute := range token.Attr {
-			fmt.Fprintf(&l.out, "\n   %s=\"%s\"", attribute.Name.Local, xmlAttribute.Replace(attribute.Value))
+			l.out.WriteString("\n   ")
+			l.out.WriteString(attribute.Name.Local)
+			l.out.WriteString(`="`)
+			_, _ = xmlAttribute.WriteString(&l.out, attribute.Value)
+			l.out.WriteByte('"')
 		}
 		l.out.WriteByte('>')
 		l.open = true
 	case xml.CharData:
-		l.out.WriteString(xmlText.Replace(string(token)))
+		_, _ = xmlText.WriteString(&l.out, string(token))
 		l.open = false
 	case xml.EndElement:
 		l.close(token.Name.Local)
@@ -77,14 +86,16 @@ func (l *xmlLayout) write(token xml.Token) {
 func (l *xmlLayout) close(name string) {
 	switch {
 	case !l.open:
-	case name == "against":
+	case name == xmlTagAgainst && l.out.Len() > 0:
 		l.out.Truncate(l.out.Len() - 1)
 		l.out.WriteString("/>\n")
 		return
 	case !xmlHoldsText(name):
 		l.out.WriteByte('\n')
 	}
-	l.out.WriteString("</" + name + ">\n")
+	l.out.WriteString("</")
+	l.out.WriteString(name)
+	l.out.WriteString(">\n")
 }
 
 // xmlHoldsText reports whether an empty element is empty text, not an empty list.
