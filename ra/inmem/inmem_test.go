@@ -64,6 +64,47 @@ func TestCommitEditorRejectsInvalidPaths(t *testing.T) {
 	}
 }
 
+func TestGetLocksFiltersByPrefixAndDepth(t *testing.T) {
+	const rootURL = "memory://locks"
+	repo := inmem.NewRepository(rootURL, "uuid")
+	repo.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
+		"trunk": inmem.Directory(map[string]*inmem.Node{
+			"a.txt": inmem.File([]byte("a")),
+			"sub":   inmem.Directory(map[string]*inmem.Node{"b.txt": inmem.File([]byte("b"))}),
+		}),
+		"trunk2":   inmem.Directory(map[string]*inmem.Node{"c.txt": inmem.File([]byte("c"))}),
+		"branches": inmem.Directory(map[string]*inmem.Node{"d.txt": inmem.File([]byte("d"))}),
+	})})
+	session, err := repo.Open(rootURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, session)
+	ctx := t.Context()
+	if err = session.Lock(ctx, map[string]svn.Revnum{
+		"trunk/a.txt":     1,
+		"trunk/sub/b.txt": 1,
+		"trunk2/c.txt":    1,
+		"branches/d.txt":  1,
+	}, "test", false, nil); err != nil {
+		t.Fatal(err)
+	}
+	gotInf, err := session.GetLocks(ctx, "trunk", svn.DepthInfinity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotInf) != 2 || gotInf["/trunk/a.txt"] == nil || gotInf["/trunk/sub/b.txt"] == nil {
+		t.Fatalf("DepthInfinity locks = %v, want only /trunk/* locks", gotInf)
+	}
+	gotFiles, err := session.GetLocks(ctx, "trunk", svn.DepthFiles)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotFiles) != 1 || gotFiles["/trunk/a.txt"] == nil {
+		t.Fatalf("DepthFiles locks = %v, want only /trunk/a.txt", gotFiles)
+	}
+}
+
 func TestConformance(t *testing.T) {
 	const rootURL = "memory://fixture"
 	const uuid = "9a160628-1f61-42df-a452-d2ecbd30690f"

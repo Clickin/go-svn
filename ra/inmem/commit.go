@@ -54,8 +54,9 @@ func (session *Session) newCommitEditor(props svn.Props, lockTokens map[string]s
 	youngest := svn.Revnum(len(session.repository.revisions) - 1)
 	root := cloneNode(session.repository.revisions[youngest].Root)
 	tokens := make(map[string]string, len(lockTokens))
+	base := session.basePath()
 	for name, token := range lockTokens {
-		tokens["/"+join(session.base, name)] = token
+		tokens["/"+join(base, name)] = token
 	}
 	return &commitEditor{session: session, root: root, props: props.Clone(), lockTokens: tokens, keepLocks: keepLocks, callback: callback, baseYoungest: youngest}, nil
 }
@@ -66,7 +67,7 @@ func (editor *commitEditor) OpenRoot(_ context.Context, revision svn.Revnum) (de
 	if editor.done || !revision.IsValid() || revision > editor.baseYoungest {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid commit root revision")
 	}
-	root := findNode(editor.root, editor.session.base)
+	root := findNode(editor.root, editor.session.basePath())
 	if root == nil || root.Kind != svn.NodeDir {
 		return nil, svn.NewError(svn.ErrFSNotFound, "session root")
 	}
@@ -98,7 +99,7 @@ func (editor *commitEditor) CloseEdit(context.Context) error {
 	}
 	revProps[props.Date] = []byte(svn.FormatDate(now))
 	revision := svn.Revnum(len(repository.revisions))
-	stampMetadata(editor.root, revision, now, string(revProps["svn:author"]))
+	stampMetadata(editor.root, revision, now, string(revProps[propAuthor]))
 	repository.revisions = append(repository.revisions, Revision{Root: editor.root, Props: revProps, Time: now, Changes: append([]svn.ChangedPath(nil), editor.changes...)})
 	if !editor.keepLocks {
 		for changedPath := range changed {
@@ -109,7 +110,7 @@ func (editor *commitEditor) CloseEdit(context.Context) error {
 	}
 	repository.mu.Unlock()
 	if editor.callback != nil {
-		return editor.callback(&ra.CommitInfo{Revision: revision, Date: now, Author: string(revProps["svn:author"]), ReposRoot: repository.rootURL})
+		return editor.callback(&ra.CommitInfo{Revision: revision, Date: now, Author: string(revProps[propAuthor]), ReposRoot: repository.rootURL})
 	}
 	return nil
 }
@@ -307,7 +308,7 @@ func (editor *commitEditor) copyNode(source *delta.CopySource, kind svn.NodeKind
 			return nil, svn.ErrRAIllegalURL
 		}
 	}
-	revision, err := editor.session.revision(source.Rev)
+	revision, _, err := editor.session.revision(source.Rev)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +321,7 @@ func (editor *commitEditor) copyNode(source *delta.CopySource, kind svn.NodeKind
 }
 
 func (editor *commitEditor) change(name string, action svn.LogChangeAction, kind svn.NodeKind, source *delta.CopySource) {
-	changed := svn.ChangedPath{Path: "/" + join(editor.session.base, name), Action: action, NodeKind: kind, CopyfromRev: svn.InvalidRevnum}
+	changed := svn.ChangedPath{Path: "/" + join(editor.session.basePath(), name), Action: action, NodeKind: kind, CopyfromRev: svn.InvalidRevnum}
 	if source != nil {
 		changed.CopyfromPath = source.Path
 		changed.CopyfromRev = source.Rev
