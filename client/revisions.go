@@ -65,6 +65,9 @@ func (target *resolvedTarget) close() {
 // ResolveRelativeTargets expands ^/ using the common explicit repository,
 // falling back to the current working copy (libsvn_client/cmdline.c).
 func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	relative := false
 	for _, t := range targets {
 		if strings.HasPrefix(t, "^/") {

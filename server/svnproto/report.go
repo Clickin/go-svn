@@ -19,7 +19,9 @@ type reportRequest struct {
 }
 
 // svnserve/serve.c (1.15.0): update, switch_cmd, status, diff.
-func parseReport(command string, params []rasvn.Item) (r reportRequest, err error) {
+func parseReport(command string, params []rasvn.Item) (reportRequest, error) {
+	var r reportRequest
+	var err error
 	var recurse bool
 	var depth string
 	var copyfrom, ignore rasvn.TriState
@@ -119,7 +121,7 @@ func reportCommand(command string) func(*connection, context.Context, []rasvn.It
 func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, peer *editPeer) error {
 	defer func() {
 		if reporter != nil {
-			_ = reporter.AbortReport(ctx)
+			_ = reporter.AbortReport(context.WithoutCancel(ctx))
 		}
 	}()
 	var first error
@@ -166,7 +168,7 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 			}
 			continue
 		}
-		if err := reporter.AbortReport(ctx); first == nil {
+		if err := reporter.AbortReport(context.WithoutCancel(ctx)); first == nil {
 			first = err
 		}
 		reporter = nil
@@ -184,7 +186,9 @@ type reportEntry struct {
 	empty            bool
 }
 
-func parseReportEntry(name string, params []rasvn.Item) (e reportEntry, err error) {
+func parseReportEntry(name string, params []rasvn.Item) (reportEntry, error) {
+	var e reportEntry
+	var err error
 	var depth string
 	switch name {
 	case "set-path":

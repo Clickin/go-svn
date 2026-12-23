@@ -133,7 +133,7 @@ func (client *Client) resolveDiffPair(ctx context.Context, left, right DiffTarge
 		if err := fallback.session.Reparent(ctx, other.url); err != nil {
 			a.close()
 			b.close()
-			return nil, nil, fmt.Errorf("reparent diff target: %w", err)
+			return nil, nil, err
 		}
 	}
 	return a, b, nil
