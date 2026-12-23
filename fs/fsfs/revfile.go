@@ -299,6 +299,12 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	if revision < 0 {
 		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
 	}
+	// Windows forbids unlinking files with open handles, which breaks temp-dir
+	// cleanup and external packing when callers omit FS.Close(). Keep revfile
+	// handle caching enabled on POSIX platforms only.
+	if runtime.GOOS == "windows" {
+		return filesystem.openRevisionUncached(ctx, revision)
+	}
 	pool := filesystem.ensureRevFileCache()
 	if cached := filesystem.cachedRevisionFile(ctx, pool, revision); cached != nil {
 		return cached, nil
@@ -328,6 +334,21 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	file.index = entry.index
 	file.pool = pool
 	file.cached = entry
+	return file, nil
+}
+
+func (filesystem *FS) openRevisionUncached(ctx context.Context, revision svn.Revnum) (*revisionFile, error) {
+	file, info, err := filesystem.openRevisionData(ctx, revision)
+	if err != nil {
+		return nil, err
+	}
+	if filesystem.format.Addressing == AddressingLogical {
+		filesystem.attachBlockCache(file)
+		if err := filesystem.readIndex(ctx, file, file.reader.Name(), info); err != nil {
+			_ = file.reader.Close()
+			return nil, err
+		}
+	}
 	return file, nil
 }
 

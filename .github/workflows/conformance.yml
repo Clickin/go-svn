@@ -82,9 +82,11 @@ jobs:
         run: |
           prefix="${HOME}/.local/apache-svn-${SVN_VERSION}"
           echo "${prefix}/bin" >> "$GITHUB_PATH"
-          echo "LD_LIBRARY_PATH=${prefix}/lib" >> "$GITHUB_ENV"
-          echo "GOSVN_HTTPD_MODULE_DIR=${prefix}/modules" >> "$GITHUB_ENV"
-          echo "SVN_SRC=${prefix}/src" >> "$GITHUB_ENV"
+          {
+            echo "LD_LIBRARY_PATH=${prefix}/lib"
+            echo "GOSVN_HTTPD_MODULE_DIR=${prefix}/modules"
+            echo "SVN_SRC=${prefix}/src"
+          } >> "$GITHUB_ENV"
           {
             echo "### Apache Subversion Conformance Target"
             echo ""

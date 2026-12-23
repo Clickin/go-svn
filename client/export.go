@@ -1,9 +1,12 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/url"
 	"os"
@@ -13,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
@@ -104,36 +109,225 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 	return client.exportRepositoryFile(ctx, target, repositoryPath, nodeURL, exportRoot, relDest, displayDest, kind, name != "", options)
 }
 
-func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedTarget, name, repositoryPath, nodeURL string, exportRoot *os.Root, relDest, displayDest string, options ExportOptions, visited map[string]bool) error {
-	if err := makeExportDirInRoot(exportRoot, relDest, options.Force); err != nil {
-		return err
+// exportRepositoryDir drives a single DoUpdate report (matching Apache
+// libsvn_client/export.c) so multi-file exports over http://, svn://, and
+// file:// stream in one pipelined report instead of N sequential GetFile RPCs.
+func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedTarget, name, repositoryPath, _ string, exportRoot *os.Root, relDest, displayDest string, options ExportOptions, visited map[string]bool) error {
+	depth := svn.DepthInfinity
+	if options.Depth != nil && *options.Depth != svn.DepthUnknown {
+		depth = *options.Depth
 	}
-	client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: svn.NodeDir})
-	entries, _, properties, err := target.session.GetDir(ctx, repositoryPath, target.revision, svn.DirentKind)
+	editor := &exportEditor{
+		client:          client,
+		target:          target,
+		exportRoot:      exportRoot,
+		baseRelDest:     relDest,
+		baseDisplayDest: displayDest,
+		baseRepoPath:    repositoryPath,
+		options:         options,
+	}
+	reportTarget := path.Join(target.path, name)
+	reporter, err := target.session.DoUpdate(ctx, target.revision, reportTarget, depth, false, false, editor)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
+	if err = reporter.SetPath(ctx, "", target.revision, depth, true, ""); err != nil {
+		_ = editcleanup.AbortReport(ctx, reporter)
+		return err
+	}
+	if err = reporter.FinishReport(ctx); err != nil {
+		_ = editcleanup.AbortReport(ctx, reporter)
+		return err
+	}
+	limited := options.Depth != nil && *options.Depth != svn.DepthInfinity
+	if limited || options.IgnoreExternals {
+		return nil
+	}
+	for _, ext := range editor.externals {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !safeEntryName(entry.Path) {
-			return svn.ErrRAIllegalURL
-		}
-		if !exportChild(options.Depth, name != "", entry.Kind == svn.NodeDir) {
-			continue
-		}
-		childRel := filepath.Join(relDest, filepath.FromSlash(entry.Path))
-		childDisplay := filepath.Join(displayDest, filepath.FromSlash(entry.Path))
-		if err := client.exportRepositoryNode(ctx, target, path.Join(name, entry.Path), exportRoot, childRel, childDisplay, entry.Kind, options, visited); err != nil {
+		if err := client.exportRepositoryExternals(ctx, target, ext.nodeURL, ext.raw, exportRoot, ext.relDest, ext.displayDest, options, visited); err != nil {
 			return err
 		}
 	}
-	limited := options.Depth != nil && *options.Depth != svn.DepthInfinity
-	if limited || options.IgnoreExternals || len(properties[props.Externals]) == 0 {
+	return nil
+}
+
+type pendingExportExternal struct {
+	nodeURL     string
+	raw         string
+	relDest     string
+	displayDest string
+}
+
+type exportEditor struct {
+	client          *Client
+	target          *resolvedTarget
+	exportRoot      *os.Root
+	baseRelDest     string
+	baseDisplayDest string
+	baseRepoPath    string
+	options         ExportOptions
+	externals       []pendingExportExternal
+}
+
+func (e *exportEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
+func (e *exportEditor) CloseEdit(context.Context) error                     { return nil }
+func (e *exportEditor) AbortEdit(context.Context) error                     { return nil }
+
+func (e *exportEditor) OpenRoot(_ context.Context, _ svn.Revnum) (delta.DirEditor, error) {
+	if err := makeExportDirInRoot(e.exportRoot, e.baseRelDest, e.options.Force); err != nil {
+		return nil, err
+	}
+	e.client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: e.baseDisplayDest, Kind: svn.NodeDir})
+	return &exportDirEditor{editor: e, relPath: "", relDest: e.baseRelDest, displayDest: e.baseDisplayDest}, nil
+}
+
+type exportDirEditor struct {
+	editor      *exportEditor
+	relPath     string
+	relDest     string
+	displayDest string
+}
+
+func safeExportPath(name string) bool {
+	if name == "" {
+		return false
+	}
+	for seg := range strings.SplitSeq(name, "/") {
+		if !safeEntryName(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *exportDirEditor) DeleteEntry(context.Context, string, svn.Revnum) error { return nil }
+func (d *exportDirEditor) AbsentDirectory(context.Context, string) error         { return nil }
+func (d *exportDirEditor) AbsentFile(context.Context, string) error              { return nil }
+func (d *exportDirEditor) Close(context.Context) error                           { return nil }
+
+func (d *exportDirEditor) AddDirectory(_ context.Context, name string, _ *delta.CopySource) (delta.DirEditor, error) {
+	if !safeExportPath(name) {
+		return nil, svn.ErrRAIllegalURL
+	}
+	relDest := filepath.Join(d.editor.baseRelDest, filepath.FromSlash(name))
+	displayDest := filepath.Join(d.editor.baseDisplayDest, filepath.FromSlash(name))
+	if err := makeExportDirInRoot(d.editor.exportRoot, relDest, d.editor.options.Force); err != nil {
+		return nil, err
+	}
+	d.editor.client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: svn.NodeDir})
+	return &exportDirEditor{editor: d.editor, relPath: name, relDest: relDest, displayDest: displayDest}, nil
+}
+
+func (d *exportDirEditor) OpenDirectory(_ context.Context, name string, _ svn.Revnum) (delta.DirEditor, error) {
+	if !safeExportPath(name) {
+		return nil, svn.ErrRAIllegalURL
+	}
+	return &exportDirEditor{
+		editor:      d.editor,
+		relPath:     name,
+		relDest:     filepath.Join(d.editor.baseRelDest, filepath.FromSlash(name)),
+		displayDest: filepath.Join(d.editor.baseDisplayDest, filepath.FromSlash(name)),
+	}, nil
+}
+
+func (d *exportDirEditor) ChangeProp(_ context.Context, name string, value []byte) error {
+	if name == props.Externals && len(value) != 0 {
+		repoPath := path.Join(d.editor.baseRepoPath, d.relPath)
+		d.editor.externals = append(d.editor.externals, pendingExportExternal{
+			nodeURL:     joinRepositoryURL(d.editor.target.url, repoPath),
+			raw:         string(value),
+			relDest:     d.relDest,
+			displayDest: d.displayDest,
+		})
+	}
+	return nil
+}
+
+func (d *exportDirEditor) AddFile(_ context.Context, name string, _ *delta.CopySource) (delta.FileEditor, error) {
+	if !safeExportPath(name) {
+		return nil, svn.ErrRAIllegalURL
+	}
+	return &exportFileEditor{
+		editor:      d.editor,
+		relPath:     name,
+		relDest:     filepath.Join(d.editor.baseRelDest, filepath.FromSlash(name)),
+		displayDest: filepath.Join(d.editor.baseDisplayDest, filepath.FromSlash(name)),
+		properties:  make(svn.Props),
+		contents:    spillbuf.Buffer{Pattern: "gosvn-export-*"},
+	}, nil
+}
+
+func (d *exportDirEditor) OpenFile(ctx context.Context, name string, _ svn.Revnum) (delta.FileEditor, error) {
+	return d.AddFile(ctx, name, nil)
+}
+
+type exportFileEditor struct {
+	editor      *exportEditor
+	relPath     string
+	relDest     string
+	displayDest string
+	properties  svn.Props
+	contents    spillbuf.Buffer
+	md5Hash     hash.Hash
+}
+
+func (f *exportFileEditor) ApplyTextDelta(_ context.Context, _ *svn.Checksum) (delta.WindowHandler, error) {
+	f.md5Hash = md5.New()
+	dst := io.MultiWriter(&f.contents, f.md5Hash)
+	return delta.WindowHandlerFunc(func(window *delta.Window) error {
+		if window == nil {
+			return nil
+		}
+		target, err := delta.ApplyWindow(nil, *window)
+		if err != nil {
+			return err
+		}
+		_, err = dst.Write(target)
+		return err
+	}), nil
+}
+
+func (f *exportFileEditor) ChangeProp(_ context.Context, name string, value []byte) error {
+	if value == nil {
+		delete(f.properties, name)
 		return nil
 	}
-	return client.exportRepositoryExternals(ctx, target, nodeURL, string(properties[props.Externals]), exportRoot, relDest, displayDest, options, visited)
+	f.properties[name] = bytes.Clone(value)
+	return nil
+}
+
+func (f *exportFileEditor) Close(ctx context.Context, expected *svn.Checksum) error {
+	defer func() { _ = f.contents.Close() }()
+	if expected != nil && f.md5Hash != nil && expected.Kind == svn.ChecksumMD5 {
+		got := svn.Checksum{Kind: svn.ChecksumMD5, Digest: f.md5Hash.Sum(nil)}
+		if !got.Equal(*expected) {
+			return svn.NewError(svn.ErrChecksumMismatch, f.relPath)
+		}
+	}
+	if exported, symErr := tryExportSymlink(f.editor.exportRoot, f.relDest, &f.contents, f.properties, f.editor.options.Force); symErr != nil {
+		return symErr
+	} else if exported {
+		f.editor.client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: f.displayDest, Kind: svn.NodeFile})
+		return nil
+	}
+	repoPath := path.Join(f.editor.baseRepoPath, f.relPath)
+	nodeURL := joinRepositoryURL(f.editor.target.url, repoPath)
+	keywords, err := exportKeywordValues(ctx, f.editor.target, repoPath, nodeURL, f.properties, f.editor.options.IgnoreKeywords)
+	if err != nil {
+		return err
+	}
+	reader, err := f.contents.Reader()
+	if err != nil {
+		return fmt.Errorf("open staged export buffer: %w", err)
+	}
+	if err := writeExportedFile(f.editor.exportRoot, f.relDest, reader, f.properties, keywords, true, f.editor.options); err != nil {
+		return err
+	}
+	f.editor.client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: f.displayDest, Kind: svn.NodeFile})
+	return nil
 }
 
 // safeEntryName reports whether a name from the server is a single path
@@ -368,13 +562,6 @@ func makeExportDirectory(destination string, force bool) error {
 		return fmt.Errorf("create export directory: %w", err)
 	}
 	return nil
-}
-
-func exportChild(depth *svn.Depth, nested, dir bool) bool {
-	if depth == nil || *depth == svn.DepthInfinity || *depth == svn.DepthUnknown {
-		return true
-	}
-	return !nested && (*depth == svn.DepthImmediates || *depth == svn.DepthFiles && !dir)
 }
 
 func exportFileDestination(destination, basename string) string {
