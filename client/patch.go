@@ -685,7 +685,7 @@ func (r *patchRun) writePatchedProperties(ctx context.Context, t *patchTarget) e
 	if !t.exists && !t.add {
 		return nil
 	}
-	for prop := range t.patch.hunks {
+	for _, prop := range slices.Sorted(maps.Keys(t.patch.hunks)) {
 		if prop == "" {
 			continue
 		}
