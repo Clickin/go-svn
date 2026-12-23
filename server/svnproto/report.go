@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
@@ -127,7 +128,7 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 	open := true
 	defer func() {
 		if open {
-			_ = reporter.AbortReport(context.WithoutCancel(ctx))
+			_ = editcleanup.AbortReport(ctx, reporter)
 		}
 	}()
 	finish, reportErr, err := c.readReport(ctx, reporter)
@@ -139,7 +140,7 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 		open = false
 		return peer.finish(ctx, err)
 	}
-	if err = reporter.AbortReport(context.WithoutCancel(ctx)); reportErr == nil {
+	if err = editcleanup.AbortReport(ctx, reporter); reportErr == nil {
 		reportErr = err
 	}
 	open = false

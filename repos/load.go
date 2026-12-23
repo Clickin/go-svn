@@ -13,6 +13,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -455,8 +456,8 @@ func (repository *Repository) finishLoadRevision(ctx context.Context, revision *
 		return abortLoad(ctx, revision, err)
 	}
 	revisions[revision.number] = committed
-	if date, exists := revision.properties["svn:date"]; exists {
-		return repository.fs.ChangeRevisionProp(ctx, committed, "svn:date", date, nil, true)
+	if date, exists := revision.properties[svnprops.Date]; exists {
+		return repository.fs.ChangeRevisionProp(ctx, committed, svnprops.Date, date, nil, true)
 	}
 	return nil
 }

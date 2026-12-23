@@ -18,6 +18,7 @@ import (
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/internal/svnio"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -213,7 +214,7 @@ func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revn
 	delete(properties, "svn:check-ood")
 	delete(properties, "svn:check-locks")
 	if string(properties["svn:client-date"]) != "1" {
-		properties["svn:date"] = []byte(svn.FormatDate(time.Now().UTC()))
+		properties[svnprops.Date] = []byte(svn.FormatDate(time.Now().UTC()))
 	}
 	delete(properties, "svn:client-date")
 	revpropPath := transaction.filesystem.unpackedRevpropPath(next)

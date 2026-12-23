@@ -412,7 +412,7 @@ func (op *updateDrive) report(ctx context.Context, db *Database, anchor string) 
 		return err
 	}
 	if err = db.crawl(ctx, op.targetPath, options.Depth, reporter, options); err != nil {
-		_ = reporter.AbortReport(context.WithoutCancel(ctx))
+		_ = editcleanup.AbortReport(ctx, reporter)
 		_ = editcleanup.Abort(ctx, editor)
 		return err
 	}

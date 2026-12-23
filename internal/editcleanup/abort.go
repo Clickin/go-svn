@@ -19,3 +19,18 @@ func Abort(ctx context.Context, editor delta.Editor) error {
 	defer cancel()
 	return editor.AbortEdit(cleanup)
 }
+
+// ReportAborter is satisfied by ra.Reporter without introducing an import cycle.
+type ReportAborter interface {
+	AbortReport(context.Context) error
+}
+
+// AbortReport invokes reporter.AbortReport under a bounded, non-canceled context.
+func AbortReport(ctx context.Context, reporter ReportAborter) error {
+	if reporter == nil {
+		return nil
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	defer cancel()
+	return reporter.AbortReport(cleanup)
+}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -27,7 +28,7 @@ type commitEditor struct {
 
 func (session *Session) commitParameters(revprops svn.Props, lockTokens map[string]string, keepLocks bool) ([]Item, error) {
 	hasCommitRevprops := session.capabilities[string(ra.CapabilityCommitRevprops)]
-	logMessage, hasLogMessage := revprops["svn:log"]
+	logMessage, hasLogMessage := revprops[props.Log]
 	if !hasCommitRevprops && !hasLogMessage {
 		return nil, svn.NewError(svn.ErrBadPropertyValue, "a log message is required by this server")
 	}

@@ -470,7 +470,7 @@ func (q *request) resolveNodeHrefAndMeta(pc *propCollector, name string) error {
 			if err != nil {
 				return fmt.Errorf("read created rev props: %w", err)
 			}
-			pc.date, pc.author = string(rp["svn:date"]), string(rp["svn:author"])
+			pc.date, pc.author = string(rp[props.Date]), string(rp["svn:author"])
 		}
 	case q.kind == "":
 		pc.hrefURI = q.root
@@ -587,7 +587,7 @@ func (q *request) addCommitMetadata(pc *propCollector) {
 		return
 	}
 	if pc.d == nil {
-		pc.date, pc.author = string(pc.props["svn:date"]), string(pc.props["svn:author"])
+		pc.date, pc.author = string(pc.props[props.Date]), string(pc.props["svn:author"])
 	}
 	if pc.date != "" {
 		pc.live("creationdate", escape(pc.date))

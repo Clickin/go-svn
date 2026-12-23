@@ -922,7 +922,7 @@ func parsePathMergeinfo(raw []byte, current, target string) (mergeinfo.Mergeinfo
 }
 
 func revisionDate(props svn.Props) (time.Time, error) {
-	value := strings.TrimSpace(string(props["svn:date"]))
+	value := strings.TrimSpace(string(props[svnprops.Date]))
 	if value == "" {
 		return time.Time{}, nil
 	}

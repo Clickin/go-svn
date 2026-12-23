@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -107,7 +108,7 @@ func (e *diffEditor) report(ctx context.Context, a, b *resolvedTarget, exists bo
 		return err
 	}
 	if err := report.SetPath(ctx, "", a.revision, svn.DepthInfinity, false, ""); err != nil {
-		_ = report.AbortReport(context.WithoutCancel(ctx))
+		_ = editcleanup.AbortReport(ctx, report)
 		return err
 	}
 	if err := report.FinishReport(ctx); err != nil {

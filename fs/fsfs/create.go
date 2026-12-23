@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
@@ -182,7 +183,7 @@ func initialRevision(format Format) ([]byte, error) {
 }
 
 func writeInitialRevprops(buffer *bytes.Buffer) error {
-	return hashfile.Write(buffer, svn.Props{"svn:date": []byte(svn.FormatDate(time.Now().UTC()))})
+	return hashfile.Write(buffer, svn.Props{svnprops.Date: []byte(svn.FormatDate(time.Now().UTC()))})
 }
 
 func createFSFSConfig(options CreateOptions) string {

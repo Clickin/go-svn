@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -141,7 +142,7 @@ func (e *diffEditor) reportWorking(ctx context.Context, repo, work *resolvedTarg
 		err = report.LinkPath(ctx, e.target, work.url, rev, info.Depth, false, "")
 	}
 	if err != nil {
-		_ = report.AbortReport(context.WithoutCancel(ctx))
+		_ = editcleanup.AbortReport(ctx, report)
 		return err
 	}
 	return report.FinishReport(ctx)

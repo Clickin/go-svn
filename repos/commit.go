@@ -18,6 +18,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -93,7 +94,7 @@ func ValidateWriteProp(name string, value []byte) error {
 	if bytes.IndexByte(value, '\r') >= 0 {
 		return svn.Wrap(svn.ErrBadPropertyValue, "Invalid property value", svn.NewError(svn.ErrBadPropertyValueEol, fmt.Sprintf("Cannot accept non-LF line endings in '%s' property", name)))
 	}
-	if name == "svn:date" {
+	if name == svnprops.Date {
 		// libsvn_subr/time.c:145-169 stops at Z; dumps can include a trailing LF.
 		if z := bytes.IndexByte(value, 'Z'); z >= 0 {
 			value = value[:z+1]

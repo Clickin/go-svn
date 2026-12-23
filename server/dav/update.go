@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
@@ -45,7 +46,7 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 	if e != nil {
 		return e
 	}
-	defer func() { _ = rp.AbortReport(context.WithoutCancel(ctx)) }()
+	defer func() { _ = editcleanup.AbortReport(ctx, rp) }()
 	// BeginReport captured the source. Checked-in URLs refer to repository paths.
 	if e = q.Reparent(ctx, base); e != nil {
 		return e

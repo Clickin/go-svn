@@ -13,6 +13,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -487,8 +488,8 @@ func (p *replay) begin(r svn.Revnum, props svn.Props) (delta.Editor, error) {
 		return nil, err
 	}
 	filtered := filter(props, p.commitProps, true)
-	if _, ok := filtered["svn:log"]; !ok {
-		filtered["svn:log"] = []byte{}
+	if _, ok := filtered[svnprops.Log]; !ok {
+		filtered[svnprops.Log] = []byte{}
 	}
 	if err := p.normalizeRevProps(filtered); err != nil {
 		return nil, err

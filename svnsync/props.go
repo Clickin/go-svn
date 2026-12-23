@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -83,7 +84,7 @@ func removeR0(v []byte) ([]byte, error) {
 func filter(props svn.Props, custom, commit bool) svn.Props {
 	out := svn.Props{}
 	for k, v := range props {
-		atCommit := k == "svn:log" || custom && k != "svn:author" && k != "svn:date" && !strings.HasPrefix(k, prefix)
+		atCommit := k == svnprops.Log || custom && k != "svn:author" && k != svnprops.Date && !strings.HasPrefix(k, prefix)
 		if atCommit == commit {
 			out[k] = v
 		}

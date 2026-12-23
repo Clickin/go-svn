@@ -13,6 +13,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/fs/fsfs"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -25,7 +26,7 @@ func (b *Report) revisionInfo(ctx context.Context, rev svn.Revnum) (svn.Props, e
 	if err != nil {
 		return nil, err
 	}
-	info := svn.Props{"svn:date": props["svn:date"], "svn:author": props["svn:author"]}
+	info := svn.Props{svnprops.Date: props[svnprops.Date], "svn:author": props["svn:author"]}
 	b.infos[rev] = info
 	return info, nil
 }
@@ -78,7 +79,7 @@ func (b *Report) revisionProps(ctx context.Context, from, to string, change func
 	if err != nil {
 		return err
 	}
-	if date := info["svn:date"]; date != nil || from != "" {
+	if date := info[svnprops.Date]; date != nil || from != "" {
 		if err = change(ctx, "svn:entry:committed-date", date); err != nil {
 			return err
 		}

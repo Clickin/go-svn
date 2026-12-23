@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/otuschhoff/go-svn/fs"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -103,5 +104,5 @@ func (repository *Repository) visibleProps(ctx context.Context, rev svn.Revnum, 
 	if err != nil || access == fullAccess {
 		return props, err
 	}
-	return filterProps(props, []string{"svn:author", "svn:date"}), nil
+	return filterProps(props, []string{"svn:author", svnprops.Date}), nil
 }

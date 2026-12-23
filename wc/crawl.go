@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -63,7 +64,7 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 	}
 	defer func() {
 		if resultErr != nil {
-			_ = reporter.AbortReport(context.WithoutCancel(ctx))
+			_ = editcleanup.AbortReport(ctx, reporter)
 		}
 	}()
 	nodes, err := database.readReportNodes(ctx, target, depth)

@@ -19,6 +19,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/mergeinfo"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -529,11 +530,11 @@ func populateLogRevProps(entry *svn.LogEntry, names []string) {
 	if names == nil || slices.Contains(names, "svn:author") {
 		entry.RevProps["svn:author"] = []byte(entry.Author)
 	}
-	if (names == nil || slices.Contains(names, "svn:date")) && !entry.Date.IsZero() {
-		entry.RevProps["svn:date"] = []byte(svn.FormatDate(entry.Date))
+	if (names == nil || slices.Contains(names, props.Date)) && !entry.Date.IsZero() {
+		entry.RevProps[props.Date] = []byte(svn.FormatDate(entry.Date))
 	}
-	if names == nil || slices.Contains(names, "svn:log") {
-		entry.RevProps["svn:log"] = []byte(entry.Message)
+	if names == nil || slices.Contains(names, props.Log) {
+		entry.RevProps[props.Log] = []byte(entry.Message)
 	}
 }
 
