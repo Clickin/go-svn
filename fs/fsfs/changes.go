@@ -84,26 +84,28 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 
 // A change occupies two lines, even when the copy source is empty.
 func readChange(scanner *bufio.Scanner, line string) (string, fs.PathChange, error) {
-	fields := strings.SplitN(line, " ", 5)
-	if len(fields) < 5 {
+	id, rest, ok1 := strings.Cut(line, " ")
+	actionField, rest, ok2 := strings.Cut(rest, " ")
+	textField, rest, ok3 := strings.Cut(rest, " ")
+	propField, name, ok4 := strings.Cut(rest, " ")
+	if !ok1 || !ok2 || !ok3 || !ok4 {
 		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path", line)
 	}
-	action, kind, err := parseChangeAction(fields[1])
+	action, kind, err := parseChangeAction(actionField)
 	if err != nil {
 		return "", fs.PathChange{}, err
 	}
-	name := fields[4]
 	if !strings.HasPrefix(name, "/") {
-		flag, rest, ok := strings.Cut(name, " ")
+		flag, remainder, ok := strings.Cut(name, " ")
 		if !ok || !validChangeFlag(flag) {
 			return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "mergeinfo flag", line)
 		}
-		name = rest
+		name = remainder
 	}
-	if !canonicalAbsolutePath(name) || !validChangeFlag(fields[2]) || !validChangeFlag(fields[3]) {
+	if !canonicalAbsolutePath(name) || !validChangeFlag(textField) || !validChangeFlag(propField) {
 		return "", fs.PathChange{}, invalidField(svn.ErrFSCorrupt, "changed path flags", line)
 	}
-	change := fs.PathChange{Path: name, Kind: action, NodeKind: kind, TextModified: fields[2] == "true", PropsModified: fields[3] == "true", CopyFromRev: svn.InvalidRevnum}
+	change := fs.PathChange{Path: name, Kind: action, NodeKind: kind, TextModified: textField == "true", PropsModified: propField == "true", CopyFromRev: svn.InvalidRevnum}
 	if !scanner.Scan() {
 		return "", fs.PathChange{}, svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.Error()+": changed path copyfrom line is missing")
 	}
@@ -113,7 +115,7 @@ func readChange(scanner *bufio.Scanner, line string) (string, fs.PathChange, err
 			return "", fs.PathChange{}, err
 		}
 	}
-	return fields[0], change, nil
+	return id, change, nil
 }
 
 func validChangeFlag(value string) bool {

@@ -103,6 +103,8 @@ func readHeader(reader io.ReaderAt, size int64, first svn.Revnum, count int64) (
 	return h, nil
 }
 
+const maxL2PInitialCap = 4096
+
 func readL2PCounts(r *bufio.Reader, count, length int64) ([]uint64, error) {
 	revisions, err := binary.ReadUvarint(r)
 	if err != nil || count <= 0 || count > length || revisions != uint64(count) {
@@ -112,7 +114,7 @@ func readL2PCounts(r *bufio.Reader, count, length int64) ([]uint64, error) {
 	if err != nil || pages < revisions || pages > math.MaxInt64 || int64(pages) > length/2 {
 		return nil, corruptIndex("invalid L2P page count")
 	}
-	var counts []uint64
+	counts := make([]uint64, 0, min(revisions, maxL2PInitialCap))
 	for range revisions {
 		n, readErr := binary.ReadUvarint(r)
 		if readErr != nil || n == 0 || n > pages {
@@ -129,9 +131,10 @@ func readL2PCounts(r *bufio.Reader, count, length int64) ([]uint64, error) {
 
 // The table stores sizes; offsets stay relative until the total payload size is known.
 func (h *l2pHeader) readPageTable(r *bufio.Reader, counts []uint64, length int64) (int64, error) {
+	h.revisions = make([][]l2pPage, 0, len(counts))
 	var total int64
 	for _, n := range counts {
-		group := make([]l2pPage, 0, min(n, 4096))
+		group := make([]l2pPage, 0, min(n, maxL2PInitialCap))
 		for i := range n {
 			bytes, err := binary.ReadUvarint(r)
 			if err != nil || bytes == 0 || bytes > math.MaxInt64 || int64(bytes) > length-total {
@@ -152,7 +155,7 @@ func (h *l2pHeader) readPageTable(r *bufio.Reader, counts []uint64, length int64
 func (h *l2pHeader) readPage(reader io.ReaderAt, p l2pPage) ([]int64, error) {
 	r := acquireRepBufReader(io.NewSectionReader(reader, p.offset, p.size))
 	defer releaseRepBufReader(r)
-	offsets := make([]int64, 0, min(4096, p.entries))
+	offsets := make([]int64, 0, min(maxL2PInitialCap, p.entries))
 	var offset int64
 	for range p.entries {
 		delta, err := binary.ReadVarint(r)
@@ -168,35 +171,37 @@ func (h *l2pHeader) readPage(reader io.ReaderAt, p l2pPage) ([]int64, error) {
 	return offsets, nil
 }
 
+func missingItemError(revision svn.Revnum, item int64) error {
+	return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: item %d in revision %d", svn.ErrFSNoSuchRevision, item, revision))
+}
+
 func (file *revisionFile) itemOffset(ctx context.Context, revision svn.Revnum, item int64) (int64, error) {
 	h := file.index
 	if h == nil {
 		return file.start + item, nil
 	}
-	missingItem := func() error {
-		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: item %d in revision %d", svn.ErrFSNoSuchRevision, item, revision))
-	}
 	rev := revision - h.first
 	if item < 0 || rev < 0 || int64(rev) >= int64(len(h.revisions)) {
-		return 0, missingItem()
+		return 0, missingItemError(revision, item)
 	}
 	page := uint64(item) / h.pageSize
-	if page < uint64(len(h.revisions[rev])) {
-		p := h.revisions[rev][page]
-		key := pageKey{h.generation, p.offset}
-		offsets, err := file.pages.getOrLoad(ctx, key, func(context.Context) ([]int64, int, error) {
-			loaded, readErr := h.readPage(file.reader, p)
-			if readErr != nil {
-				return nil, 0, readErr
-			}
-			return loaded, cachedSliceEntryOverhead + manifestOffsetCost*cap(loaded), nil
-		})
-		if err != nil {
-			return 0, err
-		}
-		if n := uint64(item) % h.pageSize; n < uint64(len(offsets)) && offsets[n] >= 0 {
-			return offsets[n], nil
-		}
+	if page >= uint64(len(h.revisions[rev])) {
+		return 0, missingItemError(revision, item)
 	}
-	return 0, missingItem()
+	p := h.revisions[rev][page]
+	key := pageKey{h.generation, p.offset}
+	offsets, err := file.pages.getOrLoad(ctx, key, func(context.Context) ([]int64, int, error) {
+		loaded, readErr := h.readPage(file.reader, p)
+		if readErr != nil {
+			return nil, 0, readErr
+		}
+		return loaded, cachedSliceEntryOverhead + manifestOffsetCost*cap(loaded), nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if n := uint64(item) % h.pageSize; n < uint64(len(offsets)) && offsets[n] >= 0 {
+		return offsets[n], nil
+	}
+	return 0, missingItemError(revision, item)
 }

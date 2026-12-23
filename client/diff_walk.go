@@ -95,7 +95,11 @@ func (t diffTree) read(ctx context.Context, name string, kind svn.NodeKind, text
 	if err != nil {
 		return n, nil, err
 	}
+	entries = make([]svn.Dirent, 0, len(children))
 	for _, child := range children {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return n, nil, ctxErr
+		}
 		if child.Name() == ".svn" {
 			continue
 		}

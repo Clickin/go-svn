@@ -83,7 +83,7 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 			return nil, err
 		}
 	}
-	grouped := make(map[string]*muccNode)
+	grouped := make(map[string]*muccNode, len(actions))
 	for _, action := range actions {
 		name, err := repositoryActionPath(root, action.Path)
 		if err != nil {
@@ -120,8 +120,11 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 	}
 	var committed *ra.CommitInfo
 	editor, err := session.GetCommitEditor(ctx, options.RevisionProperties, options.LockTokens, options.KeepLocks, func(info *ra.CommitInfo) error {
-		copy := *info
-		committed = &copy
+		if info == nil {
+			return errCommitMissingRevInfo
+		}
+		copied := *info
+		committed = &copied
 		return nil
 	})
 	if err != nil {
@@ -153,7 +156,7 @@ func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []
 	if err == nil {
 		err = editor.CloseEdit(ctx)
 	} else {
-		_ = editor.AbortEdit(ctx)
+		_ = editor.AbortEdit(context.WithoutCancel(ctx))
 	}
 	if err != nil {
 		return nil, err
