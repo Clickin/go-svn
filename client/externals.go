@@ -1,10 +1,13 @@
 package client
 
 import (
-	"bytes"
 	"context"
+	"crypto/md5"
+	"crypto/sha1"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"net/url"
 	"os"
 	"path"
@@ -145,10 +148,36 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 		options.Notify(notify.Notify{Action: notify.ActionExternalBegin, Path: destination})
 	}
 	if kind == svn.NodeFile {
-		var contents bytes.Buffer
-		_, properties, err := target.session.GetFile(ctx, target.path, revision, &contents, true)
-		if err != nil {
-			return err
+		old, _ := parent.Info(ctx, destination)
+		// Stream file external contents through a temp file so large externals do not buffer fully in memory.
+		tmp, tmpErr := os.CreateTemp("", "gosvn-external-*")
+		if tmpErr != nil {
+			return fmt.Errorf("create file external temp file: %w", tmpErr)
+		}
+		defer func() {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}()
+		var dst io.Writer = tmp
+		var sumHash hash.Hash
+		if old != nil && old.Checksum != nil {
+			switch old.Checksum.Kind {
+			case svn.ChecksumSHA1:
+				sumHash = sha1.New()
+			case svn.ChecksumMD5:
+				sumHash = md5.New()
+			case svn.ChecksumFNV1a32:
+			}
+			if sumHash != nil {
+				dst = io.MultiWriter(tmp, sumHash)
+			}
+		}
+		_, properties, getErr := target.session.GetFile(ctx, target.path, revision, dst, true)
+		if getErr != nil {
+			return getErr
+		}
+		if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+			return fmt.Errorf("rewind file external temp file: %w", seekErr)
 		}
 		entry, err := target.session.Stat(ctx, target.path, revision)
 		if err != nil {
@@ -162,12 +191,11 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 			return err
 		}
 		repositoryPath := strings.TrimPrefix(strings.TrimSuffix(target.url, "/"), strings.TrimSuffix(target.repositoryRoot, "/"))
-		old, _ := parent.Info(ctx, destination)
 		items, err := target.session.GetInheritedProps(ctx, target.path, revision)
 		if err != nil {
 			return err
 		}
-		if err := parent.InstallFileExternal(ctx, destination, target.repositoryRoot, uuid, repositoryPath, revision, regularProps(properties), contents.Bytes(), entry.CreatedRev, entry.Time, entry.LastAuthor, options.Force); err != nil {
+		if err := parent.InstallFileExternalReader(ctx, destination, target.repositoryRoot, uuid, repositoryPath, revision, regularProps(properties), tmp, entry.CreatedRev, entry.Time, entry.LastAuthor, options.Force); err != nil {
 			return err
 		}
 		if err := parent.CacheInheritedProps(ctx, destination, items); err != nil {
@@ -178,7 +206,8 @@ func (client *Client) updateExternal(ctx context.Context, parent *wc.Database, e
 				options.Notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: destination, Kind: kind})
 			} else {
 				event := notify.Notify{Action: notify.ActionUpdateUpdate, Path: destination, Kind: kind}
-				if old.Checksum == nil || !old.Checksum.Equal(svn.Sum(old.Checksum.Kind, contents.Bytes())) {
+				unchanged := sumHash != nil && old.Checksum.Equal(svn.Checksum{Kind: old.Checksum.Kind, Digest: sumHash.Sum(nil)})
+				if old.Checksum == nil || !unchanged {
 					event.ContentState = 'U'
 					updated, err := parent.Info(ctx, destination)
 					if err != nil {

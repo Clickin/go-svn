@@ -1,9 +1,11 @@
 package wc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -27,7 +29,13 @@ type ExternalDefinition struct {
 
 // InstallFileExternal installs or updates a file external, merging compatible local edits.
 // The force flag does not override obstructions or incompatible edits.
-func (database *Database) InstallFileExternal(ctx context.Context, targetPath, repositoryRoot, repositoryUUID, repositoryPath string, revision svn.Revnum, properties svn.Props, contents []byte, changedRevision svn.Revnum, changedDate time.Time, changedAuthor string, _ bool) error {
+func (database *Database) InstallFileExternal(ctx context.Context, targetPath, repositoryRoot, repositoryUUID, repositoryPath string, revision svn.Revnum, properties svn.Props, contents []byte, changedRevision svn.Revnum, changedDate time.Time, changedAuthor string, force bool) error {
+	return database.InstallFileExternalReader(ctx, targetPath, repositoryRoot, repositoryUUID, repositoryPath, revision, properties, bytes.NewReader(contents), changedRevision, changedDate, changedAuthor, force)
+}
+
+// InstallFileExternalReader installs or updates a file external by streaming contents directly
+// to pristine storage, avoiding full-file buffering unless a 3-way local text merge is needed.
+func (database *Database) InstallFileExternalReader(ctx context.Context, targetPath, repositoryRoot, repositoryUUID, repositoryPath string, revision svn.Revnum, properties svn.Props, contents io.Reader, changedRevision svn.Revnum, changedDate time.Time, changedAuthor string, _ bool) error {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
@@ -39,7 +47,7 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	if err = os.MkdirAll(filepath.Dir(targetPath), workingDirectoryMode); err != nil {
 		return fmt.Errorf("create file external parent: %w", err)
 	}
-	sha1Checksum, err := database.installPristineBytes(ctx, contents)
+	sha1Checksum, err := database.installPristineReader(ctx, contents)
 	if err != nil {
 		return err
 	}
@@ -54,12 +62,7 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	file := updateFile{editor: editor, path: relpath, props: properties, localModified: modified != nil}
 	var source string
 	if modified != nil && !modified.Checksum.Equal(sha1Checksum) {
-		// A file external switches independently of its defining directory.
-		editor.original = map[string]nodeRow{relpath: {reposPath: modified.RepositoryPath, revision: modified.Revision}}
-		editor.options.SwitchURL = repositoryRoot + "/" + editor.repositoryBase
-		file.baseChecksum, file.baseRevision = modified.Checksum, modified.Revision
-		file.baseProps, file.workingProps = modified.BaseProperties, modified.WorkingProperties
-		source, err = file.mergeLocalChanges(ctx, contents)
+		source, err = database.mergeFileExternal(ctx, editor, &file, modified, repositoryRoot, sha1Checksum)
 		if err != nil {
 			return err
 		}
@@ -97,6 +100,19 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 	}
 	editor.transactionOpen = false
 	return database.RunWorkQueue(ctx)
+}
+
+func (database *Database) mergeFileExternal(ctx context.Context, editor *updateEditor, file *updateFile, modified *Info, repositoryRoot string, sha1Checksum svn.Checksum) (string, error) {
+	// A file external switches independently of its defining directory.
+	editor.original = map[string]nodeRow{file.path: {reposPath: modified.RepositoryPath, revision: modified.Revision}}
+	editor.options.SwitchURL = repositoryRoot + "/" + editor.repositoryBase
+	file.baseChecksum, file.baseRevision = modified.Checksum, modified.Revision
+	file.baseProps, file.workingProps = modified.BaseProperties, modified.WorkingProperties
+	theirs, err := os.ReadFile(database.pristinePath(sha1Checksum))
+	if err != nil {
+		return "", fmt.Errorf("read file external pristine: %w", err)
+	}
+	return file.mergeLocalChanges(ctx, theirs)
 }
 
 // modifiedFileExternal returns the existing file only for mergeable local text changes.

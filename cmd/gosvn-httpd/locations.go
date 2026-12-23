@@ -55,7 +55,8 @@ func configure(file string, base dav.Handler, passwords string, mount func(strin
 		}
 	}
 	for _, rule := range cfg.Redirects {
-		if rule.Status != http.StatusMovedPermanently && rule.Status != http.StatusFound || !strings.HasPrefix(rule.From, "/") || !strings.HasPrefix(rule.To, "/") {
+		if rule.Status != http.StatusMovedPermanently && rule.Status != http.StatusFound ||
+			!strings.HasPrefix(rule.From, "/") || !strings.HasPrefix(rule.To, "/") || strings.HasPrefix(rule.To, "//") {
 			return nil, errors.New("invalid redirect")
 		}
 	}
@@ -224,6 +225,10 @@ func redirects(rules []redirect, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, rule := range rules {
 			if suffix, ok := strings.CutPrefix(r.URL.Path, rule.From); ok {
+				if !validRedirectHost(r.Host) {
+					http.Error(w, http.StatusText(http.StatusBadRequest), http.StatusBadRequest)
+					return
+				}
 				u := url.URL{Scheme: "http", Host: r.Host, Path: rule.To + suffix, RawQuery: r.URL.RawQuery}
 				if r.TLS != nil {
 					u.Scheme = "https"
@@ -234,4 +239,15 @@ func redirects(rules []redirect, next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// validRedirectHost rejects empty or malformed Host headers (e.g., userinfo,
+// path separators, whitespace, or control bytes) before constructing an
+// absolute Location header for Subversion clients.
+func validRedirectHost(host string) bool {
+	if host == "" || strings.ContainsAny(host, "/\\@? \t\r\n") {
+		return false
+	}
+	parsed, err := url.Parse("http://" + host)
+	return err == nil && parsed.Host == host && parsed.User == nil && parsed.Path == "" && parsed.RawQuery == ""
 }

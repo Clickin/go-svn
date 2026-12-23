@@ -894,12 +894,18 @@ func (node *commitNode) sendTextDelta(ctx context.Context, file delta.FileEditor
 }
 
 func (database *Database) installPristineBytes(ctx context.Context, contents []byte) (svn.Checksum, error) {
+	return database.installPristineReader(ctx, bytes.NewReader(contents))
+}
+
+func (database *Database) installPristineReader(ctx context.Context, contents io.Reader) (svn.Checksum, error) {
 	f, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "pristine-")
 	if err != nil {
 		return svn.Checksum{}, fmt.Errorf("create temporary pristine in %q: %w", database.wcRoot, err)
 	}
 	defer func() { _ = os.Remove(f.Name()) }()
-	_, err = f.Write(contents)
+	sha1Hash := sha1.New()
+	md5Hash := md5.New()
+	size, err := io.Copy(io.MultiWriter(f, sha1Hash, md5Hash), contents)
 	closeErr := f.Close()
 	if err != nil {
 		return svn.Checksum{}, fmt.Errorf("write temporary pristine %q: %w", f.Name(), err)
@@ -907,8 +913,9 @@ func (database *Database) installPristineBytes(ctx context.Context, contents []b
 	if closeErr != nil {
 		return svn.Checksum{}, fmt.Errorf("close temporary pristine %q: %w", f.Name(), closeErr)
 	}
-	sum := svn.Sum(svn.ChecksumSHA1, contents)
-	return sum, database.installPristine(ctx, f.Name(), sum, svn.Sum(svn.ChecksumMD5, contents), int64(len(contents)))
+	sum := svn.Checksum{Kind: svn.ChecksumSHA1, Digest: sha1Hash.Sum(nil)}
+	md5Sum := svn.Checksum{Kind: svn.ChecksumMD5, Digest: md5Hash.Sum(nil)}
+	return sum, database.installPristine(ctx, f.Name(), sum, md5Sum, size)
 }
 
 // Collapse only harvested layers into BASE, as in libsvn_wc/wc_db.c global_commit.

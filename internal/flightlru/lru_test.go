@@ -3,6 +3,7 @@ package flightlru_test
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -73,4 +74,17 @@ func TestShardDoContextAllowsWaiterCancel(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
+}
+
+func TestShardMaxIntBudgetDoesNotOverflow(t *testing.T) {
+	var s flightlru.Shard[string, int]
+	const half = math.MaxInt/2 + 1
+	s.Put("a", 1, half, math.MaxInt)
+	s.Put("b", 2, half, math.MaxInt)
+	if _, ok := s.Get("a"); ok {
+		t.Fatal("expected a to be evicted without integer overflow")
+	}
+	if s.Used() != half || s.Len() != 1 {
+		t.Fatalf("Used=%d Len=%d, want %d and 1", s.Used(), s.Len(), half)
+	}
 }

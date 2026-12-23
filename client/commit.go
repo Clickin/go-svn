@@ -53,6 +53,14 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 	}()
 	var externalCommit *ra.CommitInfo
 	if options.IncludeExternals && options.Depth != svn.DepthEmpty && options.Depth != svn.DepthFiles {
+		absTargets := make([]string, len(targets))
+		for i, target := range targets {
+			absolute, absErr := filepath.Abs(target)
+			if absErr != nil {
+				return nil, fmt.Errorf("resolve commit target %q: %w", target, absErr)
+			}
+			absTargets[i] = absolute
+		}
 		var nested []string
 		var collect func(*wc.Database) error
 		collect = func(db *wc.Database) error {
@@ -61,6 +69,9 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 				return err
 			}
 			for _, external := range externals {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if external.Kind != svn.NodeDir || external.Peg.Kind != svn.RevisionUnspecified || external.Operative.Kind != svn.RevisionUnspecified {
 					continue
 				}
@@ -69,11 +80,7 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 					return err
 				}
 				selected := false
-				for _, target := range targets {
-					absolute, err := filepath.Abs(target)
-					if err != nil {
-						return err
-					}
+				for _, absolute := range absTargets {
 					rel, err := filepath.Rel(absolute, externalPath)
 					if err == nil && filepath.IsLocal(rel) && rel != "." && (options.Depth != svn.DepthImmediates || filepath.Dir(rel) == ".") {
 						selected = true

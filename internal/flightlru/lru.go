@@ -155,7 +155,8 @@ func (s *Shard[K, V]) storeLocked(key K, val V, cost, budget int) {
 		s.used -= existing.cost
 		s.unlink(existing)
 	}
-	for s.used+cost > budget && s.tail != nil {
+	// Compare via subtraction to avoid signed integer overflow when budget is near math.MaxInt.
+	for cost > budget-s.used && s.tail != nil {
 		old := s.tail
 		s.unlink(old)
 		delete(s.entries, old.key)

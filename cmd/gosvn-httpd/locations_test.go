@@ -136,3 +136,24 @@ func TestLocations(t *testing.T) {
 		t.Fatal(w.Body.String())
 	}
 }
+
+func TestRedirectsRejectInvalidHostAndTarget(t *testing.T) {
+	dir := t.TempDir()
+	badCfg := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badCfg, []byte(`{"Redirects":[{"From":"/a/","To":"//evil.example/","Status":301}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configure(badCfg, dav.Handler{}, "", func(string, http.Handler) {}, http.NewServeMux()); err == nil {
+		t.Fatal("expected protocol-relative redirect target to be rejected")
+	}
+	h := redirects([]redirect{{From: "/old/", To: "/new/", Status: http.StatusMovedPermanently}}, http.NotFoundHandler())
+	for _, host := range []string{"", "user@example.org", "example.org/evil", "example.org\\evil"} {
+		r := httptest.NewRequest("GET", "http://example.org/old/repo", nil)
+		r.Host = host
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("host %q: status = %d, want 400", host, w.Code)
+		}
+	}
+}

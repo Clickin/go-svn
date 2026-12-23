@@ -3,6 +3,8 @@ package wc
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"path"
 	"path/filepath"
@@ -214,7 +216,10 @@ func externalDefinitionLocation(repositoryRoot, definitionReposPath, externalURL
 func (database *Database) appendConflictRecord(ctx context.Context, editor *updateEditor, editorPath string, kind svn.NodeKind, record *skel.Node) error {
 	relpath := editor.relpath(editorPath)
 	var data []byte
-	_ = database.sql.QueryRowContext(ctx, `SELECT conflict_data FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath).Scan(&data)
+	err := database.sql.QueryRowContext(ctx, `SELECT conflict_data FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=?`, database.wcID, relpath).Scan(&data)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return sqlTargetError("read conflict data for", relpath, err)
+	}
 	var conflict *skel.Node
 	if len(data) != 0 {
 		parsed, err := skel.Parse(data)
