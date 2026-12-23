@@ -177,7 +177,10 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	editor.transaction = true
 	if !withProperties && len(editor.revprops) > 0 {
 		if err := editor.proppatch(ctx, editor.txnURL, svn.InvalidRevnum, "", editor.revprops); err != nil {
-			_ = editor.deleteTransaction(ctx)
+			// Clean up the server transaction even if the caller's context was canceled.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortCleanupTimeout)
+			_ = editor.deleteTransaction(cleanupCtx)
+			cancel()
 			return err
 		}
 	}
