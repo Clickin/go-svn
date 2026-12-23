@@ -249,8 +249,11 @@ func (database *Database) scanSubtreeRows(ctx context.Context, target string, de
 	}
 	defer func() { _ = rows.Close() }()
 
-	var scanned []joinedSubtreeRow
-	files := map[string]bool{}
+	scanned := make([]joinedSubtreeRow, 0, 64)
+	var files map[string]bool
+	if hasWorking {
+		files = make(map[string]bool)
+	}
 	for rows.Next() {
 		var r joinedSubtreeRow
 		if scanErr := scanRow(rows, &r); scanErr != nil {
@@ -523,19 +526,26 @@ func (database *Database) buildBaseNodeInfo(current, base, metadata *nodeRow, ac
 }
 
 func decodeLayerProperties(current, base, metadata *nodeRow, actual *actualRow) (svn.Props, svn.Props, bool, error) {
-	properties, err := parseProperties([]byte(metadata.properties))
+	properties, err := parseNodeProperties(metadata.properties)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	baseProperties := properties.Clone()
 	copied := metadata.opDepth > 0 && metadata.revision.IsValid()
-	if base != nil && !copied {
-		baseProperties, err = parseProperties([]byte(base.properties))
-		if err != nil {
-			return nil, nil, false, err
+	var baseProperties svn.Props
+	switch {
+	case base != nil && !copied:
+		if base.properties == metadata.properties {
+			baseProperties = cloneOrEmptyProps(properties)
+		} else {
+			baseProperties, err = parseNodeProperties(base.properties)
+			if err != nil {
+				return nil, nil, false, err
+			}
 		}
-	} else if current.opDepth > 0 && !copied {
+	case current.opDepth > 0 && !copied:
 		baseProperties = make(svn.Props)
+	default:
+		baseProperties = cloneOrEmptyProps(properties)
 	}
 	if actual != nil && actual.properties != nil {
 		properties, err = parseProperties(actual.properties)
@@ -544,6 +554,20 @@ func decodeLayerProperties(current, base, metadata *nodeRow, actual *actualRow) 
 		}
 	}
 	return properties, baseProperties, copied, nil
+}
+
+func parseNodeProperties(raw string) (svn.Props, error) {
+	if raw == "" || raw == "()" {
+		return make(svn.Props), nil
+	}
+	return parseProperties([]byte(raw))
+}
+
+func cloneOrEmptyProps(properties svn.Props) svn.Props {
+	if len(properties) == 0 {
+		return make(svn.Props)
+	}
+	return properties.Clone()
 }
 
 func (database *Database) refineReplaceSchedule(ctx context.Context, info *Info, current *nodeRow) error {

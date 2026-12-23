@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"path"
 	"path/filepath"
@@ -120,6 +121,9 @@ type updateFile struct {
 	baseChecksum  *svn.Checksum
 	baseRevision  svn.Revnum
 	temporary     *os.File
+	sha1Hash      hash.Hash
+	md5Hash       hash.Hash
+	written       int64
 	source        pristineReader
 	textState     byte
 	localModified bool

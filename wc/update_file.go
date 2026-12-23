@@ -47,6 +47,9 @@ func (file *updateFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) 
 		return nil, svn.Wrap(svn.ErrFSGeneral, "Unable to create pristine install stream: "+err.Error(), err)
 	}
 	file.temporary = tmp
+	file.sha1Hash = sha1.New()
+	file.md5Hash = md5.New()
+	file.written = 0
 	return &updateWindows{file: file, buf: bufio.NewWriter(tmp)}, nil
 }
 
@@ -143,6 +146,15 @@ func (windows *updateWindows) Window(window *delta.Window) error {
 	if _, err = windows.buf.Write(target); err != nil {
 		return fmt.Errorf("write delta target: %w", err)
 	}
+	if windows.file != nil {
+		if windows.file.sha1Hash != nil {
+			_, _ = windows.file.sha1Hash.Write(target)
+		}
+		if windows.file.md5Hash != nil {
+			_, _ = windows.file.md5Hash.Write(target)
+		}
+		windows.file.written += int64(len(target))
+	}
 	return nil
 }
 
@@ -224,12 +236,18 @@ func (file *updateFile) finalizeTemporaryText(ctx context.Context, expected *svn
 		return nil, "", fmt.Errorf("close temp file: %w", err)
 	}
 	name := file.temporary.Name()
-	defer func() { _ = os.Remove(name) }()
-	sha1Value, md5Value, fileSize, err := checksumsForFile(name)
-	if err != nil {
-		return nil, "", err
-	}
-	if err = verifyExpectedChecksum(expected, sha1Value, md5Value); err != nil {
+	installed := false
+	defer func() {
+		if !installed {
+			_ = os.Remove(name)
+		}
+	}()
+	// SHA-1, MD5, and size were computed inline while streaming delta windows,
+	// avoiding an extra open+read+close pass over every checked-out file.
+	sha1Value := svn.Checksum{Kind: svn.ChecksumSHA1, Digest: file.sha1Hash.Sum(nil)}
+	md5Value := svn.Checksum{Kind: svn.ChecksumMD5, Digest: file.md5Hash.Sum(nil)}
+	fileSize := file.written
+	if err := verifyExpectedChecksum(expected, sha1Value, md5Value); err != nil {
 		return nil, "", err
 	}
 	installSource, err := file.maybeMergeIncoming(ctx, name)
@@ -241,6 +259,7 @@ func (file *updateFile) finalizeTemporaryText(ctx context.Context, expected *svn
 	if err = file.editor.database.installPristineOn(ctx, file.editor.database.sql, name, sha1Value, md5Value, fileSize, true); err != nil {
 		return nil, "", err
 	}
+	installed = true
 	return &sha1Value, installSource, nil
 }
 

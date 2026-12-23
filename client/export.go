@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
@@ -109,6 +111,16 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 	return client.exportRepositoryFile(ctx, target, repositoryPath, nodeURL, exportRoot, relDest, displayDest, kind, name != "", options)
 }
 
+// exportCopyBufPool reuses 32 KiB scratch buffers for file export copies.
+//
+//nolint:gochecknoglobals // process-wide sync.Pool for export I/O scratch buffers
+var exportCopyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
 // exportRepositoryDir drives a single DoUpdate report (matching Apache
 // libsvn_client/export.c) so multi-file exports over http://, svn://, and
 // file:// stream in one pipelined report instead of N sequential GetFile RPCs.
@@ -117,15 +129,8 @@ func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedT
 	if options.Depth != nil && *options.Depth != svn.DepthUnknown {
 		depth = *options.Depth
 	}
-	editor := &exportEditor{
-		client:          client,
-		target:          target,
-		exportRoot:      exportRoot,
-		baseRelDest:     relDest,
-		baseDisplayDest: displayDest,
-		baseRepoPath:    repositoryPath,
-		options:         options,
-	}
+	editor := newExportEditor(client, target, exportRoot, relDest, displayDest, repositoryPath, options)
+	defer editor.abortWriters()
 	reportTarget := path.Join(target.path, name)
 	reporter, err := target.session.DoUpdate(ctx, target.revision, reportTarget, depth, false, false, editor)
 	if err != nil {
@@ -137,6 +142,9 @@ func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedT
 	}
 	if err = reporter.FinishReport(ctx); err != nil {
 		_ = editcleanup.AbortReport(ctx, reporter)
+		return err
+	}
+	if err = editor.waitWriters(); err != nil {
 		return err
 	}
 	limited := options.Depth != nil && *options.Depth != svn.DepthInfinity
@@ -161,6 +169,14 @@ type pendingExportExternal struct {
 	displayDest string
 }
 
+type exportWriteJob struct {
+	relDest     string
+	displayDest string
+	contents    spillbuf.Buffer
+	properties  svn.Props
+	keywords    props.KeywordValues
+}
+
 type exportEditor struct {
 	client          *Client
 	target          *resolvedTarget
@@ -170,17 +186,94 @@ type exportEditor struct {
 	baseRepoPath    string
 	options         ExportOptions
 	externals       []pendingExportExternal
+
+	jobs      chan exportWriteJob
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	notifyMu  sync.Mutex
+	errOnce   sync.Once
+	failed    atomic.Bool
+	writeErr  error
+}
+
+func newExportEditor(client *Client, target *resolvedTarget, exportRoot *os.Root, baseRelDest, baseDisplayDest, baseRepoPath string, options ExportOptions) *exportEditor {
+	e := &exportEditor{
+		client:          client,
+		target:          target,
+		exportRoot:      exportRoot,
+		baseRelDest:     baseRelDest,
+		baseDisplayDest: baseDisplayDest,
+		baseRepoPath:    baseRepoPath,
+		options:         options,
+		jobs:            make(chan exportWriteJob, 32),
+	}
+	workers := min(runtime.GOMAXPROCS(0), 8)
+	e.wg.Add(workers)
+	for range workers {
+		go e.runWriter()
+	}
+	return e
+}
+
+func (e *exportEditor) runWriter() {
+	defer e.wg.Done()
+	for job := range e.jobs {
+		err := e.writeExportJob(&job)
+		_ = job.contents.Close()
+		if err != nil {
+			e.recordWriteErr(err)
+			continue
+		}
+		e.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: job.displayDest, Kind: svn.NodeFile})
+	}
+}
+
+func (e *exportEditor) writeExportJob(job *exportWriteJob) error {
+	if e.failed.Load() {
+		return nil
+	}
+	reader, err := job.contents.Reader()
+	if err != nil {
+		return fmt.Errorf("open staged export buffer: %w", err)
+	}
+	return writeExportedFile(e.exportRoot, job.relDest, reader, job.properties, job.keywords, true, e.options)
+}
+
+func (e *exportEditor) recordWriteErr(err error) {
+	e.failed.Store(true)
+	e.errOnce.Do(func() { e.writeErr = err })
+}
+
+func (e *exportEditor) notifyLocked(event notify.Notify) {
+	e.notifyMu.Lock()
+	e.client.notify(event)
+	e.notifyMu.Unlock()
+}
+
+func (e *exportEditor) waitWriters() error {
+	e.closeOnce.Do(func() { close(e.jobs) })
+	e.wg.Wait()
+	return e.writeErr
+}
+
+func (e *exportEditor) abortWriters() {
+	e.closeOnce.Do(func() { close(e.jobs) })
+	e.wg.Wait()
 }
 
 func (e *exportEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
-func (e *exportEditor) CloseEdit(context.Context) error                     { return nil }
-func (e *exportEditor) AbortEdit(context.Context) error                     { return nil }
+func (e *exportEditor) CloseEdit(context.Context) error                     { return e.waitWriters() }
+
+func (e *exportEditor) AbortEdit(context.Context) error {
+	e.abortWriters()
+	return nil
+}
 
 func (e *exportEditor) OpenRoot(_ context.Context, _ svn.Revnum) (delta.DirEditor, error) {
 	if err := makeExportDirInRoot(e.exportRoot, e.baseRelDest, e.options.Force); err != nil {
 		return nil, err
 	}
-	e.client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: e.baseDisplayDest, Kind: svn.NodeDir})
+	e.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: e.baseDisplayDest, Kind: svn.NodeDir})
 	return &exportDirEditor{editor: e, relPath: "", relDest: e.baseRelDest, displayDest: e.baseDisplayDest}, nil
 }
 
@@ -217,7 +310,7 @@ func (d *exportDirEditor) AddDirectory(_ context.Context, name string, _ *delta.
 	if err := makeExportDirInRoot(d.editor.exportRoot, relDest, d.editor.options.Force); err != nil {
 		return nil, err
 	}
-	d.editor.client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: svn.NodeDir})
+	d.editor.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: svn.NodeDir})
 	return &exportDirEditor{editor: d.editor, relPath: name, relDest: relDest, displayDest: displayDest}, nil
 }
 
@@ -300,34 +393,44 @@ func (f *exportFileEditor) ChangeProp(_ context.Context, name string, value []by
 }
 
 func (f *exportFileEditor) Close(ctx context.Context, expected *svn.Checksum) error {
-	defer func() { _ = f.contents.Close() }()
 	if expected != nil && f.md5Hash != nil && expected.Kind == svn.ChecksumMD5 {
 		got := svn.Checksum{Kind: svn.ChecksumMD5, Digest: f.md5Hash.Sum(nil)}
 		if !got.Equal(*expected) {
+			_ = f.contents.Close()
 			return svn.NewError(svn.ErrChecksumMismatch, f.relPath)
 		}
 	}
 	if exported, symErr := tryExportSymlink(f.editor.exportRoot, f.relDest, &f.contents, f.properties, f.editor.options.Force); symErr != nil {
+		_ = f.contents.Close()
 		return symErr
 	} else if exported {
-		f.editor.client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: f.displayDest, Kind: svn.NodeFile})
+		_ = f.contents.Close()
+		f.editor.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: f.displayDest, Kind: svn.NodeFile})
 		return nil
 	}
 	repoPath := path.Join(f.editor.baseRepoPath, f.relPath)
 	nodeURL := joinRepositoryURL(f.editor.target.url, repoPath)
 	keywords, err := exportKeywordValues(ctx, f.editor.target, repoPath, nodeURL, f.properties, f.editor.options.IgnoreKeywords)
 	if err != nil {
+		_ = f.contents.Close()
 		return err
 	}
-	reader, err := f.contents.Reader()
-	if err != nil {
-		return fmt.Errorf("open staged export buffer: %w", err)
+	// Hand off ownership of f.contents to the bounded writer pool so network/XML
+	// decoding overlaps with disk writes.
+	job := exportWriteJob{
+		relDest:     f.relDest,
+		displayDest: f.displayDest,
+		contents:    f.contents,
+		properties:  f.properties,
+		keywords:    keywords,
 	}
-	if err := writeExportedFile(f.editor.exportRoot, f.relDest, reader, f.properties, keywords, true, f.editor.options); err != nil {
-		return err
+	select {
+	case f.editor.jobs <- job:
+		return nil
+	case <-ctx.Done():
+		_ = f.contents.Close()
+		return ctx.Err()
 	}
-	f.editor.client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: f.displayDest, Kind: svn.NodeFile})
-	return nil
 }
 
 // safeEntryName reports whether a name from the server is a single path
@@ -473,7 +576,9 @@ func writeExportedFile(exportRoot *os.Root, relDest string, reader io.Reader, pr
 	}
 	var writeErr error
 	if len(keywords) == 0 && eol == "" {
-		_, writeErr = io.Copy(output, reader)
+		bufPtr, _ := exportCopyBufPool.Get().(*[]byte)
+		_, writeErr = io.CopyBuffer(output, reader, *bufPtr)
+		exportCopyBufPool.Put(bufPtr)
 	} else {
 		writeErr = props.Translate(reader, output, eol, keywords, true, true)
 	}

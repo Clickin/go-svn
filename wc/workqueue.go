@@ -10,9 +10,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -194,42 +196,339 @@ func (database *Database) runWorkQueueBatch(ctx context.Context, deleteStmt *sql
 	if _, err := database.sql.ExecContext(ctx, "SAVEPOINT workqueue_batch"); err != nil {
 		return fmt.Errorf("begin work queue batch: %w", err)
 	}
-	completed := 0
-	finish := func(runErr error) error {
-		noCancel := context.WithoutCancel(ctx)
-		if completed == 0 && runErr != nil {
-			_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT workqueue_batch")
-			_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch")
+	completed, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
+	return database.finishWorkQueueBatch(completed, runErr)
+}
+
+func (database *Database) finishWorkQueueBatch(completed int, runErr error) error {
+	noCancel := context.WithoutCancel(context.Background())
+	if completed == 0 && runErr != nil {
+		_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT workqueue_batch")
+		_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch")
+		return runErr
+	}
+	if _, releaseErr := database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch"); releaseErr != nil {
+		_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT workqueue_batch")
+		_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch")
+		if runErr != nil {
 			return runErr
 		}
-		if _, releaseErr := database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch"); releaseErr != nil {
-			_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT workqueue_batch")
-			_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch")
-			if runErr != nil {
-				return runErr
-			}
-			return fmt.Errorf("commit work queue batch: %w", releaseErr)
+		return fmt.Errorf("commit work queue batch: %w", releaseErr)
+	}
+	return runErr
+}
+
+func (database *Database) executeWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, batch []workQueueEntry) (int, error) {
+	completed := 0
+	var pending []pendingFileInstall
+	seenPaths := make(map[string]bool)
+	seenDirs := make(map[string]bool)
+	flushPending := func() error {
+		if len(pending) == 0 {
+			return nil
 		}
-		return runErr
+		n, err := database.runPendingFileInstalls(ctx, deleteStmt, pending, seenDirs)
+		completed += n
+		clear(seenPaths)
+		pending = pending[:0]
+		return err
 	}
 	for _, entry := range batch {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return finish(ctxErr)
+			return completed, ctxErr
 		}
 		item, err := skel.Parse(entry.data)
-		if err == nil {
-			err = database.runWorkItem(ctx, item)
+		// Pristines-on-demand (format 32, !StorePristine) may hydrate missing
+		// bases via SQLite/RA during OpenPristine, so keep those sequential.
+		if err == nil && database.StorePristine() {
+			if install, ok := parsePendingFileInstall(entry.id, item); ok && !seenPaths[install.relpath] {
+				seenPaths[install.relpath] = true
+				pending = append(pending, install)
+				continue
+			}
 		}
-		if err != nil {
-			// Keep the work queue code primary even when the cause is an *svn.Error.
-			return finish(fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), entry.id, err))
+		if flushErr := flushPending(); flushErr != nil {
+			return completed, flushErr
 		}
-		if _, err := deleteStmt.ExecContext(ctx, entry.id); err != nil {
-			return finish(fmt.Errorf("delete completed work item %d: %w", entry.id, err))
+		if err = database.runSingleWorkEntry(ctx, deleteStmt, entry.id, item, err); err != nil {
+			return completed, err
 		}
 		completed++
 	}
-	return finish(nil)
+	if flushErr := flushPending(); flushErr != nil {
+		return completed, flushErr
+	}
+	return completed, nil
+}
+
+func (database *Database) runSingleWorkEntry(ctx context.Context, deleteStmt *sql.Stmt, entryID int64, item *skel.Node, parseErr error) error {
+	err := parseErr
+	if err == nil {
+		err = database.runWorkItem(ctx, item)
+	}
+	if err != nil {
+		// Keep the work queue code primary even when the cause is an *svn.Error.
+		return fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), entryID, err)
+	}
+	if _, err := deleteStmt.ExecContext(ctx, entryID); err != nil {
+		return fmt.Errorf("delete completed work item %d: %w", entryID, err)
+	}
+	return nil
+}
+
+type pendingFileInstall struct {
+	entryID        int64
+	relpath        string
+	sourceRelpath  string
+	useCommitTimes bool
+	record         bool
+}
+
+type preparedFileInstall struct {
+	pending    pendingFileInstall
+	info       *Info
+	sourcePath string
+	stat       os.FileInfo
+	err        error
+}
+
+func parsePendingFileInstall(entryID int64, item *skel.Node) (pendingFileInstall, bool) {
+	if !item.IsList() || len(item.Children) < 4 || len(item.Children) > 5 || !item.Children[0].IsAtom() {
+		return pendingFileInstall{}, false
+	}
+	if string(item.Children[0].Atom) != workFileInstall {
+		return pendingFileInstall{}, false
+	}
+	useCommitTimes, err := workBool(item.Children[2])
+	if err != nil {
+		return pendingFileInstall{}, false
+	}
+	record, err := workBool(item.Children[3])
+	if err != nil {
+		return pendingFileInstall{}, false
+	}
+	source := ""
+	if len(item.Children) == 5 {
+		source = string(item.Children[4].Atom)
+	}
+	return pendingFileInstall{
+		entryID:        entryID,
+		relpath:        string(item.Children[1].Atom),
+		sourceRelpath:  source,
+		useCommitTimes: useCommitTimes,
+		record:         record,
+	}, true
+}
+
+// runPendingFileInstalls resolves SQLite metadata sequentially, materializes
+// distinct working files in parallel across a bounded worker pool, and records
+// stat metadata + deletes completed queue rows in original queue order.
+func (database *Database) runPendingFileInstalls(ctx context.Context, deleteStmt *sql.Stmt, pending []pendingFileInstall, seenDirs map[string]bool) (int, error) {
+	items := make([]preparedFileInstall, len(pending))
+	for i, p := range pending {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		info, sourcePath, err := database.prepareInstallMeta(ctx, p, seenDirs)
+		items[i] = preparedFileInstall{pending: p, info: info, sourcePath: sourcePath, err: err}
+	}
+	database.materializePreparedInstalls(items)
+	return database.commitPreparedInstalls(ctx, deleteStmt, items)
+}
+
+func (database *Database) materializePreparedInstalls(items []preparedFileInstall) {
+	workers := min(runtime.GOMAXPROCS(0), 8, len(items))
+	if workers <= 1 {
+		for i := range items {
+			if items[i].err == nil {
+				items[i].stat, items[i].err = database.materializeWorkingFile(&items[i])
+			}
+		}
+		return
+	}
+	jobs := make(chan int, len(items))
+	for i := range items {
+		if items[i].err == nil {
+			jobs <- i
+		}
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				items[idx].stat, items[idx].err = database.materializeWorkingFile(&items[idx])
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (database *Database) commitPreparedInstalls(ctx context.Context, deleteStmt *sql.Stmt, items []preparedFileInstall) (int, error) {
+	completed := 0
+	for i := range items {
+		item := &items[i]
+		if item.err != nil {
+			return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, item.err)
+		}
+		if item.pending.record {
+			if err := database.saveFileInfo(ctx, item.pending.relpath, item.stat); err != nil {
+				return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, err)
+			}
+		}
+		if _, err := deleteStmt.ExecContext(ctx, item.pending.entryID); err != nil {
+			return completed, fmt.Errorf("delete completed work item %d: %w", item.pending.entryID, err)
+		}
+		completed++
+	}
+	return completed, nil
+}
+
+func (database *Database) prepareInstallMeta(ctx context.Context, p pendingFileInstall, seenDirs map[string]bool) (*Info, string, error) {
+	info, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(p.relpath)))
+	if err != nil {
+		return nil, "", err
+	}
+	var sourcePath string
+	switch {
+	case p.sourceRelpath != "":
+		sourcePath = filepath.Join(database.wcRoot, filepath.FromSlash(p.sourceRelpath))
+	case info.Checksum != nil:
+		sourcePath = database.pristinePath(*info.Checksum)
+	default:
+		baseInfo, baseErr := database.BaseInfo(ctx, info.Path)
+		if baseErr != nil {
+			return nil, "", baseErr
+		}
+		if baseInfo.Checksum == nil {
+			return nil, "", svn.ErrWCCorruptTextBase
+		}
+		sourcePath = database.pristinePath(*baseInfo.Checksum)
+	}
+	parent := filepath.Dir(info.Path)
+	if !seenDirs[parent] {
+		if err = os.MkdirAll(parent, workingDirectoryMode); err != nil {
+			return nil, "", fmt.Errorf("create parent directory for %q: %w", p.relpath, err)
+		}
+		seenDirs[parent] = true
+	}
+	return info, sourcePath, nil
+}
+
+func (database *Database) materializeWorkingFile(item *preparedFileInstall) (os.FileInfo, error) {
+	info := item.info
+	p := item.pending
+	source, err := os.Open(item.sourcePath)
+	if err != nil {
+		if p.sourceRelpath != "" {
+			return nil, fmt.Errorf("open installation source for %q: %w", p.relpath, err)
+		}
+		return nil, svn.Wrap(svn.ErrWCCorruptTextBase, err.Error(), err)
+	}
+	special := len(info.WorkingProperties[props.Special]) != 0
+	// Fast path for brand-new regular files (checkout): create directly with
+	// O_CREATE|O_EXCL to skip .svn/tmp CreateTemp + Rename + failing unlink.
+	// In-place retranslation (sourceRelpath != "") and existing files fall back
+	// to atomic CreateTemp + Rename.
+	if !special && p.sourceRelpath == "" {
+		mode := targetWorkingFileMode(info)
+		if dst, openErr := os.OpenFile(info.Path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode); openErr == nil {
+			return finishDirectInstall(info, p, source, dst, mode)
+		} else if !errors.Is(openErr, os.ErrExist) {
+			_ = source.Close()
+			return nil, fmt.Errorf("create working file %q: %w", p.relpath, openErr)
+		}
+	}
+	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "install-")
+	if err != nil {
+		_ = source.Close()
+		return nil, fmt.Errorf("create temporary file for %q: %w", p.relpath, err)
+	}
+	if err = prepareWorkingFile(info, p.relpath, source, temporary, special); err != nil {
+		return nil, err
+	}
+	if p.useCommitTimes && !info.ChangedDate.IsZero() && !special {
+		_ = os.Chtimes(info.Path, info.ChangedDate, info.ChangedDate)
+	}
+	if err = syncFileFlagsForInfo(info); err != nil {
+		return nil, err
+	}
+	if !p.record {
+		return nil, nil
+	}
+	stat, err := os.Lstat(info.Path)
+	if err != nil {
+		return nil, fmt.Errorf("record working file info: %w", err)
+	}
+	return stat, nil
+}
+
+func targetWorkingFileMode(info *Info) os.FileMode {
+	mode := workingFileMode
+	if _, ok := info.WorkingProperties[props.Executable]; ok {
+		mode = workingExecutableMode
+	}
+	if info.Schedule == ScheduleNormal && len(info.BaseProperties[props.NeedsLock]) != 0 && len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil {
+		mode &^= 0o222
+	}
+	return mode
+}
+
+func finishDirectInstall(info *Info, p pendingFileInstall, source, dst *os.File, mode os.FileMode) (os.FileInfo, error) {
+	err := writeWorkingFileContents(info, source, dst)
+	if closeErr := source.Close(); err == nil {
+		err = closeErr
+	}
+	var stat os.FileInfo
+	needCommitTime := p.useCommitTimes && !info.ChangedDate.IsZero()
+	if err == nil && p.record && !needCommitTime {
+		stat, err = dst.Stat()
+	}
+	if closeErr := dst.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(info.Path)
+		return nil, fmt.Errorf("install working file %q: %w", p.relpath, err)
+	}
+	if mode != workingFileMode {
+		if chmodErr := os.Chmod(info.Path, mode); chmodErr != nil {
+			return nil, fmt.Errorf("sync working file flags: %w", chmodErr)
+		}
+	}
+	if !needCommitTime {
+		return stat, nil
+	}
+	_ = os.Chtimes(info.Path, info.ChangedDate, info.ChangedDate)
+	if !p.record {
+		return nil, nil
+	}
+	stat, err = os.Lstat(info.Path)
+	if err != nil {
+		return nil, fmt.Errorf("record working file info: %w", err)
+	}
+	return stat, nil
+}
+
+func writeWorkingFileContents(info *Info, source io.Reader, dst io.Writer) error {
+	if len(info.WorkingProperties[props.Keywords]) == 0 && len(info.WorkingProperties[props.EOLStyle]) == 0 {
+		bufPtr := acquireCopyBuf()
+		_, err := io.CopyBuffer(dst, source, *bufPtr)
+		releaseCopyBuf(bufPtr)
+		return err
+	}
+	keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
+		Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate,
+		Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
+	})
+	bw := bufio.NewWriter(dst)
+	err := props.Translate(bufio.NewReader(source), bw, string(info.WorkingProperties[props.EOLStyle]), keywords, true, true)
+	if flushErr := bw.Flush(); err == nil {
+		err = flushErr
+	}
+	return err
 }
 
 var (

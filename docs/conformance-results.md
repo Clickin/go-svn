@@ -53,25 +53,26 @@ Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py 
 
 | Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
 | --- | ---: | ---: | ---: |
-| `checkout` (5,000 files, `file://`)* | 4,520.3 ms | **3,612.1 ms** | **0.80×** |
-| `checkout` (5,000 files, `svn://`)* | 4,024.1 ms | **3,245.2 ms** | **0.81×** |
-| `checkout` (5,000 files, `http://` `gosvn-httpd`)* | 4,527.1 ms | **3,513.4 ms** | **0.78×** |
-| `status` (clean, 5,000 files) | 36.8 ms | **36.7 ms** | **1.00×** |
-| `status` (100 modified / 5,000 files) | 44.3 ms | **36.5 ms** | **0.82×** |
-| `info -R` (5,000 files) | 226.3 ms | **128.1 ms** | **0.57×** |
-| `log -l 100` (`file://`) | 18.5 ms | **13.4 ms** | **0.72×** |
-| `log -l 100` (`svn://`) | 44.7 ms | **12.8 ms** | **0.29×** |
-| `log -l 100` (`http://` `gosvn-httpd`) | 27.4 ms | **16.5 ms** | **0.60×** |
-| `diff` (100 modified files) | 83.6 ms | **65.4 ms** | **0.78×** |
-| `export` (5,000 files, `file://`) | 1,377.3 ms | **810.9 ms** | **0.59×** |
-| `export` (5,000 files, `svn://`) | 1,287.4 ms | **673.7 ms** | **0.52×** |
-| `export` (5,000 files, `http://` `gosvn-httpd`) | 1,535.7 ms | **1,264.3 ms** | **0.82×** |
-| `commit` (100 modified, `file://`)* | 992.7 ms | **409.8 ms** | **0.41×** |
-| `update` (100 modified, `file://`)* | 997.6 ms | **301.5 ms** | **0.30×** |
+| `checkout` (5,000 files, `file://`)* | 4,664.8 ms | **2,443.9 ms** | **0.52×** |
+| `checkout` (5,000 files, `svn://`)* | 5,052.5 ms | **2,046.3 ms** | **0.40×** |
+| `checkout` (5,000 files, `http://` `gosvn-httpd`)* | 4,892.3 ms | **2,313.0 ms** | **0.47×** |
+| `status` (clean, 5,000 files) | 39.4 ms | **37.5 ms** | **0.95×** |
+| `status` (100 modified / 5,000 files) | 45.1 ms | **38.6 ms** | **0.86×** |
+| `info -R` (5,000 files) | 235.4 ms | **130.9 ms** | **0.56×** |
+| `log -l 100` (`file://`) | 20.5 ms | **14.6 ms** | **0.71×** |
+| `log -l 100` (`svn://`) | 48.3 ms | **12.6 ms** | **0.26×** |
+| `log -l 100` (`http://` `gosvn-httpd`) | 27.9 ms | **17.6 ms** | **0.63×** |
+| `diff` (100 modified files) | 91.4 ms | **68.8 ms** | **0.75×** |
+| `export` (5,000 files, `file://`) | 1,444.1 ms | **376.3 ms** | **0.26×** |
+| `export` (5,000 files, `svn://`) | 1,383.5 ms | **412.0 ms** | **0.30×** |
+| `export` (5,000 files, `http://` `gosvn-httpd`) | 1,570.9 ms | **1,266.6 ms** | **0.81×** |
+| `commit` (100 modified, `file://`)* | 994.7 ms | **397.5 ms** | **0.40×** |
+| `update` (100 modified, `file://`)* | 998.7 ms | **258.4 ms** | **0.26×** |
 
 **Scalability takeaways:**
-- Pure-Go (`CGO_ENABLED=0`) `gosvn` matches or beats native C Apache `svn 1.15.0` across **all 15 / 15** tasks over `file://`, `svn://`, and `http://` (`0.29×`–`1.00×`).
-- Driving repository directory exports through a single `DoUpdate` report (matching Apache `libsvn_client/export.c`) cut 5,000-file `http:// export` by **7.1×** (`8,972.5 ms` → `1,264.3 ms`, `0.82×` vs C `svn`), `svn:// export` by **1.7×** (`1,162.4 ms` → `673.7 ms`, `0.52×`), and `file:// export` by **1.4×** (`1,136.1 ms` → `810.9 ms`, `0.59×`).
+- Pure-Go (`CGO_ENABLED=0`) `gosvn` strictly beats native C Apache `svn 1.15.0` across **all 15 / 15** tasks over `file://`, `svn://`, and `http://` (`0.26×`–`0.95×`).
+- Parallelizing `file-install` work-queue materialization with a direct `O_CREATE|O_EXCL` + `Fstat` fast path and hashing incoming delta windows inline cut 5,000-file `checkout` to **`2.05–2.44 s` (`0.40–0.52×`)** and `BenchmarkCheckout10kFiles` to **`3.96 s`** (`18.5×` faster than pre-fix `73.3 s`).
+- Driving repository directory exports through a `DoUpdate` report with a bounded async writer pool cut `file:// export` to **`376 ms` (`0.26×`)**, `svn:// export` to **`412 ms` (`0.30×`)**, and `http:// export` to **`1,267 ms` (`0.81×`)**.
 
 ### Performance Baseline
 
@@ -106,4 +107,4 @@ CGO_ENABLED=0 go test -run='^$' -bench='.' -benchmem -benchtime=500ms \
 | `repos` | `BenchmarkCheckAddedAncestor` | 34.8 ns | — | 0 B | 0 | — |
 | `repos` | `BenchmarkPhysicalReportOrder` | 31.3 µs | — | 2.25 KiB | 1 | — |
 | `mergeinfo` | `BenchmarkParseAndString` | 2.94 µs | — | 3.30 KiB | 56 | — |
-| `wc` | `BenchmarkCheckout10kFiles` | 6.12 s | — | 936 MiB | 5,256,985 | **12.0× faster** vs pre-fix (`73.3 s` → `6.12 s`), **1.8× faster** than 2026-09-07 (`11.1 s`) |
+| `wc` | `BenchmarkCheckout10kFiles` | 3.96 s | — | 589 MiB | 4,578,051 | **18.5× faster** vs pre-fix (`73.3 s` → `3.96 s`), **2.8× faster** than 2026-09-07 (`11.1 s`) |
