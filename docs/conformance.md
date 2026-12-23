@@ -65,12 +65,8 @@ Apache Subversion defaults:
 Differential testing against Apache Subversion `1.15.0` has identified a small
 set of remaining CLI edge cases:
 
-- **`diff`:** A subset of complex local copy/replacement + ancestry flag
-  combinations still differ from `svn 1.15.0` formatting.
-- **`mergeinfo`:** Out-of-range `-r` on a pegged deleted source path and
-  mergeinfo on subtrees of a renamed target can differ by one revision.
-- **`merge` (without `--reintegrate`):** Rare history graphs where `svn`
-  refuses a merge while `gosvn` selects a normal merge.
+- **`diff`:** A small subset of complex local kind-change copy/replacement + property/ancestry flag combinations can differ from `svn 1.15.0` header formatting (note that on a file replaced by a copied directory, `gosvn` succeeds where Apache `svn 1.15.0` errors with `E145001`).
+- **`mergeinfo`:** Mergeinfo on subtrees of a renamed target can differ by one revision in rare multi-rename histories.
 - **Interactive conflict resolution:** Interactive resolver menus and uncommon
   legacy CLI flags are not yet implemented; non-interactive `--accept` modes
   are supported.

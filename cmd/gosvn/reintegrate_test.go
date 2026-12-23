@@ -41,10 +41,15 @@ func TestReintegrateUnmergedRevision(t *testing.T) {
 	runCLI(t, "ci", "wc", "-m6")
 	runCLI(t, "up", "wc")
 
-	var stdout, stderr bytes.Buffer
-	code := run(t.Context(), []string{"merge", "--reintegrate", u + "/branch", "wc/trunk"}, strings.NewReader(""), &stdout, &stderr)
 	want := "revisions 3 through 6 were previously merged from " + u + "/trunk to the reintegrate source, but this is not the case:\n  branch\n    Missing ranges: /trunk:4\n"
-	if code == 0 || !strings.Contains(stderr.String(), "E195016") || !strings.Contains(stderr.String(), want) {
-		t.Errorf("code=%d stdout=%q stderr=%q, want %q", code, stdout.String(), stderr.String(), want)
+	for _, args := range [][]string{
+		{"merge", "--reintegrate", u + "/branch", "wc/trunk"},
+		{"merge", "--dry-run", u + "/branch", "wc/trunk"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), args, strings.NewReader(""), &stdout, &stderr)
+		if code == 0 || !strings.Contains(stderr.String(), "E195016") || !strings.Contains(stderr.String(), want) {
+			t.Errorf("%v: code=%d stdout=%q stderr=%q, want %q", args, code, stdout.String(), stderr.String(), want)
+		}
 	}
 }

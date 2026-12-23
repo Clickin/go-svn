@@ -1186,6 +1186,9 @@ func checkSameRepository(ctx context.Context, source, target *resolvedTarget) er
 }
 
 func (client *Client) selectRevisions(ctx context.Context, source, target *resolvedTarget, targetPeg svn.Revision, showMerged bool, start, end svn.Revnum, recursive bool, partial map[svn.Revnum]bool) ([]svn.Revnum, error) {
+	if !showMerged && end.IsValid() && end > source.revision {
+		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", end))
+	}
 	if !end.IsValid() {
 		end = source.revision
 	}

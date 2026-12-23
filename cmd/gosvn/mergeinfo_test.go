@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,4 +53,10 @@ func TestMergeinfoBranchCreation(t *testing.T) {
 
 	runCLI(t, "rm", u+"/branch", "-m6")
 	check("r5\n", "--show-revs=merged", "-r5:5", u+"/branch/d@5", "wc/trunk/d")
+
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{"mergeinfo", "--show-revs=eligible", "-r3:9", u + "/branch@5", "wc/trunk"}, strings.NewReader(""), &stdout, &stderr)
+	if code == 0 || !strings.Contains(stderr.String(), "E160006") || !strings.Contains(stderr.String(), "No such revision 9") {
+		t.Errorf("out-of-range -r3:9: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
 }
