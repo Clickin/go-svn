@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
@@ -81,7 +82,7 @@ func (q *request) patch() error {
 				}
 			}
 			// deadprops.c:172-182; libsvn_repos/fs-wrap.c:294-339.
-			if e = repos.ValidateWriteProp(c.name, c.value); e == nil && q.tree != nil && c.name == "svn:mergeinfo" && c.value != nil {
+			if e = repos.ValidateWriteProp(c.name, c.value); e == nil && q.tree != nil && c.name == props.Mergeinfo && c.value != nil {
 				_, e = mergeinfo.Parse(string(c.value))
 				if bytes.IndexByte(c.value, 0) >= 0 {
 					e = svn.ErrMergeinfoParseError
@@ -89,17 +90,21 @@ func (q *request) patch() error {
 			}
 			if e != nil || q.stub() && c.name == "svn:author" {
 				status, description = "500 (status)", "Could not execute PROPPATCH."
-				if code, _ := svn.ErrorCode(e); q.kind == "rev" && code == svn.ErrBadPropertyValue && c.name == "svn:date" {
+				if code, _ := svn.ErrorCode(e); q.kind == "rev" && code == svn.ErrBadPropertyValue && c.name == props.Date {
 					description = code.Error()
 				}
 			}
 			changes = append(changes, c)
 			wire := davxml.WireName(c.name)
-			prefix := "C"
+			prefix := byte('C')
 			if wire.Space == davxml.SVNProp {
-				prefix = "S"
+				prefix = 'S'
 			}
-			fmt.Fprintf(&tags, "<%s:%s/>", prefix, wire.Local)
+			tags.WriteByte('<')
+			tags.WriteByte(prefix)
+			tags.WriteByte(':')
+			tags.WriteString(wire.Local)
+			tags.WriteString("/>")
 		}
 	}
 	if len(changes) == 0 {

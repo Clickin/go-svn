@@ -22,12 +22,21 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+var errDAVStreamPanic = errors.New("dav: stream panic")
+
 func (q *request) diffVersion() int {
 	best, quality := 0, 0.0
 	for token := range strings.SplitSeq(q.r.Header.Get("Accept-Encoding")+","+q.r.Header.Get("Accept"), ",") {
 		k, opt, _ := strings.Cut(strings.TrimSpace(token), ";")
-		v, ok := map[string]int{"svndiff": 0, "svndiff1": 1, "svndiff2": 2}[k]
-		if !ok {
+		var v int
+		switch k {
+		case "svndiff":
+			v = 0
+		case "svndiff1":
+			v = 1
+		case "svndiff2":
+			v = 2
+		default:
 			continue
 		}
 		weight := 1.0
@@ -64,13 +73,13 @@ func (q *request) fulltext(a resource) *io.PipeReader {
 	go func() {
 		var err error
 		defer func() {
-			if recover() != nil {
+			if recovered := recover(); recovered != nil {
 				logger := q.logger
 				if logger == nil {
 					logger = slog.Default()
 				}
-				logger.Error("dav: stream panic")
-				err = errors.New("dav: stream panic")
+				logger.Error("dav: stream panic", "panic", recovered)
+				err = errDAVStreamPanic
 			}
 			_ = w.CloseWithError(err)
 		}()

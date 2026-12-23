@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,22 +123,27 @@ func sweepStaleActivities(ctx context.Context, repo *repos.Repository, dir strin
 	}
 }
 
-func abortActivityTxn(ctx context.Context, repo *repos.Repository, activityPath string) {
-	f, err := os.Open(activityPath) //nolint:gosec // path is DirEntry.Name() under repository activities.d
+func readActivityTxnName(activityPath string) (string, error) {
+	f, err := os.Open(activityPath) //nolint:gosec // activityPath is a local MD5 digest or DirEntry under repository activities.d
 	if err != nil {
-		return
+		return "", fmt.Errorf("open activity file: %w", err)
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(f, maxActivityFileBytes))
 	_ = f.Close()
 	if readErr != nil {
-		return
+		return "", fmt.Errorf("read activity file: %w", readErr)
 	}
 	txnName, _, _ := strings.Cut(string(raw), "\n")
-	if txnName == "" {
+	return txnName, nil
+}
+
+func abortActivityTxn(ctx context.Context, repo *repos.Repository, activityPath string) {
+	txnName, err := readActivityTxnName(activityPath)
+	if err != nil || txnName == "" {
 		return
 	}
 	if txn, openErr := repo.OpenTxn(ctx, txnName); openErr == nil {
-		_ = txn.Abort(ctx)
+		_ = txn.Abort(context.WithoutCancel(ctx))
 	}
 }
 
@@ -221,11 +227,11 @@ func (q *request) openTxn() error {
 	}
 	name := q.id
 	if q.kind != "txn" && q.kind != "txr" {
-		data, e := os.ReadFile(q.activity(q.id))
+		var e error
+		name, e = readActivityTxnName(q.activity(q.id))
 		if e != nil {
 			return svn.ErrFSNotFound
 		}
-		name, _, _ = strings.Cut(string(data), "\n")
 		if name == "" {
 			if q.kind == "act" && q.r.Method == "DELETE" {
 				return nil
@@ -306,7 +312,7 @@ func (q *request) checkout() error {
 	q.id = a.id
 	if q.kind == "bln" {
 		if v != q.youngest {
-			sendError(q.w, 409, svn.ErrApmodBadBaseline, "The specified baseline is not the latest baseline, so it may not be checked out")
+			sendError(q.w, http.StatusConflict, svn.ErrApmodBadBaseline, "The specified baseline is not the latest baseline, so it may not be checked out")
 			return nil
 		}
 		q.kind = "wbl"
@@ -317,7 +323,7 @@ func (q *request) checkout() error {
 		return err
 	}
 	if q.kind == "wbl" {
-		q.name = fmt.Sprint(v)
+		q.name = strconv.FormatInt(int64(v), 10)
 	} else {
 		p := "/" + q.name
 		cr, err := q.createdRev(p)
@@ -383,7 +389,7 @@ func (q *request) writeRequest() error {
 		}
 		if q.stub() { // repos.c:4297-4315.
 			if q.txn != nil {
-				if e := q.txn.Abort(q.ctx); e != nil {
+				if e := q.txn.Abort(context.WithoutCancel(q.ctx)); e != nil {
 					return e
 				}
 			}
