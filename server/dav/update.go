@@ -6,11 +6,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"path"
+	"strconv"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
+	"github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -38,7 +40,14 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 	if !rev.IsValid() {
 		rev = q.youngest
 	}
-	ed := &updateEditor{q: q, b: b, rev: rev, src: src, target: target, bulk: x.SendAll == "true", inline: x.SendAll == "true" || x.get("include-props") == "yes"}
+	meta, e := q.OpenUpdateMetaReader(ctx, rev)
+	if e != nil {
+		return e
+	}
+	ed := &updateEditor{
+		q: q, b: b, meta: meta, rev: rev, src: src, target: target,
+		bulk: x.SendAll == "true", inline: x.SendAll == "true" || x.get("include-props") == "yes",
+	}
 	if e = ed.writeHeader(); e != nil {
 		return e
 	}
@@ -160,10 +169,12 @@ func (ed *updateEditor) reportEntry(ctx context.Context, rp ra.Reporter, base st
 type updateEditor struct {
 	q                      *request
 	b                      *bufio.Writer
+	meta                   *ralocal.UpdateMetaReader
 	src, dst, target       string
 	rev                    svn.Revnum
 	bulk, inline, switched bool
 	links                  map[string]string
+	numBuf                 [24]byte
 }
 type item struct {
 	*updateEditor
@@ -187,26 +198,63 @@ func (ed *updateEditor) OpenRoot(_ context.Context, n svn.Revnum) (delta.DirEdit
 func (*updateEditor) CloseEdit(context.Context) error { return nil }
 func (*updateEditor) AbortEdit(context.Context) error { return nil }
 
+func (ed *updateEditor) writeInt(n int64) error {
+	_, err := ed.b.Write(strconv.AppendInt(ed.numBuf[:0], n, 10))
+	return err
+}
+
 func (ed *updateEditor) writeOpenHeader(p, tag string, added bool, n svn.Revnum, copyfrom *delta.CopySource) error {
-	if _, err := fmt.Fprintf(ed.b, "<S:%s", tag); err != nil {
+	if _, err := ed.b.WriteString("<S:"); err != nil {
+		return err
+	}
+	if _, err := ed.b.WriteString(tag); err != nil {
 		return err
 	}
 	if p != "" {
-		if _, err := fmt.Fprintf(ed.b, ` name="%s"`, escape(path.Base(p))); err != nil {
+		if err := ed.writeAttr(" name", escape(path.Base(p))); err != nil {
 			return err
 		}
 	}
 	if !added {
-		if _, err := fmt.Fprintf(ed.b, ` rev="%d"`, n); err != nil {
+		if err := ed.writeRevAttr(" rev", n); err != nil {
 			return err
 		}
 	}
 	if copyfrom != nil {
-		if _, err := fmt.Fprintf(ed.b, ` copyfrom-path="%s" copyfrom-rev="%d"`, escape(copyfrom.Path), copyfrom.Rev); err != nil {
+		if err := ed.writeAttr(" copyfrom-path", escape(copyfrom.Path)); err != nil {
+			return err
+		}
+		if err := ed.writeRevAttr(" copyfrom-rev", copyfrom.Rev); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (ed *updateEditor) writeAttr(prefix, value string) error {
+	if _, err := ed.b.WriteString(prefix); err != nil {
+		return err
+	}
+	if _, err := ed.b.WriteString(`="`); err != nil {
+		return err
+	}
+	if _, err := ed.b.WriteString(value); err != nil {
+		return err
+	}
+	return ed.b.WriteByte('"')
+}
+
+func (ed *updateEditor) writeRevAttr(prefix string, rev svn.Revnum) error {
+	if _, err := ed.b.WriteString(prefix); err != nil {
+		return err
+	}
+	if _, err := ed.b.WriteString(`="`); err != nil {
+		return err
+	}
+	if err := ed.writeInt(int64(rev)); err != nil {
+		return err
+	}
+	return ed.b.WriteByte('"')
 }
 
 // repositoryPath maps an edit path to the repository path it shows, following switches and links.
@@ -233,6 +281,15 @@ func (ed *updateEditor) repositoryPath(p string) string {
 	return full
 }
 
+func (ed *updateEditor) writeStrings(parts ...string) error {
+	for _, s := range parts {
+		if _, err := ed.b.WriteString(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopySource) (*item, error) {
 	q := ed.q
 	full := ed.repositoryPath(p)
@@ -243,47 +300,83 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 	if err := ed.writeOpenHeader(p, i.tag, i.added, n, copyfrom); err != nil {
 		return nil, err
 	}
-	_, created, e := q.NodeMetadata(q.ctx, full, ed.rev)
+	wantSHA1 := kind == "file"
+	meta, e := ed.meta.NodeUpdateInfo(q.ctx, full, wantSHA1)
+	created := meta.CreatedRev
 	// util.c:197-230: an update anchor can itself have been deleted.
 	if code, _ := svn.ErrorCode(e); p == "" && code == svn.ErrFSNotFound {
 		created = ed.rev
 	} else if e != nil {
 		return nil, e
 	}
-	if kind == "file" {
-		if e = i.readChecksum(full); e != nil {
-			return nil, e
-		}
-	} else if i.added {
-		if _, err := fmt.Fprintf(ed.b, ` bc-url="%s/!svn/bc/%d/%s"`, escape(q.root), created, escape(uri(full))); err != nil {
-			return nil, err
-		}
+	encodedFull := uri(full)
+	if err := i.writeOpenTail(meta.SHA1, wantSHA1, q.root, created, encodedFull); err != nil {
+		return nil, err
 	}
 	stub := "ver"
 	if q.kind == "me" && q.v2 {
 		stub = "rvr"
 	}
-	if _, err := fmt.Fprintf(ed.b, "><D:checked-in>%s</D:checked-in>", href(fmt.Sprintf("%s/!svn/%s/%d/%s", q.root, stub, created, uri(full)))); err != nil {
+	if err := ed.writeCheckedIn(q.root, stub, created, encodedFull); err != nil {
 		return nil, err
 	}
 	return i, nil
 }
 
-// readChecksum records the checksum of a file and adds it to the open tag of an added one.
-func (i *item) readChecksum(full string) error {
-	sum, e := i.q.FileChecksum(i.q.ctx, full, i.rev, svn.ChecksumSHA1)
-	if e != nil {
-		return e
-	}
-	if sum != nil {
-		i.sha = ` sha1-checksum="` + sum.Hex() + `"`
-	}
-	if i.added {
-		if _, err := i.b.WriteString(i.sha); err != nil {
-			return fmt.Errorf("write update file checksum: %w", err)
+func (i *item) writeOpenTail(sha1 *svn.Checksum, wantSHA1 bool, root string, created svn.Revnum, encodedFull string) error {
+	if !wantSHA1 {
+		if i.added {
+			return i.writeBCURL(root, created, encodedFull)
 		}
+		return nil
+	}
+	if sha1 != nil {
+		i.sha = ` sha1-checksum="` + sha1.Hex() + `"`
+	}
+	if !i.added || i.sha == "" {
+		return nil
+	}
+	if _, err := i.b.WriteString(i.sha); err != nil {
+		return fmt.Errorf("write update file checksum: %w", err)
 	}
 	return nil
+}
+
+func (ed *updateEditor) writeBCURL(root string, created svn.Revnum, encodedFull string) error {
+	for _, s := range []string{` bc-url="`, escape(root), "/!svn/bc/"} {
+		if _, err := ed.b.WriteString(s); err != nil {
+			return err
+		}
+	}
+	if err := ed.writeInt(int64(created)); err != nil {
+		return err
+	}
+	if err := ed.b.WriteByte('/'); err != nil {
+		return err
+	}
+	if _, err := ed.b.WriteString(escape(encodedFull)); err != nil {
+		return err
+	}
+	return ed.b.WriteByte('"')
+}
+
+func (ed *updateEditor) writeCheckedIn(root, stub string, created svn.Revnum, encodedFull string) error {
+	for _, s := range []string{"><D:checked-in><D:href>", escape(root), "/!svn/", stub, "/"} {
+		if _, err := ed.b.WriteString(s); err != nil {
+			return err
+		}
+	}
+	if err := ed.writeInt(int64(created)); err != nil {
+		return err
+	}
+	if err := ed.b.WriteByte('/'); err != nil {
+		return err
+	}
+	if _, err := ed.b.WriteString(escape(encodedFull)); err != nil {
+		return err
+	}
+	_, err := ed.b.WriteString("</D:href></D:checked-in>")
+	return err
 }
 
 func (i *item) ChangeProp(_ context.Context, k string, v []byte) error {
@@ -329,8 +422,13 @@ func (d directory) OpenFile(_ context.Context, p string, n svn.Revnum) (delta.Fi
 }
 
 func (d directory) Close(context.Context) error {
-	_, err := fmt.Fprintf(d.b, "</S:%s>", d.tag)
-	return err
+	if _, err := d.b.WriteString("</S:"); err != nil {
+		return err
+	}
+	if _, err := d.b.WriteString(d.tag); err != nil {
+		return err
+	}
+	return d.b.WriteByte('>')
 }
 
 func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
@@ -341,7 +439,15 @@ func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.Windo
 	if !f.bulk {
 		return nil, nil
 	}
-	if _, err := fmt.Fprintf(f.b, "<S:txdelta%s>", f.base); err != nil {
+	if _, err := f.b.WriteString("<S:txdelta"); err != nil {
+		return nil, fmt.Errorf("write update txdelta: %w", err)
+	}
+	if f.base != "" {
+		if _, err := f.b.WriteString(f.base); err != nil {
+			return nil, fmt.Errorf("write update txdelta: %w", err)
+		}
+	}
+	if err := f.b.WriteByte('>'); err != nil {
 		return nil, fmt.Errorf("write update txdelta: %w", err)
 	}
 	return textDelta(f.b, f.q.diffVersion(), "</S:txdelta>"), nil
@@ -367,15 +473,14 @@ func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
 
 func (f file) Close(_ context.Context, sum *svn.Checksum) error {
 	if !f.bulk && !f.added && f.changed {
-		if _, err := fmt.Fprintf(f.b, "<S:fetch-file%s%s/>", f.base, f.sha); err != nil {
+		if err := f.writeStrings("<S:fetch-file", f.base, f.sha, "/>"); err != nil {
 			return err
 		}
 	}
 	if sum != nil {
-		if _, err := fmt.Fprintf(f.b, "<S:prop><V:md5-checksum>%s</V:md5-checksum></S:prop>", sum.Hex()); err != nil {
+		if err := f.writeStrings("<S:prop><V:md5-checksum>", sum.Hex(), "</V:md5-checksum></S:prop>"); err != nil {
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(f.b, "</S:%s>", f.tag)
-	return err
+	return f.writeStrings("</S:", f.tag, ">")
 }

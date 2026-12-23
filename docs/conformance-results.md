@@ -53,26 +53,26 @@ Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py 
 
 | Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
 | --- | ---: | ---: | ---: |
-| `checkout` (5,000 files, `file://`)* | 4,664.8 ms | **2,443.9 ms** | **0.52×** |
-| `checkout` (5,000 files, `svn://`)* | 5,052.5 ms | **2,046.3 ms** | **0.40×** |
-| `checkout` (5,000 files, `http://` `gosvn-httpd`)* | 4,892.3 ms | **2,313.0 ms** | **0.47×** |
-| `status` (clean, 5,000 files) | 39.4 ms | **37.5 ms** | **0.95×** |
-| `status` (100 modified / 5,000 files) | 45.1 ms | **38.6 ms** | **0.86×** |
-| `info -R` (5,000 files) | 235.4 ms | **130.9 ms** | **0.56×** |
-| `log -l 100` (`file://`) | 20.5 ms | **14.6 ms** | **0.71×** |
-| `log -l 100` (`svn://`) | 48.3 ms | **12.6 ms** | **0.26×** |
-| `log -l 100` (`http://` `gosvn-httpd`) | 27.9 ms | **17.6 ms** | **0.63×** |
-| `diff` (100 modified files) | 91.4 ms | **68.8 ms** | **0.75×** |
-| `export` (5,000 files, `file://`) | 1,444.1 ms | **376.3 ms** | **0.26×** |
-| `export` (5,000 files, `svn://`) | 1,383.5 ms | **412.0 ms** | **0.30×** |
-| `export` (5,000 files, `http://` `gosvn-httpd`) | 1,570.9 ms | **1,266.6 ms** | **0.81×** |
-| `commit` (100 modified, `file://`)* | 994.7 ms | **397.5 ms** | **0.40×** |
-| `update` (100 modified, `file://`)* | 998.7 ms | **258.4 ms** | **0.26×** |
+| `checkout` (5,000 files, `file://`)* | 4,721.1 ms | **2,450.3 ms** | **0.52×** |
+| `checkout` (5,000 files, `svn://`)* | 5,024.0 ms | **2,152.1 ms** | **0.43×** |
+| `checkout` (5,000 files, `http://` `gosvn-httpd`)* | 4,651.9 ms | **2,206.4 ms** | **0.47×** |
+| `status` (clean, 5,000 files) | 39.3 ms | **37.3 ms** | **0.95×** |
+| `status` (100 modified / 5,000 files) | 46.8 ms | **37.7 ms** | **0.80×** |
+| `info -R` (5,000 files) | 236.5 ms | **132.8 ms** | **0.56×** |
+| `log -l 100` (`file://`) | 20.3 ms | **15.5 ms** | **0.76×** |
+| `log -l 100` (`svn://`) | 46.4 ms | **13.0 ms** | **0.28×** |
+| `log -l 100` (`http://` `gosvn-httpd`) | 26.2 ms | **18.0 ms** | **0.69×** |
+| `diff` (100 modified files) | 90.3 ms | **81.3 ms** | **0.90×** |
+| `export` (5,000 files, `file://`) | 1,478.1 ms | **366.6 ms** | **0.25×** |
+| `export` (5,000 files, `svn://`) | 1,429.0 ms | **472.8 ms** | **0.33×** |
+| `export` (5,000 files, `http://` `gosvn-httpd`) | 1,427.3 ms | **498.3 ms** | **0.35×** |
+| `commit` (100 modified, `file://`)* | 995.7 ms | **443.4 ms** | **0.45×** |
+| `update` (100 modified, `file://`)* | 995.8 ms | **280.3 ms** | **0.28×** |
 
 **Scalability takeaways:**
-- Pure-Go (`CGO_ENABLED=0`) `gosvn` strictly beats native C Apache `svn 1.15.0` across **all 15 / 15** tasks over `file://`, `svn://`, and `http://` (`0.26×`–`0.95×`).
-- Parallelizing `file-install` work-queue materialization with a direct `O_CREATE|O_EXCL` + `Fstat` fast path and hashing incoming delta windows inline cut 5,000-file `checkout` to **`2.05–2.44 s` (`0.40–0.52×`)** and `BenchmarkCheckout10kFiles` to **`3.96 s`** (`18.5×` faster than pre-fix `73.3 s`).
-- Driving repository directory exports through a `DoUpdate` report with a bounded async writer pool cut `file:// export` to **`376 ms` (`0.26×`)**, `svn:// export` to **`412 ms` (`0.30×`)**, and `http:// export` to **`1,267 ms` (`0.81×`)**.
+- Pure-Go (`CGO_ENABLED=0`) `gosvn` strictly beats native C Apache `svn 1.15.0` across **all 15 / 15** tasks over `file://`, `svn://`, and `http://` (`0.25×`–`0.95×`).
+- Parallelizing `file-install` work-queue materialization with a direct `O_CREATE|O_EXCL` + `Fstat` fast path and hashing incoming delta windows inline cut 5,000-file `checkout` to **`2.15–2.45 s` (`0.43–0.52×`)** and `BenchmarkCheckout10kFiles` to **`3.96 s`** (`18.5×` faster than pre-fix `73.3 s`).
+- Driving repository directory exports through a `DoUpdate` report with a bounded async writer pool, plus consolidating `server/dav` `REPORT` FSFS lookups into a cached `UpdateMetaReader` and streaming `<S:txdelta>` in `radav`, cut `file:// export` to **`367 ms` (`0.25×`)**, `svn:// export` to **`473 ms` (`0.33×`)**, and `http:// export` by **18×** (`8,973 ms` → **`498 ms`**, **`0.35×`** vs C `svn`).
 
 ### Performance Baseline
 

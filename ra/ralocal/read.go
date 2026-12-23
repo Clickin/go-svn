@@ -11,6 +11,63 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// UpdateNodeMeta holds the minimal metadata needed to emit a DAV update report
+// entry without reading node or revision properties.
+type UpdateNodeMeta struct {
+	CreatedRev svn.Revnum
+	SHA1       *svn.Checksum
+}
+
+// UpdateMetaReader caches a single revision fs.Root across all entries of a
+// DAV update REPORT so each file avoids reopening RevisionRoot and reading
+// unused node/revision properties.
+type UpdateMetaReader struct {
+	session *Session
+	root    fs.Root
+	rev     svn.Revnum
+}
+
+// OpenUpdateMetaReader opens a cached revision root for repeated
+// NodeUpdateInfo lookups within one REPORT.
+func (session *Session) OpenUpdateMetaReader(ctx context.Context, revision svn.Revnum) (*UpdateMetaReader, error) {
+	root, rev, err := session.repository.Root(ctx, revision)
+	if err != nil {
+		return nil, err
+	}
+	return &UpdateMetaReader{session: session, root: root, rev: rev}, nil
+}
+
+// NodeUpdateInfo returns the safe created revision (mod_dav_svn's
+// dav_svn__get_safe_cr) and optional SHA-1 checksum for name.
+func (r *UpdateMetaReader) NodeUpdateInfo(ctx context.Context, name string, wantSHA1 bool) (UpdateNodeMeta, error) {
+	full := r.session.join(name)
+	if !r.session.lookupRead(ctx, full) {
+		return UpdateNodeMeta{}, svn.ErrRANotAuthorized
+	}
+	created, err := r.root.NodeCreatedRevision(ctx, full)
+	if err != nil {
+		return UpdateNodeMeta{}, err
+	}
+	if created < r.rev {
+		_, copied, copyErr := r.root.ClosestCopy(ctx, full)
+		if copyErr != nil {
+			copied = r.rev
+		}
+		created = max(created, copied)
+	}
+	var sum *svn.Checksum
+	if wantSHA1 {
+		sum, err = r.root.FileChecksum(ctx, full, svn.ChecksumSHA1)
+		if errors.Is(err, svn.ErrFSNotDirectory) {
+			return UpdateNodeMeta{}, r.session.notDirectory(ctx, r.root, full, r.rev)
+		}
+		if err != nil {
+			return UpdateNodeMeta{}, err
+		}
+	}
+	return UpdateNodeMeta{CreatedRev: created, SHA1: sum}, nil
+}
+
 // NodeMetadata returns entry and node properties without listing children,
 // plus a revision at which the node is reachable by its current path. A copy
 // of a directory may leave its children's created revisions unchanged.

@@ -2,6 +2,7 @@ package radav
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -22,7 +23,7 @@ const (
 	headerDeltaBase       = "SVN-Delta-Base"
 	headerAcceptEncoding  = "Accept-Encoding"
 	encodingSvndiff       = "svndiff"
-	skeltaPrefetchWorkers = 4
+	skeltaPrefetchWorkers = 8
 	maxSkeltaFileBytes    = 4 << 30
 	fetchChunkSize        = 32 << 10
 	skeltaTempPattern     = "gosvn-skelta-*"
@@ -36,7 +37,7 @@ var fetchBufPool = sync.Pool{
 	},
 }
 
-func applyEncodedDelta(ctx context.Context, file delta.FileEditor, baseChecksum, encoded string) error {
+func applyEncodedDeltaBytes(ctx context.Context, file delta.FileEditor, baseChecksum string, encoded []byte) error {
 	base, err := parseOptionalChecksum(baseChecksum)
 	if err != nil {
 		return err
@@ -45,7 +46,7 @@ func applyEncodedDelta(ctx context.Context, file delta.FileEditor, baseChecksum,
 	if err != nil {
 		return err
 	}
-	reader := base64.NewDecoder(base64.StdEncoding, strings.NewReader(strings.TrimSpace(encoded)))
+	reader := base64.NewDecoder(base64.StdEncoding, bytes.NewReader(bytes.TrimSpace(encoded)))
 	return streamSvndiffDelta(ctx, reader, handler)
 }
 

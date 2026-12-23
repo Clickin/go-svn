@@ -348,6 +348,7 @@ type editorDriver struct {
 	inCheckedIn   bool
 	stack         []editorNode
 	pending       []editorNode
+	deltaBuf      bytes.Buffer
 }
 
 func (session *Session) driveEditor(ctx context.Context, decoder *xml.Decoder, editor delta.Editor, operation string, textDeltas bool) error {
@@ -724,8 +725,10 @@ func (d *editorDriver) handleDeltaStart(ctx context.Context, value xml.StartElem
 	if err != nil {
 		return err
 	}
-	var text string
-	if err := d.decoder.DecodeElement(&text, &value); err != nil {
+	// Read character data directly into a reusable buffer to avoid per-file
+	// reflection and string allocation from xml.Decoder.DecodeElement.
+	d.deltaBuf.Reset()
+	if err := readElementText(d.decoder, &d.deltaBuf); err != nil {
 		return fmt.Errorf("decode txdelta: %w", err)
 	}
 	checksum := attribute(value, "base-checksum")
@@ -733,7 +736,28 @@ func (d *editorDriver) handleDeltaStart(ctx context.Context, value xml.StartElem
 		checksum = attribute(value, "checksum")
 	}
 	node.fetchFile = false
-	return applyEncodedDelta(ctx, node.file, checksum, text)
+	return applyEncodedDeltaBytes(ctx, node.file, checksum, d.deltaBuf.Bytes())
+}
+
+func readElementText(decoder *xml.Decoder, dst *bytes.Buffer) error {
+	depth := 1
+	for depth > 0 {
+		token, err := decoder.Token()
+		if err != nil {
+			return fmt.Errorf("read xml element text: %w", err)
+		}
+		switch value := token.(type) {
+		case xml.CharData:
+			if depth == 1 {
+				dst.Write(value)
+			}
+		case xml.StartElement:
+			depth++
+		case xml.EndElement:
+			depth--
+		}
+	}
+	return nil
 }
 
 func (d *editorDriver) handleExplicitClose(ctx context.Context, value xml.StartElement) error {
