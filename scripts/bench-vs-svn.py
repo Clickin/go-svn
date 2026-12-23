@@ -80,10 +80,17 @@ def main() -> int:
     svn_ver = subprocess.check_output([args.svn, "--version", "--quiet"], text=True).strip()
     root = tempfile.mkdtemp(prefix="gosvn-bench-")
     svnserve_proc = None
+    httpd_proc = None
     try:
         gosvn = os.path.join(root, "gosvn")
+        gosvn_httpd = os.path.join(root, "gosvn-httpd")
         subprocess.run(
             ["go", "build", "-o", gosvn, "./cmd/gosvn"],
+            check=True,
+            env={**os.environ, "CGO_ENABLED": "0"},
+        )
+        subprocess.run(
+            ["go", "build", "-o", gosvn_httpd, "./cmd/gosvn-httpd"],
             check=True,
             env={**os.environ, "CGO_ENABLED": "0"},
         )
@@ -216,6 +223,32 @@ def main() -> int:
                             bench([args.svn, "export", "-q", "--force", svn_url, os.path.join(root, "expsvn-svn")], runs=args.co_runs),
                             bench([gosvn, "export", "-q", "--force", svn_url, os.path.join(root, "expsvn-go")], runs=args.co_runs)))
 
+        # http:// benchmarks against gosvn-httpd (tests both Apache svn and gosvn/radav against gosvn-httpd)
+        http_port = reserve_port()
+        httpd_proc = subprocess.Popen(
+            [gosvn_httpd, "--listen", f"127.0.0.1:{http_port}", "--parent-path", repos_root],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        wait_port(http_port)
+        http_url = f"http://127.0.0.1:{http_port}/bench"
+        results.append((f"log -l {num_revs} (http:// gosvn-httpd)",
+                        bench([args.svn, "log", "-l", str(num_revs), http_url], runs=args.runs),
+                        bench([gosvn, "log", "-l", str(num_revs), http_url], runs=args.runs)))
+        co_http_times: dict[str, float] = {}
+        for label, binpath in [("svn", args.svn), ("gosvn", gosvn)]:
+            ts = []
+            for i in range(args.co_runs):
+                dst = os.path.join(root, f"cohttp-{label}-{i}")
+                t0 = time.perf_counter()
+                subprocess.run([binpath, "co", "-q", http_url, dst], check=True)
+                ts.append((time.perf_counter() - t0) * 1000.0)
+            co_http_times[label] = statistics.median(ts)
+        results.append((f"checkout ({total_files} files, http://)*", co_http_times["svn"], co_http_times["gosvn"]))
+        results.append((f"export ({total_files} files, http://)",
+                        bench([args.svn, "export", "-q", "--force", http_url, os.path.join(root, "exphttp-svn")], runs=args.co_runs),
+                        bench([gosvn, "export", "-q", "--force", http_url, os.path.join(root, "exphttp-go")], runs=args.co_runs)))
+
         print(f"Reference Apache Subversion: {svn_ver} (profile={args.profile}, files={total_files}, revs={num_revs})")
         print(f"| {'Task':<38} | {'Apache svn (ms)':>15} | {'gosvn (ms)':>10} | {'Ratio (gosvn/svn)':>17} |")
         print(f"| {'-' * 38} | {'-' * 14}: | {'-' * 9}: | {'-' * 16}: |")
@@ -224,12 +257,13 @@ def main() -> int:
             print(f"| {task:<38} | {t_svn:15.1f} | {t_go:10.1f} | {ratio:16.2f}x |")
         return 0
     finally:
-        if svnserve_proc is not None:
-            svnserve_proc.terminate()
-            try:
-                svnserve_proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                svnserve_proc.kill()
+        for proc in (svnserve_proc, httpd_proc):
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         shutil.rmtree(root, ignore_errors=True)
 
 

@@ -934,7 +934,7 @@ func (database *Database) installPristineBytesOn(ctx context.Context, exec sqlEx
 	}
 	sum := svn.Sum(svn.ChecksumSHA1, contents)
 	md5Sum := svn.Sum(svn.ChecksumMD5, contents)
-	return sum, database.installPristineOn(ctx, exec, f.Name(), sum, md5Sum, int64(size))
+	return sum, database.installPristineOn(ctx, exec, f.Name(), sum, md5Sum, int64(size), true)
 }
 
 // Collapse only harvested layers into BASE, as in libsvn_wc/wc_db.c global_commit.
@@ -989,7 +989,7 @@ func (database *Database) installCommittedPristines(ctx context.Context, exec sq
 			// A property-only commit sends no text, even if translation rules changed.
 			checksums[node.path] = *node.info.Checksum
 		case node.stagedPath != "":
-			if err := database.installPristineOn(ctx, exec, node.stagedPath, node.workingSHA1, node.workingMD5, node.workingSize); err != nil {
+			if err := database.installPristineOn(ctx, exec, node.stagedPath, node.workingSHA1, node.workingMD5, node.workingSize, true); err != nil {
 				return nil, err
 			}
 			checksums[node.info.RelativePath] = node.workingSHA1

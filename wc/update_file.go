@@ -19,6 +19,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/diff"
 	"github.com/otuschhoff/go-svn/internal/diff3"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -231,11 +232,13 @@ func (file *updateFile) finalizeTemporaryText(ctx context.Context, expected *svn
 	if err = verifyExpectedChecksum(expected, sha1Value, md5Value); err != nil {
 		return nil, "", err
 	}
-	if err = file.editor.database.installPristine(ctx, name, sha1Value, md5Value, fileSize); err != nil {
-		return nil, "", err
-	}
 	installSource, err := file.maybeMergeIncoming(ctx, name)
 	if err != nil {
+		return nil, "", err
+	}
+	// Move the already-staged .svn/tmp file directly into .svn/pristine/ to avoid
+	// a full file copy + unlink per checked-out file.
+	if err = file.editor.database.installPristineOn(ctx, file.editor.database.sql, name, sha1Value, md5Value, fileSize, true); err != nil {
 		return nil, "", err
 	}
 	return &sha1Value, installSource, nil
@@ -692,20 +695,18 @@ type sqlExecer interface {
 }
 
 func (database *Database) installPristine(ctx context.Context, source string, sha1Checksum, md5Checksum svn.Checksum, size int64) error {
-	return database.installPristineOn(ctx, database.sql, source, sha1Checksum, md5Checksum, size)
+	return database.installPristineOn(ctx, database.sql, source, sha1Checksum, md5Checksum, size, false)
 }
 
-func (database *Database) installPristineOn(ctx context.Context, exec sqlExecer, source string, sha1Checksum, md5Checksum svn.Checksum, size int64) error {
+func (database *Database) installPristineOn(ctx context.Context, exec sqlExecer, source string, sha1Checksum, md5Checksum svn.Checksum, size int64, moveSource bool) error {
 	hexValue := sha1Checksum.Hex()
 	directory := filepath.Join(database.wcRoot, ".svn", "pristine", hexValue[:2])
 	if err := os.MkdirAll(directory, pristineDirMode); err != nil {
 		return fmt.Errorf("create pristine dir: %w", err)
 	}
 	destination := filepath.Join(directory, hexValue+".svn-base")
-	if _, err := os.Stat(destination); errors.Is(err, os.ErrNotExist) {
-		if err = copyFile(source, destination, pristineFileMode); err != nil {
-			return err
-		}
+	if err := placePristineFile(source, destination, moveSource); err != nil {
+		return err
 	}
 	var err error
 	if exec == database.sql {
@@ -723,6 +724,22 @@ func (database *Database) installPristineOn(ctx context.Context, exec sqlExecer,
 		return fmt.Errorf("record pristine: %w", err)
 	}
 	return nil
+}
+
+// placePristineFile installs source at destination if missing, moving caller-owned
+// temp files directly on the same filesystem and falling back to copyFile.
+func placePristineFile(source, destination string, moveSource bool) error {
+	if _, err := os.Stat(destination); !errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if moveSource {
+		if err := os.Chmod(source, pristineFileMode); err == nil {
+			if renameErr := svnio.Rename(source, destination); renameErr == nil {
+				return nil
+			}
+		}
+	}
+	return copyFile(source, destination, pristineFileMode)
 }
 
 func checksumsForFile(name string) (svn.Checksum, svn.Checksum, int64, error) {
