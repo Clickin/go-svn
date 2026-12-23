@@ -461,11 +461,9 @@ func commitError(info *Info, err error) error {
 		if errors.As(err, &cause) {
 			return cause
 		}
-	case slices.Contains([]svn.Code{
-		svn.ErrFSNotDirectory, svn.ErrFSNotFound, svn.ErrFSConflict, svn.ErrFSAlreadyExists,
-		svn.ErrFSTxnOutOfDate, svn.ErrFSOutOfDate, svn.ErrRADAVPathNotFound, svn.ErrRADAVAlreadyExists,
-		svn.ErrRADAVPreconditionFailed, svn.ErrRAOutOfDate,
-	}, code):
+	case code == svn.ErrFSNotDirectory || code == svn.ErrFSNotFound || code == svn.ErrFSConflict || code == svn.ErrFSAlreadyExists ||
+		code == svn.ErrFSTxnOutOfDate || code == svn.ErrFSOutOfDate || code == svn.ErrRADAVPathNotFound || code == svn.ErrRADAVAlreadyExists ||
+		code == svn.ErrRADAVPreconditionFailed || code == svn.ErrRAOutOfDate:
 		kind := "File"
 		if info.Kind == svn.NodeDir {
 			kind = "Directory"
@@ -951,7 +949,7 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 }
 
 func (database *Database) installCommittedPristines(ctx context.Context, nodes map[string]*commitNode) (map[string]svn.Checksum, error) {
-	checksums := make(map[string]svn.Checksum)
+	checksums := make(map[string]svn.Checksum, len(nodes))
 	for _, node := range nodes {
 		if err := ctx.Err(); err != nil {
 			return nil, err

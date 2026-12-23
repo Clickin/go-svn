@@ -825,7 +825,7 @@ func (database *Database) moveSource(ctx context.Context, sourcePath, destinatio
 		return nil, svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be moved", sourcePath))
 	}
 	if _, err = os.Lstat(sourcePath); err != nil {
-		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err))
+		return nil, svn.Wrap(svn.ErrWCPathNotFound, fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err), err)
 	}
 	return sourceInfo, nil
 }

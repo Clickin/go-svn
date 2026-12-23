@@ -276,6 +276,9 @@ func (op *updateDrive) anchor(ctx context.Context, db *Database) (string, string
 
 func (op *updateDrive) checkAncestors(ctx context.Context, db *Database) (bool, error) {
 	for current := op.targetPath; ; current = filepath.Dir(current) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		node, err := db.InfoIncludingConflicts(ctx, current)
 		if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
 			return false, err
