@@ -26,7 +26,7 @@ func (c *connection) dated(ctx context.Context, params []rasvn.Item) error {
 	}
 	date, err := svn.ParseDate(raw)
 	if err != nil {
-		return c.failure(err)
+		return c.failure(svn.ErrBadDate)
 	}
 	rev, err := c.session.DatedRevision(ctx, date)
 	if err != nil {

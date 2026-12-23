@@ -58,19 +58,22 @@ func session(t *testing.T, url string, cb *ra.Callbacks) ra.Session {
 }
 
 func TestDifferential(t *testing.T) {
-	ref := os.Getenv("SVN_SRC")
-	if ref == "" {
-		ref = "/Users/click/github/subversion-ref"
-	}
-	cmdline := filepath.Join(ref, "subversion/tests/cmdline")
+	var cmdline string
 	var dumps []string
-	for _, dir := range []string{filepath.Join(cmdline, "svnsync_tests_data"), "../testdata/repos"} {
-		files, err := filepath.Glob(filepath.Join(dir, "*.dump"))
-		if err != nil || len(files) == 0 {
-			t.Fatalf("missing dumps in %s (set SVN_SRC): %v", dir, err)
+	if ref := os.Getenv("SVN_SRC"); ref != "" {
+		cmdline = filepath.Join(ref, "subversion", "tests", "cmdline")
+		upstreamDir := filepath.Join(cmdline, "svnsync_tests_data")
+		files, err := filepath.Glob(filepath.Join(upstreamDir, "*.dump"))
+		if err != nil {
+			t.Fatalf("glob upstream dumps in %s: %v", upstreamDir, err)
 		}
 		dumps = append(dumps, files...)
 	}
+	repoDumps, err := filepath.Glob(filepath.Join("..", "testdata", "repos", "*.dump"))
+	if err != nil || len(repoDumps) == 0 {
+		t.Fatalf("missing local testdata dumps: %v", err)
+	}
+	dumps = append(dumps, repoDumps...)
 	for _, lane := range []string{"file", "svnserve", "gosvnserve", "https", "https-authz"} {
 		t.Run(lane, func(t *testing.T) {
 			t.Parallel()
@@ -153,6 +156,9 @@ func TestDifferential(t *testing.T) {
 						want := command(t, nil, "svnadmin", "dump", "-q", oracle)
 						got := command(t, nil, "svnadmin", "dump", "-q", dst)
 						if !bytes.Equal(want, got) {
+							if cmdline == "" {
+								t.Fatalf("mirror dump differs from svnsync oracle (set SVN_SRC for parsed diff)")
+							}
 							compareParsed(t, cmdline, want, got)
 						}
 					}

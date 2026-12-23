@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/props"
@@ -35,23 +36,57 @@ func (c *connection) historyError(ctx context.Context, err error, start, end svn
 	if errors.Is(err, svn.ErrFSNoSuchRevision) {
 		return c.missingRevision(ctx, err, start, end)
 	}
-	// FSFS nodeAt already formats the failing path and revision.
+	if errors.Is(err, svn.ErrUnsupportedFeature) {
+		return svn.ErrUnsupportedFeature
+	}
+	if errors.Is(err, svn.ErrFSNotFound) {
+		return c.notFoundHistoryError(ctx, err, start, end, name)
+	}
 	if !errors.Is(err, svn.ErrFSNotFile) {
 		return err
 	}
-	rev := max(start, end)
-	if !start.IsValid() || !end.IsValid() {
-		head, e := c.session.LatestRevision(ctx)
-		if e != nil {
-			return e
-		}
-		rev = max(rev, head)
+	rev, revErr := c.historyErrorRev(ctx, start, end)
+	if revErr != nil {
+		return revErr
 	}
 	full, e := c.fullPath(name)
 	if e != nil {
 		return e
 	}
 	return svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("'%s' is not a file in revision %d", full, rev))
+}
+
+func (c *connection) historyErrorRev(ctx context.Context, start, end svn.Revnum) (svn.Revnum, error) {
+	rev := max(start, end)
+	if !start.IsValid() || !end.IsValid() {
+		head, e := c.session.LatestRevision(ctx)
+		if e != nil {
+			return svn.InvalidRevnum, e
+		}
+		rev = max(rev, head)
+	}
+	return rev, nil
+}
+
+func (c *connection) notFoundHistoryError(ctx context.Context, err error, start, end svn.Revnum, name string) error {
+	if detail, ok := errors.AsType[*svn.Error](err); ok && strings.HasPrefix(detail.Message, "File not found:") {
+		return err
+	}
+	rev, revErr := c.historyErrorRev(ctx, start, end)
+	if revErr != nil {
+		return err
+	}
+	missingPath := name
+	if detail, ok := errors.AsType[*svn.Error](err); ok && detail.Message != "" {
+		missingPath = detail.Message
+	}
+	full := "/" + strings.TrimPrefix(missingPath, "/")
+	if missingPath == "" && name != "" {
+		if resolved, e := c.fullPath(name); e == nil {
+			full = resolved
+		}
+	}
+	return readError(svn.ErrFSNotFound, rev, full)
 }
 
 // missingRevision names the endpoint that Subversion checks first: log.c checks start before

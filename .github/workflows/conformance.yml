@@ -47,7 +47,7 @@ jobs:
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ~/.local/apache-svn-${{ env.SVN_VERSION }}
-          key: apache-svn-${{ runner.os }}-${{ runner.arch }}-${{ env.SVN_VERSION }}-v1
+          key: apache-svn-${{ runner.os }}-${{ runner.arch }}-${{ env.SVN_VERSION }}-v2
 
       - name: Build Apache Subversion ${{ env.SVN_VERSION }} from official tarball
         if: steps.svn-cache.outputs.cache-hit != 'true'
@@ -75,6 +75,8 @@ jobs:
             --without-gnome-keyring
           make -j"$(nproc)"
           make install
+          mkdir -p "${prefix}/src/subversion/tests"
+          cp -r subversion/tests/cmdline "${prefix}/src/subversion/tests/"
 
       - name: Configure Apache Subversion PATH and report version
         run: |
@@ -82,6 +84,7 @@ jobs:
           echo "${prefix}/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=${prefix}/lib" >> "$GITHUB_ENV"
           echo "GOSVN_HTTPD_MODULE_DIR=${prefix}/modules" >> "$GITHUB_ENV"
+          echo "SVN_SRC=${prefix}/src" >> "$GITHUB_ENV"
           {
             echo "### Apache Subversion Conformance Target"
             echo ""

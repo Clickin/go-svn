@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
@@ -89,19 +90,14 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 	case svn.ErrFSNoUser:
 		msg = fmt.Sprintf("No username is currently associated with filesystem '%s'", uuid)
 	case svn.ErrFSOutOfDate:
-		var detail *svn.Error
-		if errors.As(err, &detail) && detail.Code == code {
+		if detail, ok := errors.AsType[*svn.Error](err); ok && detail.Code == code &&
+			(strings.HasPrefix(detail.Message, "Lock failed:") || strings.HasPrefix(detail.Message, "Path '")) {
 			return detail
 		}
 		msg = fmt.Sprintf("Lock failed: newer version of '%s' exists", full)
 	case svn.ErrFSNotFile:
 		return c.notFileError(ctx, name, full, uuid, rev, err)
-	case svn.ErrFSBadLockToken:
-		if _, ok := errors.AsType[*svn.Error](err); ok {
-			return err
-		}
-		fallthrough
-	case svn.ErrFSNoSuchLock:
+	case svn.ErrFSBadLockToken, svn.ErrFSNoSuchLock:
 		code = svn.ErrFSNoSuchLock
 		msg = fmt.Sprintf("No lock on path '%s' in filesystem '%s'", full, uuid)
 	case svn.ErrFSPathAlreadyLocked, svn.ErrFSLockOwnerMismatch:
