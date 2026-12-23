@@ -239,6 +239,9 @@ func (transaction *Transaction) finishCommit(currentPath string, locked map[stri
 		return err
 	}
 	if !keepLocks {
+		// Post-commit lock release is best-effort (libsvn_fs_fs/transaction.c):
+		// current has already been published, so failing here would misreport
+		// a committed revision as failed.
 		for nodePath := range locked {
 			digest := lockDigest(nodePath)
 			_ = os.Remove(transaction.filesystem.lockPath(digest))

@@ -39,6 +39,31 @@ func TestLogCancellationBetweenRevisions(t *testing.T) {
 	}
 }
 
+func TestCommitEditorRejectsInvalidPaths(t *testing.T) {
+	const rootURL = "memory://paths"
+	repo := inmem.NewRepository(rootURL, "uuid")
+	session, err := repo.Open(rootURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, session)
+	ctx := t.Context()
+	editor, err := session.GetCommitEditor(ctx, svn.Props{"svn:log": []byte("test")}, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = editor.AbortEdit(ctx) }()
+	root, err := editor.OpenRoot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"", ".", "..", "a/../b", "/"} {
+		if _, addErr := root.AddFile(ctx, bad, nil); !errors.Is(addErr, svn.ErrIncorrectParams) {
+			t.Fatalf("AddFile(%q) = %v, want ErrIncorrectParams", bad, addErr)
+		}
+	}
+}
+
 func TestConformance(t *testing.T) {
 	const rootURL = "memory://fixture"
 	const uuid = "9a160628-1f61-42df-a452-d2ecbd30690f"

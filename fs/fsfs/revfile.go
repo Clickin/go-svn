@@ -209,14 +209,45 @@ func (filesystem *FS) revisionPath(ctx context.Context, revision svn.Revnum) (st
 	return pack, offsets[index], end, nil
 }
 
+const (
+	// maxPackManifestBytes caps repository pack manifest reads so a corrupt
+	// manifest file cannot cause unbounded memory allocation.
+	maxPackManifestBytes int64 = 16 << 20
+	// physicalTrailerTailBytes is the tail window scanned for the physical
+	// revision file trailer line ("<root-offset> <changes-offset>\n").
+	physicalTrailerTailBytes int64 = 4096
+)
+
+func readBoundedFile(name string, limit int64) ([]byte, error) {
+	file, err := os.Open(name) //nolint:gosec // repository-internal metadata path
+	if err != nil {
+		return nil, fmt.Errorf("open metadata file %q: %w", name, err)
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read metadata file %q: %w", name, err)
+	}
+	if int64(len(data)) > limit {
+		return nil, corruptIndex("metadata file exceeds maximum size")
+	}
+	return data, nil
+}
+
 func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, manifestPath string) ([]int64, error) {
 	key := filesystem.cachePrefix + ":" + shardText
 	return filesystem.manifests.getOrLoad(ctx, key, func(context.Context) ([]int64, int, error) {
-		manifest, err := os.ReadFile(manifestPath) //nolint:gosec // repository-internal pack manifest path
+		manifest, err := readBoundedFile(manifestPath, maxPackManifestBytes)
 		if err != nil {
+			if errors.Is(err, svn.ErrFSCorrupt) {
+				return nil, 0, err
+			}
 			return nil, 0, fmt.Errorf("read pack manifest: %w", err)
 		}
 		fields := strings.Fields(string(manifest))
+		if filesystem.format.ShardSize > 0 && int64(len(fields)) > filesystem.format.ShardSize {
+			return nil, 0, corruptIndex("pack manifest exceeds shard size")
+		}
 		offsets := make([]int64, len(fields))
 		for i, field := range fields {
 			parsed, parseErr := strconv.ParseInt(field, 10, 64)
@@ -230,7 +261,7 @@ func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, manifestP
 }
 
 func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, error) {
-	data, err := file.readRange(ctx, max(file.start, file.end-4096), file.end)
+	data, err := file.readRange(ctx, max(file.start, file.end-physicalTrailerTailBytes), file.end)
 	if err != nil {
 		return 0, 0, err
 	}

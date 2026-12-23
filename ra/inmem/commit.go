@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -114,8 +116,22 @@ func (editor *commitEditor) CloseEdit(context.Context) error {
 
 func (editor *commitEditor) AbortEdit(context.Context) error { editor.done = true; return nil }
 
-func (directory *commitDir) DeleteEntry(_ context.Context, name string, revision svn.Revnum) error {
+func commitEntryBase(name string) (string, error) {
+	if name == "" || strings.Contains("/"+name+"/", "/../") {
+		return "", svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid editor path %q", name))
+	}
 	base := path.Base(clean(name))
+	if base == "" || base == "." || base == "/" || base == ".." {
+		return "", svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid editor path %q", name))
+	}
+	return base, nil
+}
+
+func (directory *commitDir) DeleteEntry(_ context.Context, name string, revision svn.Revnum) error {
+	base, err := commitEntryBase(name)
+	if err != nil {
+		return err
+	}
 	node := directory.node.Children[base]
 	if node == nil {
 		return svn.NewError(svn.ErrFSNotFound, name)
@@ -130,7 +146,10 @@ func (directory *commitDir) DeleteEntry(_ context.Context, name string, revision
 }
 
 func (directory *commitDir) AddDirectory(_ context.Context, name string, source *delta.CopySource) (delta.DirEditor, error) {
-	base := path.Base(clean(name))
+	base, err := commitEntryBase(name)
+	if err != nil {
+		return nil, err
+	}
 	if directory.node.Children[base] != nil {
 		return nil, svn.NewError(svn.ErrFSAlreadyExists, name)
 	}
@@ -148,7 +167,11 @@ func (directory *commitDir) AddDirectory(_ context.Context, name string, source 
 }
 
 func (directory *commitDir) OpenDirectory(_ context.Context, name string, revision svn.Revnum) (delta.DirEditor, error) {
-	node := directory.node.Children[path.Base(clean(name))]
+	base, err := commitEntryBase(name)
+	if err != nil {
+		return nil, err
+	}
+	node := directory.node.Children[base]
 	if node == nil || node.Kind != svn.NodeDir {
 		return nil, svn.NewError(svn.ErrFSNotFound, name)
 	}
@@ -168,7 +191,10 @@ func (directory *commitDir) ChangeProp(_ context.Context, name string, value []b
 func (*commitDir) AbsentDirectory(context.Context, string) error { return nil }
 
 func (directory *commitDir) AddFile(_ context.Context, name string, source *delta.CopySource) (delta.FileEditor, error) {
-	base := path.Base(clean(name))
+	base, err := commitEntryBase(name)
+	if err != nil {
+		return nil, err
+	}
 	if directory.node.Children[base] != nil {
 		return nil, svn.NewError(svn.ErrFSAlreadyExists, name)
 	}
@@ -186,7 +212,11 @@ func (directory *commitDir) AddFile(_ context.Context, name string, source *delt
 }
 
 func (directory *commitDir) OpenFile(_ context.Context, name string, revision svn.Revnum) (delta.FileEditor, error) {
-	node := directory.node.Children[path.Base(clean(name))]
+	base, err := commitEntryBase(name)
+	if err != nil {
+		return nil, err
+	}
+	node := directory.node.Children[base]
 	if node == nil || node.Kind != svn.NodeFile {
 		return nil, svn.NewError(svn.ErrFSNotFound, name)
 	}

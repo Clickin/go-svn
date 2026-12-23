@@ -12,6 +12,9 @@ import (
 func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.Revnum) error {
 	parents := changedParents(transaction.changes)
 	for revision := transaction.base + 1; revision <= youngest; revision++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		rootValue, err := transaction.filesystem.RevisionRoot(ctx, revision)
 		if err != nil {
 			return err

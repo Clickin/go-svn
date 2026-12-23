@@ -173,15 +173,22 @@ func (filesystem *FS) updateLockParents(nodePath, childDigest string, add bool) 
 	}
 }
 
+// maxLockFileBytes caps lock and parent-index file reads so corrupt files
+// cannot exhaust memory.
+const maxLockFileBytes int64 = 16 << 20
+
 func updateLockIndex(name, childDigest string, add bool) error {
 	values := make(svn.Props)
-	data, err := os.ReadFile(name) //nolint:gosec // The parent index path is derived from a local MD5 digest.
+	data, err := readBoundedFile(name, maxLockFileBytes)
 	if err == nil {
 		values, err = hashfile.Read(bytes.NewReader(data))
 		if err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return err
+		}
 		return fmt.Errorf("read parent lock index: %w", err)
 	}
 	children := strings.Fields(string(values["children"]))
@@ -283,11 +290,14 @@ func (filesystem *FS) collectLock(digest, canonical string, depth svn.Depth, res
 }
 
 func readLockFile(name string) (*svn.Lock, []string, error) {
-	data, err := os.ReadFile(name) //nolint:gosec // The lock path uses a computed or hex-validated MD5 digest.
+	data, err := readBoundedFile(name, maxLockFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil, nil
 	}
 	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return nil, nil, err
+		}
 		return nil, nil, fmt.Errorf("read lock file: %w", err)
 	}
 	values, err := hashfile.Read(bytes.NewReader(data))

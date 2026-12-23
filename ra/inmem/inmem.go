@@ -1025,6 +1025,9 @@ func sendTextDelta(ctx context.Context, file delta.FileEditor, before, next *Nod
 
 func changeProps(ctx context.Context, change func(context.Context, string, []byte) error, old, current svn.Props) error {
 	for name, value := range current {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if previous, exists := old[name]; exists && bytes.Equal(previous, value) {
 			continue
 		}
@@ -1037,6 +1040,9 @@ func changeProps(ctx context.Context, change func(context.Context, string, []byt
 		}
 	}
 	for name := range old {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if _, exists := current[name]; exists {
 			continue
 		}

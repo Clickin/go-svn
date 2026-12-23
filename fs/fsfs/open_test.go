@@ -29,6 +29,20 @@ func TestOpenInvalidRepositoryFormatNumber(t *testing.T) {
 	}
 }
 
+func TestReadBoundedFileRejectsOversizedMetadata(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "manifest")
+	if err := os.WriteFile(file, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := readBoundedFile(file, 10); err != nil || string(data) != "0123456789" {
+		t.Fatalf("at limit: data=%q err=%v", data, err)
+	}
+	if _, err := readBoundedFile(file, 9); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("over limit: err=%v, want ErrFSCorrupt", err)
+	}
+}
+
 func TestOpenFixtureFormats(t *testing.T) {
 	t.Parallel()
 	for _, number := range []int{1, 2, 3, 4, 6, 7, 8} {
