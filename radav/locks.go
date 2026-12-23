@@ -1,6 +1,7 @@
 package radav
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -75,8 +76,12 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 }
 
 func decodeLock(response *http.Response, name string) (*svn.Lock, error) {
+	body, err := readDAVMetadataBody(response.Body, maxDAVMetadataBytes)
+	if err != nil {
+		return nil, err
+	}
 	var parsed lockResponse
-	if err := xml.NewDecoder(response.Body).Decode(&parsed); err != nil {
+	if err := xml.NewDecoder(bytes.NewReader(body)).Decode(&parsed); err != nil {
 		return nil, malformed("invalid LOCK response: %v", err)
 	}
 	if len(parsed.Discovery.Locks) != 1 || strings.TrimSpace(parsed.Discovery.Locks[0].Token) == "" {
@@ -140,9 +145,13 @@ func (session *Session) unlockPath(ctx context.Context, name, token string, brea
 	if token == "" {
 		return svn.NewError(svn.ErrRANotLocked, "empty lock token for "+name)
 	}
-	headers := http.Header{"Lock-Token": []string{"<" + strings.Trim(token, "<>") + ">"}}
+	trimmed := strings.Trim(token, "<>")
+	if err := validateLockToken(trimmed); err != nil {
+		return err
+	}
+	headers := http.Header{"Lock-Token": []string{"<" + trimmed + ">"}}
 	if breakLock {
-		headers.Set("X-SVN-Options", "lock-break")
+		headers.Set(headerSVNOptions, "lock-break")
 	}
 	response, err := session.transport.request(ctx, "UNLOCK", appendURLPath(session.url, name), nil, headers)
 	if err != nil {

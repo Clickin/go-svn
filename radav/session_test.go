@@ -49,3 +49,27 @@ func TestListCancellationInsideFilteredDirectory(t *testing.T) {
 		t.Fatalf("List returned %v, want cancellation", err)
 	}
 }
+
+func TestReparentRejectsQueryAndFragment(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodOptions {
+			w.Header().Set("SVN-Repository-Root", "/repo")
+			w.Header().Set("SVN-Repository-UUID", "uuid")
+			w.Header().Set("SVN-Youngest-Rev", "1")
+			w.Header().Set("SVN-Rev-Root-Stub", "/repo/!svn/rvr")
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	session := openTestSession(t, server.URL+"/repo")
+	defer testutil.Close(t, session)
+	for _, bad := range []string{server.URL + "/repo/trunk?p=1", server.URL + "/repo/trunk#frag"} {
+		if err := session.Reparent(t.Context(), bad); !errors.Is(err, svn.ErrRAIllegalURL) {
+			t.Fatalf("Reparent(%q) = %v, want ErrRAIllegalURL", bad, err)
+		}
+	}
+	if err := session.Unlock(t.Context(), map[string]string{"file.txt": "tok>en"}, false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Unlock with invalid token = %v, want ErrIncorrectParams", err)
+	}
+}

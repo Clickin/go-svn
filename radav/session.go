@@ -118,7 +118,7 @@ func (session *Session) URL() string { return session.url }
 func (session *Session) Reparent(_ context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	root, rootErr := url.Parse(session.info.RepositoryRoot)
-	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil {
+	if err != nil || rootErr != nil || canonicalOrigin(parsed) == "" || canonicalOrigin(parsed) != canonicalOrigin(root) || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
 	}
 	rootPath := strings.TrimSuffix(path.Clean(root.Path), "/")
