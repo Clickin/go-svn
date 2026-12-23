@@ -40,6 +40,24 @@ func TestTrustRoundTripperPreservesSchemeMismatch(t *testing.T) {
 	}
 }
 
+func TestParseProxyURLIPv6(t *testing.T) {
+	for _, host := range []string{"::1", "[::1]"} {
+		settings := config.New()
+		for _, override := range []string{
+			"servers:global:http-proxy-host=" + host,
+			"servers:global:http-proxy-port=8080",
+		} {
+			if err := settings.ApplyOverride(override); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := parseProxyURL(settings, "svn.example.com")
+		if got == nil || got.Host != "[::1]:8080" {
+			t.Fatalf("parseProxyURL(%q) = %v, want host [::1]:8080", host, got)
+		}
+	}
+}
+
 func TestDiscoveryRedirectPreservesGetBodySentinel(t *testing.T) {
 	server := httptest.NewServer(http.RedirectHandler("/repo/", http.StatusMovedPermanently))
 	defer server.Close()

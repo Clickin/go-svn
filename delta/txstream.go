@@ -87,6 +87,9 @@ func (stream *TxDeltaStream) MD5() *svn.Checksum {
 // SendStream delivers the delta between source and target to handler.
 // It closes handler after the last window and returns the target checksum.
 func SendStream(source, target io.Reader, handler WindowHandler) (svn.Checksum, error) {
+	if handler == nil {
+		return svn.Checksum{}, svn.NewError(svn.ErrIncorrectParams, "nil delta window handler")
+	}
 	stream := newTxDeltaStream(source, target)
 	for {
 		window, err := stream.NextWindow()
@@ -119,16 +122,29 @@ func SendContents(contents []byte, handler WindowHandler) (svn.Checksum, error) 
 //nolint:gochecknoglobals // share scratch buffers across streams without retaining two full windows per reader
 var windowBuffers = sync.Pool{New: func() any { return new([MaxWindowSize]byte) }}
 
+// maxConsecutiveEmptyReads matches bufio's no-progress threshold so a broken
+// io.Reader returning (0, nil) cannot spin forever.
+const maxConsecutiveEmptyReads = 100
+
 func readWindowChunk(reader io.Reader, buffer []byte) ([]byte, error) {
 	// ReadFull would turn a clean short final window into ErrUnexpectedEOF,
 	// indistinguishable from a truncated input reported by the reader itself.
 	count := 0
+	emptyReads := 0
 	for count < len(buffer) {
 		n, err := reader.Read(buffer[count:])
 		count += n
 		if err != nil {
 			return buffer[:count], err
 		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				return buffer[:count], io.ErrNoProgress
+			}
+			continue
+		}
+		emptyReads = 0
 	}
 	return buffer, nil
 }

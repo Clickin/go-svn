@@ -41,6 +41,9 @@ type Encoder struct {
 // NewEncoder writes the svndiff header for version 0, 1 or 2 and uses
 // the default zlib compression level for version 1.
 func NewEncoder(output io.Writer, version int) (*Encoder, error) {
+	if output == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil svndiff output writer")
+	}
 	if version < 0 || version > 2 {
 		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unsupported svndiff version %d", version))
 	}

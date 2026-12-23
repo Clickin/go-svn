@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -103,7 +104,7 @@ func (session *Session) replay(ctx context.Context, revision, lowWaterMark svn.R
 		return session.driveEditor(ctx, decoder, editor, opReplay, true)
 	})
 	if err != nil && editor != nil {
-		if abortErr := editor.AbortEdit(context.WithoutCancel(ctx)); abortErr != nil {
+		if abortErr := editcleanup.Abort(ctx, editor); abortErr != nil {
 			return errors.Join(err, fmt.Errorf("abort edit: %w", abortErr))
 		}
 	}

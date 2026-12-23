@@ -17,7 +17,13 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const protocolVersion = 2
+const (
+	protocolVersion = 2
+	// maxClientResponseBytes caps a single decoded svn:// server wire item.
+	// It accommodates MaxStringLength (64 MiB) plus list/property framing while
+	// preventing an unbounded peer reply from exhausting client memory.
+	maxClientResponseBytes = 128 << 20
+)
 
 type connection struct {
 	stream             io.ReadWriteCloser
@@ -70,7 +76,7 @@ func newConnection(stream io.ReadWriteCloser, callbacks *ra.Callbacks, username,
 		callbacks = &ra.Callbacks{}
 	}
 	return &connection{
-		stream: stream, reader: NewReader(stream), writer: NewWriter(stream), callbacks: callbacks,
+		stream: stream, reader: NewLimitedReader(stream, maxClientResponseBytes), writer: NewWriter(stream), callbacks: callbacks,
 		username: username, password: password, tunneled: tunneled,
 	}
 }

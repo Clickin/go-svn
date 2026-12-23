@@ -76,7 +76,7 @@ func parseProxyURL(servers *config.Config, host string) *url.URL {
 	proxyPort := servers.ServerOption(host, "http-proxy-port", servers.ServerOption(host, "proxy-port", ""))
 	proxyURL := &url.URL{Scheme: "http", Host: proxyHost}
 	if proxyPort != "" {
-		proxyURL.Host = proxyHost + ":" + proxyPort
+		proxyURL.Host = net.JoinHostPort(strings.Trim(proxyHost, "[]"), proxyPort)
 	}
 	username := servers.ServerOption(host, "http-proxy-username", servers.ServerOption(host, "proxy-username", ""))
 	password := servers.ServerOption(host, "http-proxy-password", servers.ServerOption(host, "proxy-password", ""))

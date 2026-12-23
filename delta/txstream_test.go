@@ -177,6 +177,23 @@ func TestSendContents(t *testing.T) {
 	}
 }
 
+func TestNilGuardsAndZeroProgressReader(t *testing.T) {
+	if _, err := NewEncoder(nil, 0); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("NewEncoder(nil) = %v, want ErrIncorrectParams", err)
+	}
+	if _, err := SendStream(nil, bytes.NewReader([]byte("x")), nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("SendStream(nil handler) = %v, want ErrIncorrectParams", err)
+	}
+	stream := NewTxDeltaStream(nil, zeroProgressReader{})
+	if _, err := stream.NextWindow(); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("zero-progress NextWindow = %v, want io.ErrNoProgress", err)
+	}
+}
+
+type zeroProgressReader struct{}
+
+func (zeroProgressReader) Read([]byte) (int, error) { return 0, nil }
+
 func FuzzTxDeltaRoundTrip(f *testing.F) {
 	f.Add([]byte("source contents"), []byte("source changed contents"))
 	f.Add([]byte(nil), []byte("new file"))

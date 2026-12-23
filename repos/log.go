@@ -96,28 +96,53 @@ func (walk *logWalk) logRoot(ctx context.Context, start, end svn.Revnum) error {
 
 func (walk *logWalk) logAscending(ctx context.Context, low, high svn.Revnum) error {
 	// do_logs walks youngest first. Only ascending requests need buffering.
+	// When Limit > 0, retain only the oldest Limit entries in a fixed-size ring
+	// buffer so peak memory stays O(Limit) instead of O(total matching revisions).
 	type result struct {
 		rev   svn.Revnum
 		paths []string
 	}
+	limit := walk.options.Limit
 	var pending []result
+	if limit > 0 {
+		pending = make([]result, 0, limit)
+	}
+	next, full := 0, false
 	err := walk.logHistory(ctx, walk.options.Paths, low, high, 0, false, func(rev svn.Revnum, paths []string) error {
+		if limit > 0 {
+			if len(pending) < limit {
+				pending = append(pending, result{rev, paths})
+			} else {
+				pending[next] = result{rev, paths}
+				full = true
+			}
+			next = (next + 1) % limit
+			return nil
+		}
 		pending = append(pending, result{rev, paths})
 		return nil
 	})
 	if err != nil {
 		return err
 	}
-	slices.Reverse(pending)
-	for i, item := range pending {
+	if !full {
+		for i := len(pending) - 1; i >= 0; i-- {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := walk.sendLog(ctx, pending[i].rev, pending[i].paths, false, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for step := range limit {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := walk.sendLog(ctx, item.rev, item.paths, false, false); err != nil {
+		idx := (next - 1 - step + limit) % limit
+		if err := walk.sendLog(ctx, pending[idx].rev, pending[idx].paths, false, false); err != nil {
 			return err
-		}
-		if i+1 == walk.options.Limit {
-			return nil
 		}
 	}
 	return nil
@@ -242,10 +267,44 @@ func (walk *logWalk) advanceCursors(ctx context.Context, cursors []logCursor, cu
 
 // Ported from subversion/libsvn_repos/log.c (1.15.0): interesting_merge.
 func interestingMerge(rev svn.Revnum, changes map[string]fs.PathChange, natural []ra.LocationSegment) bool {
+	if len(changes) == 0 {
+		return false
+	}
+	// Pre-filter natural-history segments covering rev once so the common
+	// single-segment case checks each changed path in O(1) without scanning all segments.
+	var first string
+	var active []string
+	found := false
+	for _, seg := range natural {
+		if seg.RangeStart > rev || rev > seg.RangeEnd {
+			continue
+		}
+		if !found {
+			first = seg.Path
+			found = true
+			continue
+		}
+		if active == nil {
+			active = []string{first, seg.Path}
+		} else {
+			active = append(active, seg.Path)
+		}
+	}
+	if !found {
+		return true
+	}
+	if active == nil {
+		for name := range changes {
+			if !svnpath.FspathIsAncestor(first, name) {
+				return true
+			}
+		}
+		return false
+	}
 outer:
 	for name := range changes {
-		for _, seg := range natural {
-			if seg.RangeStart <= rev && rev <= seg.RangeEnd && svnpath.FspathIsAncestor(seg.Path, name) {
+		for _, base := range active {
+			if svnpath.FspathIsAncestor(base, name) {
 				continue outer
 			}
 		}

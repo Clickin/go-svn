@@ -78,3 +78,15 @@ func checkSpilledReport(t *testing.T, b *Report, token string) {
 		t.Fatal(err)
 	}
 }
+
+func TestReportSpillSizeLimit(t *testing.T) {
+	var s reportStream
+	s.maxBytes = 16
+	t.Cleanup(func() { _ = s.close() })
+	if _, err := s.Write([]byte("0123456789")); err != nil {
+		t.Fatalf("within limit: %v", err)
+	}
+	if _, err := s.Write([]byte("0123456789")); !errors.Is(err, svn.ErrReposBadRevisionReport) {
+		t.Fatalf("over limit = %v, want ErrReposBadRevisionReport", err)
+	}
+}

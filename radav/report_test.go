@@ -97,6 +97,9 @@ func TestReadReports(t *testing.T) {
 	if err != nil || deleted != 6 {
 		t.Fatalf("deleted=%d error=%v", deleted, err)
 	}
+	if _, badErr := session.GetMergeinfo(ctx, []string{"trunk"}, 7, mergeinfo.Inheritance(99), false); !errors.Is(badErr, svn.ErrIncorrectParams) {
+		t.Fatalf("invalid inheritance error=%v, want ErrIncorrectParams", badErr)
+	}
 	merge, err := session.GetMergeinfo(ctx, []string{"trunk"}, 7, mergeinfo.InheritanceInherited, false)
 	if err != nil || merge["trunk"] == nil {
 		t.Fatalf("mergeinfo=%v error=%v", merge, err)

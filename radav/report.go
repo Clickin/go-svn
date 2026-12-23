@@ -215,7 +215,7 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 	if err != nil {
 		return nil, err
 	}
-	inheritanceName := []string{"explicit", "inherited", "nearest-ancestor"}
+	inheritanceName := [...]string{"explicit", "inherited", "nearest-ancestor"}
 	if int(inheritance) >= len(inheritanceName) {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid mergeinfo inheritance")
 	}
@@ -232,23 +232,25 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 		xmlText(&body, "S:path", name)
 	}
 	body.WriteString(`</S:mergeinfo-report>`)
-	var response struct {
-		Items []struct {
+	result := make(map[string]mergeinfo.Mergeinfo)
+	// Stream items so large mergeinfo reports honor cancellation and avoid buffering both XML structs and parsed maps.
+	err = session.reportElements(ctx, rawURL, []byte(body.String()), "mergeinfo-item", func(decoder *xml.Decoder, start xml.StartElement) error {
+		var item struct {
 			Path string `xml:"mergeinfo-path"`
 			Info string `xml:"mergeinfo-info"`
-		} `xml:"mergeinfo-item"`
-	}
-	err = session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error { return decoder.Decode(&response) })
-	if err != nil {
-		return nil, err
-	}
-	result := make(map[string]mergeinfo.Mergeinfo, len(response.Items))
-	for _, item := range response.Items {
-		parsed, err := mergeinfo.Parse(item.Info)
-		if err != nil {
-			return nil, err
+		}
+		if decodeErr := decoder.DecodeElement(&item, &start); decodeErr != nil {
+			return fmt.Errorf("decode mergeinfo item: %w", decodeErr)
+		}
+		parsed, parseErr := mergeinfo.Parse(item.Info)
+		if parseErr != nil {
+			return parseErr
 		}
 		result[strings.TrimPrefix(item.Path, "/")] = parsed
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return result, nil
 }
@@ -269,23 +271,21 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 		xmlText(&body, "S:revision", strconv.FormatInt(int64(revision), 10))
 	}
 	body.WriteString(`</S:inherited-props-report>`)
-	var response struct {
-		Items []struct {
+	byPath := make(map[string]svn.Props)
+	var order []string
+	// Stream items so large inherited-props reports honor cancellation and avoid double buffering.
+	err = session.reportElements(ctx, rawURL, []byte(body.String()), "iprop-item", func(decoder *xml.Decoder, start xml.StartElement) error {
+		var item struct {
 			Path  string `xml:"iprop-path"`
 			Name  string `xml:"iprop-propname"`
 			Value struct {
 				Encoding string `xml:"encoding,attr"`
 				Text     string `xml:",chardata"`
 			} `xml:"iprop-propval"`
-		} `xml:"iprop-item"`
-	}
-	err = session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error { return decoder.Decode(&response) })
-	if err != nil {
-		return nil, err
-	}
-	byPath := make(map[string]svn.Props)
-	var order []string
-	for _, item := range response.Items {
+		}
+		if decodeErr := decoder.DecodeElement(&item, &start); decodeErr != nil {
+			return fmt.Errorf("decode inherited property item: %w", decodeErr)
+		}
 		if byPath[item.Path] == nil {
 			byPath[item.Path] = make(svn.Props)
 			order = append(order, item.Path)
@@ -294,14 +294,18 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 		case "":
 			byPath[item.Path][item.Name] = []byte(item.Value.Text)
 		case "base64":
-			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(item.Value.Text))
-			if err != nil {
-				return nil, malformed("invalid inherited property encoding")
+			decoded, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(item.Value.Text))
+			if decodeErr != nil {
+				return malformed("invalid inherited property encoding")
 			}
 			byPath[item.Path][item.Name] = decoded
 		default:
-			return nil, malformed("unsupported inherited property encoding %q", item.Value.Encoding)
+			return malformed("unsupported inherited property encoding %q", item.Value.Encoding)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	result := make([]ra.InheritedProps, 0, len(order))
 	for _, itemPath := range order {

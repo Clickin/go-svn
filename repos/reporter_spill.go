@@ -14,7 +14,12 @@ import (
 
 // libsvn_repos/reporter.c (1.15.0): svn_repos_begin_report3 uses a
 // 1,000,000-byte svn_spillbuf. Keep the prefix in memory and spill the tail.
-const reportSpillLimit = 1_000_000
+const (
+	reportSpillLimit = 1_000_000
+	// maxReportSpillBytes caps total report stream bytes (memory + spill file)
+	// so a misbehaving client cannot exhaust server temporary storage.
+	maxReportSpillBytes int64 = 256 << 20
+)
 
 type reportStream struct {
 	memory    bytes.Buffer
@@ -22,15 +27,25 @@ type reportStream struct {
 	writer    *bufio.Writer
 	reader    *bufio.Reader
 	scratch   []byte
+	written   int64
+	maxBytes  int64 // zero defaults to maxReportSpillBytes; tests may override
 	remaining int64
 	maxField  uint64
 	lookahead *pathInfo
 }
 
 func (s *reportStream) Write(p []byte) (int, error) {
+	limit := s.maxBytes
+	if limit <= 0 {
+		limit = maxReportSpillBytes
+	}
+	if int64(len(p)) > limit-s.written {
+		return 0, svn.NewError(svn.ErrReposBadRevisionReport, "revision report exceeds maximum size")
+	}
 	if s.file == nil {
 		if len(p) <= reportSpillLimit-s.memory.Len() {
 			n, _ := s.memory.Write(p) // bytes.Buffer.Write always returns a nil error.
+			s.written += int64(n)
 			return n, nil
 		}
 		f, err := os.CreateTemp("", "svn-report-*")
@@ -40,6 +55,7 @@ func (s *reportStream) Write(p []byte) (int, error) {
 		s.file = f
 	}
 	n, err := s.file.Write(p)
+	s.written += int64(n)
 	if err != nil {
 		return n, fmt.Errorf("write report spill file: %w", err)
 	}
