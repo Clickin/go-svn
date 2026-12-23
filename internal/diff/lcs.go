@@ -2,10 +2,7 @@
 // Adapted from Apache Subversion libsvn_diff/lcs.c (Apache License 2.0).
 package diff
 
-import (
-	"context"
-	"fmt"
-)
+import "context"
 
 type token struct {
 	line int
@@ -61,7 +58,7 @@ func midpoint(ctx context.Context, a, b []token, scratch *[]snake) (point, error
 	d := m - n
 	for p := 0; ; p++ {
 		if err := ctx.Err(); err != nil {
-			return point{}, fmt.Errorf("diff canceled: %w", err)
+			return point{}, err
 		}
 		for k := min(d, 0) - p; k < 0; k++ {
 			advanceSnake(a, b, fp, n, k)
@@ -88,9 +85,11 @@ func alignedTokens(old, next []string, o Options) (int, int, []token, []token) {
 	}
 	const suffixAlignmentWindow = 50
 	suffix = max(0, suffix-suffixAlignmentWindow)
-	seen := map[string]byte{}
-	tokens := func(lines []string, mask byte) []token {
-		var result []token
+	oldSpan := max(0, len(old)-suffix-prefix)
+	nextSpan := max(0, len(next)-suffix-prefix)
+	seen := make(map[string]byte, max(oldSpan, nextSpan))
+	tokens := func(lines []string, span int, mask byte) []token {
+		result := make([]token, 0, span)
 		for i := prefix; i < len(lines)-suffix; i++ {
 			key := normalize(lines[i], o)
 			seen[key] |= mask
@@ -98,7 +97,7 @@ func alignedTokens(old, next []string, o Options) (int, int, []token, []token) {
 		}
 		return result
 	}
-	a, b := tokens(old, 1), tokens(next, 2)
+	a, b := tokens(old, oldSpan, 1), tokens(next, nextSpan, 2)
 	common := func(t []token) []token {
 		out := t[:0]
 		for _, v := range t {

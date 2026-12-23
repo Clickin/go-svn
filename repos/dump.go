@@ -101,6 +101,9 @@ func (repository *Repository) dumpRevision(ctx context.Context, writer io.Writer
 	}
 	slices.Sort(paths)
 	for _, nodePath := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := repository.dumpNode(ctx, writer, revision, root, changes[nodePath], useDeltas); err != nil {
 			return err
 		}

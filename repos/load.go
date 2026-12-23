@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	maxDumpRecordBytes = 256 << 20
-	maxDumpHeaders     = 64
+	maxDumpRecordBytes     = 256 << 20
+	maxDumpHeaders         = 64
+	maxDumpHeaderLineBytes = 64 << 10
 )
 
 // UUIDAction controls how Load handles a UUID header in a dump stream.
@@ -104,7 +105,7 @@ func (repository *Repository) Load(ctx context.Context, input io.Reader, options
 	buffered := bufio.NewReader(input)
 	for {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return abortLoad(ctx, state.current, fmt.Errorf("load canceled: %w", ctxErr))
+			return abortLoad(ctx, state.current, ctxErr)
 		}
 		record, readErr := readDumpRecord(buffered)
 		if errors.Is(readErr, io.EOF) {
@@ -194,7 +195,7 @@ func (s *loadState) openLoadTransaction(ctx context.Context, properties svn.Prop
 	}
 	root, err := transaction.Root(ctx)
 	if err != nil {
-		_ = transaction.Abort(ctx)
+		_ = transaction.Abort(context.WithoutCancel(ctx))
 		return fmt.Errorf("open load txn root: %w", err)
 	}
 	s.current.transaction, s.current.root = transaction, root
@@ -462,14 +463,35 @@ func (repository *Repository) finishLoadRevision(ctx context.Context, revision *
 
 func abortLoad(ctx context.Context, revision *loadRevision, err error) error {
 	if revision != nil && revision.transaction != nil {
-		_ = revision.transaction.Abort(ctx)
+		_ = revision.transaction.Abort(context.WithoutCancel(ctx))
 	}
 	return err
 }
 
+func readBoundedDumpLine(reader *bufio.Reader) (string, error) {
+	var buf []byte
+	for {
+		frag, err := reader.ReadSlice('\n')
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			if len(buf)+len(frag) > maxDumpHeaderLineBytes {
+				return "", svn.NewError(svn.ErrMalformedFile, "dump header line exceeds size limit")
+			}
+			if len(buf) == 0 {
+				return string(frag), err
+			}
+			buf = append(buf, frag...)
+			return string(buf), err
+		}
+		if len(buf)+len(frag) > maxDumpHeaderLineBytes {
+			return "", svn.NewError(svn.ErrMalformedFile, "dump header line exceeds size limit")
+		}
+		buf = append(buf, frag...)
+	}
+}
+
 // readDumpHeader consumes one line and reports whether it ends the header block.
 func readDumpHeader(reader *bufio.Reader, headers map[string]string) (bool, error) {
-	line, err := reader.ReadString('\n')
+	line, err := readBoundedDumpLine(reader)
 	if err != nil && line == "" {
 		return false, err
 	}

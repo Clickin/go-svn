@@ -180,7 +180,7 @@ func (p *configPool[T]) get(file, groups configData, parse func() (*T, error)) (
 		return parsed, 1, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("config pool load: %w", err)
+		return nil, err
 	}
 	return val, nil
 }

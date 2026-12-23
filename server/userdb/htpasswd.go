@@ -79,6 +79,11 @@ func parseHTPasswdHash(value string) (htpasswdEntry, bool) {
 	return htpasswdEntry{sha1Sum: sum}, true
 }
 
+var (
+	apr1PrefixBytes = []byte(apr1Prefix) //nolint:gochecknoglobals // immutable APR1-MD5 prefix
+	apr1ZeroByte    = []byte{0}          //nolint:gochecknoglobals // immutable zero byte for APR1-MD5
+)
+
 func encodeAPR1MD5(password, salt string) [apr1HashLen]byte {
 	pwBytes := []byte(password)
 	saltBytes := []byte(salt)
@@ -87,23 +92,25 @@ func encodeAPR1MD5(password, salt string) [apr1HashLen]byte {
 	_, _ = alt.Write(pwBytes)
 	_, _ = alt.Write(saltBytes)
 	_, _ = alt.Write(pwBytes)
-	altSum := alt.Sum(nil)
+	var altBuf [md5.Size]byte
+	altSum := alt.Sum(altBuf[:0])
 
 	ctx := md5.New()
 	_, _ = ctx.Write(pwBytes)
-	_, _ = ctx.Write([]byte(apr1Prefix))
+	_, _ = ctx.Write(apr1PrefixBytes)
 	_, _ = ctx.Write(saltBytes)
 	for n := len(pwBytes); n > 0; n -= md5.Size {
 		_, _ = ctx.Write(altSum[:min(md5.Size, n)])
 	}
 	for n := len(pwBytes); n > 0; n >>= 1 {
 		if n&1 != 0 {
-			_, _ = ctx.Write([]byte{0})
+			_, _ = ctx.Write(apr1ZeroByte)
 		} else {
 			_, _ = ctx.Write(pwBytes[:1])
 		}
 	}
-	final := apr1Stretch(ctx.Sum(nil), pwBytes, saltBytes)
+	var finalBuf [md5.Size]byte
+	final := apr1Stretch(ctx.Sum(finalBuf[:0]), pwBytes, saltBytes)
 
 	var out [apr1HashLen]byte
 	writeAPR1Group(out[0:4], uint32(final[0])<<16|uint32(final[6])<<8|uint32(final[12]))

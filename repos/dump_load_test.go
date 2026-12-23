@@ -52,6 +52,7 @@ func TestReadDumpRecord(t *testing.T) {
 		"Node-path: f":                   svn.ErrIncompleteData,
 		"Node-path: f\nNode-path: g\n\n": svn.ErrMalformedFile,
 		"Content-length: 2\n\nx":         svn.ErrIncompleteData,
+		"Node-path: " + strings.Repeat("a", maxDumpHeaderLineBytes) + "\n": svn.ErrMalformedFile,
 	} {
 		if _, err = readDumpRecord(bufio.NewReader(strings.NewReader(input))); !errors.Is(err, code) {
 			t.Errorf("%q: got %v, want %v", input, err, code)
