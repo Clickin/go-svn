@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -113,8 +114,13 @@ func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 	if date == "" {
 		date = item.CreationDate
 	}
-	if strings.TrimSpace(date) != "" {
-		parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(date))
+	if trimmed := strings.TrimSpace(date); trimmed != "" {
+		// Fast-path canonical Subversion timestamps; fall back to RFC3339Nano
+		// for DAV servers emitting timezone offsets or omitted fractional seconds.
+		parsed, err := svn.ParseDate(trimmed)
+		if err != nil {
+			parsed, err = time.Parse(time.RFC3339Nano, trimmed)
+		}
 		if err != nil {
 			return nil, malformed("invalid log date")
 		}
@@ -124,10 +130,10 @@ func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 		entry.RevProps["svn:author"] = []byte(item.Author)
 	}
 	if date != "" {
-		entry.RevProps["svn:date"] = []byte(date)
+		entry.RevProps[props.Date] = []byte(date)
 	}
 	if item.Comment != "" {
-		entry.RevProps["svn:log"] = []byte(item.Comment)
+		entry.RevProps[props.Log] = []byte(item.Comment)
 	}
 	for _, value := range item.RevProps {
 		switch value.Encoding {

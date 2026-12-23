@@ -55,7 +55,7 @@ func parseOptionalChecksum(raw string) (*svn.Checksum, error) {
 	}
 	parsed, err := svn.ParseChecksum(raw)
 	if err != nil {
-		return nil, fmt.Errorf("parse base checksum: %w", err)
+		return nil, err
 	}
 	return &parsed, nil
 }
@@ -175,6 +175,9 @@ func (session *Session) flushBatchConcurrently(ctx context.Context, batch []edit
 
 	for i, node := range batch {
 		<-slots[i].done
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if slots[i].err != nil {
 			return slots[i].err
 		}
