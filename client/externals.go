@@ -35,9 +35,6 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 	}
 	var failed error
 	for _, external := range externals {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		below, belowErr := externalDefinedBelow(database, target, external)
 		if belowErr != nil {
 			return belowErr
@@ -67,6 +64,9 @@ func externalDefinedBelow(database *wc.Database, target string, external wc.Exte
 // processExternal reports problems of one external as failure, so that the
 // others are still processed, and returns err for problems that stop the run.
 func (client *Client) processExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, visited map[string]bool, dirsOnly bool) (failure error, err error) { //nolint:nonamedreturns // tells the two errors apart
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	destination, err := database.ExternalPath(external.LocalPath)
 	if err != nil {
 		return nil, err

@@ -129,6 +129,10 @@ func (o *options) handler() (http.Handler, error) {
 	if len(o.locations) == 0 && o.config == "" {
 		return wrap(o.base), nil
 	}
+	return o.multiHandler(passwords, wrap)
+}
+
+func (o *options) multiHandler(passwords string, wrap func(dav.Handler) http.Handler) (http.Handler, error) {
 	mux := http.NewServeMux()
 	mount := func(prefix string, next http.Handler) error { return mountPrefix(mux, prefix, next) }
 	if o.base.RootPath != "" || o.base.ParentPath != "" {

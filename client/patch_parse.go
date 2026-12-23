@@ -68,92 +68,132 @@ func noEOL(s string) string { return strings.TrimRight(s, "\r\n") }
 var patchHeader = regexp.MustCompile(`^(@@|##) -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? (@@|##)`)
 
 func readPatchHunk(lines []string, m []string, o PatchOptions) (patchHunk, int) {
-	var h patchHunk
-	nums := [4]int{0, 1, 0, 1}
-	for i, s := range m[2:6] {
-		if s != "" {
-			n, err := strconv.ParseUint(s, 10, 31)
-			if err != nil {
-				return h, 0
-			}
-			nums[i] = int(n)
-		}
+	nums, ok := parseHunkHeaderNums(m)
+	if !ok {
+		return patchHunk{}, 0
 	}
-	h.start, h.next = nums[0], nums[2]
-	var raw strings.Builder
-	var last byte
-	changed := false
-	i := 0
-	for ; i < len(lines); i++ {
-		line := lines[i]
-		if len(line) == 0 {
-			break
-		}
-		c := line[0]
-		body := line[1:]
-		if noEOL(line) == line {
-			body += "\n"
-		}
-		if c == '\\' && last != 0 {
-			if last != '+' && len(h.old) > 0 {
-				j := len(h.old) - 1
-				h.old[j] = noEOL(h.old[j])
-			}
-			if last != '-' && len(h.new) > 0 {
-				j := len(h.new) - 1
-				h.new[j] = noEOL(h.new[j])
-			}
-			raw.WriteString(line)
-			continue
-		}
-		oldCount, newCount := len(h.old), len(h.new)
-		if o.ReverseDiff {
-			oldCount, newCount = newCount, oldCount
-		}
-		if c != ' ' && c != '-' && c != '+' {
-			if oldCount >= nums[1] || newCount >= nums[3] || (!o.IgnoreWhitespace && noEOL(line) != "") || strings.HasPrefix(line, "@@") || strings.HasPrefix(line, "##") {
-				break
-			}
-			c = ' '
-			body = line
-		}
-		if (oldCount >= nums[1] && strings.HasPrefix(line, "--")) || (newCount >= nums[3] && strings.HasPrefix(line, "++")) {
-			break
-		}
-		if o.ReverseDiff && c != ' ' {
-			if c == '-' {
-				c = '+'
-			} else {
-				c = '-'
-			}
-			line = string(c) + body
-		}
-		raw.WriteString(line)
-		last = c
-		if c == ' ' {
-			if changed {
-				h.trailing++
-			} else {
-				h.leading++
-			}
-		} else {
-			changed = true
-			h.trailing = 0
-		}
-		if c != '+' {
-			h.old = append(h.old, body)
-		}
-		if c != '-' {
-			h.new = append(h.new, body)
-		}
-	}
+	state := &hunkParser{h: patchHunk{start: nums[0], next: nums[2]}, nums: nums, opts: o}
+	consumed := state.consume(lines)
 	if o.ReverseDiff {
-		h.start, h.next = h.next, h.start
+		state.h.start, state.h.next = state.h.next, state.h.start
 		nums[1], nums[3] = nums[3], nums[1]
 	}
-	h.penalty = max(nums[1]-len(h.old), len(h.old)-nums[1], nums[3]-len(h.new), len(h.new)-nums[3])
-	h.raw = raw.String()
-	return h, i
+	state.h.penalty = max(nums[1]-len(state.h.old), len(state.h.old)-nums[1], nums[3]-len(state.h.new), len(state.h.new)-nums[3])
+	state.h.raw = state.raw.String()
+	return state.h, consumed
+}
+
+func parseHunkHeaderNums(m []string) ([4]int, bool) {
+	nums := [4]int{0, 1, 0, 1}
+	for i, s := range m[2:6] {
+		if s == "" {
+			continue
+		}
+		n, err := strconv.ParseUint(s, 10, 31)
+		if err != nil {
+			return nums, false
+		}
+		nums[i] = int(n)
+	}
+	return nums, true
+}
+
+type hunkParser struct {
+	h       patchHunk
+	nums    [4]int
+	opts    PatchOptions
+	raw     strings.Builder
+	last    byte
+	changed bool
+}
+
+func (hp *hunkParser) consume(lines []string) int {
+	for i, line := range lines {
+		if !hp.consumeLine(line) {
+			return i
+		}
+	}
+	return len(lines)
+}
+
+func (hp *hunkParser) consumeLine(line string) bool {
+	if len(line) == 0 {
+		return false
+	}
+	c := line[0]
+	body := line[1:]
+	if noEOL(line) == line {
+		body += "\n"
+	}
+	if c == '\\' && hp.last != 0 {
+		hp.stripTrailingEOL()
+		hp.raw.WriteString(line)
+		return true
+	}
+	c, body, ok := hp.classifyLine(c, body, line)
+	if !ok {
+		return false
+	}
+	if hp.opts.ReverseDiff && c != ' ' {
+		if c == '-' {
+			c = '+'
+		} else {
+			c = '-'
+		}
+		line = string(c) + body
+	}
+	hp.recordLine(c, body, line)
+	return true
+}
+
+func (hp *hunkParser) stripTrailingEOL() {
+	if hp.last != '+' && len(hp.h.old) > 0 {
+		j := len(hp.h.old) - 1
+		hp.h.old[j] = noEOL(hp.h.old[j])
+	}
+	if hp.last != '-' && len(hp.h.new) > 0 {
+		j := len(hp.h.new) - 1
+		hp.h.new[j] = noEOL(hp.h.new[j])
+	}
+}
+
+func (hp *hunkParser) classifyLine(c byte, body, line string) (byte, string, bool) {
+	oldCount, newCount := len(hp.h.old), len(hp.h.new)
+	if hp.opts.ReverseDiff {
+		oldCount, newCount = newCount, oldCount
+	}
+	if c != ' ' && c != '-' && c != '+' {
+		if oldCount >= hp.nums[1] || newCount >= hp.nums[3] || (!hp.opts.IgnoreWhitespace && noEOL(line) != "") || strings.HasPrefix(line, "@@") || strings.HasPrefix(line, "##") {
+			return 0, "", false
+		}
+		c = ' '
+		body = line
+	}
+	if (oldCount >= hp.nums[1] && strings.HasPrefix(line, "--")) || (newCount >= hp.nums[3] && strings.HasPrefix(line, "++")) {
+		return 0, "", false
+	}
+	return c, body, true
+}
+
+func (hp *hunkParser) recordLine(c byte, body, line string) {
+	hp.raw.WriteString(line)
+	hp.last = c
+	if c == ' ' {
+		if hp.changed {
+			hp.h.trailing++
+		} else {
+			hp.h.leading++
+		}
+	} else {
+		hp.changed = true
+		hp.h.trailing = 0
+	}
+	if c != '+' {
+		hp.h.old = append(hp.h.old, body)
+	}
+	if c != '-' {
+		hp.h.new = append(hp.h.new, body)
+	}
 }
 
 // parse_pretty_mergeinfo_line: the localized verb is not part of the

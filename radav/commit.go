@@ -213,7 +213,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 		return err
 	}
 	defer drainAndClose(response)
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+	if !isHTTPSuccess(response.StatusCode) {
 		return responseError(response)
 	}
 	info, err := parseMergeResponse(response, editor.session.info.RepositoryRoot)
@@ -336,7 +336,7 @@ func (directory *commitDir) AddFile(ctx context.Context, name string, source *de
 			return nil, err
 		}
 		defer drainAndClose(response)
-		if response.StatusCode >= 200 && response.StatusCode < 300 {
+		if isHTTPSuccess(response.StatusCode) {
 			return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("file %s already exists", name))
 		}
 		if response.StatusCode != http.StatusNotFound {
@@ -629,7 +629,7 @@ type proppatchMultiStatus struct {
 func checkProppatchResponse(response *http.Response) error {
 	if response.StatusCode != http.StatusMultiStatus {
 		defer drainAndClose(response)
-		if response.StatusCode >= 200 && response.StatusCode < 300 {
+		if isHTTPSuccess(response.StatusCode) {
 			return nil
 		}
 		return responseError(response)

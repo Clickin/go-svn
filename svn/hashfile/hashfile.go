@@ -126,40 +126,52 @@ func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error)
 	records := 0
 	var totalBytes int64
 	for {
-		kind, payload, err := readRecord(buffered)
+		done, err := readEntry(buffered, properties, incremental, &records, &totalBytes)
 		if err != nil {
 			return nil, err
 		}
-		if kind == 'E' {
+		if done {
 			return properties, nil
 		}
-		records++
-		totalBytes += int64(len(payload))
-		if records > maxHashRecords || totalBytes > maxHashBytes {
-			return nil, malformed("hashfile exceeds maximum size")
+	}
+}
+
+func readEntry(buffered *bufio.Reader, properties svn.Props, incremental bool, records *int, totalBytes *int64) (bool, error) {
+	kind, payload, err := readRecord(buffered)
+	if err != nil {
+		return false, err
+	}
+	if kind == 'E' {
+		return true, nil
+	}
+	*records++
+	*totalBytes += int64(len(payload))
+	if *records > maxHashRecords || *totalBytes > maxHashBytes {
+		return false, malformed("hashfile exceeds maximum size")
+	}
+	switch kind {
+	case 'D':
+		if !incremental {
+			return false, malformed("delete record in non-incremental hash")
 		}
-		switch kind {
-		case 'D':
-			if !incremental {
-				return nil, malformed("delete record in non-incremental hash")
-			}
-			delete(properties, string(payload))
-		case 'K':
-			valueKind, value, err := readRecord(buffered)
-			if err != nil {
-				return nil, err
-			}
-			if valueKind != 'V' {
-				return nil, malformed("key record is not followed by a value record")
-			}
-			totalBytes += int64(len(value))
-			if totalBytes > maxHashBytes {
-				return nil, malformed("hashfile exceeds maximum size")
-			}
-			properties[string(payload)] = value
-		default:
-			return nil, malformed("unexpected record type %q", kind)
+		delete(properties, string(payload))
+		return false, nil
+	case 'K':
+		valueKind, value, valErr := readRecord(buffered)
+		if valErr != nil {
+			return false, valErr
 		}
+		if valueKind != 'V' {
+			return false, malformed("key record is not followed by a value record")
+		}
+		*totalBytes += int64(len(value))
+		if *totalBytes > maxHashBytes {
+			return false, malformed("hashfile exceeds maximum size")
+		}
+		properties[string(payload)] = value
+		return false, nil
+	default:
+		return false, malformed("unexpected record type %q", kind)
 	}
 }
 

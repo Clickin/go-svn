@@ -18,13 +18,17 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+func isHTTPSuccess(statusCode int) bool {
+	return statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices
+}
+
 func (session *Session) report(ctx context.Context, rawURL string, body []byte, decode func(*xml.Decoder) error) error {
 	response, err := session.transport.request(ctx, "REPORT", rawURL, body, http.Header{"Content-Type": []string{contentXML}})
 	if err != nil {
 		return err
 	}
 	defer drainAndClose(response)
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+	if !isHTTPSuccess(response.StatusCode) {
 		return responseError(response)
 	}
 	return decode(xml.NewDecoder(response.Body))
