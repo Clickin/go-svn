@@ -5,9 +5,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/client"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/wc"
@@ -49,6 +51,47 @@ func TestCatPegRevision(t *testing.T) {
 		}
 		if out.String() != want {
 			t.Errorf("%s: %q, want %q", target, out.String(), want)
+		}
+	}
+}
+
+func TestCatSpilledAndDirectStreamAndNilCallbacks(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d := t.TempDir()
+	repo, err := repos.Create(ctx, filepath.Join(d, "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := client.New(nil)
+	root := filepath.Join(d, "wc")
+	if _, err = c.Checkout(ctx, repo.URL(), root, svn.InvalidRevnum, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Status(ctx, root, svn.Revision{}, wc.StatusOptions{}, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Status nil callback got %v, want ErrIncorrectParams", err)
+	}
+	if err = c.WalkTargets(ctx, root, svn.Revision{}, svn.DepthEmpty, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("WalkTargets nil callback got %v, want ErrIncorrectParams", err)
+	}
+	large := strings.Repeat("0123456789abcdef\n", spillbuf.MaxInMemoryBytes/16+64)
+	file := filepath.Join(root, "large.txt")
+	if err = os.WriteFile(file, []byte(large), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Add(ctx, file, wc.AddOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = c.Commit(ctx, root, wc.CommitOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	for _, ignoreKeywords := range []bool{false, true} {
+		var out bytes.Buffer
+		if err = c.Cat(ctx, repo.URL()+"/large.txt", &out, client.CatOptions{IgnoreKeywords: ignoreKeywords}); err != nil {
+			t.Fatalf("Cat(IgnoreKeywords=%v): %v", ignoreKeywords, err)
+		}
+		if out.String() != large {
+			t.Fatalf("Cat(IgnoreKeywords=%v) length=%d, want %d", ignoreKeywords, out.Len(), len(large))
 		}
 	}
 }
