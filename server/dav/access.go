@@ -3,7 +3,6 @@ package dav
 import (
 	"context"
 	"crypto/subtle"
-	"fmt"
 	"net/http"
 
 	"github.com/otuschhoff/go-svn/server"
@@ -65,15 +64,6 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request, anonOK bool) (st
 	return name, true
 }
 
-func (q *request) loadRules(file string) (*authz.Authz, error) {
-	// mod_authz_svn.c:414-536. Resolve ^/ against this repository, not the request path.
-	rules, err := server.LoadAuthzFile(q.ctx, q.repository, q.youngest, file)
-	if err != nil {
-		return nil, fmt.Errorf("load authz %s: %w", file, err)
-	}
-	return rules, nil
-}
-
 func (a *AccessPolicy) member(user string) bool {
 	return a != nil && a.GroupFallback != nil && a.GroupFallback(user)
 }
@@ -95,7 +85,8 @@ func (a *AccessPolicy) username(user string) string {
 func (q *request) authorize(h *Handler) bool {
 	var err error
 	if h.AuthzFile != "" {
-		q.rules, err = q.loadRules(h.AuthzFile)
+		// mod_authz_svn.c:414-536. Resolve ^/ against this repository, not the request path.
+		q.rules, err = server.LoadAuthzFile(q.ctx, q.repository, q.youngest, h.AuthzFile)
 	}
 	allowed := func(user string) bool {
 		q.authzUser = user

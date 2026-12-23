@@ -48,14 +48,15 @@ type find struct {
 	} `xml:"DAV: prop"`
 }
 
+// httpd's default LimitXMLRequestBody bounds the tag repair buffer.
+const maxDAVPropXMLBytes = 1_000_000
+
 func (q *request) decodeProperties(v any) error {
-	// httpd's default LimitXMLRequestBody bounds the tag repair buffer.
-	const limit = 1_000_000
-	body, err := io.ReadAll(io.LimitReader(q.r.Body, limit+1))
+	body, err := io.ReadAll(io.LimitReader(q.r.Body, maxDAVPropXMLBytes+1))
 	if err != nil {
 		return svn.ErrIncorrectParams
 	}
-	if len(body) > limit {
+	if len(body) > maxDAVPropXMLBytes {
 		q.w.WriteHeader(http.StatusRequestEntityTooLarge)
 		q.started = true
 		return nil

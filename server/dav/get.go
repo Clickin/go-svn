@@ -19,6 +19,7 @@ import (
 	subst "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server"
 	"github.com/otuschhoff/go-svn/server/authz"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -165,12 +166,13 @@ func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	fmt.Fprint(w, "<html><head><title>Collection of Repositories</title></head>\n<body>\n <h2>Collection of Repositories</h2>\n <ul>\n")
 	ctx := r.Context()
+	diskRules, diskRulesFailed := h.preloadParentAuthz(ctx, user)
 	for _, d := range dirs {
 		if ctx.Err() != nil {
 			return
 		}
 		dir := filepath.Join(h.ParentPath, d.Name())
-		if info, e := os.Stat(dir); e != nil || !info.IsDir() || !h.parentEntryAllowed(ctx, dir, d.Name(), user) {
+		if info, e := os.Stat(dir); e != nil || !info.IsDir() || diskRulesFailed || !h.parentEntryAllowed(ctx, dir, d.Name(), user, diskRules) {
 			continue
 		}
 		fmt.Fprintf(w, "  <li><a href=\"%s/\">%s/</a></li>\n", escape(uri(d.Name())), escape(d.Name()))
@@ -178,12 +180,20 @@ func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprint(w, " </ul>\n</body></html>")
 }
 
-func (h *Handler) parentEntryAllowed(ctx context.Context, dir, name, user string) bool {
+func (h *Handler) preloadParentAuthz(ctx context.Context, user string) (*authz.Authz, bool) {
+	if h.AuthzFile == "" || strings.HasPrefix(h.AuthzFile, "^/") || h.Access.member(user) {
+		return nil, false
+	}
+	rules, err := server.LoadAuthzFile(ctx, nil, svn.InvalidRevnum, h.AuthzFile)
+	return rules, err != nil
+}
+
+func (h *Handler) parentEntryAllowed(ctx context.Context, dir, name, user string, preloaded *authz.Authz) bool {
 	if h.AuthzFile == "" || h.Access.member(user) {
 		return true
 	}
-	q := request{ctx: ctx, youngest: svn.InvalidRevnum}
-	if strings.HasPrefix(h.AuthzFile, "^/") {
+	rules := preloaded
+	if rules == nil {
 		repo, err := repos.OpenWithOptions(ctx, dir, repos.OpenOptions{
 			Cache:          h.Cache,
 			RepCacheDriver: h.RepCacheDriver,
@@ -192,10 +202,12 @@ func (h *Handler) parentEntryAllowed(ctx context.Context, dir, name, user string
 			return false
 		}
 		defer func() { _ = repo.Close() }()
-		q.repository = repo
+		rules, err = server.LoadAuthzFile(ctx, repo, svn.InvalidRevnum, h.AuthzFile)
+		if err != nil {
+			return false
+		}
 	}
-	rules, err := q.loadRules(h.AuthzFile)
-	return err == nil && rules.Check(name, "/", h.Access.username(user), authz.Read)
+	return rules.Check(name, "/", h.Access.username(user), authz.Read)
 }
 
 func isValidRedirect(loc, expectedHost string) bool {

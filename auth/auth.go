@@ -249,6 +249,12 @@ func (baton *Baton) prompt(ctx context.Context, kind Kind, realm, username strin
 	return nil, svn.NewError(svn.ErrAuthnNoProvider, string(kind))
 }
 
+const (
+	authCacheDirMode   = 0o700
+	authCacheFileMode  = 0o600
+	authSimplePassType = "simple"
+)
+
 // DiskProvider reads and writes Subversion auth cache files.
 type DiskProvider struct{ Directory string }
 
@@ -258,7 +264,7 @@ func NewDiskProvider(directory string) *DiskProvider { return &DiskProvider{Dire
 // Get reads a matching credential, rejecting unsupported password stores.
 func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferredUsername string) (*Credentials, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("read auth cache: %w", err)
+		return nil, err
 	}
 	properties, err := provider.read(kind, realm)
 	if err != nil {
@@ -272,7 +278,7 @@ func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferr
 	case Username:
 		// No secret to load.
 	case Simple:
-		if string(properties["passtype"]) != "simple" || properties["username"] == nil || properties["password"] == nil {
+		if string(properties["passtype"]) != authSimplePassType || properties["username"] == nil || properties["password"] == nil {
 			return nil, unavailable(kind, realm)
 		}
 		credentials.Password = string(properties["password"])
@@ -291,7 +297,7 @@ func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferr
 	case SSLClientCert:
 		credentials.Certificate = string(properties["cert"])
 	case SSLClientCertPassword:
-		if string(properties["passtype"]) != "simple" {
+		if string(properties["passtype"]) != authSimplePassType {
 			return nil, unavailable(kind, realm)
 		}
 		credentials.Password = string(properties["password"])
@@ -308,7 +314,7 @@ func (provider *DiskProvider) Save(ctx context.Context, credentials *Credentials
 
 func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials, password bool) error {
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("write auth cache: %w", err)
+		return err
 	}
 	if credentials == nil {
 		return svn.NewError(svn.ErrAuthnCredsNotSaved, "nil credentials")
@@ -325,7 +331,7 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 			break
 		}
 		properties["password"] = []byte(credentials.Password)
-		properties["passtype"] = []byte("simple")
+		properties["passtype"] = []byte(authSimplePassType)
 	case Username:
 		properties["username"] = []byte(credentials.Username)
 	case SSLServerTrust:
@@ -337,12 +343,12 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 		properties["cert"] = []byte(credentials.Certificate)
 	case SSLClientCertPassword:
 		properties["password"] = []byte(credentials.Password)
-		properties["passtype"] = []byte("simple")
+		properties["passtype"] = []byte(authSimplePassType)
 	default:
 		return unavailable(credentials.Kind, credentials.Realm)
 	}
 	dir := filepath.Dir(path)
-	if err = os.MkdirAll(dir, 0o700); err != nil {
+	if err = os.MkdirAll(dir, authCacheDirMode); err != nil {
 		return fmt.Errorf("create auth cache directory: %w", err)
 	}
 	temporary, err := os.CreateTemp(dir, ".auth-*")
@@ -351,7 +357,7 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 	}
 	temporaryName := temporary.Name()
 	defer func() { _ = os.Remove(temporaryName) }()
-	if err = temporary.Chmod(0o600); err == nil {
+	if err = temporary.Chmod(authCacheFileMode); err == nil {
 		err = hashfile.Write(temporary, properties)
 	}
 	if closeErr := temporary.Close(); err == nil {

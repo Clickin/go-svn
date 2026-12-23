@@ -125,7 +125,11 @@ func (q *request) ensureReportTargetExists() error {
 
 func (q *request) parseReportBody() (*report, error) {
 	x := &report{values: map[string][]string{}, revs: map[string]svn.Revnum{}}
-	if q.decode(x) != nil {
+	if err := q.decode(x); err != nil {
+		var maxBytes *http.MaxBytesError
+		if errors.As(err, &maxBytes) {
+			return nil, err
+		}
 		if q.denyRecursiveRoot {
 			return nil, httpError(http.StatusForbidden)
 		}

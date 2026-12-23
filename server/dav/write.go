@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/otuschhoff/go-svn/internal/flightlru"
@@ -27,13 +28,29 @@ import (
 const (
 	activitySweepInterval = 15 * time.Minute
 	staleActivityTTL      = 24 * time.Hour
+	activityAbortTimeout  = 5 * time.Second
 	maxSweepEntries       = 512
 	maxTrackedSweepDirs   = 256
 	maxActivityFileBytes  = 4 << 10
 )
 
-//nolint:gochecknoglobals // process-wide throttle timestamps for DAV activities.d sweeps
-var activitySweeps flightlru.Shard[string, int64]
+type activitySweepGate struct {
+	mu     sync.Mutex
+	sweeps flightlru.Shard[string, int64]
+}
+
+func (g *activitySweepGate) tryAcquire(dir string, nowNs int64) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if lastNs, ok := g.sweeps.Get(dir); ok && nowNs-lastNs < int64(activitySweepInterval) {
+		return false
+	}
+	g.sweeps.Put(dir, nowNs, 1, maxTrackedSweepDirs)
+	return true
+}
+
+//nolint:gochecknoglobals // process-wide coalesced throttle gate for DAV activities.d sweeps
+var activitySweeps activitySweepGate
 
 func (a resource) stub() bool {
 	return a.kind == "txn" || a.kind == "vtxn" || a.kind == "act" || a.kind == "wbl"
@@ -97,11 +114,9 @@ func (q *request) storeActivity(id, name string) error {
 }
 
 func maybeSweepActivities(ctx context.Context, repo *repos.Repository, dir string, now time.Time) {
-	nowNs := now.UnixNano()
-	if lastNs, ok := activitySweeps.Get(dir); ok && nowNs-lastNs < int64(activitySweepInterval) {
+	if !activitySweeps.tryAcquire(dir, now.UnixNano()) {
 		return
 	}
-	activitySweeps.Put(dir, nowNs, 1, maxTrackedSweepDirs)
 	sweepStaleActivities(ctx, repo, dir, now.Add(-staleActivityTTL))
 }
 
@@ -148,8 +163,10 @@ func abortActivityTxn(ctx context.Context, repo *repos.Repository, activityPath 
 	if err != nil || txnName == "" {
 		return
 	}
-	if txn, openErr := repo.OpenTxn(ctx, txnName); openErr == nil {
-		_ = txn.Abort(context.WithoutCancel(ctx))
+	abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), activityAbortTimeout)
+	defer cancel()
+	if txn, openErr := repo.OpenTxn(abortCtx, txnName); openErr == nil {
+		_ = txn.Abort(abortCtx)
 	}
 }
 
@@ -220,7 +237,9 @@ func (q *request) beginActivity(id string, props svn.Props) error {
 		return nil
 	}
 	if e = q.storeActivity(id, txn.Name()); e != nil {
-		_ = txn.Abort(context.WithoutCancel(q.ctx))
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(q.ctx), activityAbortTimeout)
+		_ = txn.Abort(abortCtx)
+		cancel()
 		if errors.Is(e, os.ErrExist) {
 			return httpError(http.StatusConflict)
 		}
@@ -328,7 +347,11 @@ func (q *request) checkout() error {
 		XMLName xml.Name `xml:"DAV: checkout"`
 		Href    []string `xml:"DAV: activity-set>href"`
 	}
-	if q.decode(&body) != nil || len(body.Href) != 1 {
+	if decodeErr := q.decode(&body); decodeErr != nil || len(body.Href) != 1 {
+		var maxBytes *http.MaxBytesError
+		if errors.As(decodeErr, &maxBytes) {
+			return decodeErr
+		}
 		return svn.ErrIncorrectParams
 	}
 	a, err := q.target(strings.TrimSpace(body.Href[0]))
@@ -434,7 +457,10 @@ func (q *request) deleteStub() error {
 		}
 	}
 	if q.txn != nil {
-		if e := q.txn.Abort(context.WithoutCancel(q.ctx)); e != nil {
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(q.ctx), activityAbortTimeout)
+		e := q.txn.Abort(abortCtx)
+		cancel()
+		if e != nil {
 			return e
 		}
 	}

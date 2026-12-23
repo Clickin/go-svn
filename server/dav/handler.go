@@ -51,9 +51,10 @@ type Handler struct {
 }
 
 const (
-	xmlType          = `text/xml; charset="utf-8"`
-	declaration      = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-	maxIfHeaderBytes = 8190 // httpd.h LimitRequestFieldSize
+	xmlType               = `text/xml; charset="utf-8"`
+	declaration           = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+	maxIfHeaderBytes      = 8190     // httpd.h LimitRequestFieldSize
+	maxDAVXMLRequestBytes = 16 << 20 // bound control/REPORT XML when MaxRequestSize is 0
 )
 
 type resource struct {
@@ -636,7 +637,7 @@ func (q *request) Write(p []byte) (int, error) {
 }
 
 func (q *request) decode(v any) error {
-	return decodeXML(xml.NewDecoder(q.r.Body), v)
+	return decodeXML(xml.NewDecoder(http.MaxBytesReader(q.w, q.r.Body, maxDAVXMLRequestBytes)), v)
 }
 
 func decodeXML(d *xml.Decoder, v any) error {

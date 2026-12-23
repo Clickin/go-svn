@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
@@ -132,6 +133,8 @@ func (q *request) verifyLocks(p string, locks map[string]*svn.Lock, tokens map[s
 	return nil
 }
 
+const postCommitTimeout = 30 * time.Second
+
 // version.c:1458-1626. Lock release runs through repositories after publication.
 func (q *request) merge() error {
 	var m struct {
@@ -163,7 +166,9 @@ func (q *request) merge() error {
 	if e != nil {
 		return e
 	}
-	q.ctx = context.WithoutCancel(q.ctx)
+	postCommitCtx, cancel := context.WithTimeout(context.WithoutCancel(q.ctx), postCommitTimeout)
+	defer cancel()
+	q.ctx = postCommitCtx
 	switch a.kind {
 	case "act":
 		// version.c:1587-1597: DELETE must not abort a published transaction.
@@ -211,7 +216,10 @@ func (q *request) writeMergeChanges(b *bytes.Buffer, rev svn.Revnum) {
 	if e != nil {
 		return
 	}
-	changes, _ := root.PathsChanged(q.ctx)
+	changes, e := root.PathsChanged(q.ctx)
+	if e != nil {
+		return
+	}
 	sent := make(map[string]struct{}, len(changes))
 	send := func(p string, dir bool) {
 		if _, ok := sent[p]; ok || !q.allowed(p, authz.Read) {

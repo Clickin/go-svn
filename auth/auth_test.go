@@ -195,6 +195,14 @@ func TestDiskProviderReadsSVN114KeychainFixture(t *testing.T) {
 	if !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
 		t.Fatalf("keychain cache error = %v", err)
 	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err = NewDiskProvider(directory).Get(canceled, Simple, realm, "alice"); !errors.Is(err, context.Canceled) || errors.Unwrap(err) != nil {
+		t.Fatalf("expected unwrapped Canceled from Get, got %v", err)
+	}
+	if err = NewDiskProvider(directory).Save(canceled, &Credentials{Kind: Simple, Realm: realm}); !errors.Is(err, context.Canceled) || errors.Unwrap(err) != nil {
+		t.Fatalf("expected unwrapped Canceled from Save, got %v", err)
+	}
 }
 
 func TestSVNClientReadsDiskProviderCache(t *testing.T) {

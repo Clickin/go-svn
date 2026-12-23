@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/authz"
@@ -146,7 +147,7 @@ func diskConfig(path string) (configData, error) {
 	if err != nil {
 		return configData{}, fmt.Errorf("open config %s: %w", path, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return configData{}, fmt.Errorf("stat config %s: %w", path, err)
@@ -161,6 +162,53 @@ func diskConfig(path string) (configData, error) {
 		return configData{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("config file exceeds %d bytes", maxConfigFileBytes))
 	}
 	return configData{buf: bufPtr, data: data, stamp: configStamp{info.ModTime().UnixNano(), sha256.Sum256(data)}}, nil
+}
+
+type pooledConfigWriter struct {
+	buf      *[]byte
+	maxBytes int
+}
+
+var errConfigStreamTooLarge = errors.New("config stream exceeds maximum size")
+
+func (w *pooledConfigWriter) Write(p []byte) (int, error) {
+	b := *w.buf
+	if len(b)+len(p) > w.maxBytes {
+		return 0, errConfigStreamTooLarge
+	}
+	if len(b)+len(p) > cap(b) {
+		nextCap := min(max(2*cap(b), len(b)+len(p), minPooledConfigBytes), w.maxBytes)
+		grown := make([]byte, len(b), nextCap)
+		copy(grown, b)
+		b = grown
+	}
+	b = append(b, p...)
+	*w.buf = b
+	return len(p), nil
+}
+
+func repoConfigData(ctx context.Context, root fs.Root, fsPath string) (configData, error) {
+	size, err := root.FileLength(ctx, fsPath)
+	if err != nil {
+		return configData{}, fmt.Errorf("stat repository config %s: %w", fsPath, err)
+	}
+	if size > maxConfigFileBytes {
+		return configData{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("config file exceeds %d bytes", maxConfigFileBytes))
+	}
+	bufPtr := acquireConfigBuf()
+	if size > 0 && int(size) > cap(*bufPtr) {
+		grown := make([]byte, 0, int(size))
+		*bufPtr = grown
+	}
+	if err := root.FileContents(ctx, fsPath, &pooledConfigWriter{buf: bufPtr, maxBytes: maxConfigFileBytes}); err != nil {
+		releaseConfigBuf(bufPtr)
+		if errors.Is(err, errConfigStreamTooLarge) {
+			return configData{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("config file exceeds %d bytes", maxConfigFileBytes))
+		}
+		return configData{}, fmt.Errorf("read repository config %s: %w", fsPath, err)
+	}
+	data := *bufPtr
+	return configData{buf: bufPtr, data: data, stamp: configStamp{digest: sha256.Sum256(data)}}, nil
 }
 
 // Cache immutable parse results only; each connection gets its own access flags.
@@ -360,11 +408,7 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 	if err != nil {
 		return configData{}, err
 	}
-	data, err := repos.ReadFile(ctx, head, "/"+rel)
-	if err != nil {
-		return configData{}, fmt.Errorf("read repository config %s: %w", rel, err)
-	}
-	return configData{data: data, stamp: configStamp{digest: sha256.Sum256(data)}}, nil
+	return repoConfigData(ctx, head, "/"+rel)
 }
 
 // LoadAuthzFile loads and parses an authz file from disk or a repository-relative
@@ -389,10 +433,5 @@ func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.R
 	if err != nil {
 		return configData{}, fmt.Errorf("open authz revision %d: %w", revision, err)
 	}
-	var data bytes.Buffer
-	if err = root.FileContents(ctx, "/"+name, &data); err != nil {
-		return configData{}, fmt.Errorf("read authz %s: %w", file, err)
-	}
-	raw := data.Bytes()
-	return configData{data: raw, stamp: configStamp{digest: sha256.Sum256(raw)}}, nil
+	return repoConfigData(ctx, root, "/"+name)
 }
