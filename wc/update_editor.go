@@ -2,6 +2,7 @@ package wc
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"database/sql"
@@ -121,6 +122,8 @@ type updateFile struct {
 	baseChecksum  *svn.Checksum
 	baseRevision  svn.Revnum
 	temporary     *os.File
+	inlineData    []byte
+	hasInline     bool
 	sha1Hash      hash.Hash
 	md5Hash       hash.Hash
 	written       int64
@@ -137,10 +140,11 @@ type updateFile struct {
 }
 
 type updateWindows struct {
-	file   *updateFile
-	buf    *bufio.Writer
-	source []byte
-	closed bool
+	file      *updateFile
+	buf       *bufio.Writer
+	inlineBuf bytes.Buffer
+	source    []byte
+	closed    bool
 }
 
 // NewUpdateEditor starts an update transaction anchored at anchorPath.

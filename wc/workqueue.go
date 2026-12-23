@@ -591,6 +591,13 @@ func (database *Database) prepareInstallMeta(ctx context.Context, p pendingFileI
 func (database *Database) materializeWorkingFile(item *preparedFileInstall) (os.FileInfo, error) {
 	info := item.info
 	p := item.pending
+	special := len(info.WorkingProperties[props.Special]) != 0
+	untranslated := len(info.WorkingProperties[props.Keywords]) == 0 && len(info.WorkingProperties[props.EOLStyle]) == 0
+	if !special && p.sourceRelpath == "" && untranslated {
+		if stat, done, err := tryDirectCloneInstall(item.sourcePath, info, p); done || err != nil {
+			return stat, err
+		}
+	}
 	source, err := os.Open(item.sourcePath)
 	if err != nil {
 		if p.sourceRelpath != "" {
@@ -598,7 +605,6 @@ func (database *Database) materializeWorkingFile(item *preparedFileInstall) (os.
 		}
 		return nil, svn.Wrap(svn.ErrWCCorruptTextBase, err.Error(), err)
 	}
-	special := len(info.WorkingProperties[props.Special]) != 0
 	// Fast path for brand-new regular files (checkout): create directly with
 	// O_CREATE|O_EXCL to skip .svn/tmp CreateTemp + Rename + failing unlink.
 	// In-place retranslation (sourceRelpath != "") and existing files fall back
@@ -612,6 +618,35 @@ func (database *Database) materializeWorkingFile(item *preparedFileInstall) (os.
 			return nil, fmt.Errorf("create working file %q: %w", p.relpath, openErr)
 		}
 	}
+	return database.materializeWorkingFileAtomic(info, p, source, special)
+}
+
+func tryDirectCloneInstall(sourcePath string, info *Info, p pendingFileInstall) (os.FileInfo, bool, error) {
+	mode := targetWorkingFileMode(info)
+	cloned, err := tryCloneWorkingFile(sourcePath, info.Path, mode)
+	if errors.Is(err, os.ErrExist) || !cloned && err == nil {
+		return nil, false, nil
+	}
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, true, svn.Wrap(svn.ErrWCCorruptTextBase, err.Error(), err)
+		}
+		return nil, true, fmt.Errorf("clone working file %q: %w", p.relpath, err)
+	}
+	if p.useCommitTimes && !info.ChangedDate.IsZero() {
+		_ = os.Chtimes(info.Path, info.ChangedDate, info.ChangedDate)
+	}
+	if !p.record {
+		return nil, true, nil
+	}
+	stat, statErr := os.Lstat(info.Path)
+	if statErr != nil {
+		return nil, true, fmt.Errorf("record working file info: %w", statErr)
+	}
+	return stat, true, nil
+}
+
+func (database *Database) materializeWorkingFileAtomic(info *Info, p pendingFileInstall, source *os.File, special bool) (os.FileInfo, error) {
 	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "install-")
 	if err != nil {
 		_ = source.Close()
@@ -683,8 +718,11 @@ func finishDirectInstall(info *Info, p pendingFileInstall, source, dst *os.File,
 	return stat, nil
 }
 
-func writeWorkingFileContents(info *Info, source io.Reader, dst io.Writer) error {
+func writeWorkingFileContents(info *Info, source, dst *os.File) error {
 	if len(info.WorkingProperties[props.Keywords]) == 0 && len(info.WorkingProperties[props.EOLStyle]) == 0 {
+		if tryCloneOpenFiles(source, dst) {
+			return nil
+		}
 		bufPtr := acquireCopyBuf()
 		_, err := io.CopyBuffer(dst, source, *bufPtr)
 		releaseCopyBuf(bufPtr)

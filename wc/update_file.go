@@ -41,16 +41,14 @@ func (file *updateFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) 
 	if err := file.openDeltaSource(ctx); err != nil {
 		return nil, err
 	}
-	tmp, err := os.CreateTemp(filepath.Join(file.editor.database.wcRoot, ".svn", "tmp"), "update-")
-	if err != nil {
-		_ = file.source.Close()
-		return nil, svn.Wrap(svn.ErrFSGeneral, "Unable to create pristine install stream: "+err.Error(), err)
-	}
-	file.temporary = tmp
+	// Buffer small incoming files (<= inlineDeltaBaseLimit) in memory and spill
+	// to .svn/tmp only when larger, skipping CreateTemp+Chmod+Rename on checkout.
 	file.sha1Hash = sha1.New()
 	file.md5Hash = md5.New()
 	file.written = 0
-	return &updateWindows{file: file, buf: bufio.NewWriter(tmp)}, nil
+	file.hasInline = true
+	file.inlineData = nil
+	return &updateWindows{file: file}, nil
 }
 
 func (file *updateFile) resolveBaseChecksum(ctx context.Context, base *svn.Checksum) error {
@@ -163,8 +161,8 @@ func (windows *updateWindows) Window(window *delta.Window) error {
 	if err != nil {
 		return fmt.Errorf("apply delta window: %w", err)
 	}
-	if _, err = windows.buf.Write(target); err != nil {
-		return fmt.Errorf("write delta target: %w", err)
+	if err = windows.writeTarget(target); err != nil {
+		return err
 	}
 	if windows.file != nil {
 		if windows.file.sha1Hash != nil {
@@ -178,13 +176,49 @@ func (windows *updateWindows) Window(window *delta.Window) error {
 	return nil
 }
 
+func (windows *updateWindows) writeTarget(target []byte) error {
+	if windows.buf != nil {
+		if _, err := windows.buf.Write(target); err != nil {
+			return fmt.Errorf("write delta target: %w", err)
+		}
+		return nil
+	}
+	if windows.inlineBuf.Len()+len(target) <= inlineDeltaBaseLimit {
+		_, _ = windows.inlineBuf.Write(target)
+		return nil
+	}
+	tmp, err := os.CreateTemp(filepath.Join(windows.file.editor.database.wcRoot, ".svn", "tmp"), "update-")
+	if err != nil {
+		return svn.Wrap(svn.ErrFSGeneral, "Unable to create pristine install stream: "+err.Error(), err)
+	}
+	windows.file.temporary = tmp
+	windows.file.hasInline = false
+	windows.buf = bufio.NewWriter(tmp)
+	if windows.inlineBuf.Len() > 0 {
+		if _, err = windows.buf.Write(windows.inlineBuf.Bytes()); err != nil {
+			return fmt.Errorf("write delta target: %w", err)
+		}
+		windows.inlineBuf.Reset()
+	}
+	if _, err = windows.buf.Write(target); err != nil {
+		return fmt.Errorf("write delta target: %w", err)
+	}
+	return nil
+}
+
 func (windows *updateWindows) Close() error {
 	if windows.closed {
 		return errTextDeltaAlreadyClosed
 	}
 	windows.closed = true
-	if err := windows.buf.Flush(); err != nil {
-		return fmt.Errorf("flush delta target: %w", err)
+	if windows.buf != nil {
+		if err := windows.buf.Flush(); err != nil {
+			return fmt.Errorf("flush delta target: %w", err)
+		}
+		return nil
+	}
+	if windows.file != nil && windows.file.hasInline {
+		windows.file.inlineData = windows.inlineBuf.Bytes()
 	}
 	return nil
 }
@@ -238,6 +272,9 @@ func (file *updateFile) finalizeText(ctx context.Context, expected *svn.Checksum
 	if file.temporary != nil {
 		return file.finalizeTemporaryText(ctx, expected)
 	}
+	if file.hasInline {
+		return file.finalizeInlineText(ctx, expected)
+	}
 	if file.baseChecksum == nil {
 		return nil, "", nil
 	}
@@ -249,6 +286,25 @@ func (file *updateFile) finalizeText(ctx context.Context, expected *svn.Checksum
 		return nil, "", err
 	}
 	return file.baseChecksum, "", nil
+}
+
+func (file *updateFile) finalizeInlineText(ctx context.Context, expected *svn.Checksum) (*svn.Checksum, string, error) {
+	sha1Value := svn.Checksum{Kind: svn.ChecksumSHA1, Digest: file.sha1Hash.Sum(nil)}
+	md5Value := svn.Checksum{Kind: svn.ChecksumMD5, Digest: file.md5Hash.Sum(nil)}
+	if err := verifyExpectedChecksum(expected, sha1Value, md5Value); err != nil {
+		return nil, "", err
+	}
+	var installSource string
+	if file.localModified && !file.conflicted && (file.baseChecksum != nil || file.adopted) {
+		var err error
+		if installSource, err = file.mergeLocalChanges(ctx, file.inlineData); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := file.editor.database.installPristineInlineOn(ctx, file.editor.database.sql, file.inlineData, sha1Value, md5Value); err != nil {
+		return nil, "", err
+	}
+	return &sha1Value, installSource, nil
 }
 
 func (file *updateFile) finalizeTemporaryText(ctx context.Context, expected *svn.Checksum) (*svn.Checksum, string, error) {
@@ -316,8 +372,12 @@ func (file *updateFile) isSpecialKindChange() bool {
 	return specialToggled && (file.localModified || !propsEqual(file.baseProps, file.workingProps))
 }
 
+func (file *updateFile) hasTextDelta() bool {
+	return file.temporary != nil || file.hasInline
+}
+
 func (file *updateFile) isOnlyBrokenLock() bool {
-	return file.lockBroken && file.temporary == nil && !file.added && propsEqual(file.props, file.baseProps)
+	return file.lockBroken && !file.hasTextDelta() && !file.added && propsEqual(file.props, file.baseProps)
 }
 
 func (file *updateFile) finishBrokenLock(ctx context.Context) error {
@@ -365,16 +425,16 @@ func (file *updateFile) finishLiveClose(ctx context.Context, installSource strin
 	if err := file.recordCloseConflicts(ctx, prop); err != nil {
 		return err
 	}
-	if file.temporary != nil && file.textState == 0 {
+	if file.hasTextDelta() && file.textState == 0 {
 		file.textState = 'U'
 	}
-	treeConflict := file.localDeleted && (file.temporary != nil || prop != 0) || file.localAdded || file.obstructed
+	treeConflict := file.localDeleted && (file.hasTextDelta() || prop != 0) || file.localAdded || file.obstructed
 	file.editor.notifyChange(file.path, svn.NodeFile, file.added, file.localModified, treeConflict, file.shadowed || file.conflicted, file.textState, prop)
 	return nil
 }
 
 func (file *updateFile) needsRetranslate(prop byte) bool {
-	if !file.localModified || file.conflicted || file.temporary != nil || len(file.workingProps[props.Special]) != 0 {
+	if !file.localModified || file.conflicted || file.hasTextDelta() || len(file.workingProps[props.Special]) != 0 {
 		return false
 	}
 	eolChanged := prop == 'U' && len(file.props[props.EOLStyle]) > 0 && !bytes.Equal(file.props[props.EOLStyle], file.baseProps[props.EOLStyle])
@@ -409,7 +469,7 @@ func (file *updateFile) enqueueInstall(ctx context.Context, installSource string
 }
 
 func (file *updateFile) recordCloseConflicts(ctx context.Context, prop byte) error {
-	if file.localDeleted && (file.temporary != nil || prop != 0) {
+	if file.localDeleted && (file.hasTextDelta() || prop != 0) {
 		if err := file.editor.database.recordTreeConflict(ctx, file.editor, file.path, svn.NodeFile, "deleted", "edited"); err != nil {
 			return err
 		}
