@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,7 +67,7 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 		return err
 	}
 	if missing {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrIllegalTarget, "Could not display info for all targets because some targets don't exist"))
+		return svn.NewError(svn.ErrIllegalTarget, "Could not display info for all targets because some targets don't exist")
 	}
 	return nil
 }
@@ -98,13 +99,13 @@ func (cmd *command) parseInfoFlags(args []string) (infoFlags, error) {
 
 func validateInfoFlags(opts infoFlags, multiple bool) error {
 	if opts.xmlOutput && opts.item != "" {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "--show-item is not valid in --xml mode"))
+		return svn.NewError(svn.ErrCLArgParsingError, "--show-item is not valid in --xml mode")
 	}
 	if opts.incremental && !opts.xmlOutput {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "--incremental is only valid in --xml mode"))
+		return svn.NewError(svn.ErrCLArgParsingError, "--incremental is only valid in --xml mode")
 	}
 	if opts.raw && (opts.item == "" || multiple) {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "--no-newline is only available for single-target, non-recursive info operations"))
+		return svn.NewError(svn.ErrCLArgParsingError, "--no-newline is only available for single-target, non-recursive info operations")
 	}
 	return nil
 }
@@ -183,7 +184,7 @@ func (cmd *command) flushInfoXML(opts infoFlags, entries []infoXMLEntry) error {
 
 func infoSize(size int64, human bool) string {
 	if !human {
-		return fmt.Sprint(size)
+		return strconv.FormatInt(size, 10)
 	}
 	value := float64(size)
 	units := []string{"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"}

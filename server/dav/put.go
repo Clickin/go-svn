@@ -2,6 +2,7 @@ package dav
 
 import (
 	"crypto/md5"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,7 +33,8 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 				return fmt.Errorf("read base file %s: %w", p, e)
 			}
 		}
-		if e := checkMD5(p, "Base checksum mismatch on", base, fmt.Sprintf("%x", h.Sum(nil))); e != nil {
+		var mdSum [md5.Size]byte
+		if e := checkMD5(p, "Base checksum mismatch on", base, hex.EncodeToString(h.Sum(mdSum[:0]))); e != nil {
 			return e
 		}
 		var e error
@@ -88,7 +90,8 @@ func stagePutPayload(body io.Reader, diff bool, source io.ReadSeeker, out io.Wri
 	if _, err := io.Copy(io.MultiWriter(out, h), body); err != nil {
 		return "", fmt.Errorf("stage put body: %w", err)
 	}
-	return fmt.Sprintf("%x", h.Sum(nil)), nil
+	var mdSum [md5.Size]byte
+	return hex.EncodeToString(h.Sum(mdSum[:0])), nil
 }
 
 func checkMD5(p, which, want, got string) error {

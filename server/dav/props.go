@@ -111,6 +111,9 @@ func (q *request) propfind() error {
 	}
 	if depth == "1" {
 		for _, child := range children {
+			if ctxErr := q.ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			if _, e = q.response(b, &f, path.Join(q.name, child.Path)); e != nil {
 				return e
 			}

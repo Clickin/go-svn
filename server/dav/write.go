@@ -151,7 +151,7 @@ func (q *request) createTxn() error {
 	if e != nil {
 		return davError{http.StatusBadRequest, "Error parsing skel POST request body."}
 	}
-	if len(n.Children) == 0 {
+	if len(n.Children) == 0 || n.Children[0] == nil {
 		return davError{http.StatusBadRequest, "Unable to identify skel POST request flavor."}
 	}
 	var props svn.Props
@@ -196,7 +196,7 @@ func (q *request) beginActivity(id string, props svn.Props) error {
 	}
 	if id != "" {
 		if e = q.storeActivity(id, txn.Name()); e != nil {
-			_ = txn.Abort(q.ctx)
+			_ = txn.Abort(context.WithoutCancel(q.ctx))
 			if errors.Is(e, os.ErrExist) {
 				return httpError(http.StatusConflict)
 			}
