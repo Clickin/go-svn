@@ -512,7 +512,7 @@ func (cmd *command) editValue(ctx context.Context, editor, filename string, old 
 		return nil, fmt.Errorf("parse editor command: %w", err)
 	}
 	if len(parts) == 0 {
-		return nil, fmt.Errorf("no editor configured; use --editor-cmd or SVN_EDITOR")
+		return nil, errors.New("no editor configured; use --editor-cmd or SVN_EDITOR")
 	}
 	dir, err := os.MkdirTemp("", "gosvn-edit-*")
 	if err != nil {

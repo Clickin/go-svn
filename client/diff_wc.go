@@ -121,7 +121,7 @@ func workingDiff(ctx context.Context, repo, work *resolvedTarget, display string
 			err = report.LinkPath(ctx, e.target, work.url, rev, info.Depth, false, "")
 		}
 		if err != nil {
-			_ = report.AbortReport(ctx)
+			_ = report.AbortReport(context.WithoutCancel(ctx))
 			return err
 		}
 		return report.FinishReport(ctx)

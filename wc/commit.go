@@ -259,7 +259,7 @@ func (database *Database) sendCommit(ctx context.Context, session ra.Session, pl
 		return nil, err
 	}
 	if err = database.driveCommit(ctx, root, plan, options.Notify); err != nil {
-		_ = editor.AbortEdit(ctx)
+		_ = editor.AbortEdit(context.WithoutCancel(ctx))
 	} else {
 		if options.Notify != nil {
 			options.Notify(notify.Notify{Action: notify.ActionCommitFinalizing, Path: targetPath})

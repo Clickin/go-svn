@@ -407,12 +407,12 @@ func (op *updateDrive) report(ctx context.Context, db *Database, anchor string) 
 		reporter, err = op.session.DoSwitch(ctx, op.revision, options.switchTarget, options.Depth, op.switchURL, false, options.IgnoreAncestry, editor)
 	}
 	if err != nil {
-		_ = editor.AbortEdit(ctx)
+		_ = editor.AbortEdit(context.WithoutCancel(ctx))
 		return err
 	}
 	if err = db.crawl(ctx, op.targetPath, options.Depth, reporter, options); err != nil {
-		_ = reporter.AbortReport(ctx)
-		_ = editor.AbortEdit(ctx)
+		_ = reporter.AbortReport(context.WithoutCancel(ctx))
+		_ = editor.AbortEdit(context.WithoutCancel(ctx))
 		return err
 	}
 	return nil

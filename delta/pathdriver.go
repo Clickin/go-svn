@@ -2,6 +2,7 @@ package delta
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
+
+var errEmptyPathDriverTarget = errors.New("path driver target is empty")
 
 // Ported from subversion/libsvn_subr/path.c (1.15.0): svn_path_compare_paths.
 // Keep a subtree together even when a sibling like "a-b" sorts before "a/b".
@@ -43,7 +46,7 @@ func PathDriverRevisions(ctx context.Context, root DirEditor, paths []string, re
 	for index, path := range paths {
 		canonical[index] = svnpath.RelpathCanonicalize(path)
 		if canonical[index] == "" {
-			return fmt.Errorf("path driver target is empty")
+			return errEmptyPathDriverTarget
 		}
 	}
 	slices.SortFunc(canonical, comparePaths)

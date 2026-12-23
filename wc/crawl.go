@@ -63,7 +63,7 @@ func (database *Database) crawl(ctx context.Context, targetPath string, depth sv
 	}
 	defer func() {
 		if resultErr != nil {
-			_ = reporter.AbortReport(ctx)
+			_ = reporter.AbortReport(context.WithoutCancel(ctx))
 		}
 	}()
 	nodes, err := database.readReportNodes(ctx, target, depth)

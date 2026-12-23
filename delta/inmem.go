@@ -2,10 +2,17 @@ package delta
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+var (
+	errTreeEditorClosed      = errors.New("tree editor is closed")
+	errTreeTextDeltaClosed   = errors.New("text delta is closed")
+	errTreeTextDeltaReclosed = errors.New("text delta is already closed")
 )
 
 // TreeNode holds the in-memory state of a file, directory, or absent entry.
@@ -52,7 +59,7 @@ func (builder *TreeBuilder) SetTargetRevision(_ context.Context, revision svn.Re
 // OpenRoot opens the current tree for editing unless the edit has ended.
 func (builder *TreeBuilder) OpenRoot(context.Context, svn.Revnum) (DirEditor, error) {
 	if builder.closed || builder.aborted {
-		return nil, fmt.Errorf("tree editor is closed")
+		return nil, errTreeEditorClosed
 	}
 	return &treeDir{node: builder.root}, nil
 }
@@ -198,7 +205,7 @@ func (file *treeFile) Close(_ context.Context, result *svn.Checksum) error {
 
 func (windows *treeWindows) Window(window *Window) error {
 	if windows.closed {
-		return fmt.Errorf("text delta is closed")
+		return errTreeTextDeltaClosed
 	}
 	if window.SourceOffset < 0 || window.SourceOffset > int64(len(windows.file.source)) || int64(window.SourceLength) > int64(len(windows.file.source))-window.SourceOffset {
 		return invalidOps("source view exceeds file contents")
@@ -218,7 +225,7 @@ func (windows *treeWindows) Window(window *Window) error {
 
 func (windows *treeWindows) Close() error {
 	if windows.closed {
-		return fmt.Errorf("text delta is already closed")
+		return errTreeTextDeltaReclosed
 	}
 	windows.closed = true
 	windows.file.node.Content = windows.file.target

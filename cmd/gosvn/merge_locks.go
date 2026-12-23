@@ -67,7 +67,7 @@ func (cmd *command) lockTargets(ctx context.Context, targets []string, verb stri
 		}
 	}
 	if failed {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrIllegalTarget, "One or more locks could not be "+verb))
+		return svn.NewError(svn.ErrIllegalTarget, "One or more locks could not be "+verb)
 	}
 	return nil
 }
@@ -154,7 +154,7 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 		IgnoreKeywords:  *ignoreKeywords,
 	})
 	if errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrAPRExist, fmt.Sprintf("Can't create directory '%s': File exists", flags.Arg(1))))
+		return svn.NewError(svn.ErrAPRExist, fmt.Sprintf("Can't create directory '%s': File exists", flags.Arg(1)))
 	}
 	if err != nil {
 		return fmt.Errorf("export: %w", err)
@@ -309,7 +309,7 @@ func (cmd *command) buildMergeOptions(mf mergeFlags, rawArgs []string) (client.M
 		return client.MergeOptions{}, err
 	}
 	if mf.reintegrate && hasReintegrateConflict(mf) {
-		return client.MergeOptions{}, fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "--reintegrate requires a single source without ranges or conflicting options"))
+		return client.MergeOptions{}, svn.NewError(svn.ErrCLArgParsingError, "--reintegrate requires a single source without ranges or conflicting options")
 	}
 	depth := mf.depth
 	if depth == svn.DepthUnknown {
@@ -364,7 +364,7 @@ func (cmd *command) configureInteractiveMerge(options *client.MergeOptions, rawA
 
 func classifyMergeSources(args []string, ranges []svn.RevisionRange) (bool, error) {
 	if len(args) == 3 && len(ranges) > 0 {
-		return false, fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given"))
+		return false, svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")
 	}
 	if len(args) < 2 {
 		return false, nil
@@ -390,10 +390,10 @@ func validateTwoSourceMerge(args []string, ranges []svn.RevisionRange, two bool)
 		return nil
 	}
 	if isURL(args[0]) != isURL(args[1]) {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "Merge sources must both be either paths or URLs"))
+		return svn.NewError(svn.ErrCLArgParsingError, "Merge sources must both be either paths or URLs")
 	}
 	if len(ranges) > 0 {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "Cannot specify a revision range with two URLs"))
+		return svn.NewError(svn.ErrCLArgParsingError, "Cannot specify a revision range with two URLs")
 	}
 	if isURL(args[0]) {
 		return nil
@@ -410,7 +410,7 @@ func validateLocalMergeSources(sources []string) error {
 		switch r.Kind {
 		case svn.RevisionHead, svn.RevisionNumber, svn.RevisionDate:
 		case svn.RevisionUnspecified, svn.RevisionCommitted, svn.RevisionPrevious, svn.RevisionBase, svn.RevisionWorking:
-			return fmt.Errorf("%w", svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("Invalid merge source '%s'; a working copy path can only be used with a repository revision (a number, a date, or head)", src)))
+			return svn.NewError(svn.ErrClientBadRevision, fmt.Sprintf("Invalid merge source '%s'; a working copy path can only be used with a repository revision (a number, a date, or head)", src))
 		}
 	}
 	return nil
@@ -423,7 +423,7 @@ func checkExplicitMergeTarget(args []string) error {
 	}
 	p := args[last]
 	if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", p)))
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", p))
 	}
 	return nil
 }
@@ -536,7 +536,7 @@ func (cmd *command) changelist(ctx context.Context, args []string) error {
 		missing = missing || notFound
 	}
 	if missing {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrIllegalTarget, "Could not set changelists on all targets because some targets don't exist"))
+		return svn.NewError(svn.ErrIllegalTarget, "Could not set changelists on all targets because some targets don't exist")
 	}
 	return nil
 }
@@ -649,7 +649,7 @@ func (cmd *command) externalConflictTool(c *client.ConflictDescription, mode str
 		return nil, nil, false, svn.Wrap(svn.ErrExternalProgram, err.Error(), err)
 	}
 	if len(parts) == 0 {
-		return nil, nil, false, fmt.Errorf("%w", svn.NewError(svn.ErrExternalProgram, "No external conflict tool configured"))
+		return nil, nil, false, svn.NewError(svn.ErrExternalProgram, "No external conflict tool configured")
 	}
 	return parts, args, false, nil
 }

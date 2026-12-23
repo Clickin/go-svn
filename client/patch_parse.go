@@ -395,7 +395,7 @@ func synthesizeModeHunk(p *filePatch, name string) error {
 	}
 	if hs := p.hunks[name]; len(hs) > 0 {
 		if newSet != (hs[0].next != 0) {
-			return fmt.Errorf("%w", svn.NewError(svn.ErrInvalidInput, fmt.Sprintf("Invalid patch: specifies contradicting mode changes and %s changes (for '%s')", name, p.target())))
+			return svn.NewError(svn.ErrInvalidInput, fmt.Sprintf("Invalid patch: specifies contradicting mode changes and %s changes (for '%s')", name, p.target()))
 		}
 		return nil
 	}

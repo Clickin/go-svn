@@ -237,7 +237,7 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 		return err
 	}
 	if flags.NArg() == 0 {
-		return fmt.Errorf("blame requires at least one target")
+		return errors.New("blame requires at least one target")
 	}
 	start, end, err := parseRevisionRange(*revision)
 	if err != nil {

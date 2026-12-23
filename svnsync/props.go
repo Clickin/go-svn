@@ -2,12 +2,15 @@ package svnsync
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+var errInvalidUTF8PropValue = errors.New("invalid UTF-8 property value")
 
 // sync.c (1.15.0): normalize_string. Only svn:* properties are text.
 func (o *operation) normalize(v []byte, count *int) ([]byte, error) {
@@ -17,7 +20,7 @@ func (o *operation) normalize(v []byte, count *int) ([]byte, error) {
 	switch strings.ToUpper(o.SourcePropEncoding) {
 	case "", "UTF-8", "UTF8":
 		if !utf8.Valid(v) {
-			return nil, fmt.Errorf("invalid UTF-8 property value")
+			return nil, errInvalidUTF8PropValue
 		}
 	case "ISO-8859-1", "ISO-8859-3":
 		latin3 := strings.HasSuffix(o.SourcePropEncoding, "3")

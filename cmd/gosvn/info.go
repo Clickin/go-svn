@@ -229,7 +229,7 @@ func infoItem(i *client.Info, item string, human bool) (string, error) {
 
 func infoReposSize(i *client.Info, human bool) (string, error) {
 	if i.Size < 0 {
-		return "", fmt.Errorf("%w", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("can't show in-repository size of working copy file '%s'", displayPath(i.Path))))
+		return "", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("can't show in-repository size of working copy file '%s'", displayPath(i.Path)))
 	}
 	if i.Kind == svn.NodeFile {
 		return infoSize(i.Size, human), nil
@@ -275,7 +275,7 @@ func unknownInfoItemError(item string) error {
 			break
 		}
 	}
-	return fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, message))
+	return svn.NewError(svn.ErrCLArgParsingError, message)
 }
 
 func (cmd *command) cat(ctx context.Context, args []string) error {
@@ -309,7 +309,7 @@ func (cmd *command) cat(ctx context.Context, args []string) error {
 		if !cmd.global.quiet {
 			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %v\n", diagnosticName(), errorCode(catErr), catErr)
 		}
-		failure = fmt.Errorf("%w", svn.NewError(svn.ErrIllegalTarget, "Could not cat all targets because some targets "+reason))
+		failure = svn.NewError(svn.ErrIllegalTarget, "Could not cat all targets because some targets "+reason)
 	}
 	return failure
 }
@@ -373,7 +373,7 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 		}
 	}
 	if missing {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrIllegalTarget, "Could not list all targets because some targets don't exist"))
+		return svn.NewError(svn.ErrIllegalTarget, "Could not list all targets because some targets don't exist")
 	}
 	return nil
 }
@@ -410,13 +410,13 @@ func (cmd *command) parseListFlags(args []string) (listFlags, error) {
 
 func validateListFlags(opts listFlags) error {
 	if opts.incremental && !opts.xmlOutput {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "--incremental is only valid in --xml mode"))
+		return svn.NewError(svn.ErrCLArgParsingError, "--incremental is only valid in --xml mode")
 	}
 	if opts.xmlOutput && opts.verbose {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "--verbose is not valid in --xml mode"))
+		return svn.NewError(svn.ErrCLArgParsingError, "--verbose is not valid in --xml mode")
 	}
 	if opts.xmlOutput && opts.human {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrCLArgParsingError, "--human-readable is not valid in --xml mode"))
+		return svn.NewError(svn.ErrCLArgParsingError, "--human-readable is not valid in --xml mode")
 	}
 	return nil
 }

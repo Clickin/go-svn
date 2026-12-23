@@ -138,13 +138,13 @@ func (repository *Repository) BeginTxnForCommit(ctx context.Context, options Com
 	options.Properties = repository.commitProperties(options.Properties)
 	for name, value := range options.Properties {
 		if err := transaction.ChangeProperty(ctx, name, value); err != nil {
-			_ = transaction.Abort(ctx)
+			_ = transaction.Abort(context.WithoutCancel(ctx))
 			return nil, err
 		}
 	}
 	author := string(options.Properties["svn:author"])
 	if _, err := repository.RunHook(ctx, "start-commit", []string{repository.path, author, repository.capabilities, transaction.Name()}, nil); err != nil {
-		_ = transaction.Abort(ctx)
+		_ = transaction.Abort(context.WithoutCancel(ctx))
 		return nil, err
 	}
 	return transaction, nil
@@ -172,12 +172,12 @@ func (repository *Repository) GetCommitEditor(ctx context.Context, options Commi
 	base := transaction.BaseRevision()
 	root, err := transaction.Root(ctx)
 	if err != nil {
-		_ = transaction.Abort(ctx)
+		_ = transaction.Abort(context.WithoutCancel(ctx))
 		return nil, err
 	}
 	baseRoot, _, err := repository.Root(ctx, base)
 	if err != nil {
-		_ = transaction.Abort(ctx)
+		_ = transaction.Abort(context.WithoutCancel(ctx))
 		return nil, err
 	}
 	return &commitEditor{repository: repository, transaction: transaction, root: root, baseRoot: baseRoot, options: options, base: base, added: make(map[string]bool)}, nil
@@ -252,7 +252,7 @@ func stripTxnProperties(ctx context.Context, txn fs.Txn) (svn.Props, error) {
 
 func cleanupFailedCommit(ctx context.Context, txn fs.Txn, props svn.Props, commitErr error) {
 	if !errors.Is(commitErr, svn.ErrFSTxnOutOfDate) && !errors.Is(commitErr, svn.ErrFSRepBeingWritten) {
-		_ = txn.Abort(ctx)
+		_ = txn.Abort(context.WithoutCancel(ctx))
 		return
 	}
 	// libsvn_repos/fs-wrap.c:96-113: best-effort restoration on failed publication.
@@ -277,12 +277,12 @@ func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options
 	}
 	if _, err := repository.RunHook(ctx, "pre-commit", []string{repository.path, txn.Name()}, lockTokenContent(options.LockTokens)); err != nil {
 		// libsvn_fs_fs/transaction.c:1453-1495: abort purges by ID, including edits made while the hook ran.
-		_ = txn.Abort(ctx)
+		_ = txn.Abort(context.WithoutCancel(ctx))
 		return nil, err
 	}
 	props, err := stripTxnProperties(ctx, txn)
 	if err != nil {
-		_ = txn.Abort(ctx)
+		_ = txn.Abort(context.WithoutCancel(ctx))
 		return nil, err
 	}
 	commitCtx := ctx

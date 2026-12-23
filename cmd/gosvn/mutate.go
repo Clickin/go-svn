@@ -35,7 +35,7 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 		return err
 	}
 	if flags.NArg() < 1 || flags.NArg() > 2 {
-		return fmt.Errorf("checkout requires a URL and optional destination")
+		return errors.New("checkout requires a URL and optional destination")
 	}
 	source, peg, err := client.SplitPegTarget(flags.Arg(0))
 	if err != nil {
@@ -271,7 +271,7 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 		return cmd.relocateTargets(ctx, flags.Args(), *ignoreExternals)
 	}
 	if flags.NArg() < 1 || flags.NArg() > 2 {
-		return fmt.Errorf("switch requires a URL and optional working-copy path")
+		return errors.New("switch requires a URL and optional working-copy path")
 	}
 	target := "."
 	if flags.NArg() == 2 {
@@ -379,7 +379,7 @@ func (cmd *command) add(ctx context.Context, args []string) error {
 		return err
 	}
 	if flags.NArg() == 0 {
-		return fmt.Errorf("add requires a target")
+		return errors.New("add requires a target")
 	}
 	depth, err := svn.ParseDepth(*depthValue)
 	if err != nil {
@@ -419,7 +419,7 @@ func (cmd *command) delete(ctx context.Context, args []string) error {
 		return err
 	}
 	if flags.NArg() == 0 {
-		return fmt.Errorf("delete requires a target")
+		return errors.New("delete requires a target")
 	}
 	if allURLs(flags.Args()) {
 		logMessage, err := cmd.logMessage(ctx)
@@ -514,7 +514,7 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 		return err
 	}
 	if flags.NArg() == 0 {
-		return fmt.Errorf("mkdir requires a target")
+		return errors.New("mkdir requires a target")
 	}
 	if allURLs(flags.Args()) {
 		logMessage, err := cmd.logMessage(ctx)
@@ -555,7 +555,7 @@ func (cmd *command) revert(ctx context.Context, args []string) error {
 		return err
 	}
 	if flags.NArg() == 0 {
-		return fmt.Errorf("revert requires a target")
+		return errors.New("revert requires a target")
 	}
 	depth, err := svn.ParseDepth(*depthValue)
 	if err != nil {
@@ -585,7 +585,7 @@ func (cmd *command) resolve(ctx context.Context, args []string) error {
 		return svn.NewError(svn.ErrCLArgParsingError, "invalid 'accept' ARG")
 	}
 	if flags.NArg() == 0 {
-		return fmt.Errorf("resolve requires a target")
+		return errors.New("resolve requires a target")
 	}
 	choice, err := parseAccept(*acceptValue)
 	if err != nil {
@@ -726,7 +726,7 @@ func parseRevnum(value string) (svn.Revnum, error) {
 		return svn.InvalidRevnum, err
 	}
 	if revision.Kind != svn.RevisionNumber {
-		return svn.InvalidRevnum, fmt.Errorf("revision must be numeric or HEAD")
+		return svn.InvalidRevnum, errors.New("revision must be numeric or HEAD")
 	}
 	return revision.Number, nil
 }
@@ -761,7 +761,7 @@ func (cmd *command) repositoryTargets(ctx context.Context, values []string) (str
 			return "", nil, svn.InvalidRevnum, err
 		}
 		if root != "" && root != itemRoot {
-			return "", nil, svn.InvalidRevnum, fmt.Errorf("targets are in different repositories")
+			return "", nil, svn.InvalidRevnum, errors.New("targets are in different repositories")
 		}
 		root, revision = itemRoot, itemRevision
 		paths = append(paths, itemPath)
@@ -810,14 +810,14 @@ func (cmd *command) logMessage(ctx context.Context) (string, error) {
 	}
 	editor := firstNonempty(cmd.global.editor, os.Getenv("SVN_EDITOR"), os.Getenv("VISUAL"), os.Getenv("EDITOR"))
 	if strings.TrimSpace(editor) == "" {
-		return "", fmt.Errorf("no editor configured; use --message or --file")
+		return "", errors.New("no editor configured; use --message or --file")
 	}
 	contents, err := cmd.editValue(ctx, editor, "svn-commit.tmp", nil)
 	if err != nil {
 		return "", svn.NewError(svn.ErrExternalProgram, fmt.Sprintf("Commit failed (details follow): %v", err))
 	}
 	if strings.TrimSpace(string(contents)) == "" {
-		return "", fmt.Errorf("empty log message")
+		return "", errors.New("empty log message")
 	}
 	return cmd.normalizedText(string(contents), "log message")
 }

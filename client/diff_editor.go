@@ -147,7 +147,7 @@ func driveRepositoryDiff(ctx context.Context, a, b *resolvedTarget, out io.Write
 		return err
 	}
 	if err := report.SetPath(ctx, "", a.revision, svn.DepthInfinity, false, ""); err != nil {
-		_ = report.AbortReport(ctx)
+		_ = report.AbortReport(context.WithoutCancel(ctx))
 		return err
 	}
 	if err := report.FinishReport(ctx); err != nil {
