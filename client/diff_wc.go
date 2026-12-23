@@ -295,6 +295,9 @@ func (e *diffEditor) unreported(name string, s *wc.Status) bool {
 func (e *diffEditor) replacedNode(ctx context.Context, name string) error {
 	w := e.wc
 	s, base := w.pending[name], w.replaced[name]
+	if s == nil || base == nil {
+		return nil
+	}
 	if s.Kind == svn.NodeDir && s.NodeStatus != wc.StatusDeleted && s.PropertyStatus == wc.StatusNormal && !e.replacesTree(name) {
 		delete(w.pending, name) // svn ignores the properties of the copy source
 		return nil
@@ -326,12 +329,15 @@ func (e *diffEditor) replacedNode(ctx context.Context, name string) error {
 
 // replacesTree reports whether name is deleted and added instead of modified.
 func (e *diffEditor) replacesTree(name string) bool {
-	base := e.wc.replaced[name]
-	return base != nil && !e.options.baseOnly && (e.options.ancestry() || base.Kind != e.wc.pending[name].Kind)
+	base, pending := e.wc.replaced[name], e.wc.pending[name]
+	return base != nil && pending != nil && !e.options.baseOnly && (e.options.ancestry() || base.Kind != pending.Kind)
 }
 
 // deleteReplaced reports the deletion of a replaced tree before its addition.
 func (e *diffEditor) deleteReplaced(ctx context.Context, name string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	w := e.wc
 	for _, child := range w.children[name] {
 		if err := e.deleteReplaced(ctx, child); err != nil {

@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
 	"slices"
@@ -79,9 +80,10 @@ func (client *Client) findAutomaticMerge(ctx context.Context, source, target str
 		return s, svn.ErrClientUnrelatedResources
 	}
 	s.sourceURL, s.targetURL = a.url, b.url
-	for name, ranges := range sourceHistory {
-		if rangesCover(ranges, s.Ancestor, true) {
+	for _, name := range slices.Sorted(maps.Keys(sourceHistory)) {
+		if rangesCover(sourceHistory[name], s.Ancestor, true) {
 			s.AncestorPath = strings.TrimPrefix(name, "/")
+			break
 		}
 	}
 	s.SourcePath, _ = svnpath.URISkipAncestor(a.repositoryRoot, a.url)

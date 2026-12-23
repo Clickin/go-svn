@@ -966,6 +966,9 @@ func (client *Client) PropGet(ctx context.Context, targetValue, name string, opt
 
 // ResolveRevision resolves a repository revision without tracing node history.
 func (client *Client) ResolveRevision(ctx context.Context, value string, rev svn.Revision) (svn.Revnum, error) {
+	if err := ctx.Err(); err != nil {
+		return svn.InvalidRevnum, err
+	}
 	if rev.Kind == svn.RevisionNumber {
 		return rev.Number, nil // the target need not exist at HEAD
 	}
