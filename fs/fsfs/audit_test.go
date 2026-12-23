@@ -121,7 +121,9 @@ func TestLogicalIndexesForEveryFixtureRevision(t *testing.T) {
 				if err != nil {
 					t.Fatalf("r%d: %v", revision, err)
 				}
-				testutil.Close(t, file.reader)
+				if closeErr := file.close(); closeErr != nil {
+					t.Fatalf("r%d close: %v", revision, closeErr)
+				}
 				if len(file.index.revisions[revision-file.first]) == 0 {
 					t.Fatalf("r%d has no logical items", revision)
 				}

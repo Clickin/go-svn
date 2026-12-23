@@ -281,7 +281,7 @@ func (root *Root) readChangedPaths(ctx context.Context) (map[string]fsapi.PathCh
 	if err != nil {
 		return nil, err
 	}
-	defer file.reader.Close()
+	defer func() { _ = file.close() }()
 	if root.filesystem.format.Addressing == AddressingLogical {
 		offset, err := file.itemOffset(ctx, root.revision, 1)
 		if err != nil {
@@ -749,7 +749,7 @@ func (filesystem *FS) readNode(ctx context.Context, id ID) (NodeRevision, error)
 	if err != nil {
 		return NodeRevision{}, err
 	}
-	defer file.reader.Close()
+	defer func() { _ = file.close() }()
 	offset, err := file.itemOffset(ctx, id.Revision, id.Item)
 	if err != nil {
 		return NodeRevision{}, err

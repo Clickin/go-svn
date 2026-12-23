@@ -111,7 +111,7 @@ func TestCommitConfiguredPages(t *testing.T) {
 	txnOK(t, f.Verify(ctx, 0, 1))
 	file, err := f.openRevision(ctx, 1)
 	txnOK(t, err)
-	defer file.reader.Close()
+	defer func() { _ = file.close() }()
 	pages := file.index.revisions[0]
 	if len(pages) < 2 || file.index.pageSize != 4 {
 		t.Fatal(pages)

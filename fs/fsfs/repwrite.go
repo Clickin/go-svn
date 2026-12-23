@@ -261,7 +261,7 @@ func (t *Transaction) fileContents(ctx context.Context, node *txnNode, w io.Writ
 	if err != nil {
 		return fmt.Errorf("open protorev for reading: %w", err)
 	}
-	h, err := headerAt(f, node.offset, t.protoSize, node.text)
+	h, err := headerAt(f, f.Close, node.offset, t.protoSize, node.text)
 	if err != nil {
 		return err
 	}

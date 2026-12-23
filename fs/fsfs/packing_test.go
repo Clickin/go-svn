@@ -52,7 +52,7 @@ func TestExternalPack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer before.reader.Close()
+	defer func() { _ = before.close() }()
 	pack, packErr := testutil.SVNCommand(t.Context(), "svnadmin", "pack", f.path)
 	if packErr != nil {
 		t.Fatal(packErr)

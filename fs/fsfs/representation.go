@@ -116,25 +116,24 @@ func (filesystem *FS) readRepresentation(ctx context.Context, representation *Re
 	if err != nil {
 		return representationHeader{}, err
 	}
-	reader := file.reader
 	offset, err := file.itemOffset(ctx, representation.Revision, representation.Item)
 	if err != nil {
-		_ = reader.Close()
+		_ = file.close()
 		return representationHeader{}, err
 	}
 	end := file.end
 	if file.index != nil {
 		end = file.index.footer.l2pOffset
 		if h, ok, deltaErr := filesystem.tryReadCachedDelta(ctx, file, offset, end, representation); deltaErr != nil {
-			_ = reader.Close()
+			_ = file.close()
 			return representationHeader{}, deltaErr
 		} else if ok {
-			_ = reader.Close()
+			_ = file.close()
 			filesystem.recordRepBase(representation, h.base)
 			return h, nil
 		}
 	}
-	h, err := headerAt(reader, offset, end, representation)
+	h, err := headerAt(file.reader, file.close, offset, end, representation)
 	if err == nil {
 		filesystem.recordRepBase(representation, h.base)
 	}
@@ -198,9 +197,9 @@ func cachedDelta(raw []byte, n int) (representationHeader, bool) {
 	return h, true
 }
 
-func headerAt(reader *os.File, offset, size int64, representation *Representation) (representationHeader, error) {
+func headerAt(reader *os.File, closeFn func() error, offset, size int64, representation *Representation) (representationHeader, error) {
 	if offset < 0 || offset >= size {
-		_ = reader.Close()
+		_ = closeFn()
 		return representationHeader{}, corruptIndex("representation offset is outside revision file")
 	}
 	section := io.NewSectionReader(reader, offset, size-offset)
@@ -216,25 +215,25 @@ func headerAt(reader *os.File, offset, size int64, representation *Representatio
 	}
 	if err != nil {
 		releaseRepBufReader(buffered)
-		_ = reader.Close()
+		_ = closeFn()
 		return representationHeader{}, corruptIndex("representation header is incomplete")
 	}
 	if representation.Length < 0 || offset+int64(len(line)) > size || representation.Length > size-offset-int64(len(line)) {
 		releaseRepBufReader(buffered)
-		_ = reader.Close()
+		_ = closeFn()
 		return representationHeader{}, corruptIndex("representation data is truncated")
 	}
 	parsed, err := parseRepresentationHeader(bytes.TrimSuffix(line, []byte("\n")))
 	if err != nil {
 		releaseRepBufReader(buffered)
-		_ = reader.Close()
+		_ = closeFn()
 		return representationHeader{}, err
 	}
 	payload := &io.LimitedReader{R: buffered, N: representation.Length}
 	parsed.data = payload
 	parsed.close = sync.OnceValue(func() error {
 		releaseRepBufReader(buffered)
-		return reader.Close()
+		return closeFn()
 	})
 	parsed.finish = func() error {
 		if payload.N != 0 {

@@ -31,6 +31,8 @@ type FS struct {
 	uuid           string
 	instanceID     string
 	repCacheDriver string
+	revFiles       *revFileCache
+	revFileCleanup runtime.Cleanup
 	*Cache
 	cachePrefix string
 }

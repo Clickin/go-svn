@@ -164,7 +164,7 @@ func TestCheckoutReusesIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.reader.Close()
+	defer func() { _ = file.close() }()
 	if _, err := file.itemOffset(t.Context(), 1, 2); err != nil {
 		t.Fatal(err)
 	}

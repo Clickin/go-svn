@@ -105,10 +105,14 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 	return nil
 }
 
-// Close releases the filesystem's lazy representation cache.
+// Close releases the filesystem's open revision file cache and lazy representation cache.
 func (fs *FS) Close() error {
 	fs.cacheMu.Lock()
 	defer fs.cacheMu.Unlock()
+	if fs.revFiles != nil {
+		fs.revFileCleanup.Stop()
+		fs.revFiles.closeAll()
+	}
 	return fs.closeRepCache()
 }
 
@@ -284,7 +288,7 @@ func (t *Transaction) repReader(ctx context.Context, c repCandidate) (io.Reader,
 		if errOpen != nil {
 			return nil, nil, fmt.Errorf("open protorev for comparison: %w", errOpen)
 		}
-		h, err = headerAt(f, c.offset, c.end, c.rep)
+		h, err = headerAt(f, f.Close, c.offset, c.end, c.rep)
 	}
 	if err != nil {
 		return nil, nil, err

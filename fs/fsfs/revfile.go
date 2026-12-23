@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,134 @@ import (
 
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+const maxCachedRevFiles = 16
+
+type cachedRevFile struct {
+	key    string
+	file   *os.File
+	info   os.FileInfo
+	size   int64
+	first  svn.Revnum
+	count  int64
+	index  *l2pHeader
+	refs   int
+	closed bool
+}
+
+// revFileCache holds up to maxCachedRevFiles open immutable revision/pack file
+// descriptors per *FS so repeated ReadAt/SectionReader lookups avoid thousands
+// of redundant os.Open/fstat/Close syscalls. Reference counts keep evicted or
+// Close()-invalidated descriptors valid until all active readers release them.
+type revFileCache struct {
+	mu      sync.Mutex
+	entries []*cachedRevFile // MRU at index 0
+}
+
+func revFileMatchesDisk(entry *cachedRevFile, diskInfo os.FileInfo, statErr error) bool {
+	return statErr == nil && os.SameFile(entry.info, diskInfo) &&
+		entry.size == diskInfo.Size() && entry.info.ModTime().Equal(diskInfo.ModTime())
+}
+
+func (c *revFileCache) get(key string) *cachedRevFile {
+	diskInfo, statErr := os.Stat(key)
+	var stale *os.File
+	c.mu.Lock()
+	for i, e := range c.entries {
+		if e.key != key {
+			continue
+		}
+		if !revFileMatchesDisk(e, diskInfo, statErr) {
+			copy(c.entries[i:], c.entries[i+1:])
+			c.entries[len(c.entries)-1] = nil
+			c.entries = c.entries[:len(c.entries)-1]
+			e.closed = true
+			if e.refs == 0 {
+				stale = e.file
+			}
+			break
+		}
+		if i > 0 {
+			copy(c.entries[1:i+1], c.entries[:i])
+			c.entries[0] = e
+		}
+		e.refs++
+		c.mu.Unlock()
+		return e
+	}
+	c.mu.Unlock()
+	if stale != nil {
+		_ = stale.Close()
+	}
+	return nil
+}
+
+func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
+	var evict *os.File
+	c.mu.Lock()
+	for i, existing := range c.entries {
+		if existing.key == entry.key {
+			if i > 0 {
+				copy(c.entries[1:i+1], c.entries[:i])
+				c.entries[0] = existing
+			}
+			existing.refs++
+			c.mu.Unlock()
+			_ = entry.file.Close()
+			return existing
+		}
+	}
+	entry.refs = 1
+	c.entries = append(c.entries, nil)
+	copy(c.entries[1:], c.entries[:len(c.entries)-1])
+	c.entries[0] = entry
+	if len(c.entries) > maxCachedRevFiles {
+		victim := c.entries[len(c.entries)-1]
+		c.entries[len(c.entries)-1] = nil
+		c.entries = c.entries[:len(c.entries)-1]
+		victim.closed = true
+		if victim.refs == 0 {
+			evict = victim.file
+		}
+	}
+	c.mu.Unlock()
+	if evict != nil {
+		_ = evict.Close()
+	}
+	return entry
+}
+
+func (c *revFileCache) release(entry *cachedRevFile) error {
+	var toClose *os.File
+	c.mu.Lock()
+	entry.refs--
+	if entry.closed && entry.refs == 0 {
+		toClose = entry.file
+	}
+	c.mu.Unlock()
+	if toClose != nil {
+		if err := toClose.Close(); err != nil {
+			return fmt.Errorf("close evicted revision file: %w", err)
+		}
+	}
+	return nil
+}
+
+func (c *revFileCache) closeAll() {
+	var toClose []*os.File
+	c.mu.Lock()
+	for _, e := range c.entries {
+		e.closed = true
+		if e.refs == 0 {
+			toClose = append(toClose, e.file)
+		}
+	}
+	c.entries = nil
+	c.mu.Unlock()
+	for _, f := range toClose {
+		_ = f.Close()
+	}
+}
 
 type revisionFile struct {
 	reader    *os.File
@@ -32,6 +161,22 @@ type revisionFile struct {
 	pages     *readCache[pageKey, []int64]
 	blocks    *readCache[pageKey, []byte]
 	blockSize int64
+	pool      *revFileCache
+	cached    *cachedRevFile
+}
+
+func (file *revisionFile) close() error {
+	if file.pool != nil && file.cached != nil {
+		cached := file.cached
+		file.cached = nil
+		return file.pool.release(cached)
+	}
+	if file.reader != nil {
+		if err := file.reader.Close(); err != nil {
+			return fmt.Errorf("close revision file: %w", err)
+		}
+	}
+	return nil
 }
 
 type logicalFooter struct {
@@ -99,21 +244,90 @@ func (file *revisionFile) recordData(ctx context.Context, offset int64) ([]byte,
 	return nil, corruptIndex("node-revision record is too large or incomplete")
 }
 
+func (filesystem *FS) ensureRevFileCache() *revFileCache {
+	filesystem.cacheMu.Lock()
+	defer filesystem.cacheMu.Unlock()
+	if filesystem.revFiles == nil {
+		pool := &revFileCache{}
+		filesystem.revFiles = pool
+		filesystem.revFileCleanup = runtime.AddCleanup(filesystem, func(c *revFileCache) {
+			c.closeAll()
+		}, pool)
+	}
+	return filesystem.revFiles
+}
+
+func (filesystem *FS) cachedRevisionFile(ctx context.Context, pool *revFileCache, revision svn.Revnum) *revisionFile {
+	path, start, end, err := filesystem.revisionPath(ctx, revision)
+	if err != nil {
+		return nil
+	}
+	entry := pool.get(path)
+	if entry == nil {
+		return nil
+	}
+	if end == 0 {
+		end = entry.size
+	}
+	file := &revisionFile{
+		reader: entry.file,
+		size:   entry.size,
+		start:  start,
+		end:    end,
+		first:  entry.first,
+		count:  entry.count,
+		index:  entry.index,
+		pages:  &filesystem.pages,
+		pool:   pool,
+		cached: entry,
+	}
+	filesystem.attachBlockCache(file)
+	return file
+}
+
+func (filesystem *FS) attachBlockCache(file *revisionFile) {
+	if filesystem.format.Addressing != AddressingLogical {
+		return
+	}
+	if size := filesystem.config.BlockSize; size > 0 && size <= int64(filesystem.blocks.budget)-cachedSliceEntryOverhead {
+		file.blocks = &filesystem.blocks
+		file.blockSize = size
+	}
+}
+
 func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*revisionFile, error) {
+	if revision < 0 {
+		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("revision %d", revision))
+	}
+	pool := filesystem.ensureRevFileCache()
+	if cached := filesystem.cachedRevisionFile(ctx, pool, revision); cached != nil {
+		return cached, nil
+	}
 	file, info, err := filesystem.openRevisionData(ctx, revision)
 	if err != nil {
 		return nil, err
 	}
 	if filesystem.format.Addressing == AddressingLogical {
-		if size := filesystem.config.BlockSize; size > 0 && size <= int64(filesystem.blocks.budget)-cachedSliceEntryOverhead {
-			file.blocks = &filesystem.blocks
-			file.blockSize = size
-		}
+		filesystem.attachBlockCache(file)
 		if err := filesystem.readIndex(ctx, file, file.reader.Name(), info); err != nil {
 			_ = file.reader.Close()
 			return nil, err
 		}
 	}
+	entry := pool.put(&cachedRevFile{
+		key:   file.reader.Name(),
+		file:  file.reader,
+		info:  info,
+		size:  file.size,
+		first: file.first,
+		count: file.count,
+		index: file.index,
+	})
+	file.reader = entry.file
+	file.size = entry.size
+	file.index = entry.index
+	file.pool = pool
+	file.cached = entry
 	return file, nil
 }
 
