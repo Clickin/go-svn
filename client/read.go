@@ -135,6 +135,9 @@ func (run *statusRun) withExternals(ctx context.Context) error {
 		return fmt.Errorf("resolve status target: %w", err)
 	}
 	for _, ext := range externals {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if ext.Kind != svn.NodeDir {
 			continue
 		}

@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -180,7 +181,7 @@ func driveMucc(ctx context.Context, editor delta.Editor, base svn.Revnum, groupe
 		err = directory.Close(ctx)
 	}
 	if err != nil {
-		_ = editor.AbortEdit(context.WithoutCancel(ctx))
+		_ = editcleanup.Abort(ctx, editor)
 		return err
 	}
 	return editor.CloseEdit(ctx)

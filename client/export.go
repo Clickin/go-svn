@@ -75,6 +75,8 @@ func (client *Client) Export(ctx context.Context, source, destination string, op
 	return target.revision, nil
 }
 
+const exportDirMode os.FileMode = 0o755
+
 func (client *Client) exportTargetFile(ctx context.Context, target *resolvedTarget, destination string, options ExportOptions) error {
 	u, err := url.Parse(target.url)
 	if err != nil {
@@ -82,7 +84,7 @@ func (client *Client) exportTargetFile(ctx context.Context, target *resolvedTarg
 	}
 	destination = exportFileDestination(destination, path.Base(u.Path))
 	parentDir := filepath.Dir(destination)
-	if mkdirErr := os.MkdirAll(parentDir, 0o755); mkdirErr != nil { //nolint:gosec // exported working directory respects user umask
+	if mkdirErr := os.MkdirAll(parentDir, exportDirMode); mkdirErr != nil {
 		return fmt.Errorf("create export parent directory: %w", mkdirErr)
 	}
 	exportRoot, err := os.OpenRoot(parentDir)

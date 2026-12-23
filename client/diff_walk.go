@@ -202,7 +202,7 @@ func (w *diffWalker) children(ctx context.Context, name string, l, r []svn.Diren
 		} else {
 			key = r[0].Path
 		}
-		if !filepath.IsLocal(key) || key == "." || strings.ContainsAny(key, "/\\") || strings.EqualFold(key, ".svn") {
+		if !safeEntryName(key) {
 			return svn.ErrBadFilename
 		}
 		before, after := takeEntry(&l, key), takeEntry(&r, key)

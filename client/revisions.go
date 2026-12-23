@@ -92,6 +92,9 @@ func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []stri
 func (client *Client) commonRoot(ctx context.Context, targets []string) (string, error) {
 	root := ""
 	for _, t := range targets {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		info, err := client.Info(ctx, t, InfoOptions{})
 		if err != nil {
 			return "", err
@@ -352,6 +355,9 @@ func (client *Client) walkWorkingInfo(ctx context.Context, base string, depth sv
 
 // walkExternalInfo visits the external at local if it lies below base and is checked out.
 func (client *Client) walkExternalInfo(ctx context.Context, base, local string, visit func(*Info) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if rel, err := filepath.Rel(base, local); err != nil || !filepath.IsLocal(rel) || rel == "." {
 		return nil //nolint:nilerr // an external without a relative path is not below base
 	}

@@ -36,20 +36,30 @@ func writeBinaryPatch(ctx context.Context, w io.Writer, old, next []byte) error 
 	return nil
 }
 
+const (
+	// Git binary patch base85 framing: 52 raw bytes per line -> 1 length byte +
+	// 13*5 base85 characters + 1 newline = 67 bytes max.
+	base85LineBytes  = 52
+	base85WordBytes  = 4
+	base85WordChars  = 5
+	base85Radix      = 85
+	base85MaxLineLen = 1 + (base85LineBytes/base85WordBytes)*base85WordChars + 1
+)
+
 func writeBase85Lines(w io.Writer, data []byte) error {
-	var line [67]byte
-	for part := range slices.Chunk(data, 52) {
+	var line [base85MaxLineLen]byte
+	for part := range slices.Chunk(data, base85LineBytes) {
 		line[0] = lengths[len(part)]
 		end := 1
-		for word := range slices.Chunk(part, 4) {
-			var padded [4]byte
+		for word := range slices.Chunk(part, base85WordBytes) {
+			var padded [base85WordBytes]byte
 			copy(padded[:], word)
 			v := binary.BigEndian.Uint32(padded[:])
-			for j := 4; j >= 0; j-- {
-				line[end+j] = alphabet[v%85]
-				v /= 85
+			for j := base85WordChars - 1; j >= 0; j-- {
+				line[end+j] = alphabet[v%base85Radix]
+				v /= base85Radix
 			}
-			end += 5
+			end += base85WordChars
 		}
 		line[end] = '\n'
 		if _, err := w.Write(line[:end+1]); err != nil {

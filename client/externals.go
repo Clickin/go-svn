@@ -35,6 +35,9 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 	}
 	var failed error
 	for _, external := range externals {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		below, belowErr := externalDefinedBelow(database, target, external)
 		if belowErr != nil {
 			return belowErr
