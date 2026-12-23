@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -21,7 +22,7 @@ func (cmd *command) patch(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse patch flags: %w", err)
 	}
 	if flags.NArg() < 1 || flags.NArg() > 2 {
-		return fmt.Errorf("patch requires a patch file and optional working copy directory")
+		return errors.New("patch requires a patch file and optional working copy directory")
 	}
 	for _, arg := range flags.Args() {
 		if isURL(arg) || strings.HasPrefix(arg, "^/") {
