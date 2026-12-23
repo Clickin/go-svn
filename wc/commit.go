@@ -13,7 +13,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
@@ -1128,37 +1130,117 @@ func (database *Database) recordPristineRowOn(ctx context.Context, exec sqlExece
 	return sqlError("record pristine", err)
 }
 
+func collectInlineCommitNodes(nodes map[string]*commitNode) []*commitNode {
+	inlineNodes := make([]*commitNode, 0, len(nodes))
+	for _, node := range nodes {
+		if !needsCommittedPristine(node) {
+			continue
+		}
+		if (node.info.Checksum == nil || node.status.TextStatus == StatusModified) && node.workingInline {
+			inlineNodes = append(inlineNodes, node)
+		}
+	}
+	return inlineNodes
+}
+
+func needsCommittedPristine(node *commitNode) bool {
+	return (node.info.Kind == svn.NodeFile || node.info.Kind == svn.NodeSymlink) && node.status.NodeStatus != StatusDeleted
+}
+
 func (database *Database) installCommittedPristines(ctx context.Context, exec sqlExecer, nodes map[string]*commitNode) (map[string]svn.Checksum, error) {
+	if err := database.writeInlinePristinesParallel(ctx, collectInlineCommitNodes(nodes)); err != nil {
+		return nil, err
+	}
 	checksums := make(map[string]svn.Checksum, len(nodes))
 	for _, node := range nodes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		switch {
-		case node.info.Kind != svn.NodeFile && node.info.Kind != svn.NodeSymlink || node.status.NodeStatus == StatusDeleted:
+		if !needsCommittedPristine(node) {
 			continue
-		case node.info.Checksum != nil && node.status.TextStatus != StatusModified:
-			// A property-only commit sends no text, even if translation rules changed.
-			checksums[node.path] = *node.info.Checksum
-		case node.workingInline:
-			if err := database.installPristineInlineOn(ctx, exec, node.workingBytes, node.workingSHA1, node.workingMD5); err != nil {
-				return nil, err
-			}
-			checksums[node.info.RelativePath] = node.workingSHA1
-		case node.stagedPath != "":
-			if err := database.installPristineOn(ctx, exec, node.stagedPath, node.workingSHA1, node.workingMD5, node.workingSize, true); err != nil {
-				return nil, err
-			}
-			checksums[node.info.RelativePath] = node.workingSHA1
-		default:
-			sum, err := database.installPristineBytesOn(ctx, exec, nil)
-			if err != nil {
-				return nil, err
-			}
-			checksums[node.info.RelativePath] = sum
+		}
+		if err := database.recordCommittedPristine(ctx, exec, node, checksums); err != nil {
+			return nil, err
 		}
 	}
 	return checksums, nil
+}
+
+func (database *Database) recordCommittedPristine(ctx context.Context, exec sqlExecer, node *commitNode, checksums map[string]svn.Checksum) error {
+	switch {
+	case node.info.Checksum != nil && node.status.TextStatus != StatusModified:
+		// A property-only commit sends no text, even if translation rules changed.
+		checksums[node.path] = *node.info.Checksum
+	case node.workingInline:
+		if err := database.recordPristineRowOn(ctx, exec, node.workingSHA1, node.workingMD5, int64(len(node.workingBytes))); err != nil {
+			return err
+		}
+		checksums[node.info.RelativePath] = node.workingSHA1
+	case node.stagedPath != "":
+		if err := database.installPristineOn(ctx, exec, node.stagedPath, node.workingSHA1, node.workingMD5, node.workingSize, true); err != nil {
+			return err
+		}
+		checksums[node.info.RelativePath] = node.workingSHA1
+	default:
+		sum, err := database.installPristineBytesOn(ctx, exec, nil)
+		if err != nil {
+			return err
+		}
+		checksums[node.info.RelativePath] = sum
+	}
+	return nil
+}
+
+func (database *Database) writeInlinePristinesParallel(ctx context.Context, nodes []*commitNode) error {
+	workers := min(runtime.GOMAXPROCS(0), 8, len(nodes))
+	if workers <= 1 {
+		return database.writeInlinePristinesSequential(ctx, nodes)
+	}
+	errs := make([]error, len(nodes))
+	jobs := make(chan int, len(nodes))
+	for i := range nodes {
+		jobs <- i
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				errs[idx] = database.writePristineFileInline(nodes[idx].workingSHA1, nodes[idx].workingBytes)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return firstError(errs)
+}
+
+func (database *Database) writeInlinePristinesSequential(ctx context.Context, nodes []*commitNode) error {
+	for _, node := range nodes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := database.writePristineFileInline(node.workingSHA1, node.workingBytes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func firstError(errs []error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (database *Database) finalizeDeletion(ctx context.Context, transaction *sql.Tx, node *commitNode, nodes map[string]*commitNode, revision svn.Revnum) error {

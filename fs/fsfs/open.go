@@ -26,6 +26,7 @@ type FS struct {
 	minUnpackedRev atomic.Int64
 	cacheMu        sync.Mutex
 	cache          *sql.DB
+	cacheLookup    *sql.Stmt
 	cacheCleanup   runtime.Cleanup
 	uuidMu         sync.RWMutex
 	uuid           string

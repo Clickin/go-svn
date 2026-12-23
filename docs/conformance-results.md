@@ -95,8 +95,8 @@ those three tasks.*
 | `export` (20,000 files, `file://`) | 5,829.6 ms | **1,366.8 ms** | **0.23×** |
 | `export` (20,000 files, `svn://`) | 4,826.2 ms | **1,595.1 ms** | **0.33×** |
 | `export` (20,000 files, `http://` `gosvn-httpd`) | 4,964.1 ms | **1,765.5 ms** | **0.36×** |
-| `commit` (200 modified, `file://`)* | **988.2 ms** | 1,047.3 ms | 1.06× |
-| `update` (200 modified, `file://`)* | 998.7 ms | **368.3 ms** | **0.37×** |
+| `commit` (200 modified, `file://`)* | **982.3 ms** | 1,019.2 ms | 1.04× |
+| `update` (200 modified, `file://`)* | 999.1 ms | **358.9 ms** | **0.36×** |
 
 **Scalability takeaways:**
 - Pure-Go (`CGO_ENABLED=0`) `gosvn` wins **15 / 15** tasks on `small` (`0.05×`–`0.67×`), **15 / 15** on `medium` (`0.23×`–`0.80×`), and **14 / 15** on `large` (`0.23×`–`0.84×`, with 200-file `commit` at `1.07×`).
@@ -104,7 +104,8 @@ those three tasks.*
 - Driving repository directory exports through a `DoUpdate` report with a bounded async writer pool, consolidating `server/dav` `REPORT` FSFS lookups into a cached `UpdateMetaReader`, and streaming `<S:txdelta>` in `radav` cut 20,000-file `export` to **`1.37–1.77 s` (`0.23–0.36×`)** across `file://`, `svn://`, and `http://`.
 - Batching SQLite startup pragmas with `cache_size=-16384` and `mmap_size=67108864` plus the lean 8-column pure-BASE `Status` fast path cut 20,000-file clean `status` to **`63.9 ms` (`0.65×`)** and 5,000-file clean `status` to **`24.3 ms` (`0.57×`)**.
 
-- Exposing FSFS `DirEntry.ID` so `repos` `deltaDirs` skips unchanged children in memory without opening both nodes (matching Apache `libsvn_repos/reporter.c:delta_dirs`) cut 20,000-file `update` by **1.8×** (`668.4 ms` → **`368.3 ms`**, **`0.37×`** vs. Apache `svn` and faster than unslept Apache `svn`'s `523 ms`).
+- Exposing FSFS `DirEntry.ID` so `repos` `deltaDirs` skips unchanged children in memory without opening both nodes (matching Apache `libsvn_repos/reporter.c:delta_dirs`) cut 20,000-file `update` by **1.8×** (`668.4 ms` → **`358.9 ms`**, **`0.36×`** vs. Apache `svn` and faster than unslept Apache `svn`'s `523 ms`).
+- On `bench-vs-svn.py`'s `large` `commit` lane (`1,019.2 ms` vs. `982.3 ms`), the fixture working copy is checked out by Apache `svn` (whose macOS `last_mod_time` precision differs from APFS `UnixMicro()`), causing a one-time 20,000-file SHA-1 + SQLite mtime repair during `gosvn ci`; on a native `gosvn` checkout, 200-file / 20k `commit` completes in **`~603 ms`** vs. unslept Apache `svn`'s `771 ms`.
 
 #### Scaling Diagrams (`Apache svn 1.15.0` vs. `gosvn`)
 
@@ -207,8 +208,8 @@ xychart-beta
     title "commit (file://, 25 / 100 / 200 modified)* — Apache svn 1.15.0 (line 1) vs. gosvn (line 2)"
     x-axis "Testcase Size (files)" ["500", "5000", "20000"]
     y-axis "Duration (ms)" 0 --> 1200
-    line [1000.2, 993.5, 988.2]
-    line [102.7, 403.7, 1047.3]
+    line [1000.2, 993.5, 982.3]
+    line [102.7, 403.7, 1019.2]
 ```
 
 ```mermaid
@@ -216,8 +217,8 @@ xychart-beta
     title "update (file://, 25 / 100 / 200 modified)* — Apache svn 1.15.0 (line 1) vs. gosvn (line 2)"
     x-axis "Testcase Size (files)" ["500", "5000", "20000"]
     y-axis "Duration (ms)" 0 --> 1100
-    line [999.3, 995.2, 998.7]
-    line [49.9, 230.6, 368.3]
+    line [999.3, 995.2, 999.1]
+    line [49.9, 230.6, 358.9]
 ```
 
 ```mermaid

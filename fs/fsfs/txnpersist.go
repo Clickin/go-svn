@@ -241,14 +241,53 @@ func (t *Transaction) appendIndexes(e p2lEntry) error {
 	put(p2l[16:], e.kind)
 	put(p2l[24:], uint64(e.checksum))
 	put(p2l[40:], uint64(e.item))
-	if err := appendFile(t.path("index.l2p"), l2p[:]); err != nil {
+	if err := t.appendTxnFile(&t.l2pFile, "index.l2p", l2p[:]); err != nil {
 		return err
 	}
-	if err := appendFile(t.path("index.p2l"), p2l[:]); err != nil {
+	if err := t.appendTxnFile(&t.p2lFile, "index.p2l", p2l[:]); err != nil {
 		return err
 	}
-	if err := os.WriteFile(t.path("itemidx"), []byte(strconv.FormatInt(e.item+1, 10)), 0o666); err != nil { //nolint:gosec // repository-internal txn itemidx respecting umask
+	return t.writeItemIdx(e.item + 1)
+}
+
+func (t *Transaction) appendTxnFile(slot **os.File, name string, data []byte) error {
+	if runtime.GOOS == "windows" {
+		return appendFile(t.path(name), data)
+	}
+	if *slot == nil {
+		f, err := os.OpenFile(t.path(name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, txnFileMode)
+		if err != nil {
+			return fmt.Errorf("open txn %s: %w", name, err)
+		}
+		*slot = f
+	}
+	if _, err := (*slot).Write(data); err != nil {
+		return fmt.Errorf("append txn %s: %w", name, err)
+	}
+	return nil
+}
+
+func (t *Transaction) writeItemIdx(next int64) error {
+	var buf [24]byte
+	data := strconv.AppendInt(buf[:0], next, 10)
+	if runtime.GOOS == "windows" {
+		if err := os.WriteFile(t.path("itemidx"), data, txnFileMode); err != nil {
+			return fmt.Errorf("write txn itemidx: %w", err)
+		}
+		return nil
+	}
+	if t.itemIdxFile == nil {
+		f, err := os.OpenFile(t.path("itemidx"), os.O_CREATE|os.O_WRONLY, txnFileMode)
+		if err != nil {
+			return fmt.Errorf("open txn itemidx: %w", err)
+		}
+		t.itemIdxFile = f
+	}
+	if _, err := t.itemIdxFile.WriteAt(data, 0); err != nil {
 		return fmt.Errorf("write txn itemidx: %w", err)
+	}
+	if err := t.itemIdxFile.Truncate(int64(len(data))); err != nil {
+		return fmt.Errorf("truncate txn itemidx: %w", err)
 	}
 	return nil
 }

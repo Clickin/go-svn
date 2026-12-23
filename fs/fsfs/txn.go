@@ -48,7 +48,10 @@ type Transaction struct {
 
 	batchReps   bool // OpenTxn may serve just one DAV request, unlike BeginTxn.
 	deltaBases  map[*os.File]struct{}
-	changesFile *os.File // Cached append handle for txn/changes on POSIX (closed on Commit/Abort).
+	changesFile *os.File // Cached unbuffered txn handles on POSIX (closed on Commit/Abort).
+	l2pFile     *os.File
+	p2lFile     *os.File
+	itemIdxFile *os.File
 
 	legacyIDs     map[string]string
 	legacyChanges os.FileInfo // Pre-1.5 transaction names can be reused.
@@ -294,15 +297,17 @@ func (transaction *Transaction) finishRemoval() error {
 	return removeIfExists(transaction.protorevPath() + "-lock")
 }
 
-func (transaction *Transaction) closeChangesFile() {
-	if transaction.changesFile != nil {
-		_ = transaction.changesFile.Close()
-		transaction.changesFile = nil
+func (transaction *Transaction) closeTxnFiles() {
+	for _, fp := range []**os.File{&transaction.changesFile, &transaction.l2pFile, &transaction.p2lFile, &transaction.itemIdxFile} {
+		if *fp != nil {
+			_ = (*fp).Close()
+			*fp = nil
+		}
 	}
 }
 
 func (transaction *Transaction) removeData() error {
-	transaction.closeChangesFile()
+	transaction.closeTxnFiles()
 	// A failed edit may abandon a window handler without calling Close.
 	for base := range transaction.deltaBases {
 		_ = base.Close()

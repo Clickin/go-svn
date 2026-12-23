@@ -223,7 +223,7 @@ func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath s
 	if !canUsePureBaseStatus(options) {
 		return false, nil
 	}
-	ok, err := database.isPureBaseStatusEligible(ctx, targetRelpath)
+	ok, err := database.isPureBaseStatusEligible(ctx, targetRelpath, options.skipUnversioned)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -232,6 +232,12 @@ func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath s
 		return false, err
 	}
 	dirty, versionedSet, dirs := database.probeLeanStatusRows(ctx, rows, rootReposPath, targetRelpath, options)
+	// If many rows have stale/mismatched mtimes (e.g. after touch or an Apache
+	// svn checkout with coarser mtime precision), fall back to the bulk query +
+	// parallel SHA-1 worker pool instead of issuing N individual Info() queries.
+	if len(dirty) > len(rows)/4 {
+		return false, nil
+	}
 	statuses, cache, dirs, err := database.resolveDirtyLeanRows(ctx, rows, dirty, dirs, targetRelpath, options)
 	if err != nil {
 		return true, err
@@ -249,10 +255,15 @@ func canUsePureBaseStatus(options *StatusOptions) bool {
 		options.Excluded == nil && !options.IncludeHiddenDeletes
 }
 
-func (database *Database) isPureBaseStatusEligible(ctx context.Context, targetRelpath string) (bool, error) {
+func (database *Database) isPureBaseStatusEligible(ctx context.Context, targetRelpath string, ignoreWCLocks bool) (bool, error) {
 	state, err := database.subtreeTableState(ctx)
 	if err != nil || state.hasWorking || state.hasActual || state.hasLock {
 		return false, err
+	}
+	// diff/commit hold a WC_LOCK while harvesting and never report WCInfoLocked,
+	// so ignore WC_LOCK rows when skipUnversioned is set.
+	if ignoreWCLocks {
+		return true, nil
 	}
 	locks, err := database.readWCLocks(ctx, targetRelpath)
 	if err != nil || len(locks) != 0 {

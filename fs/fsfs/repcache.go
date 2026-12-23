@@ -79,7 +79,8 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 	// libsvn_subr/sqlite.c: svn_sqlite__open.
 	_, err = db.ExecContext(ctx, `PRAGMA busy_timeout=10000; PRAGMA case_sensitive_like=1;
  PRAGMA synchronous=OFF; PRAGMA recursive_triggers=ON; PRAGMA foreign_keys=OFF;
- PRAGMA locking_mode=NORMAL; PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY;`)
+ PRAGMA locking_mode=NORMAL; PRAGMA journal_mode=TRUNCATE; PRAGMA temp_store=MEMORY;
+ PRAGMA cache_size=-16384; PRAGMA mmap_size=67108864;`)
 	var version int
 	if err == nil {
 		err = db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
@@ -93,13 +94,21 @@ func (fs *FS) openRepCache(ctx context.Context) error {
  hash TEXT NOT NULL PRIMARY KEY, revision INTEGER NOT NULL, offset INTEGER NOT NULL,
  size INTEGER NOT NULL, expanded_size INTEGER NOT NULL)`+suffix)
 	}
+	var lookup *sql.Stmt
+	if err == nil {
+		lookup, err = db.PrepareContext(ctx, `SELECT revision,offset,size,expanded_size FROM rep_cache WHERE hash=?`)
+	}
 	if err != nil {
+		if lookup != nil {
+			_ = lookup.Close()
+		}
 		if closeErr := db.Close(); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
 		return fmt.Errorf("initialize representation cache %s: %w", path, err)
 	}
 	fs.cache = db
+	fs.cacheLookup = lookup
 	// Older FS callers have no Close method in their interface.
 	fs.cacheCleanup = runtime.AddCleanup(fs, func(db *sql.DB) { _ = db.Close() }, db)
 	return nil
@@ -117,6 +126,10 @@ func (fs *FS) Close() error {
 }
 
 func (fs *FS) closeRepCache() error {
+	if fs.cacheLookup != nil {
+		_ = fs.cacheLookup.Close()
+		fs.cacheLookup = nil
+	}
 	if fs.cache == nil {
 		return nil
 	}
@@ -227,28 +240,35 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 	fs.cacheMu.Lock()
 	err := fs.openRepCache(ctx)
 	if err == nil {
-		err = fs.cache.QueryRowContext(ctx, `SELECT revision,offset,size,expanded_size FROM rep_cache WHERE hash=?`, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
+		err = fs.cacheLookup.QueryRowContext(ctx, hash).Scan(&r.Revision, &r.Item, &r.Length, &r.ExpandedSize)
 	}
 	// Property lookups always run inside Commit, even on a resumed txn.
 	if !t.batchReps && !properties {
 		_ = fs.closeRepCache()
 	}
 	fs.cacheMu.Unlock()
-	if err == nil {
-		head, err := fs.YoungestRevision(ctx)
-		if err != nil {
-			return repCandidate{}, err
+	if err != nil {
+		// transaction.c:get_shared_rep treats SQLite lookup errors as cache misses.
+		return repCandidate{}, nil //nolint:nilerr // cache lookup failures fall back to unshared rep
+	}
+	if !r.Revision.IsValid() {
+		return repCandidate{}, svn.NewError(svn.ErrFSCorrupt, "checksum "+hash+" in rep-cache is beyond HEAD")
+	}
+	// Any revision <= t.base is guaranteed <= HEAD without re-reading db/current.
+	if r.Revision > t.base {
+		head, headErr := fs.YoungestRevision(ctx)
+		if headErr != nil {
+			return repCandidate{}, headErr
 		}
-		if !r.Revision.IsValid() || r.Revision > head {
+		if r.Revision > head {
 			return repCandidate{}, svn.NewError(svn.ErrFSCorrupt, "checksum "+hash+" in rep-cache is beyond HEAD")
 		}
-		// Legacy PLAIN reps used zero to denote an uncompressed payload.
-		if r.ExpandedSize == 0 && hash != "da39a3ee5e6b4b0d3255bfef95601890afd80709" {
-			r.ExpandedSize = r.Length
-		}
-		return repCandidate{rep: r}, nil
 	}
-	return repCandidate{}, nil
+	// Legacy PLAIN reps used zero to denote an uncompressed payload.
+	if r.ExpandedSize == 0 && hash != "da39a3ee5e6b4b0d3255bfef95601890afd80709" {
+		r.ExpandedSize = r.Length
+	}
+	return repCandidate{rep: r}, nil
 }
 
 func compareRepContents(ctx context.Context, previous, current io.Reader, left int64, hash string) error {
