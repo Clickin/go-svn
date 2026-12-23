@@ -36,6 +36,11 @@ type CommitOptions struct {
 	Notify             notify.Func
 }
 
+const (
+	inlineCommitFileLimit = 64 << 10
+	inlineCommitBudget    = 16 << 20
+)
+
 type commitNode struct {
 	db               *Database
 	path             string
@@ -45,7 +50,10 @@ type commitNode struct {
 	baseMD5          svn.Checksum
 	baseSHA1         svn.Checksum
 	baseSize         int64
+	baseBytes        []byte
 	stagedPath       string
+	workingBytes     []byte
+	workingInline    bool
 	workingMD5       svn.Checksum
 	workingSHA1      svn.Checksum
 	workingSize      int64
@@ -632,13 +640,14 @@ func (database *Database) harvestCommit(ctx context.Context, targetPath string, 
 		}
 		return database.selectCommitNode(ctx, s, info, target, options.IncludeExternals)
 	}
+	var inlineBudget int64 = inlineCommitBudget
 	return database.diff(ctx, targetPath, options.Depth, selectNode, func(ctx context.Context, difference *Difference) error {
 		info, err := database.Info(ctx, difference.Path)
 		if err != nil {
 			return err
 		}
 		node := &commitNode{db: database, path: difference.RelativePath, info: info, status: difference.Status, baseChecksum: difference.BaseChecksum, properties: difference.WorkingProperties.Clone()}
-		if err := node.stageCommitText(difference); err != nil {
+		if err := node.stageCommitTextWithBudget(difference, &inlineBudget); err != nil {
 			return err
 		}
 		nodes[node.path] = node
@@ -674,12 +683,17 @@ func (database *Database) selectCommitNode(ctx context.Context, s *Status, info 
 }
 
 func (node *commitNode) stageCommitText(difference *Difference) error {
+	var budget int64
+	return node.stageCommitTextWithBudget(difference, &budget)
+}
+
+func (node *commitNode) stageCommitTextWithBudget(difference *Difference, inlineBudget *int64) error {
 	info := node.info
 	if info.Kind == svn.NodeFile && info.Schedule == ScheduleNormal && !bytes.Equal(info.BaseProperties[props.EOLStyle], node.properties[props.EOLStyle]) {
 		node.status.TextStatus = StatusModified
 	}
 	if difference.Base != nil {
-		if err := node.prepareCommitBase(difference.Base); err != nil {
+		if err := node.prepareCommitBase(difference.Base, inlineBudget); err != nil {
 			return err
 		}
 	}
@@ -687,14 +701,28 @@ func (node *commitNode) stageCommitText(difference *Difference) error {
 		return nil
 	}
 	needsStage := info.Checksum == nil || node.status.TextStatus == StatusModified || node.status.NodeStatus == StatusAdded || node.status.NodeStatus == StatusReplaced
-	err := node.db.stageCanonicalWorking(node, difference.Working, needsStage)
+	err := node.db.stageCanonicalWorking(node, difference.Working, needsStage, inlineBudget)
 	if errors.Is(err, svn.ErrIOInconsistentEol) {
 		return fmt.Errorf("while preparing '%s' for commit: %w", info.Path, err)
 	}
 	return err
 }
 
-func (node *commitNode) prepareCommitBase(source io.Reader) error {
+func (node *commitNode) prepareCommitBase(source io.Reader, inlineBudget *int64) error {
+	// Keep small pristine bases in memory (up to inlineCommitBudget total) so
+	// sendTextDelta avoids reopening and re-reading the pristine file from disk.
+	var inlined bool
+	var err error
+	source, inlined, err = node.tryInlineCommitBase(source, inlineBudget)
+	if err != nil {
+		return err
+	}
+	if inlined {
+		if node.status.TextStatus != StatusModified {
+			return node.checkBase()
+		}
+		return nil
+	}
 	md5Hash := md5.New()
 	sha1Hash := sha1.New()
 	written, err := io.Copy(io.MultiWriter(md5Hash, sha1Hash), source)
@@ -711,7 +739,72 @@ func (node *commitNode) prepareCommitBase(source io.Reader) error {
 	return nil
 }
 
-func (database *Database) stageCanonicalWorking(node *commitNode, source io.Reader, stageFile bool) error {
+func (node *commitNode) tryInlineCommitBase(source io.Reader, inlineBudget *int64) (io.Reader, bool, error) {
+	if *inlineBudget <= 0 {
+		return source, false, nil
+	}
+	prefix, err := io.ReadAll(io.LimitReader(source, inlineCommitFileLimit+1))
+	if err != nil {
+		return nil, false, fmt.Errorf("read commit text base: %w", err)
+	}
+	if len(prefix) > inlineCommitFileLimit || int64(len(prefix)) > *inlineBudget {
+		return io.MultiReader(bytes.NewReader(prefix), source), false, nil
+	}
+	*inlineBudget -= int64(len(prefix))
+	node.baseBytes = prefix
+	node.baseSize = int64(len(prefix))
+	md5Sum := md5.Sum(prefix)
+	sha1Sum := sha1.Sum(prefix)
+	node.baseMD5 = svn.Checksum{Kind: svn.ChecksumMD5, Digest: md5Sum[:]}
+	node.baseSHA1 = svn.Checksum{Kind: svn.ChecksumSHA1, Digest: sha1Sum[:]}
+	return nil, true, nil
+}
+
+func (database *Database) stageCanonicalWorking(node *commitNode, source io.Reader, stageFile bool, inlineBudget *int64) error {
+	if stageFile && *inlineBudget > 0 {
+		staged, err := database.stageCanonicalInlineOrFile(node, source, inlineBudget)
+		if err != nil || staged {
+			return err
+		}
+	}
+	return database.stageCanonicalToFile(node, source, stageFile)
+}
+
+func (database *Database) stageCanonicalInlineOrFile(node *commitNode, source io.Reader, inlineBudget *int64) (bool, error) {
+	var mem bytes.Buffer
+	err := writeCanonicalWorking(node.info, source, &mem)
+	if err != nil {
+		return false, err
+	}
+	data := mem.Bytes()
+	md5Sum := md5.Sum(data)
+	sha1Sum := sha1.Sum(data)
+	node.workingSize = int64(len(data))
+	node.workingMD5 = svn.Checksum{Kind: svn.ChecksumMD5, Digest: md5Sum[:]}
+	node.workingSHA1 = svn.Checksum{Kind: svn.ChecksumSHA1, Digest: sha1Sum[:]}
+	if len(data) <= inlineCommitFileLimit && int64(len(data)) <= *inlineBudget {
+		*inlineBudget -= int64(len(data))
+		node.workingBytes = data
+		node.workingInline = true
+		return true, nil
+	}
+	tempFile, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "commit-")
+	if err != nil {
+		return false, fmt.Errorf("create staged commit file: %w", err)
+	}
+	_, writeErr := tempFile.Write(data)
+	if closeErr := tempFile.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		_ = os.Remove(tempFile.Name())
+		return false, fmt.Errorf("write staged commit file: %w", writeErr)
+	}
+	node.stagedPath = tempFile.Name()
+	return true, nil
+}
+
+func (database *Database) stageCanonicalToFile(node *commitNode, source io.Reader, stageFile bool) error {
 	dest := io.Discard
 	var tempFile *os.File
 	if stageFile {
@@ -861,7 +954,10 @@ func (node *commitNode) sendTextDelta(ctx context.Context, file delta.FileEditor
 	if hasBase {
 		checksum := node.baseMD5
 		baseChecksum = &checksum
-		if node.baseSize > 0 && node.baseChecksum != nil {
+		switch {
+		case len(node.baseBytes) > 0:
+			baseReader = bytes.NewReader(node.baseBytes)
+		case node.baseSize > 0 && node.baseChecksum != nil:
 			pristine, err := node.db.OpenPristine(ctx, *node.baseChecksum)
 			if err != nil {
 				return err
@@ -874,7 +970,10 @@ func (node *commitNode) sendTextDelta(ctx context.Context, file delta.FileEditor
 		defer func() { _ = baseCloser.Close() }()
 	}
 	var workingReader io.Reader = bytes.NewReader(nil)
-	if node.stagedPath != "" {
+	switch {
+	case node.workingInline:
+		workingReader = bytes.NewReader(node.workingBytes)
+	case node.stagedPath != "":
 		staged, err := os.Open(node.stagedPath)
 		if err != nil {
 			return fmt.Errorf("open staged commit file for %q: %w", node.path, err)
@@ -976,6 +1075,58 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 	return sqlError("commit metadata update", transaction.Commit())
 }
 
+func (database *Database) installPristineInlineOn(ctx context.Context, exec sqlExecer, data []byte, sha1Value, md5Value svn.Checksum) error {
+	if database.StorePristine() {
+		if err := database.writePristineFileInline(sha1Value, data); err != nil {
+			return err
+		}
+	}
+	return database.recordPristineRowOn(ctx, exec, sha1Value, md5Value, int64(len(data)))
+}
+
+func (database *Database) writePristineFileInline(sha1Value svn.Checksum, data []byte) error {
+	destination := database.pristinePath(sha1Value)
+	_, err := os.Stat(destination)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check pristine file: %w", err)
+	}
+	if mkErr := os.MkdirAll(filepath.Dir(destination), workingDirectoryMode); mkErr != nil {
+		return fmt.Errorf("create pristine shard directory: %w", mkErr)
+	}
+	dst, openErr := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444) //nolint:gosec // pristine files are read-only
+	if errors.Is(openErr, os.ErrExist) {
+		return nil
+	}
+	if openErr != nil {
+		return fmt.Errorf("create pristine file: %w", openErr)
+	}
+	_, writeErr := dst.Write(data)
+	if closeErr := dst.Close(); writeErr == nil {
+		writeErr = closeErr
+	}
+	if writeErr != nil {
+		_ = os.Remove(destination)
+		return fmt.Errorf("write pristine file: %w", writeErr)
+	}
+	return nil
+}
+
+func (database *Database) recordPristineRowOn(ctx context.Context, exec sqlExecer, sha1Value, md5Value svn.Checksum, size int64) error {
+	if exec == database.sql {
+		stmt, err := database.prepare(ctx, stmtInsertPristine) //nolint:sqlclosecheck // statement cached in Database.statements
+		if err != nil {
+			return err
+		}
+		_, err = stmt.ExecContext(ctx, sha1Value.Serialize(), size, md5Value.Serialize())
+		return sqlError("record pristine", err)
+	}
+	_, err := exec.ExecContext(ctx, string(stmtInsertPristine), sha1Value.Serialize(), size, md5Value.Serialize())
+	return sqlError("record pristine", err)
+}
+
 func (database *Database) installCommittedPristines(ctx context.Context, exec sqlExecer, nodes map[string]*commitNode) (map[string]svn.Checksum, error) {
 	checksums := make(map[string]svn.Checksum, len(nodes))
 	for _, node := range nodes {
@@ -988,6 +1139,11 @@ func (database *Database) installCommittedPristines(ctx context.Context, exec sq
 		case node.info.Checksum != nil && node.status.TextStatus != StatusModified:
 			// A property-only commit sends no text, even if translation rules changed.
 			checksums[node.path] = *node.info.Checksum
+		case node.workingInline:
+			if err := database.installPristineInlineOn(ctx, exec, node.workingBytes, node.workingSHA1, node.workingMD5); err != nil {
+				return nil, err
+			}
+			checksums[node.info.RelativePath] = node.workingSHA1
 		case node.stagedPath != "":
 			if err := database.installPristineOn(ctx, exec, node.stagedPath, node.workingSHA1, node.workingMD5, node.workingSize, true); err != nil {
 				return nil, err

@@ -218,45 +218,216 @@ func (database *Database) finishWorkQueueBatch(completed int, runErr error) erro
 	return runErr
 }
 
-func (database *Database) executeWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, batch []workQueueEntry) (int, error) {
-	completed := 0
-	var pending []pendingFileInstall
-	seenPaths := make(map[string]bool)
-	seenDirs := make(map[string]bool)
-	flushPending := func() error {
-		if len(pending) == 0 {
-			return nil
+type workQueueBatchState struct {
+	completed       int
+	pending         []pendingFileInstall
+	pendingCommits  []pendingFileCommit
+	seenPaths       map[string]bool
+	seenCommitPaths map[string]bool
+	seenDirs        map[string]bool
+}
+
+func (s *workQueueBatchState) enqueue(entryID int64, item *skel.Node) bool {
+	if len(s.pendingCommits) == 0 {
+		if install, ok := parsePendingFileInstall(entryID, item); ok && !s.seenPaths[install.relpath] {
+			s.seenPaths[install.relpath] = true
+			s.pending = append(s.pending, install)
+			return true
 		}
-		n, err := database.runPendingFileInstalls(ctx, deleteStmt, pending, seenDirs)
-		completed += n
-		clear(seenPaths)
-		pending = pending[:0]
+	}
+	if len(s.pending) == 0 {
+		if commit, ok := parsePendingFileCommit(entryID, item); ok && !s.seenCommitPaths[commit.relpath] {
+			s.seenCommitPaths[commit.relpath] = true
+			s.pendingCommits = append(s.pendingCommits, commit)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *workQueueBatchState) flush(ctx context.Context, database *Database, deleteStmt *sql.Stmt) error {
+	if len(s.pending) != 0 {
+		n, err := database.runPendingFileInstalls(ctx, deleteStmt, s.pending, s.seenDirs)
+		s.completed += n
+		clear(s.seenPaths)
+		s.pending = s.pending[:0]
+		if err != nil {
+			return err
+		}
+	}
+	if len(s.pendingCommits) != 0 {
+		n, err := database.runPendingFileCommits(ctx, deleteStmt, s.pendingCommits)
+		s.completed += n
+		clear(s.seenCommitPaths)
+		s.pendingCommits = s.pendingCommits[:0]
 		return err
 	}
+	return nil
+}
+
+func (database *Database) executeWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, batch []workQueueEntry) (int, error) {
+	state := workQueueBatchState{
+		seenPaths:       make(map[string]bool),
+		seenCommitPaths: make(map[string]bool),
+		seenDirs:        make(map[string]bool),
+	}
+	allowParallel := database.StorePristine()
 	for _, entry := range batch {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return completed, ctxErr
+			return state.completed, ctxErr
 		}
 		item, err := skel.Parse(entry.data)
 		// Pristines-on-demand (format 32, !StorePristine) may hydrate missing
 		// bases via SQLite/RA during OpenPristine, so keep those sequential.
-		if err == nil && database.StorePristine() {
-			if install, ok := parsePendingFileInstall(entry.id, item); ok && !seenPaths[install.relpath] {
-				seenPaths[install.relpath] = true
-				pending = append(pending, install)
-				continue
-			}
+		if err == nil && allowParallel && state.enqueue(entry.id, item) {
+			continue
 		}
-		if flushErr := flushPending(); flushErr != nil {
-			return completed, flushErr
+		if flushErr := state.flush(ctx, database, deleteStmt); flushErr != nil {
+			return state.completed, flushErr
 		}
 		if err = database.runSingleWorkEntry(ctx, deleteStmt, entry.id, item, err); err != nil {
-			return completed, err
+			return state.completed, err
+		}
+		state.completed++
+	}
+	if flushErr := state.flush(ctx, database, deleteStmt); flushErr != nil {
+		return state.completed, flushErr
+	}
+	return state.completed, nil
+}
+
+type pendingFileCommit struct {
+	entryID int64
+	relpath string
+}
+
+type preparedFileCommit struct {
+	pending      pendingFileCommit
+	name         string
+	info         *Info
+	stat         os.FileInfo
+	needsInstall bool
+	recordStat   bool
+	err          error
+}
+
+func parsePendingFileCommit(entryID int64, item *skel.Node) (pendingFileCommit, bool) {
+	if !item.IsList() || len(item.Children) != 2 || !item.Children[0].IsAtom() || !item.Children[1].IsAtom() {
+		return pendingFileCommit{}, false
+	}
+	if string(item.Children[0].Atom) != workFileCommit {
+		return pendingFileCommit{}, false
+	}
+	return pendingFileCommit{entryID: entryID, relpath: string(item.Children[1].Atom)}, true
+}
+
+// runPendingFileCommits verifies working files and syncs flags in parallel
+// across a bounded worker pool, then records timestamps and deletes completed
+// work-queue entries sequentially inside the active SAVEPOINT.
+func (database *Database) runPendingFileCommits(ctx context.Context, deleteStmt *sql.Stmt, pending []pendingFileCommit) (int, error) {
+	items := make([]preparedFileCommit, len(pending))
+	for i, p := range pending {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+		name, err := database.resolveWorkPath(p.relpath)
+		var info *Info
+		if err == nil {
+			info, err = database.Info(ctx, name)
+		}
+		items[i] = preparedFileCommit{pending: p, name: name, info: info, err: err}
+	}
+	database.verifyPreparedCommits(items)
+	return database.finishPreparedCommits(ctx, deleteStmt, items)
+}
+
+func (database *Database) verifyPreparedCommits(items []preparedFileCommit) {
+	workers := min(runtime.GOMAXPROCS(0), 8, len(items))
+	if workers <= 1 {
+		for i := range items {
+			if items[i].err == nil {
+				database.verifyCommittedFile(&items[i])
+			}
+		}
+		return
+	}
+	jobs := make(chan int, len(items))
+	for i := range items {
+		if items[i].err == nil {
+			jobs <- i
+		}
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				database.verifyCommittedFile(&items[idx])
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func (database *Database) verifyCommittedFile(item *preparedFileCommit) {
+	stat, err := os.Lstat(item.name)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		item.err = fmt.Errorf("check working file after commit: %w", err)
+		return
+	}
+	if !stat.Mode().IsRegular() {
+		return
+	}
+	file, err := os.OpenInRoot(database.wcRoot, filepath.FromSlash(item.info.RelativePath))
+	if err != nil {
+		item.err = fmt.Errorf("open working file after commit: %w", err)
+		return
+	}
+	contents, err := canonicalWorking(item.info, file)
+	if closeErr := file.Close(); err == nil && closeErr != nil {
+		item.err = fmt.Errorf("close working file after commit: %w", closeErr)
+		return
+	}
+	if err != nil {
+		item.err = err
+		return
+	}
+	if item.info.Checksum == nil || !item.info.Checksum.Equal(svn.Sum(svn.ChecksumSHA1, contents)) {
+		return
+	}
+	if len(item.info.WorkingProperties[props.Keywords]) != 0 || len(item.info.WorkingProperties[props.EOLStyle]) != 0 {
+		item.needsInstall = true
+		return
+	}
+	if err := syncFileFlagsForInfo(item.info); err != nil {
+		item.err = err
+		return
+	}
+	item.stat = stat
+	item.recordStat = true
+}
+
+func (database *Database) finishPreparedCommits(ctx context.Context, deleteStmt *sql.Stmt, items []preparedFileCommit) (int, error) {
+	completed := 0
+	for i := range items {
+		item := &items[i]
+		if item.err == nil && item.needsInstall {
+			item.err = database.installFile(ctx, item.pending.relpath, "", false, true)
+		} else if item.err == nil && item.recordStat {
+			item.err = database.saveFileInfo(ctx, item.pending.relpath, item.stat)
+		}
+		if item.err != nil {
+			return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, item.err)
+		}
+		if _, err := deleteStmt.ExecContext(ctx, item.pending.entryID); err != nil {
+			return completed, fmt.Errorf("delete completed work item %d: %w", item.pending.entryID, err)
 		}
 		completed++
-	}
-	if flushErr := flushPending(); flushErr != nil {
-		return completed, flushErr
 	}
 	return completed, nil
 }

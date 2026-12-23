@@ -53,26 +53,26 @@ Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py 
 
 | Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
 | --- | ---: | ---: | ---: |
-| `checkout` (5,000 files, `file://`)* | 4,721.1 ms | **2,450.3 ms** | **0.52×** |
-| `checkout` (5,000 files, `svn://`)* | 5,024.0 ms | **2,152.1 ms** | **0.43×** |
-| `checkout` (5,000 files, `http://` `gosvn-httpd`)* | 4,651.9 ms | **2,206.4 ms** | **0.47×** |
-| `status` (clean, 5,000 files) | 39.3 ms | **37.3 ms** | **0.95×** |
-| `status` (100 modified / 5,000 files) | 46.8 ms | **37.7 ms** | **0.80×** |
-| `info -R` (5,000 files) | 236.5 ms | **132.8 ms** | **0.56×** |
-| `log -l 100` (`file://`) | 20.3 ms | **15.5 ms** | **0.76×** |
-| `log -l 100` (`svn://`) | 46.4 ms | **13.0 ms** | **0.28×** |
-| `log -l 100` (`http://` `gosvn-httpd`) | 26.2 ms | **18.0 ms** | **0.69×** |
-| `diff` (100 modified files) | 90.3 ms | **81.3 ms** | **0.90×** |
-| `export` (5,000 files, `file://`) | 1,478.1 ms | **366.6 ms** | **0.25×** |
-| `export` (5,000 files, `svn://`) | 1,429.0 ms | **472.8 ms** | **0.33×** |
-| `export` (5,000 files, `http://` `gosvn-httpd`) | 1,427.3 ms | **498.3 ms** | **0.35×** |
-| `commit` (100 modified, `file://`)* | 995.7 ms | **443.4 ms** | **0.45×** |
-| `update` (100 modified, `file://`)* | 995.8 ms | **280.3 ms** | **0.28×** |
+| `checkout` (5,000 files, `file://`)* | 4,893.8 ms | **2,392.0 ms** | **0.49×** |
+| `checkout` (5,000 files, `svn://`)* | 5,059.0 ms | **2,137.6 ms** | **0.42×** |
+| `checkout` (5,000 files, `http://` `gosvn-httpd`)* | 4,856.4 ms | **2,252.1 ms** | **0.46×** |
+| `status` (clean, 5,000 files) | 40.1 ms | **38.0 ms** | **0.95×** |
+| `status` (100 modified / 5,000 files) | 45.0 ms | **37.5 ms** | **0.83×** |
+| `info -R` (5,000 files) | 235.3 ms | **130.5 ms** | **0.55×** |
+| `log -l 100` (`file://`) | 21.7 ms | **15.8 ms** | **0.73×** |
+| `log -l 100` (`svn://`) | 46.3 ms | **13.2 ms** | **0.29×** |
+| `log -l 100` (`http://` `gosvn-httpd`) | 27.1 ms | **18.3 ms** | **0.67×** |
+| `diff` (100 modified files) | 87.5 ms | **67.2 ms** | **0.77×** |
+| `export` (5,000 files, `file://`) | 1,465.8 ms | **353.8 ms** | **0.24×** |
+| `export` (5,000 files, `svn://`) | 1,374.8 ms | **419.1 ms** | **0.30×** |
+| `export` (5,000 files, `http://` `gosvn-httpd`) | 1,409.2 ms | **450.6 ms** | **0.32×** |
+| `commit` (100 modified, `file://`)* | 989.9 ms | **378.5 ms** | **0.38×** |
+| `update` (100 modified, `file://`)* | 997.8 ms | **263.9 ms** | **0.26×** |
 
 **Scalability takeaways:**
-- Pure-Go (`CGO_ENABLED=0`) `gosvn` strictly beats native C Apache `svn 1.15.0` across **all 15 / 15** tasks over `file://`, `svn://`, and `http://` (`0.25×`–`0.95×`).
-- Parallelizing `file-install` work-queue materialization with a direct `O_CREATE|O_EXCL` + `Fstat` fast path and hashing incoming delta windows inline cut 5,000-file `checkout` to **`2.15–2.45 s` (`0.43–0.52×`)** and `BenchmarkCheckout10kFiles` to **`3.96 s`** (`18.5×` faster than pre-fix `73.3 s`).
-- Driving repository directory exports through a `DoUpdate` report with a bounded async writer pool, plus consolidating `server/dav` `REPORT` FSFS lookups into a cached `UpdateMetaReader` and streaming `<S:txdelta>` in `radav`, cut `file:// export` to **`367 ms` (`0.25×`)**, `svn:// export` to **`473 ms` (`0.33×`)**, and `http:// export` by **18×** (`8,973 ms` → **`498 ms`**, **`0.35×`** vs C `svn`).
+- Pure-Go (`CGO_ENABLED=0`) `gosvn` strictly beats native C Apache `svn 1.15.0` across **all 15 / 15** tasks over `file://`, `svn://`, and `http://` (`0.24×`–`0.95×`).
+- Parallelizing `file-install` and `file-commit` work-queue operations, buffering small (`<= 64 KiB`) commit/update bases and working files in memory, and parallelizing `update`'s missing-file `Lstat` crawl brought `checkout` to **`2.14–2.39 s` (`0.42–0.49×`)**, `commit` to **`379 ms` (`0.38×`)**, `update` to **`264 ms` (`0.26×`)**, and `BenchmarkCheckout10kFiles` to **`3.96 s`** (`18.5×` faster than pre-fix `73.3 s`).
+- Driving repository directory exports through a `DoUpdate` report with a bounded async writer pool, plus consolidating `server/dav` `REPORT` FSFS lookups into a cached `UpdateMetaReader` and streaming `<S:txdelta>` in `radav`, cut `file:// export` to **`354 ms` (`0.24×`)**, `svn:// export` to **`419 ms` (`0.30×`)**, and `http:// export` by **20×** (`8,973 ms` → **`451 ms`**, **`0.32×`** vs C `svn`).
 
 ### Performance Baseline
 

@@ -7,8 +7,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
@@ -97,16 +99,17 @@ func (row *nodeRow) presentForReport() bool {
 }
 
 func (database *Database) readReportNodes(ctx context.Context, target string, depth svn.Depth) ([]reportNode, error) {
-	// Reports are depth first: A/child must precede siblings such as A-copy.
-	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE WHERE wc_id = ? ORDER BY replace(local_relpath,'/',char(0))`, database.wcID)
+	// Read in primary-key order (avoiding a SQLite TEMP B-TREE on replace(...))
+	// and sort depth-first in Go so A/child precedes siblings such as A-copy.
+	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_BASE WHERE wc_id = ?`, database.wcID)
 	if err != nil {
 		return nil, sqlTargetError("query BASE report for", target, err)
 	}
 	defer func() { _ = rows.Close() }()
-	var nodes []reportNode
+	backing := make([]nodeRow, 0, 64)
 	for rows.Next() {
-		row := &nodeRow{}
-		if err = scanNode(rows, row); err != nil {
+		var row nodeRow
+		if err = scanNode(rows, &row); err != nil {
 			return nil, sqlTargetError("scan BASE report for", target, err)
 		}
 		if row.fileExternal && row.relpath != target {
@@ -115,7 +118,7 @@ func (database *Database) readReportNodes(ctx context.Context, target string, de
 		if !withinDepth(target, row.relpath, depth, row.kind != svn.NodeDir.String()) {
 			continue
 		}
-		nodes = append(nodes, reportNode{row: row})
+		backing = append(backing, row)
 	}
 	if err = rows.Err(); err != nil {
 		return nil, sqlTargetError("iterate BASE report for", target, err)
@@ -123,7 +126,45 @@ func (database *Database) readReportNodes(ctx context.Context, target string, de
 	if err = rows.Close(); err != nil {
 		return nil, sqlTargetError("close BASE report for", target, err)
 	}
+	slices.SortFunc(backing, func(a, b nodeRow) int {
+		return compareDepthFirstRelpath(a.relpath, b.relpath)
+	})
+	nodes := make([]reportNode, len(backing))
+	for i := range backing {
+		nodes[i] = reportNode{row: &backing[i]}
+	}
 	return nodes, nil
+}
+
+// compareDepthFirstRelpath orders relpaths identically to SQLite's
+// replace(local_relpath, '/', char(0)) so directory children precede siblings
+// sharing a prefix (e.g. "A/child" < "A-copy").
+func compareDepthFirstRelpath(a, b string) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		ca, cb := a[i], b[i]
+		if ca == cb {
+			continue
+		}
+		if ca == '/' {
+			ca = 0
+		}
+		if cb == '/' {
+			cb = 0
+		}
+		if ca < cb {
+			return -1
+		}
+		return 1
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	default:
+		return 0
+	}
 }
 
 func (database *Database) prepareReportNodes(ctx context.Context, nodes []reportNode, update *UpdateOptions) error {
@@ -131,19 +172,90 @@ func (database *Database) prepareReportNodes(ctx context.Context, nodes []report
 	if err != nil {
 		return err
 	}
-	for index := range nodes {
-		if err = ctx.Err(); err != nil {
+	if update != nil {
+		if err = database.restoreMissingNodes(ctx, nodes, update); err != nil {
 			return err
 		}
+	}
+	if len(locks) == 0 {
+		return nil
+	}
+	for index := range nodes {
 		item := &nodes[index]
-		if update != nil {
-			if err = database.restoreMissing(ctx, item.row, update); err != nil {
-				return err
-			}
-		}
 		item.lock = locks[lockKey{reposID: item.row.reposID, reposPath: item.row.reposPath}]
 	}
 	return nil
+}
+
+func (database *Database) restoreMissingNodes(ctx context.Context, nodes []reportNode, update *UpdateOptions) error {
+	workers := min(runtime.GOMAXPROCS(0), 8)
+	if workers <= 1 || len(nodes) <= 16 {
+		return database.restoreMissingSequential(ctx, nodes, update)
+	}
+	missing, probeErrs := database.probeMissingNodes(nodes, workers)
+	for i := range nodes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if probeErrs[i] != nil {
+			return probeErrs[i]
+		}
+		if missing[i] {
+			if err := database.restoreMissing(ctx, nodes[i].row, update); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (database *Database) restoreMissingSequential(ctx context.Context, nodes []reportNode, update *UpdateOptions) error {
+	for index := range nodes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := database.restoreMissing(ctx, nodes[index].row, update); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (database *Database) probeMissingNodes(nodes []reportNode, workers int) ([]bool, []error) {
+	missing := make([]bool, len(nodes))
+	probeErrs := make([]error, len(nodes))
+	jobs := make(chan int, len(nodes))
+	for i := range nodes {
+		row := nodes[i].row
+		if row.presentForReport() && row.relpath != "" {
+			jobs <- i
+		}
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				database.probeOneMissingNode(nodes[i].row.relpath, &missing[i], &probeErrs[i])
+			}
+		}()
+	}
+	wg.Wait()
+	return missing, probeErrs
+}
+
+func (database *Database) probeOneMissingNode(relpath string, isMissing *bool, errOut *error) {
+	name := filepath.Join(database.wcRoot, filepath.FromSlash(relpath))
+	_, err := os.Lstat(name)
+	switch {
+	case err == nil || errors.Is(err, syscall.ENOTDIR):
+	case errors.Is(err, os.ErrNotExist):
+		*isMissing = true
+	default:
+		*errOut = fmt.Errorf("check for missing node: %w", err)
+	}
 }
 
 func (row *nodeRow) reportDepth() (svn.Depth, error) {
@@ -154,15 +266,19 @@ func (row *nodeRow) reportDepth() (svn.Depth, error) {
 }
 
 func (database *Database) reportNodes(ctx context.Context, target string, nodes []reportNode, reporter ra.Reporter, setDepth bool) error {
-	depths := make(map[string]svn.Depth, len(nodes))
-	revisions := make(map[string]svn.Revnum, len(nodes))
-	reposPaths := make(map[string]string, len(nodes))
+	// Only directories can be parents of later nodes, so avoid storing all
+	// file rows in the parent lookup maps.
+	depths := make(map[string]svn.Depth, 16)
+	revisions := make(map[string]svn.Revnum, 16)
+	reposPaths := make(map[string]string, 16)
 	for index, item := range nodes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		row := item.row
-		reposPaths[row.relpath] = row.reposPath
+		if row.kind == svn.NodeDir.String() {
+			reposPaths[row.relpath] = row.reposPath
+		}
 		reportPath := strings.TrimPrefix(strings.TrimPrefix(row.relpath, target), "/")
 		nodeDepth, err := row.reportDepth()
 		if err != nil {
@@ -191,11 +307,13 @@ func (database *Database) reportOneNode(ctx context.Context, rootRev svn.Revnum,
 	parentRevision, known := revisions[parent]
 	explicit := !known || row.revision != parentRevision || item.needsReport(depths[parent], nodeDepth)
 	err = item.report(ctx, reporter, reportPath, linkURL, nodeDepth, first, explicit)
-	revisions[row.relpath] = row.revision
-	depths[row.relpath] = nodeDepth
-	// A start-empty report must explicitly describe already populated children.
-	if row.presence == string(PresenceIncomplete) {
-		depths[row.relpath] = svn.DepthEmpty
+	if row.kind == svn.NodeDir.String() {
+		revisions[row.relpath] = row.revision
+		depths[row.relpath] = nodeDepth
+		// A start-empty report must explicitly describe already populated children.
+		if row.presence == string(PresenceIncomplete) {
+			depths[row.relpath] = svn.DepthEmpty
+		}
 	}
 	return err
 }

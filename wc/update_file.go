@@ -95,6 +95,8 @@ func (file *updateFile) verifyBaseChecksum(ctx context.Context, base *svn.Checks
 	return nil
 }
 
+const inlineDeltaBaseLimit = 64 << 10
+
 func (file *updateFile) openDeltaSource(ctx context.Context) error {
 	if file.baseChecksum == nil {
 		file.source = memoryBase{bytes.NewReader(nil)}
@@ -104,8 +106,26 @@ func (file *updateFile) openDeltaSource(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Buffer small pristine bases in memory during SHA-1 verification so
+	// delta window application reads from memory without a Seek + ReadAt pass.
+	prefix, err := io.ReadAll(io.LimitReader(reader, inlineDeltaBaseLimit+1))
+	if err != nil {
+		_ = reader.Close()
+		return fmt.Errorf("read pristine base: %w", err)
+	}
+	if len(prefix) <= inlineDeltaBaseLimit {
+		_ = reader.Close()
+		sum := sha1.Sum(prefix)
+		if !bytes.Equal(sum[:], file.baseChecksum.Digest) {
+			file.editor.corruptPath = file.editor.relpath(file.path)
+			return svn.NewError(svn.ErrWCCorruptTextBase, fmt.Sprintf("Checksum mismatch while updating '%s'", file.editor.localPath(file.path)))
+		}
+		file.source = memoryBase{bytes.NewReader(prefix)}
+		return nil
+	}
 	file.source = reader
 	hash := sha1.New()
+	_, _ = hash.Write(prefix)
 	if _, err = io.Copy(hash, file.source); err == nil && !bytes.Equal(hash.Sum(nil), file.baseChecksum.Digest) {
 		file.editor.corruptPath = file.editor.relpath(file.path)
 		err = svn.NewError(svn.ErrWCCorruptTextBase, fmt.Sprintf("Checksum mismatch while updating '%s'", file.editor.localPath(file.path)))
