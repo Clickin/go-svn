@@ -119,11 +119,19 @@ func (r *patchRun) skip(path, reason string) error {
 	return nil
 }
 
+const (
+	patchNullPath     = "/dev/null"
+	patchLinkPrefix   = "link "
+	patchRejectSuffix = ".svnpatch.rej"
+	patchFileMode     = os.FileMode(0o644)
+	patchExecBits     = os.FileMode(0o111)
+)
+
 func (p filePatch) target() string {
-	if p.old == "/dev/null" {
+	if p.old == patchNullPath {
 		return p.new
 	}
-	if p.move || p.copy || p.new == "/dev/null" {
+	if p.move || p.copy || p.new == patchNullPath {
 		return p.old
 	}
 	a, b := p.old, p.new
@@ -147,7 +155,7 @@ func (r *patchRun) resolve(name string, strip int) (string, bool) {
 	}
 	path := r.root
 	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
-		if isAdminDirComponent(part) {
+		if strings.EqualFold(strings.TrimRight(part, " ."), ".svn") || strings.EqualFold(part, "_svn") {
 			return rel, false
 		}
 		if path != r.root {
@@ -185,10 +193,6 @@ func (r *patchRun) stripToLocal(name string, strip int) (string, bool) {
 		return name, false
 	}
 	return name, true
-}
-
-func isAdminDirComponent(part string) bool {
-	return strings.EqualFold(strings.TrimRight(part, " ."), ".svn") || strings.EqualFold(part, "_svn")
 }
 
 // checkIntermediatePatchDir reports (blocked, obstructed) for a directory on the patch path.
@@ -296,7 +300,7 @@ func (r *patchRun) prepareTarget(ctx context.Context, p filePatch) (*patchTarget
 	if err != nil || done {
 		return nil, true, err
 	}
-	t := &patchTarget{patch: p, name: name, path: path, dst: path, info: info, adding: adding, text: ' ', prop: ' ', mode: 0o644}
+	t := &patchTarget{patch: p, name: name, path: path, dst: path, info: info, adding: adding, text: ' ', prop: ' ', mode: patchFileMode}
 	done, err = r.inspectTargetDisk(t)
 	if err != nil || done {
 		return nil, true, err
@@ -443,7 +447,7 @@ func readPatchFileSource(path string, exists, dir, link, gitLink bool) (string, 
 			return "", fmt.Errorf("read patch symlink %s: %w", path, err)
 		}
 		if !gitLink {
-			return "link " + target, nil
+			return patchLinkPrefix + target, nil
 		}
 		return target, nil
 	}
@@ -535,7 +539,9 @@ func (r *patchRun) applyHunkGroup(t *patchTarget, prop string) {
 	} else {
 		applyPropertyHunkResult(t, prop, hs, next, matches)
 	}
-	recordHunkMatches(t, prop, matches, state)
+	for _, m := range matches {
+		recordOneHunkMatch(t, prop, m, state)
+	}
 }
 
 func applyPropertyHunkResult(t *patchTarget, prop string, hs []patchHunk, next string, matches []patchMatch) {
@@ -554,12 +560,6 @@ func applyPropertyHunkResult(t *patchTarget, prop string, hs []patchHunk, next s
 		return
 	}
 	t.working[prop] = v
-}
-
-func recordHunkMatches(t *patchTarget, prop string, matches []patchMatch, state *byte) {
-	for _, m := range matches {
-		recordOneHunkMatch(t, prop, m, state)
-	}
 }
 
 func recordOneHunkMatch(t *patchTarget, prop string, m patchMatch, state *byte) {
@@ -628,8 +628,14 @@ func (r *patchRun) deletePatchTarget(ctx context.Context, t *patchTarget) error 
 }
 
 func (r *patchRun) writePatchedTarget(ctx context.Context, t *patchTarget) error {
-	if err := r.applyMoveOrCopy(ctx, t); err != nil {
-		return err
+	if t.patch.move {
+		if err := r.db.Move(ctx, t.path, t.dst, false); err != nil {
+			return err
+		}
+	} else if t.patch.copy {
+		if err := r.db.Copy(ctx, t.path, t.dst); err != nil {
+			return err
+		}
 	}
 	if err := r.installPatchedContent(t); err != nil {
 		return err
@@ -645,16 +651,6 @@ func (r *patchRun) writePatchedTarget(ctx context.Context, t *patchTarget) error
 	return r.writeTargetReject(t)
 }
 
-func (r *patchRun) applyMoveOrCopy(ctx context.Context, t *patchTarget) error {
-	if t.patch.move {
-		return r.db.Move(ctx, t.path, t.dst, false)
-	}
-	if t.patch.copy {
-		return r.db.Copy(ctx, t.path, t.dst)
-	}
-	return nil
-}
-
 func (r *patchRun) installPatchedContent(t *patchTarget) error {
 	special := len(t.working[props.Special]) > 0
 	contentChanged := t.add || t.text == 'U' || t.result != t.source || special != t.link || string(t.working[props.Executable]) != string(t.info.WorkingProperties[props.Executable])
@@ -663,7 +659,7 @@ func (r *patchRun) installPatchedContent(t *patchTarget) error {
 	}
 	result := t.result
 	if special && !t.gitLink {
-		result = strings.TrimPrefix(result, "link ")
+		result = strings.TrimPrefix(result, patchLinkPrefix)
 	}
 	if !special && len(t.patch.binary) == 0 {
 		var b strings.Builder
@@ -674,9 +670,9 @@ func (r *patchRun) installPatchedContent(t *patchTarget) error {
 	}
 	mode := t.mode
 	if len(t.working[props.Executable]) > 0 {
-		mode |= 0o111
+		mode |= patchExecBits
 	} else if len(t.info.WorkingProperties[props.Executable]) > 0 {
-		mode &^= 0o111
+		mode &^= patchExecBits
 	}
 	return installPatched(t.dst, result, mode, special)
 }
@@ -708,9 +704,9 @@ func (r *patchRun) writeTargetReject(t *patchTarget) error {
 	if t.reject.Len() == 0 {
 		return nil
 	}
-	file := t.path + ".svnpatch.rej"
+	file := t.path + patchRejectSuffix
 	if t.path == r.root {
-		file = filepath.Join(t.path, "dir_conflicts.svnpatch.rej")
+		file = filepath.Join(t.path, "dir_conflicts"+patchRejectSuffix)
 	}
 	// As in libsvn_client/patch.c, use the closest parent that is still on disk.
 	dir := filepath.Dir(file)
@@ -718,15 +714,19 @@ func (r *patchRun) writeTargetReject(t *patchTarget) error {
 		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
 			break
 		}
-		dir = filepath.Dir(dir)
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
 	}
 	file = filepath.Join(dir, filepath.Base(file))
 	left, right := t.name, t.name
 	hunks := t.patch.hunks[""]
 	if t.patch.del || len(hunks) == 1 && hunks[0].next == 0 {
-		right = "/dev/null"
+		right = patchNullPath
 	} else if t.patch.add {
-		left = "/dev/null"
+		left = patchNullPath
 	}
 	body := fmt.Sprintf("--- %s\n+++ %s\n%s", left, right, t.reject.String())
 	return writePatchReject(file, body)
@@ -749,7 +749,7 @@ func (r *patchRun) notifyPatchedTarget(t *patchTarget) {
 
 // Never overwrite a versioned file, a symlink or an earlier reject.
 func writePatchReject(path, body string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // working-copy patch reject file respects umask
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, patchFileMode) //nolint:gosec // working-copy patch reject file respects umask
 	if errors.Is(err, os.ErrExist) {
 		f, err = os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	}
