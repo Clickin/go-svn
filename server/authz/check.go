@@ -71,19 +71,19 @@ func (a *Authz) global(repo, user string) (rights, bool) {
 	}
 	result := rights{min: write}
 	found := false
-	resolve := func(g *globalRights) {
-		if g == nil {
-			return
-		}
+	if g != nil {
 		result.combine(g.any)
 		if r, ok := g.perRepo[repo]; ok {
 			result.combine(r)
 			found = true
 		}
 	}
-	resolve(g)
-	if user != "" {
-		resolve(a.authn)
+	if user != "" && a.authn != nil {
+		result.combine(a.authn.any)
+		if r, ok := a.authn.perRepo[repo]; ok {
+			result.combine(r)
+			found = true
+		}
 	}
 	return result, found || repo == ""
 }

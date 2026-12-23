@@ -5,7 +5,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+)
+
+var (
+	diffPrefixEqual  = []byte{' '} //nolint:gochecknoglobals // immutable diff line prefix
+	diffPrefixDelete = []byte{'-'} //nolint:gochecknoglobals // immutable diff line prefix
+	diffPrefixAdd    = []byte{'+'} //nolint:gochecknoglobals // immutable diff line prefix
 )
 
 type Options struct {
@@ -30,7 +37,10 @@ type Operation struct {
 }
 
 func Lines(data []byte) []string {
-	var lines []string
+	if len(data) == 0 {
+		return nil
+	}
+	lines := make([]string, 0, bytes.Count(data, []byte{'\n'})+1)
 	for s := string(data); len(s) > 0; {
 		i := strings.IndexAny(s, "\r\n")
 		if i < 0 {
@@ -163,18 +173,18 @@ func writeHunk(ctx context.Context, output io.Writer, hunk []Operation, oldStart
 		return err
 	}
 	for _, operation := range hunk {
-		prefix := byte(' ')
+		prefix := diffPrefixEqual
 		switch operation.Kind {
 		case Delete:
-			prefix = '-'
+			prefix = diffPrefixDelete
 		case Add:
-			prefix = '+'
+			prefix = diffPrefixAdd
 		case Equal:
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		_, err := output.Write([]byte{prefix})
+		_, err := output.Write(prefix)
 		if err == nil {
 			_, err = io.WriteString(output, operation.Line)
 		}
@@ -202,13 +212,19 @@ func linePositions(operations []Operation) (int, int) {
 }
 
 func formatRange(start, count int) string {
-	if count == 0 {
-		return fmt.Sprintf("%d,0", start-1)
-	}
 	if count == 1 {
-		return fmt.Sprint(start)
+		return strconv.Itoa(start)
 	}
-	return fmt.Sprintf("%d,%d", start, count)
+	var buf [32]byte
+	if count == 0 {
+		b := strconv.AppendInt(buf[:0], int64(start-1), 10)
+		b = append(b, ',', '0')
+		return string(b)
+	}
+	b := strconv.AppendInt(buf[:0], int64(start), 10)
+	b = append(b, ',')
+	b = strconv.AppendInt(b, int64(count), 10)
+	return string(b)
 }
 
 func CarryOrigins(oldData, newData []byte, oldOrigins []int, revision int, options Options) []int {

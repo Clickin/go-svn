@@ -53,17 +53,20 @@ type hookOutput struct {
 	overflow bool
 }
 
+const (
+	maxHookOutputBytes     = 16 << 20
+	hookExecFailedExitCode = 255
+	postHookTimeout        = 5 * time.Minute
+)
+
 func (out *hookOutput) Write(p []byte) (int, error) {
-	const limit = 16 << 20
-	n := min(len(p), limit-out.buf.Len())
+	n := min(len(p), maxHookOutputBytes-out.buf.Len())
 	out.buf.Write(p[:n])
 	if n < len(p) {
 		out.overflow = true
 	}
 	return len(p), nil
 }
-
-const postHookTimeout = 5 * time.Minute
 
 func postHookContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(ctx), postHookTimeout)
@@ -112,7 +115,7 @@ func runHookCommand(command *exec.Cmd, name, hookPath string, stdin []byte) (str
 	if err := command.Start(); err != nil {
 		// APR reports a failed Unix exec in the child as exit status 255.
 		if runtime.GOOS != "windows" && (errors.Is(err, os.ErrPermission) || errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOEXEC)) {
-			return "", hookFailure(name, 255, "")
+			return "", hookFailure(name, hookExecFailedExitCode, "")
 		}
 		return "", svn.Wrap(svn.ErrReposBadArgs, fmt.Sprintf("Failed to start '%s' hook", hookPath), err)
 	}
@@ -134,13 +137,17 @@ func runHookCommand(command *exec.Cmd, name, hookPath string, stdin []byte) (str
 
 // Ported from subversion/libsvn_repos/hooks.c (1.15.0): check_hook_result
 func hookFailure(name string, code int, stderr string) error {
-	action := map[string]string{
-		"start-commit":       "Commit",
-		"pre-commit":         "Commit",
-		"pre-revprop-change": "Revprop change",
-		"pre-lock":           "Lock",
-		"pre-unlock":         "Unlock",
-	}[name]
+	var action string
+	switch name {
+	case "start-commit", "pre-commit":
+		action = "Commit"
+	case "pre-revprop-change":
+		action = "Revprop change"
+	case "pre-lock":
+		action = "Lock"
+	case "pre-unlock":
+		action = "Unlock"
+	}
 	var message string
 	switch {
 	case code < 0:

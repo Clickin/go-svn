@@ -1,6 +1,7 @@
 package wc
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -18,6 +19,29 @@ import (
 	_ "github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+func TestUpdateWindowsBoundsAndClose(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	w := &updateWindows{file: &updateFile{source: memoryBase{bytes.NewReader(nil)}}, buf: bufio.NewWriter(&out)}
+	for _, length := range []int{-1, delta.MaxWindowSize + 1} {
+		if err := w.Window(&delta.Window{SourceLength: length}); !errors.Is(err, svn.ErrSvndiffCorruptWindow) {
+			t.Fatalf("Window(SourceLength=%d) = %v, want ErrSvndiffCorruptWindow", length, err)
+		}
+	}
+	if err := w.Window(&delta.Window{TargetLength: 2, Ops: []delta.Op{{Kind: delta.OpNew, Length: 2}}, NewData: []byte("ok")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "ok" {
+		t.Fatalf("flushed output = %q, want \"ok\"", out.String())
+	}
+	if err := w.Close(); !errors.Is(err, errTextDeltaAlreadyClosed) {
+		t.Fatalf("second Close = %v, want errTextDeltaAlreadyClosed", err)
+	}
+}
 
 func TestCrawlSubtreeBeforeSibling(t *testing.T) {
 	t.Parallel()

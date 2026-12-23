@@ -1,6 +1,7 @@
 package wc
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
@@ -23,6 +24,11 @@ import (
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
+var (
+	errInvalidTextDeltaWindow = errors.New("invalid text delta window")
+	errTextDeltaAlreadyClosed = errors.New("text delta already closed")
+)
+
 func (file *updateFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
 	if err := file.resolveBaseChecksum(ctx, base); err != nil {
 		return nil, err
@@ -39,24 +45,24 @@ func (file *updateFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) 
 		return nil, svn.Wrap(svn.ErrFSGeneral, "Unable to create pristine install stream: "+err.Error(), err)
 	}
 	file.temporary = tmp
-	return &updateWindows{file: file}, nil
+	return &updateWindows{file: file, buf: bufio.NewWriter(tmp)}, nil
 }
 
 func (file *updateFile) resolveBaseChecksum(ctx context.Context, base *svn.Checksum) error {
 	if base == nil || file.baseChecksum != nil {
 		return nil
 	}
-	column := "checksum"
+	query := `SELECT checksum FROM PRISTINE WHERE checksum=?`
 	if base.Kind == svn.ChecksumMD5 {
-		column = "md5_checksum"
+		query = `SELECT checksum FROM PRISTINE WHERE md5_checksum=?`
 	}
 	var serialized string
-	err := file.editor.database.sql.QueryRowContext(ctx, `SELECT checksum FROM PRISTINE WHERE `+column+`=?`, base.Serialize()).Scan(&serialized)
+	err := file.editor.database.sql.QueryRowContext(ctx, query, base.Serialize()).Scan(&serialized)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("lookup pristine by %s: %w", column, err)
+		return sqlError("lookup pristine checksum", err)
 	}
 	checksum, parseErr := svn.ParseChecksum(serialized)
 	if parseErr != nil {
@@ -86,11 +92,7 @@ func (file *updateFile) verifyBaseChecksum(ctx context.Context, base *svn.Checks
 
 func (file *updateFile) openDeltaSource(ctx context.Context) error {
 	if file.baseChecksum == nil {
-		devNull, err := os.Open(os.DevNull)
-		if err != nil {
-			return fmt.Errorf("open devnull: %w", err)
-		}
-		file.source = devNull
+		file.source = memoryBase{bytes.NewReader(nil)}
 		return nil
 	}
 	reader, err := file.editor.database.openPristine(ctx, *file.baseChecksum)
@@ -117,10 +119,17 @@ func (file *updateFile) openDeltaSource(ctx context.Context) error {
 
 func (windows *updateWindows) Window(window *delta.Window) error {
 	if windows.closed || window == nil {
-		return errors.New("invalid text delta window")
+		return errInvalidTextDeltaWindow
 	}
-	source := make([]byte, window.SourceLength)
+	if window.SourceLength < 0 || window.SourceLength > delta.MaxWindowSize {
+		return svn.NewError(svn.ErrSvndiffCorruptWindow, fmt.Sprintf("invalid delta source view length %d", window.SourceLength))
+	}
+	var source []byte
 	if window.SourceLength != 0 {
+		if cap(windows.source) < window.SourceLength {
+			windows.source = make([]byte, window.SourceLength)
+		}
+		source = windows.source[:window.SourceLength]
 		if _, err := windows.file.source.ReadAt(source, window.SourceOffset); err != nil {
 			return fmt.Errorf("read delta base: %w", err)
 		}
@@ -129,7 +138,7 @@ func (windows *updateWindows) Window(window *delta.Window) error {
 	if err != nil {
 		return fmt.Errorf("apply delta window: %w", err)
 	}
-	if _, err = windows.file.temporary.Write(target); err != nil {
+	if _, err = windows.buf.Write(target); err != nil {
 		return fmt.Errorf("write delta target: %w", err)
 	}
 	return nil
@@ -137,9 +146,12 @@ func (windows *updateWindows) Window(window *delta.Window) error {
 
 func (windows *updateWindows) Close() error {
 	if windows.closed {
-		return errors.New("text delta already closed")
+		return errTextDeltaAlreadyClosed
 	}
 	windows.closed = true
+	if err := windows.buf.Flush(); err != nil {
+		return fmt.Errorf("flush delta target: %w", err)
+	}
 	return nil
 }
 

@@ -34,7 +34,7 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 		return err
 	}
 	if len(paths) == 0 {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", targetPath)))
+		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", targetPath))
 	}
 	selected, changed, conflicts, err := database.selectRevertTargets(ctx, relpath, paths, options)
 	if err != nil {
@@ -65,6 +65,9 @@ func (database *Database) selectRevertTargets(ctx context.Context, relpath strin
 	var changed, conflicts, obstructions []string
 	selected := paths[:0]
 	for _, current := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, nil, err
+		}
 		if hasPrefixDir(obstructions, current) {
 			continue
 		}
@@ -141,10 +144,10 @@ func (database *Database) checkRevertAddedDirDepth(ctx context.Context, current 
 	var children bool
 	err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM NODES_CURRENT WHERE wc_id=? AND parent_relpath=? AND op_depth>0 AND presence!='base-deleted')`, database.wcID, current).Scan(&children)
 	if err != nil {
-		return fmt.Errorf("check added dir children: %w", err)
+		return sqlTargetError("check added dir children for", current, err)
 	}
 	if children {
-		return fmt.Errorf("%w", svn.NewError(svn.ErrWCInvalidOperationDepth, "Try 'svn revert --depth infinity' instead?"))
+		return svn.NewError(svn.ErrWCInvalidOperationDepth, "Try 'svn revert --depth infinity' instead?")
 	}
 	return nil
 }
@@ -210,7 +213,8 @@ func (database *Database) expandedKeywordsModified(ctx context.Context, p string
 	if err != nil {
 		return false, fmt.Errorf("hash working file %s: %w", p, err)
 	}
-	return !bytes.Equal(want.Sum(nil), got.Sum(nil)), nil
+	var wantSum, gotSum [sha256.Size]byte
+	return !bytes.Equal(want.Sum(wantSum[:0]), got.Sum(gotSum[:0])), nil
 }
 
 func (database *Database) resolveRevertConflicts(ctx context.Context, conflicts []string, depth svn.Depth) ([]notify.Notify, error) {
@@ -233,7 +237,7 @@ func (database *Database) collectMovedChildrenOnRevert(ctx context.Context, p st
 	if err != nil {
 		return err
 	}
-	if info.Kind != svn.NodeDir || info.Conflict.TreeReason != "deleted" || info.Conflict.Operation != "update" {
+	if info.Kind != svn.NodeDir || info.Conflict == nil || info.Conflict.TreeReason != "deleted" || info.Conflict.Operation != "update" {
 		return nil
 	}
 	_, err = database.movedChildren(ctx, info.RelativePath, info.Revision, func(n notify.Notify) {
@@ -247,6 +251,9 @@ func (database *Database) clearRevertedNodes(ctx context.Context, relpath string
 	copiedDirs := map[string]bool{}
 	minDepth := max(1, relpathDepth(relpath))
 	for _, current := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		kind, added, err := database.queryRevertAddedKind(ctx, current, minDepth, options.RemoveAdded)
 		if err != nil {
 			return nil, nil, err
@@ -273,7 +280,7 @@ func (database *Database) queryRevertAddedKind(ctx context.Context, current stri
 		return "", false, nil
 	}
 	if err != nil {
-		return "", false, fmt.Errorf("query added node kind: %w", err)
+		return "", false, sqlTargetError("query added node kind for", current, err)
 	}
 	return kind, true, nil
 }
@@ -282,39 +289,42 @@ func (database *Database) clearRevertedRow(ctx context.Context, current string, 
 	// wc_db.c: a shallow revert makes each remaining delete a separate operation.
 	if depth != svn.DepthInfinity && current != "" {
 		if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET op_depth=op_depth+1 WHERE wc_id=? AND local_relpath LIKE ? ESCAPE '#' AND op_depth=? AND presence='base-deleted'`, database.wcID, descendantPattern(current), relpathDepth(current)); err != nil {
-			return fmt.Errorf("shift shallow delete depth: %w", err)
+			return sqlTargetError("shift shallow delete depth for", current, err)
 		}
 	}
 	if _, err := database.sql.ExecContext(ctx, `UPDATE NODES SET moved_to=NULL WHERE wc_id=? AND moved_to=?`, database.wcID, current); err != nil {
-		return fmt.Errorf("clear moved_to: %w", err)
+		return sqlTargetError("clear moved_to for", current, err)
 	}
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>=?`, database.wcID, current, minDepth); err != nil {
-		return fmt.Errorf("delete reverted nodes: %w", err)
+		return sqlTargetError("delete reverted nodes for", current, err)
 	}
 	if _, err := database.sql.ExecContext(ctx, `UPDATE ACTUAL_NODE SET properties=NULL, conflict_old=NULL, conflict_new=NULL,
 		conflict_working=NULL, prop_reject=NULL, text_mod=NULL, tree_conflict_data=NULL, conflict_data=NULL,
 		older_checksum=NULL, left_checksum=NULL, right_checksum=NULL WHERE wc_id=? AND local_relpath=?`, database.wcID, current); err != nil {
-		return fmt.Errorf("clear actual node: %w", err)
+		return sqlTargetError("clear actual node for", current, err)
 	}
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND local_relpath=? AND changelist IS NULL`, database.wcID, current); err != nil {
-		return fmt.Errorf("prune actual node: %w", err)
+		return sqlTargetError("prune actual node for", current, err)
 	}
 	return nil
 }
 
 func (database *Database) removeRevertedAdditions(addedPaths []string, copiedDirs map[string]bool) error {
+	if len(addedPaths) == 0 {
+		return nil
+	}
+	root, err := os.OpenRoot(database.wcRoot)
+	if err != nil {
+		return fmt.Errorf("open wc root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
 	for index := len(addedPaths) - 1; index >= 0; index-- {
 		added := addedPaths[index]
-		root, err := os.OpenRoot(database.wcRoot)
-		if err != nil {
-			return fmt.Errorf("open wc root: %w", err)
-		}
 		name := filepath.FromSlash(added)
 		stat, err := root.Lstat(name)
 		if err == nil && stat.IsDir() == copiedDirs[added] {
 			err = root.Remove(name)
 		}
-		_ = root.Close()
 		if err != nil && !errors.Is(err, os.ErrNotExist) && (!copiedDirs[added] || !errors.Is(err, os.ErrExist)) {
 			return fmt.Errorf("remove reverted addition %s: %w", added, err)
 		}
@@ -324,16 +334,19 @@ func (database *Database) removeRevertedAdditions(addedPaths []string, copiedDir
 
 func (database *Database) restoreRevertedNodes(ctx context.Context, paths []string) error {
 	for _, current := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var kind string
 		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_CURRENT WHERE wc_id=? AND local_relpath=? AND presence='normal'`, database.wcID, current).Scan(&kind)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("query restored node kind: %w", err)
+			return sqlTargetError("query restored node kind for", current, err)
 		}
 		if kind == "dir" {
-			if err = os.MkdirAll(filepath.Join(database.wcRoot, filepath.FromSlash(current)), 0o755); err != nil { //nolint:gosec // standard working-copy directory mode
+			if err = os.MkdirAll(filepath.Join(database.wcRoot, filepath.FromSlash(current)), workingDirectoryMode); err != nil {
 				return fmt.Errorf("restore directory %s: %w", current, err)
 			}
 		} else if _, err = database.Enqueue(ctx, WorkItem(workFileInstall, current, "0", "1")); err != nil {
@@ -365,19 +378,19 @@ func (database *Database) revertPaths(ctx context.Context, relpath string, depth
  UNION SELECT local_relpath,parent_relpath,'unknown' FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL AND NOT EXISTS(SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=ACTUAL_NODE.wc_id AND n.local_relpath=ACTUAL_NODE.local_relpath)
  ) WHERE `+condition+` ORDER BY LENGTH(local_relpath), local_relpath`, append([]any{database.wcID}, arguments...)...)
 	if err != nil {
-		return nil, fmt.Errorf("query revert paths: %w", err)
+		return nil, sqlTargetError("query revert paths for", relpath, err)
 	}
 	defer func() { _ = rows.Close() }()
 	var paths []string
 	for rows.Next() {
 		var current string
 		if err = rows.Scan(&current); err != nil {
-			return nil, fmt.Errorf("scan revert path: %w", err)
+			return nil, sqlTargetError("scan revert path for", relpath, err)
 		}
 		paths = append(paths, current)
 	}
 	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate revert paths: %w", err)
+		return nil, sqlTargetError("iterate revert paths for", relpath, err)
 	}
 	return paths, nil
 }

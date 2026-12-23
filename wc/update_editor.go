@@ -1,6 +1,7 @@
 package wc
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"database/sql"
@@ -133,6 +134,8 @@ type updateFile struct {
 
 type updateWindows struct {
 	file   *updateFile
+	buf    *bufio.Writer
+	source []byte
 	closed bool
 }
 
