@@ -81,7 +81,7 @@ func (root *Root) DirEntries(ctx context.Context, nodePath string) ([]fsapi.DirE
 	}
 	result := make([]fsapi.DirEntry, 0, len(entries))
 	for name, entry := range entries {
-		result = append(result, fsapi.DirEntry{Name: name, Kind: entry.kind})
+		result = append(result, fsapi.DirEntry{Name: name, Kind: entry.kind, ID: entry.id.String()})
 	}
 	slices.SortFunc(result, func(left, right fsapi.DirEntry) int { return cmp.Compare(left.Name, right.Name) })
 	return result, nil

@@ -94,6 +94,7 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 }
 
 func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map[string]string, keepLocks bool) (svn.Revnum, error) {
+	transaction.closeChangesFile()
 	committed := svn.InvalidRevnum
 	var reps []*Representation
 	err := transaction.filesystem.withDBLock(ctx, "write-lock", func() error {

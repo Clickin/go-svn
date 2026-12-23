@@ -73,10 +73,12 @@ type PathChange struct {
 	CopyFromRev   svn.Revnum
 }
 
-// DirEntry identifies a directory child by its name and node kind.
+// DirEntry identifies a directory child by its name, node kind, and optional
+// opaque node-revision ID when already available in the directory listing.
 type DirEntry struct {
 	Name string
 	Kind svn.NodeKind
+	ID   string
 }
 
 // HistoryEntry locates a node at one point in its revision history.

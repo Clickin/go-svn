@@ -303,7 +303,7 @@ func (b *replay) addSubdir(ctx context.Context, parent delta.DirEditor, name str
 		return nil, err
 	}
 	for _, key := range reportKeys(kinds) {
-		if err = b.addChild(ctx, dir, name+"/"+key, kinds[key], src, key); err != nil {
+		if err = b.addChild(ctx, dir, name+"/"+key, kinds[key].Kind, src, key); err != nil {
 			return nil, err
 		}
 	}

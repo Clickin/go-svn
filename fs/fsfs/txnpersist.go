@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,7 +30,6 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 	if kind == fsapi.ChangeAdd {
 		copyPath, rev = node.copyFromPath, node.copyFromRev
 	}
-	nextCopy := t.nextCopy
 	nodes := ancestors
 	if kind != fsapi.ChangeDelete {
 		nodes = append(nodes, node)
@@ -50,10 +50,12 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 			return err
 		}
 	}
-	if kind == fsapi.ChangeAdd || text || nextCopy != t.nextCopy {
+	if t.nextNode != t.persistedNextNode || t.nextCopy != t.persistedNextCopy {
 		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0o666); err != nil { //nolint:gosec // repository-internal txn file respecting umask
 			return fmt.Errorf("write next transaction IDs: %w", err)
 		}
+		t.persistedNextNode = t.nextNode
+		t.persistedNextCopy = t.nextCopy
 	}
 	return t.appendChange(node, fsapi.PathChange{Path: name, Kind: kind, NodeKind: node.kind, TextModified: text, PropsModified: props, CopyFromPath: copyPath, CopyFromRev: rev})
 }
@@ -64,10 +66,32 @@ func (t *Transaction) appendChange(node *txnNode, change fsapi.PathChange) error
 	id := t.currentNodeID(node)
 	t.rememberLegacyID(change.Path, id)
 	t.writeChange(&data, id, change)
-	if err := appendFile(t.path("changes"), data.Bytes()); err != nil {
+	if err := t.writeChangesBytes(data.Bytes()); err != nil {
 		return err
 	}
 	t.changeSize += int64(data.Len())
+	return nil
+}
+
+// writeChangesBytes appends directly to txn/changes without userspace
+// buffering so external pre-commit hooks and OpenTxn always observe each
+// change immediately. On POSIX, the append handle is kept open across writes
+// to avoid N open/close syscalls; on Windows, files are closed per write so
+// abandoned test transactions never block TempDir cleanup.
+func (t *Transaction) writeChangesBytes(data []byte) error {
+	if runtime.GOOS == "windows" {
+		return appendFile(t.path("changes"), data)
+	}
+	if t.changesFile == nil {
+		f, err := os.OpenFile(t.path("changes"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, txnFileMode)
+		if err != nil {
+			return fmt.Errorf("open txn changes: %w", err)
+		}
+		t.changesFile = f
+	}
+	if _, err := t.changesFile.Write(data); err != nil {
+		return fmt.Errorf("append txn changes: %w", err)
+	}
 	return nil
 }
 

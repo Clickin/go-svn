@@ -231,7 +231,7 @@ func (b *Report) updateFile(ctx context.Context, dir delta.DirEditor, e *reportE
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): delta_dirs (svn_fs_dir_entries)
-func reportEntries(ctx context.Context, root fs.Root, name string) (map[string]svn.NodeKind, error) {
+func reportEntries(ctx context.Context, root fs.Root, name string) (map[string]fs.DirEntry, error) {
 	if name == "" {
 		return nil, nil
 	}
@@ -239,18 +239,25 @@ func reportEntries(ctx context.Context, root fs.Root, name string) (map[string]s
 	if err != nil {
 		return nil, err
 	}
-	result := make(map[string]svn.NodeKind, len(entries))
+	result := make(map[string]fs.DirEntry, len(entries))
 	for _, e := range entries {
-		result[e.Name] = e.Kind
+		result[e.Name] = e
 	}
 	return result, nil
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): delta_dirs (svn_fs_dir_optimal_order)
-func (b *Report) optimalOrder(ctx context.Context, to string, entries map[string]svn.NodeKind) ([]string, error) {
+func (b *Report) optimalOrder(ctx context.Context, to string, entries map[string]fs.DirEntry) ([]string, error) {
 	names := make([]string, 0, len(entries))
 	for name := range entries {
 		names = append(names, name)
+	}
+	return b.optimalOrderNames(ctx, to, names)
+}
+
+func (b *Report) optimalOrderNames(ctx context.Context, to string, names []string) ([]string, error) {
+	if len(names) <= 1 {
+		return names, nil
 	}
 	// libsvn_fs_fs: compare_dir_entries_format7 sorts logical entries by
 	// name; compare_dir_entries_format6 sorts physical entries by location.
@@ -311,7 +318,7 @@ func (e *reportEntry) childSource(name string) string {
 	return path.Join(e.from, name)
 }
 
-func (b *Report) reportedChild(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]svn.NodeKind) error {
+func (b *Report) reportedChild(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]fs.DirEntry) error {
 	name, info, err := b.fetchPathInfo(e.name)
 	if err != nil {
 		return err
@@ -324,7 +331,7 @@ func (b *Report) reportedChild(ctx context.Context, dir delta.DirEditor, e *repo
 		delete(old, name)
 		return nil
 	}
-	sk, tk := old[name], entries[name]
+	sk, tk := old[name].Kind, entries[name].Kind
 	out := path.Join(e.name, name)
 	skipDir := e.requested == svn.DepthFiles && (sk == svn.NodeDir || tk == svn.NodeDir)
 	if !excluded && !skipDir {
@@ -342,12 +349,12 @@ func (b *Report) reportedChild(ctx context.Context, dir delta.DirEditor, e *repo
 	return nil
 }
 
-func (b *Report) deleteMissing(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]svn.NodeKind) error {
+func (b *Report) deleteMissing(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]fs.DirEntry) error {
 	for _, child := range reportKeys(old) {
-		if entries[child] != svn.NodeNone {
+		if entries[child].Kind != svn.NodeNone {
 			continue
 		}
-		kind := old[child]
+		kind := old[child].Kind
 		if kind == svn.NodeFile && e.wc < svn.DepthFiles || kind == svn.NodeDir && (e.wc < svn.DepthImmediates || e.requested == svn.DepthFiles) {
 			continue
 		}
@@ -358,25 +365,39 @@ func (b *Report) deleteMissing(ctx context.Context, dir delta.DirEditor, e *repo
 	return nil
 }
 
-func (b *Report) unreportedChildren(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]svn.NodeKind) error {
-	ordered, err := b.optimalOrder(ctx, e.to, entries)
+func (b *Report) unreportedChildren(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]fs.DirEntry) error {
+	childWC, childReq := below(e.wc), below(e.requested)
+	candidates := make([]string, 0, len(entries))
+	for child, te := range entries {
+		tk := te.Kind
+		upgrading := depthUpgrade(e.wc, e.requested, tk)
+		if !upgrading {
+			if e.skipChild(tk) {
+				continue
+			}
+			// Fast path matching libsvn_repos/reporter.c:delta_dirs: identical
+			// immutable node-revision IDs skip opening both FSFS nodes.
+			if oe := old[child]; oe.Kind == tk && oe.ID != "" && oe.ID == te.ID && (childReq <= childWC || tk == svn.NodeFile) {
+				continue
+			}
+		}
+		candidates = append(candidates, child)
+	}
+	ordered, err := b.optimalOrderNames(ctx, e.to, candidates)
 	if err != nil {
 		return err
 	}
 	for _, child := range ordered {
-		tk := entries[child]
+		tk := entries[child].Kind
 		sk := svn.NodeNone
 		source := ""
 		if !depthUpgrade(e.wc, e.requested, tk) {
-			if e.skipChild(tk) {
-				continue
-			}
-			sk = old[child]
+			sk = old[child].Kind
 			if sk != svn.NodeNone {
 				source = e.childSource(child)
 			}
 		}
-		if err = b.updateEntry(ctx, dir, e.src, source, sk, path.Join(e.to, child), tk, path.Join(e.name, child), nil, below(e.wc), below(e.requested)); err != nil {
+		if err = b.updateEntry(ctx, dir, e.src, source, sk, path.Join(e.to, child), tk, path.Join(e.name, child), nil, childWC, childReq); err != nil {
 			return err
 		}
 	}

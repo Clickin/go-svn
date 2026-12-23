@@ -31,21 +31,24 @@ const (
 
 // Transaction represents an open, mutable FSFS commit transaction.
 type Transaction struct {
-	filesystem *FS
-	name       string
-	base       svn.Revnum
-	mu         sync.Mutex
-	root       *TxnRoot
-	changes    map[string]fsapi.PathChange
-	nextNode   int64
-	protoSize  int64
-	entries    []p2lEntry
-	textReps   map[string]repCandidate
-	nextCopy   int64
-	changeSize int64
+	filesystem        *FS
+	name              string
+	base              svn.Revnum
+	mu                sync.Mutex
+	root              *TxnRoot
+	changes           map[string]fsapi.PathChange
+	nextNode          int64
+	protoSize         int64
+	entries           []p2lEntry
+	textReps          map[string]repCandidate
+	nextCopy          int64
+	persistedNextNode int64
+	persistedNextCopy int64
+	changeSize        int64
 
-	batchReps  bool // OpenTxn may serve just one DAV request, unlike BeginTxn.
-	deltaBases map[*os.File]struct{}
+	batchReps   bool // OpenTxn may serve just one DAV request, unlike BeginTxn.
+	deltaBases  map[*os.File]struct{}
+	changesFile *os.File // Cached append handle for txn/changes on POSIX (closed on Commit/Abort).
 
 	legacyIDs     map[string]string
 	legacyChanges os.FileInfo // Pre-1.5 transaction names can be reused.
@@ -291,7 +294,15 @@ func (transaction *Transaction) finishRemoval() error {
 	return removeIfExists(transaction.protorevPath() + "-lock")
 }
 
+func (transaction *Transaction) closeChangesFile() {
+	if transaction.changesFile != nil {
+		_ = transaction.changesFile.Close()
+		transaction.changesFile = nil
+	}
+}
+
 func (transaction *Transaction) removeData() error {
+	transaction.closeChangesFile()
 	// A failed edit may abandon a window handler without calling Close.
 	for base := range transaction.deltaBases {
 		_ = base.Close()
