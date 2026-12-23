@@ -21,6 +21,32 @@ methodology in [docs/conformance.md](conformance.md).
 1. **`server/dav` (`TestApacheDAV`):** `gosvn-httpd` intentionally emits `Content-Security-Policy: sandbox` and `X-Content-Type-Options: nosniff` on raw `GET`/`HEAD` file responses, whereas Apache `mod_dav_svn` does not (intentional security hardening deviation documented in [docs/conformance.md](conformance.md#2-intentional-security--resource-hardening-deviations)).
 2. **`client` (`TestProtocolClientOperations/dav`):** Docker bind-mount UID mismatch (`www-data` received `Permission denied` on `/var/svn/repository/db/txn-current-lock` on the GitHub Actions runner temp directory; environment/fixture permissions issue, not a protocol divergence).
 
+### Head-to-Head CLI Performance (`gosvn` vs. Apache `svn 1.15.0`)
+
+Measured `2026-12-23` on **macOS arm64 (Apple M1 Max)**, **Go 1.26.0**
+(`CGO_ENABLED=0`), over a 500-file / 25-directory / 50-revision repository
+using `python3 scripts/bench-vs-svn.py` (medians across repeated runs):
+
+| Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
+| --- | ---: | ---: | ---: |
+| `checkout` (500 files, `file://`)* | 1000.0 ms | **746.6 ms** | **0.75×** |
+| `status` (clean, 500 files) | 22.2 ms | **16.3 ms** | **0.73×** |
+| `status` (25 modified / 500 files) | 22.8 ms | **19.2 ms** | **0.85×** |
+| `info -R` (500 files) | 41.0 ms | **32.5 ms** | **0.79×** |
+| `log -l 50` (`file://`) | 18.6 ms | **12.2 ms** | **0.66×** |
+| `diff` (25 modified files) | 33.0 ms | **25.7 ms** | **0.78×** |
+| `export` (500 files, `file://`) | **163.4 ms** | 239.2 ms | 1.46× |
+| `commit` (25 modified files, `file://`)* | 1001.6 ms | **335.6 ms** | **0.34×** |
+| `update` (25 modified files, `file://`)* | 996.1 ms | **108.8 ms** | **0.11×** |
+| `log -l 50` (`svn://`) | 46.5 ms | **13.4 ms** | **0.29×** |
+| `checkout` (500 files, `svn://`)* | 1003.5 ms | **654.4 ms** | **0.65×** |
+| `export` (500 files, `svn://`) | 187.4 ms | **131.5 ms** | **0.70×** |
+
+*\*Apache `svn` calls `svn_io_sleep_for_timestamps()` at the end of `checkout`,
+`commit`, and `update` to wait past filesystem mtime granularity boundaries
+(~1 s on macOS), which accounts for Apache `svn` clustering near 1,000 ms on
+those three tasks.*
+
 ### Performance Baseline
 
 Measured `2026-12-23` on **macOS arm64 (Apple M1 Max)**, **Go 1.26.0**,

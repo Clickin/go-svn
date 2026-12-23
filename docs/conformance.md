@@ -131,6 +131,9 @@ CGO_ENABLED=0 go test -run='^$' -bench='.' -benchmem -benchtime=500ms \
 
 # Compare two captures
 benchstat bench-old.txt bench-current.txt
+
+# Head-to-head CLI comparison against installed Apache svn (file:// and svn://)
+python3 scripts/bench-vs-svn.py
 ```
 
 Record new conformance and benchmark baselines in
