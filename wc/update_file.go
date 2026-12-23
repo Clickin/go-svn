@@ -660,15 +660,20 @@ func (file *updateFile) writeNode(ctx context.Context, checksum *svn.Checksum) e
 	return nil
 }
 
+const (
+	pristineDirMode  os.FileMode = 0o755
+	pristineFileMode os.FileMode = 0o444
+)
+
 func (database *Database) installPristine(ctx context.Context, source string, sha1Checksum, md5Checksum svn.Checksum, size int64) error {
 	hexValue := sha1Checksum.Hex()
 	directory := filepath.Join(database.wcRoot, ".svn", "pristine", hexValue[:2])
-	if err := os.MkdirAll(directory, 0o755); err != nil { //nolint:gosec // hexValue is a validated SHA-1 hex digest
+	if err := os.MkdirAll(directory, pristineDirMode); err != nil {
 		return fmt.Errorf("create pristine dir: %w", err)
 	}
 	destination := filepath.Join(directory, hexValue+".svn-base")
 	if _, err := os.Stat(destination); errors.Is(err, os.ErrNotExist) {
-		if err = copyFile(source, destination, 0o444); err != nil {
+		if err = copyFile(source, destination, pristineFileMode); err != nil {
 			return err
 		}
 	}

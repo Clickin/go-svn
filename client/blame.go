@@ -161,8 +161,9 @@ func (b *blameRun) addRevision(ctx context.Context, revision ra.FileRevision) er
 	if err != nil {
 		return err
 	}
-	entry := blameRevision{revision: revision.Revision, author: string(revision.RevProps["svn:author"]), path: revision.Path}
-	entry.date, _ = svn.ParseDate(string(revision.RevProps["svn:date"]))
+	const propAuthor = "svn:author"
+	entry := blameRevision{revision: revision.Revision, author: string(revision.RevProps[propAuthor]), path: revision.Path}
+	entry.date, _ = svn.ParseDate(string(revision.RevProps[props.Date]))
 	origin := len(b.metadata)
 	b.metadata = append(b.metadata, entry)
 	if b.backward {

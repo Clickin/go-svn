@@ -104,6 +104,8 @@ func (client *Client) ResolveConflicts(ctx context.Context, targetPath string, d
 	return nil
 }
 
+const conflictLocalMovedAway = "moved-away"
+
 func (client *Client) resolveDescription(ctx context.Context, description ConflictDescription, resolver ConflictResolver) error {
 	choice, err := resolver(ctx, description)
 	if err != nil || choice == wc.ConflictPostpone {
@@ -114,7 +116,7 @@ func (client *Client) resolveDescription(ctx context.Context, description Confli
 	}
 	action := notify.ActionResolved
 	if description.Tree && (choice == wc.ConflictMineConflict || choice == wc.ConflictWorking) {
-		if description.LocalChange == "moved-away" && choice == wc.ConflictWorking {
+		if description.LocalChange == conflictLocalMovedAway && choice == wc.ConflictWorking {
 			client.notify(notify.Notify{Action: notify.ActionMoveBroken, Path: description.Path, Kind: description.Kind})
 		}
 		action = notify.ActionResolvedTree

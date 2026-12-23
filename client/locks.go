@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/notify"
@@ -120,8 +121,13 @@ func unlockToken(ctx context.Context, target *resolvedTarget, targetValue string
 	return lock.Token, nil
 }
 
+const (
+	ownerWriteBit os.FileMode = 0o200
+	allWriteBits  os.FileMode = 0o222
+)
+
 func setNeedsLockWritable(info *wc.Info, writable bool) error {
-	if info == nil || info.Kind != svn.NodeFile || len(info.WorkingProperties["svn:needs-lock"]) == 0 {
+	if info == nil || info.Kind != svn.NodeFile || len(info.WorkingProperties[props.NeedsLock]) == 0 {
 		return nil
 	}
 	stat, err := os.Lstat(info.Path)
@@ -133,9 +139,9 @@ func setNeedsLockWritable(info *wc.Info, writable bool) error {
 	}
 	mode := stat.Mode()
 	if writable {
-		mode |= 0o200
+		mode |= ownerWriteBit
 	} else {
-		mode &^= 0o222
+		mode &^= allWriteBits
 	}
 	if err = os.Chmod(info.Path, mode); err != nil {
 		return fmt.Errorf("set locked file mode: %w", err)
