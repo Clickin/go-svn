@@ -16,7 +16,7 @@ type patchMatch struct {
 // are known (libsvn_client/patch.c:get_hunk_info, scan_for_match).
 func applyHunks(src string, exists bool, hunks []patchHunk, ignore bool) (string, []patchMatch) {
 	lines := patchLines(src)
-	var matches []patchMatch
+	matches := make([]patchMatch, 0, len(hunks))
 	offset, previousEnd := 0, 0
 	for _, h := range hunks {
 		m := patchMatch{patchHunk: h, state: 'C'}
@@ -97,6 +97,7 @@ func applyHunks(src string, exists bool, hunks []patchHunk, ignore bool) (string
 		return cmp.Compare(a.line, b.line)
 	})
 	var out strings.Builder
+	out.Grow(len(src))
 	pos := 0
 	for _, m := range matches {
 		if m.state != 'U' || m.line-1 < pos {

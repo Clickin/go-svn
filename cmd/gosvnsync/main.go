@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -110,6 +111,7 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	f.BoolVar(&help, "help", false, "show help")
 	f.BoolVar(&help, "h", false, "show help")
 	f.BoolVar(&showVersion, "version", false, "show program version")
+	args = slices.Clone(args)
 	var positional []string
 	for len(args) > 0 {
 		if strings.HasPrefix(args[0], "-r") && len(args[0]) > 2 && args[0][2] != '=' {

@@ -7,7 +7,24 @@ import (
 	"encoding/binary"
 	"hash/adler32"
 	"math/bits"
+	"sync"
 )
+
+const (
+	window          = 32768
+	maxDist         = window - 262
+	endOfBlockSym   = 256
+	maxStoredBlock  = 65535
+	maxBlockTokens  = 16383
+	maxMatchLen     = 258
+	niceMatchLen    = 128
+	maxMinMatchDist = 4096
+)
+
+//nolint:gochecknoglobals // process-wide sync.Pool reusing 512 KiB deflate matchers across Git patch compressions
+var matcherPool = sync.Pool{
+	New: func() any { return new(matcher) },
+}
 
 type stream struct {
 	data    []byte
@@ -49,7 +66,7 @@ type block struct {
 func (b *block) add(l, d symbol) {
 	b.tokens = append(b.tokens, l)
 	b.lit[l.code]++
-	if l.code > 256 {
+	if l.code > endOfBlockSym {
 		b.tokens = append(b.tokens, d)
 		b.dist[d.code]++
 	}
@@ -59,7 +76,7 @@ func (b *block) write(s *stream, l, d tree) {
 	for i := 0; i < len(b.tokens); i++ {
 		x := b.tokens[i]
 		s.send(l, x)
-		if x.code > 256 {
+		if x.code > endOfBlockSym {
 			i++
 			s.send(d, b.tokens[i])
 		}
@@ -69,7 +86,7 @@ func (b *block) write(s *stream, l, d tree) {
 // zlib trees.c, _tr_flush_block: compare rounded sizes, preferring stored,
 // then fixed, on ties. The block header is included in both coded sizes.
 func (b *block) flush(s *stream, raw []byte, last int) {
-	b.add(symbol{code: 256}, symbol{})
+	b.add(symbol{code: endOfBlockSym}, symbol{})
 	fixed, dynamic := stream{}, stream{}
 	fixed.put(2+last, 3)
 	b.write(&fixed, fixedLit, fixedDist)
@@ -80,11 +97,11 @@ func (b *block) flush(s *stream, raw []byte, last int) {
 	if len(dynamic.data)+(dynamic.count+7)/8 < len(fixed.data)+(fixed.count+7)/8 {
 		best = dynamic
 	}
-	if len(raw) <= 65535 && len(raw)+4 <= len(best.data)+(best.count+7)/8 {
+	if len(raw) <= maxStoredBlock && len(raw)+4 <= len(best.data)+(best.count+7)/8 {
 		s.put(last, 3)
 		s.align()
 		s.put(len(raw), 16)
-		s.put(65535-len(raw), 16)
+		s.put(maxStoredBlock-len(raw), 16)
 		s.data = append(s.data, raw...)
 	} else {
 		for _, v := range best.data {
@@ -94,11 +111,6 @@ func (b *block) flush(s *stream, raw []byte, last int) {
 	}
 	*b = block{tokens: b.tokens[:0]}
 }
-
-const (
-	window  = 32768
-	maxDist = window - 262
-)
 
 type matcher struct {
 	head, prev [window]int
@@ -134,7 +146,7 @@ func (m *matcher) match(i, j, previous int) (int, int) {
 	if previous >= 8 {
 		chain /= 4
 	}
-	end := min(258, len(m.data)-i)
+	end := min(maxMatchLen, len(m.data)-i)
 	length := max(previous, 2)
 	distance := 0
 	for ; chain > 0 && length < end && j > limit; chain, j = chain-1, m.prev[j%window] {
@@ -143,12 +155,12 @@ func (m *matcher) match(i, j, previous int) (int, int) {
 		}
 		if n := m.matchLen(i, j, end); n > length {
 			length, distance = n, i-j
-			if n >= 128 {
+			if n >= niceMatchLen {
 				break
 			}
 		}
 	}
-	if distance == 0 || length == 3 && distance > 4096 {
+	if distance == 0 || length == 3 && distance > maxMinMatchDist {
 		return 0, 0
 	}
 	return length, distance
@@ -157,7 +169,7 @@ func (m *matcher) match(i, j, previous int) (int, int) {
 func (m *matcher) emitMatch(b *block, i, n, d int) {
 	l := encode(n-3, 2)
 	l.code += 257
-	if n == 258 {
+	if n == maxMatchLen {
 		l = symbol{code: 285}
 	}
 	b.add(l, encode(d-1, 1))
@@ -169,7 +181,17 @@ func (m *matcher) emitMatch(b *block, i, n, d int) {
 // Compress uses deflate_slow's one-byte lookahead and memLevel 8 block size.
 func Compress(ctx context.Context, data []byte) ([]byte, error) {
 	s := stream{data: []byte{0x78, 0x9c}}
-	m := matcher{data: data}
+	m, ok := matcherPool.Get().(*matcher)
+	if !ok || m == nil {
+		m = new(matcher)
+	}
+	m.data = data
+	defer func() {
+		clear(m.head[:])
+		clear(m.prev[:])
+		m.data = nil
+		matcherPool.Put(m)
+	}()
 	var b block
 	start, n, d, count := 0, 0, 0, 0
 	for i := 0; i < len(data); {
@@ -192,7 +214,7 @@ func Compress(ctx context.Context, data []byte) ([]byte, error) {
 		}
 		n, d = next, dist
 		count++
-		if count == 16383 {
+		if count == maxBlockTokens {
 			b.flush(&s, data[start:i], 0)
 			start, count = i, 0
 		}
