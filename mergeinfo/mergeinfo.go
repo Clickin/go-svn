@@ -261,8 +261,15 @@ func Inheritable(ranges Rangelist) Rangelist {
 func ToRevs(ranges Rangelist) []svn.Revnum {
 	var revisions []svn.Revnum
 	for _, item := range Normalize(ranges) {
-		for revision := item.Start + 1; revision <= item.End; revision++ {
+		if item.Start >= item.End {
+			continue
+		}
+		// Break before incrementing at item.End so math.MaxInt64 cannot wrap.
+		for revision := item.Start + 1; ; revision++ {
 			revisions = append(revisions, revision)
+			if revision == item.End {
+				break
+			}
 		}
 	}
 	return revisions

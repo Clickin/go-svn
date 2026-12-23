@@ -19,6 +19,10 @@ const (
 	// maxRecordHeaderBytes bounds a single "K <len>\r\n" header line via
 	// bufio.Reader.ReadSlice so oversized headers fail with bufio.ErrBufferFull.
 	maxRecordHeaderBytes = 128
+	// maxHashRecords and maxHashBytes cap aggregate entries and payload bytes
+	// per hashfile stream so corrupt or untrusted inputs cannot grow unboundedly.
+	maxHashRecords = 1_000_000
+	maxHashBytes   = 256 << 20
 )
 
 //nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled bufio.Reader references
@@ -119,14 +123,22 @@ func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error)
 	}
 	buffered, pooled := acquireHashReader(reader)
 	defer releaseHashReader(buffered, pooled)
+	records := 0
+	var totalBytes int64
 	for {
 		kind, payload, err := readRecord(buffered)
 		if err != nil {
 			return nil, err
 		}
-		switch kind {
-		case 'E':
+		if kind == 'E' {
 			return properties, nil
+		}
+		records++
+		totalBytes += int64(len(payload))
+		if records > maxHashRecords || totalBytes > maxHashBytes {
+			return nil, malformed("hashfile exceeds maximum size")
+		}
+		switch kind {
 		case 'D':
 			if !incremental {
 				return nil, malformed("delete record in non-incremental hash")
@@ -139,6 +151,10 @@ func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error)
 			}
 			if valueKind != 'V' {
 				return nil, malformed("key record is not followed by a value record")
+			}
+			totalBytes += int64(len(value))
+			if totalBytes > maxHashBytes {
+				return nil, malformed("hashfile exceeds maximum size")
 			}
 			properties[string(payload)] = value
 		default:

@@ -72,7 +72,11 @@ func midpoint(ctx context.Context, a, b []token, scratch *[]snake) (point, error
 	}
 }
 
-func alignedTokens(old, next []string, o Options) (int, int, []token, []token) {
+// diffCancelCheckMask amortizes ctx.Err() checks during token normalization
+// (checked once every 4096 lines).
+const diffCancelCheckMask = 4095
+
+func alignedTokens(ctx context.Context, old, next []string, o Options) (int, int, []token, []token, error) {
 	// libsvn_diff/diff_file.c:367-457,578-622 compares raw bytes, leaving
 	// fifty suffix lines available for alignment.
 	prefix, suffix := 0, 0
@@ -85,29 +89,42 @@ func alignedTokens(old, next []string, o Options) (int, int, []token, []token) {
 	}
 	const suffixAlignmentWindow = 50
 	suffix = max(0, suffix-suffixAlignmentWindow)
-	oldSpan := max(0, len(old)-suffix-prefix)
-	nextSpan := max(0, len(next)-suffix-prefix)
-	seen := make(map[string]byte, max(oldSpan, nextSpan))
-	tokens := func(lines []string, span int, mask byte) []token {
-		result := make([]token, 0, span)
-		for i := prefix; i < len(lines)-suffix; i++ {
-			key := normalize(lines[i], o)
-			seen[key] |= mask
-			result = append(result, token{i, key})
-		}
-		return result
+	seen := make(map[string]byte, max(len(old), len(next))-suffix-prefix)
+	a, err := collectTokens(ctx, old, prefix, suffix, o, seen, 1)
+	if err != nil {
+		return 0, 0, nil, nil, err
 	}
-	a, b := tokens(old, oldSpan, 1), tokens(next, nextSpan, 2)
-	common := func(t []token) []token {
-		out := t[:0]
-		for _, v := range t {
-			if seen[v.key] == 3 {
-				out = append(out, v)
+	b, err := collectTokens(ctx, next, prefix, suffix, o, seen, 2)
+	if err != nil {
+		return 0, 0, nil, nil, err
+	}
+	return prefix, suffix, filterCommonTokens(a, seen), filterCommonTokens(b, seen), nil
+}
+
+func collectTokens(ctx context.Context, lines []string, prefix, suffix int, o Options, seen map[string]byte, mask byte) ([]token, error) {
+	end := len(lines) - suffix
+	result := make([]token, 0, max(0, end-prefix))
+	for i := prefix; i < end; i++ {
+		if (i-prefix)&diffCancelCheckMask == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 		}
-		return out
+		key := normalize(lines[i], o)
+		seen[key] |= mask
+		result = append(result, token{i, key})
 	}
-	return prefix, suffix, common(a), common(b)
+	return result, nil
+}
+
+func filterCommonTokens(tokens []token, seen map[string]byte) []token {
+	out := tokens[:0]
+	for _, v := range tokens {
+		if seen[v.key] == 3 {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func traceMatches(ctx context.Context, a, b []token, gap func(int, int), match func()) error {
@@ -142,7 +159,10 @@ func operations(ctx context.Context, oldData, newData []byte, o Options) ([]Oper
 		return nil, err
 	}
 	old, next := Lines(oldData), Lines(newData)
-	prefix, suffix, a, b := alignedTokens(old, next, o)
+	prefix, suffix, a, b, err := alignedTokens(ctx, old, next, o)
+	if err != nil {
+		return nil, err
+	}
 	ops := make([]Operation, 0, len(old)+len(next))
 	i, j := 0, 0
 	gap := func(x, y int) {

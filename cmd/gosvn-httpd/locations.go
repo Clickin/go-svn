@@ -31,7 +31,7 @@ type redirect struct {
 	Status   int
 }
 
-func configure(file string, base dav.Handler, passwords string, mount func(string, http.Handler), next http.Handler) (http.Handler, error) {
+func configure(file string, base dav.Handler, passwords string, mount func(string, http.Handler) error, next http.Handler) (http.Handler, error) {
 	var cfg struct {
 		Locations []location
 		Redirects []redirect
@@ -63,13 +63,12 @@ func configure(file string, base dav.Handler, passwords string, mount func(strin
 	return redirects(cfg.Redirects, next), nil
 }
 
-func mountLocation(loc location, base dav.Handler, passwords string, verify func(string, string) bool, mount func(string, http.Handler)) error {
+func mountLocation(loc location, base dav.Handler, passwords string, verify func(string, string) bool, mount func(string, http.Handler) error) error {
 	if loc.Prefix == "" {
 		return errors.New("missing location prefix")
 	}
 	if loc.Mode == "plain" {
-		mount(loc.Prefix, http.HandlerFunc(plain))
-		return nil
+		return mount(loc.Prefix, http.HandlerFunc(plain))
 	}
 	if loc.Parent == "" || loc.Mode != "anonymous" && passwords == "" {
 		return fmt.Errorf("missing parent or password file for %s", loc.Prefix)
@@ -89,8 +88,7 @@ func mountLocation(loc location, base dav.Handler, passwords string, verify func
 		return err
 	}
 	h.Access = &policy
-	mount(loc.Prefix, &h)
-	return nil
+	return mount(loc.Prefix, &h)
 }
 
 func buildLocationPolicy(loc location, verify func(string, string) bool) (dav.AccessPolicy, error) {

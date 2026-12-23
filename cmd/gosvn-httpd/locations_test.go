@@ -42,11 +42,11 @@ func TestLocations(t *testing.T) {
 	const sha = ":{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"
 	passwords := "alice" + sha + "ALICE" + sha + "BOB" + sha
 	mux := http.NewServeMux()
-	handler, err := configure(write("config", string(config)), dav.Handler{AuthzFile: rules}, passwords, func(prefix string, h http.Handler) { mux.Handle(prefix, h); mux.Handle(prefix+"/", h) }, mux)
+	handler, err := configure(write("config", string(config)), dav.Handler{AuthzFile: rules}, passwords, func(prefix string, h http.Handler) error { return mountPrefix(mux, prefix, h) }, mux)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, badErr := configure(write("bad-config", `{"Locations":[{"Prefix":"/bad","Mode":"unknown","Parent":"`+dir+`"}]}`), dav.Handler{AuthzFile: rules}, passwords, func(string, http.Handler) {}, http.NewServeMux()); badErr == nil {
+	if _, badErr := configure(write("bad-config", `{"Locations":[{"Prefix":"/bad","Mode":"unknown","Parent":"`+dir+`"}]}`), dav.Handler{AuthzFile: rules}, passwords, func(string, http.Handler) error { return nil }, http.NewServeMux()); badErr == nil {
 		t.Fatal("expected invalid location mode to return error")
 	}
 
@@ -143,8 +143,13 @@ func TestRedirectsRejectInvalidHostAndTarget(t *testing.T) {
 	if err := os.WriteFile(badCfg, []byte(`{"Redirects":[{"From":"/a/","To":"//evil.example/","Status":301}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := configure(badCfg, dav.Handler{}, "", func(string, http.Handler) {}, http.NewServeMux()); err == nil {
+	if _, err := configure(badCfg, dav.Handler{}, "", func(string, http.Handler) error { return nil }, http.NewServeMux()); err == nil {
 		t.Fatal("expected protocol-relative redirect target to be rejected")
+	}
+	for _, badPrefix := range []string{"relative", "/a/../b"} {
+		if err := mountPrefix(http.NewServeMux(), badPrefix, http.NotFoundHandler()); err == nil {
+			t.Fatalf("mountPrefix(%q) = nil, want error", badPrefix)
+		}
 	}
 	h := redirects([]redirect{{From: "/old/", To: "/new/", Status: http.StatusMovedPermanently}}, http.NotFoundHandler())
 	for _, host := range []string{"", "user@example.org", "example.org/evil", "example.org\\evil"} {

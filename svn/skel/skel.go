@@ -14,6 +14,9 @@ import (
 const (
 	maxSize  = 64 << 20
 	maxDepth = 64
+	// maxNodes bounds total allocated *Node structs so a dense input of tiny
+	// atoms/lists cannot amplify memory far beyond maxSize.
+	maxNodes = 1_000_000
 )
 
 // Node is either a byte-string atom or an ordered list of nodes.
@@ -167,11 +170,16 @@ func (node *Node) write(output *bytes.Buffer, depth int) error {
 type parser struct {
 	data     []byte
 	position int
+	nodes    int
 }
 
 func (parser *parser) parse(depth int) (*Node, error) {
 	if depth > maxDepth {
 		return nil, malformed("skeleton nesting exceeds %d", maxDepth)
+	}
+	parser.nodes++
+	if parser.nodes > maxNodes {
+		return nil, malformed("skeleton node count exceeds %d", maxNodes)
 	}
 	if parser.position >= len(parser.data) {
 		return nil, malformed("unexpected end of skeleton")

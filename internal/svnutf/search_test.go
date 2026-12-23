@@ -28,6 +28,16 @@ func TestSearchKeyScalars(t *testing.T) {
 	}
 }
 
+func TestLogSearchNilEntry(t *testing.T) {
+	var search LogSearch
+	if err := search.Add("needle", false); err != nil {
+		t.Fatal(err)
+	}
+	if search.Match(nil, true, false) {
+		t.Fatal("expected nil log entry not to match non-empty search")
+	}
+}
+
 func TestHangul(t *testing.T) {
 	// Inverse of utf8proc/utf8proc.c:407-419, including syllables without a final.
 	for s := rune(0); s < 11172; s++ {

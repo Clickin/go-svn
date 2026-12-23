@@ -31,6 +31,9 @@ func (s LogSearch) Match(entry *svn.LogEntry, human, quiet bool) bool {
 	if len(s) == 0 {
 		return true
 	}
+	if entry == nil {
+		return false
+	}
 	fields := searchFields(entry, human, quiet)
 	for _, group := range s {
 		if matchesAll(group, fields) {

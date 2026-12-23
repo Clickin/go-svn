@@ -130,16 +130,20 @@ func (o *options) handler() (http.Handler, error) {
 		return wrap(o.base), nil
 	}
 	mux := http.NewServeMux()
-	mount := func(prefix string, next http.Handler) { mountPrefix(mux, prefix, next) }
+	mount := func(prefix string, next http.Handler) error { return mountPrefix(mux, prefix, next) }
 	if o.base.RootPath != "" || o.base.ParentPath != "" {
-		mount(o.base.MountPath, wrap(o.base))
+		if err := mount(o.base.MountPath, wrap(o.base)); err != nil {
+			return nil, err
+		}
 	}
 	for _, spec := range o.locations {
 		loc, err := parseLocation(o.base, spec)
 		if err != nil {
 			return nil, err
 		}
-		mount(loc.MountPath, wrap(loc))
+		if err := mount(loc.MountPath, wrap(loc)); err != nil {
+			return nil, err
+		}
 	}
 	if o.config == "" {
 		return mux, nil
@@ -147,16 +151,17 @@ func (o *options) handler() (http.Handler, error) {
 	return configure(o.config, o.base, passwords, mount, mux)
 }
 
-func mountPrefix(mux *http.ServeMux, prefix string, next http.Handler) {
+func mountPrefix(mux *http.ServeMux, prefix string, next http.Handler) error {
 	prefix = strings.TrimSuffix(prefix, "/")
 	if prefix != "" && (!strings.HasPrefix(prefix, "/") || path.Clean(prefix) != prefix) {
-		log.Fatalf("invalid mount %q", prefix)
+		return fmt.Errorf("invalid mount %q", prefix)
 	}
 	pattern := (&url.URL{Path: prefix}).EscapedPath()
 	if pattern != "" {
 		mux.Handle(pattern, next)
 	}
 	mux.Handle(pattern+"/", next)
+	return nil
 }
 
 // parseLocation applies a --location value to a copy of base.

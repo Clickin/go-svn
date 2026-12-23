@@ -1,6 +1,7 @@
 package mergeinfo
 
 import (
+	"math"
 	"reflect"
 	"testing"
 
@@ -15,6 +16,14 @@ func TestParseAndStringCanonical(t *testing.T) {
 	want := "/branch:9-10\n/trunk:1-5,7*"
 	if got := String(info); got != want {
 		t.Fatalf("String = %q, want %q", got, want)
+	}
+}
+
+func TestToRevsMaxInt64Endpoint(t *testing.T) {
+	got := ToRevs(Rangelist{{Start: svn.Revnum(math.MaxInt64 - 2), End: svn.Revnum(math.MaxInt64), Inheritable: true}})
+	want := []svn.Revnum{svn.Revnum(math.MaxInt64 - 1), svn.Revnum(math.MaxInt64)}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ToRevs = %v, want %v", got, want)
 	}
 }
 
