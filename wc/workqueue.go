@@ -124,35 +124,108 @@ func (database *Database) RunWorkQueue(ctx context.Context) error {
 	return database.syncPristines(ctx)
 }
 
+const workQueueBatchSize = 256
+
+type workQueueEntry struct {
+	id   int64
+	data []byte
+}
+
+func (database *Database) nextWorkQueueBatch(ctx context.Context) ([]workQueueEntry, error) {
+	prepared, err := database.prepare(ctx, stmtWorkQueueBatch) //nolint:sqlclosecheck // statement cached in Database.statements
+	if err != nil {
+		return nil, err
+	}
+	rows, err := prepared.QueryContext(ctx, workQueueBatchSize)
+	if err != nil {
+		return nil, fmt.Errorf("read next work items: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var batch []workQueueEntry
+	for rows.Next() {
+		var entry workQueueEntry
+		if scanErr := rows.Scan(&entry.id, &entry.data); scanErr != nil {
+			return nil, fmt.Errorf("scan work item: %w", scanErr)
+		}
+		batch = append(batch, entry)
+	}
+	if rowsErr := rows.Err(); rowsErr != nil {
+		return nil, fmt.Errorf("iterate work items: %w", rowsErr)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return nil, fmt.Errorf("close work items: %w", closeErr)
+	}
+	return batch, nil
+}
+
+// runWorkQueue replays WORK_QUEUE items in batches inside SQLite transactions so
+// large checkouts/commits avoid two autocommitted journal fsyncs per file.
+// Completed items in a batch are committed even if a later item fails so the
+// failing item stays at the head of WORK_QUEUE for crash-safe replay.
 func (database *Database) runWorkQueue(ctx context.Context) error {
 	if !database.writable {
 		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
+	}
+	deleteStmt, err := database.prepare(ctx, stmtWorkQueueDelete)
+	if err != nil {
+		return err
 	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var id int64
-		var data []byte
-		err := database.sql.QueryRowContext(ctx, `SELECT id, work FROM WORK_QUEUE ORDER BY id LIMIT 1`).Scan(&id, &data)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+		batch, err := database.nextWorkQueueBatch(ctx)
+		if err != nil || len(batch) == 0 {
+			return err
 		}
-		if err != nil {
-			return fmt.Errorf("read next work item: %w", err)
+		if err := database.runWorkQueueBatch(ctx, deleteStmt, batch); err != nil {
+			return err
 		}
-		item, err := skel.Parse(data)
+	}
+}
+
+func (database *Database) runWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, batch []workQueueEntry) error {
+	// SAVEPOINT starts a transaction when called standalone and nests safely
+	// when a caller already holds an outer transaction on the single connection.
+	if _, err := database.sql.ExecContext(ctx, "SAVEPOINT workqueue_batch"); err != nil {
+		return fmt.Errorf("begin work queue batch: %w", err)
+	}
+	completed := 0
+	finish := func(runErr error) error {
+		noCancel := context.WithoutCancel(ctx)
+		if completed == 0 && runErr != nil {
+			_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT workqueue_batch")
+			_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch")
+			return runErr
+		}
+		if _, releaseErr := database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch"); releaseErr != nil {
+			_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT workqueue_batch")
+			_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch")
+			if runErr != nil {
+				return runErr
+			}
+			return fmt.Errorf("commit work queue batch: %w", releaseErr)
+		}
+		return runErr
+	}
+	for _, entry := range batch {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return finish(ctxErr)
+		}
+		item, err := skel.Parse(entry.data)
 		if err == nil {
 			err = database.runWorkItem(ctx, item)
 		}
 		if err != nil {
 			// Keep the work queue code primary even when the cause is an *svn.Error.
-			return fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), id, err)
+			return finish(fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), entry.id, err))
 		}
-		if _, err := database.sql.ExecContext(ctx, `DELETE FROM WORK_QUEUE WHERE id = ?`, id); err != nil {
-			return fmt.Errorf("delete completed work item %d: %w", id, err)
+		if _, err := deleteStmt.ExecContext(ctx, entry.id); err != nil {
+			return finish(fmt.Errorf("delete completed work item %d: %w", entry.id, err))
 		}
+		completed++
 	}
+	return finish(nil)
 }
 
 var (
@@ -403,7 +476,7 @@ func (database *Database) commitFile(ctx context.Context, relpath string) error 
 	if len(info.WorkingProperties[props.Keywords]) != 0 || len(info.WorkingProperties[props.EOLStyle]) != 0 {
 		return database.installFile(ctx, relpath, "", false, true)
 	}
-	if err := database.syncFileFlags(ctx, relpath); err != nil {
+	if err := syncFileFlagsForInfo(info); err != nil {
 		return err
 	}
 	return database.recordFileInfo(ctx, relpath)
@@ -415,12 +488,18 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 		return err
 	}
 	var source io.ReadCloser
-	if sourceRelpath != "" {
+	switch {
+	case sourceRelpath != "":
 		source, err = os.Open(filepath.Join(database.wcRoot, filepath.FromSlash(sourceRelpath)))
 		if err != nil {
 			return fmt.Errorf("open installation source for %q: %w", relpath, err)
 		}
-	} else {
+	case info.Checksum != nil:
+		source, err = database.OpenPristine(ctx, *info.Checksum)
+		if err != nil {
+			return err
+		}
+	default:
 		source, err = database.OpenTextBase(ctx, info.Path)
 		if err != nil {
 			return err
@@ -442,7 +521,7 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 	if useCommitTimes && !info.ChangedDate.IsZero() && !special {
 		_ = os.Chtimes(info.Path, info.ChangedDate, info.ChangedDate)
 	}
-	if err := database.syncFileFlags(ctx, relpath); err != nil {
+	if err := syncFileFlagsForInfo(info); err != nil {
 		return err
 	}
 	if record {
@@ -457,9 +536,12 @@ func prepareWorkingFile(info *Info, relpath string, source io.ReadCloser, tempor
 	var target string
 	var symlink bool
 	var err error
-	if special {
+	switch {
+	case special:
 		target, symlink, err = writeSpecialFile(source, temporary)
-	} else {
+	case len(info.WorkingProperties[props.Keywords]) == 0 && len(info.WorkingProperties[props.EOLStyle]) == 0:
+		_, err = io.Copy(temporary, source)
+	default:
 		keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
 			Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate,
 			Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
@@ -519,6 +601,10 @@ func (database *Database) syncFileFlags(ctx context.Context, relpath string) err
 	if err != nil {
 		return err
 	}
+	return syncFileFlagsForInfo(info)
+}
+
+func syncFileFlagsForInfo(info *Info) error {
 	if len(info.WorkingProperties[props.Special]) != 0 {
 		return nil
 	}
@@ -583,7 +669,11 @@ func (database *Database) cachePristineTimestamp(ctx context.Context, info *Info
 }
 
 func (database *Database) saveFileInfo(ctx context.Context, relpath string, stat os.FileInfo) error {
-	_, err := database.sql.ExecContext(ctx, `UPDATE NODES SET translated_size = ?, last_mod_time = ? WHERE wc_id = ? AND local_relpath = ? AND op_depth = (SELECT MAX(op_depth) FROM NODES WHERE wc_id = ? AND local_relpath = ?)`, stat.Size(), stat.ModTime().UnixMicro(), database.wcID, relpath, database.wcID, relpath)
+	prepared, err := database.prepare(ctx, stmtSaveFileInfo) //nolint:sqlclosecheck // statement cached in Database.statements
+	if err != nil {
+		return err
+	}
+	_, err = prepared.ExecContext(ctx, stat.Size(), stat.ModTime().UnixMicro(), database.wcID, relpath, database.wcID, relpath)
 	if err != nil {
 		return fmt.Errorf("save file info for %q: %w", relpath, err)
 	}

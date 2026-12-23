@@ -279,13 +279,16 @@ func (editor *updateEditor) recordMissingChildren(ctx context.Context) error {
 	return nil
 }
 
-const updateTree = `WITH RECURSIVE tree(local_relpath, presence, level) AS (
- SELECT local_relpath, presence, 0 FROM NODES_BASE WHERE wc_id=?1 AND local_relpath=?2
+// CROSS JOIN forces SQLite to drive from tree t into NODES_BASE via I_NODES_PARENT
+// (wc_id, parent_relpath) instead of flipping the join into an O(N^2) scan, and
+// t.kind = 'dir' avoids probing children for leaf files.
+const updateTree = `WITH RECURSIVE tree(local_relpath, presence, kind, level) AS (
+ SELECT local_relpath, presence, kind, 0 FROM NODES_BASE WHERE wc_id=?1 AND local_relpath=?2
  AND presence IN ('normal','incomplete')
  UNION ALL
- SELECT n.local_relpath,n.presence,t.level+1 FROM tree t JOIN NODES_BASE n
+ SELECT n.local_relpath,n.presence,n.kind,t.level+1 FROM tree t CROSS JOIN NODES_BASE n
  ON n.wc_id=?1 AND n.parent_relpath=t.local_relpath
- WHERE t.presence IN ('normal','incomplete') AND COALESCE(n.file_external,0)=0
+ WHERE t.kind='dir' AND t.presence IN ('normal','incomplete') AND COALESCE(n.file_external,0)=0
  AND n.local_relpath NOT IN (SELECT value FROM json_each(?5) WHERE value IS NOT NULL)
  AND (?3='infinity' OR (t.level=0 AND (?3='immediates' OR (?3='files' AND n.kind!='dir'))))
  ) `
@@ -646,16 +649,16 @@ func (database *Database) preserveBase(ctx context.Context, rel string) error {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return sqlTargetError("check server exclusions under", rel, err)
 	}
-	_, err = database.sql.ExecContext(ctx, `WITH RECURSIVE copies(rel,origin,rev,layer,level) AS (
- SELECT local_relpath,repos_path,revision,?3,?3 FROM NODES_BASE WHERE wc_id=?1 AND local_relpath=?2
+	_, err = database.sql.ExecContext(ctx, `WITH RECURSIVE copies(rel,origin,rev,layer,level,node_kind) AS (
+ SELECT local_relpath,repos_path,revision,?3,?3,kind FROM NODES_BASE WHERE wc_id=?1 AND local_relpath=?2
  UNION ALL
  SELECT n.local_relpath,n.repos_path,n.revision,
- CASE WHEN n.revision=p.rev AND n.repos_path=p.origin||substr(n.local_relpath,length(p.rel)+1) THEN p.layer ELSE p.level+1 END,p.level+1
- FROM NODES_BASE n JOIN copies p ON n.parent_relpath=p.rel WHERE n.wc_id=?1 AND n.presence='normal'
+ CASE WHEN n.revision=p.rev AND n.repos_path=p.origin||substr(n.local_relpath,length(p.rel)+1) THEN p.layer ELSE p.level+1 END,p.level+1,n.kind
+ FROM copies p CROSS JOIN NODES_BASE n ON n.wc_id=?1 AND n.parent_relpath=p.rel WHERE p.node_kind='dir' AND n.presence='normal'
  )
  INSERT OR IGNORE INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,symlink_target,changed_revision,changed_date,changed_author)
  SELECT wc_id,local_relpath,layer,parent_relpath,repos_id,repos_path,revision,'normal',kind,properties,depth,checksum,symlink_target,changed_revision,changed_date,changed_author
- FROM NODES_BASE JOIN copies ON local_relpath=rel WHERE wc_id=?1`, database.wcID, rel, relpathDepth(rel))
+ FROM copies CROSS JOIN NODES_BASE ON wc_id=?1 AND local_relpath=rel`, database.wcID, rel, relpathDepth(rel))
 	return sqlTargetError("preserve update base", rel, err)
 }
 

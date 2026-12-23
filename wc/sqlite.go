@@ -58,6 +58,9 @@ const (
 	stmtNodeMovedFrom    statement = `SELECT local_relpath FROM NODES WHERE wc_id = ? AND moved_to = ? ORDER BY op_depth DESC LIMIT 1`
 	stmtActual           statement = `SELECT properties, conflict_old, conflict_new, conflict_working, prop_reject, changelist, tree_conflict_data, conflict_data FROM ACTUAL_NODE WHERE wc_id = ? AND local_relpath = ?`
 	stmtLock             statement = `SELECT lock_token, COALESCE(lock_owner, ''), lock_comment, lock_date FROM LOCK WHERE repos_id = ? AND repos_relpath = ?`
+	stmtWorkQueueBatch   statement = `SELECT id, work FROM WORK_QUEUE ORDER BY id LIMIT ?`
+	stmtWorkQueueDelete  statement = `DELETE FROM WORK_QUEUE WHERE id = ?`
+	stmtSaveFileInfo     statement = `UPDATE NODES SET translated_size = ?, last_mod_time = ? WHERE wc_id = ? AND local_relpath = ? AND op_depth = (SELECT MAX(op_depth) FROM NODES WHERE wc_id = ? AND local_relpath = ?)`
 	stmtSubtreeNodes     statement = `SELECT
 		c.local_relpath, c.op_depth, COALESCE(c.repos_id, 0), COALESCE(c.repos_path, ''),
 		COALESCE(c.revision, -1), c.presence, COALESCE(c.moved_here, 0), COALESCE(c.moved_to, ''), c.kind,

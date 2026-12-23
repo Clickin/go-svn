@@ -53,22 +53,22 @@ Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py 
 
 | Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
 | --- | ---: | ---: | ---: |
-| `checkout` (5,000 files, `file://`)* | **5,714.9 ms** | 23,963.1 ms | 4.19× |
-| `checkout` (5,000 files, `svn://`)* | **4,620.8 ms** | 22,315.1 ms | 4.83× |
-| `status` (clean, 5,000 files) | **42.9 ms** | 65.3 ms | 1.52× |
-| `status` (100 modified / 5,000 files) | **60.3 ms** | 118.7 ms | 1.97× |
-| `info -R` (5,000 files) | 238.2 ms | **231.7 ms** | **0.97×** |
-| `log -l 100` (`file://`) | 20.9 ms | **15.8 ms** | **0.76×** |
-| `log -l 100` (`svn://`) | 46.3 ms | **14.8 ms** | **0.32×** |
-| `diff` (100 modified files) | **89.6 ms** | 102.2 ms | 1.14× |
-| `export` (5,000 files, `file://`) | **1,455.9 ms** | 2,485.9 ms | 1.71× |
-| `export` (5,000 files, `svn://`) | 1,555.1 ms | **1,305.9 ms** | **0.84×** |
-| `commit` (100 modified, `file://`)* | **998.9 ms** | 2,843.5 ms | 2.85× |
-| `update` (100 modified, `file://`)* | 999.8 ms | **675.6 ms** | **0.68×** |
+| `checkout` (5,000 files, `file://`)* | 5,018.0 ms | **5,153.9 ms** | **1.03×** |
+| `checkout` (5,000 files, `svn://`)* | 4,767.8 ms | **4,143.2 ms** | **0.87×** |
+| `status` (clean, 5,000 files) | **40.2 ms** | 63.1 ms | 1.57× |
+| `status` (100 modified / 5,000 files) | **49.1 ms** | 77.7 ms | 1.58× |
+| `info -R` (5,000 files) | 239.4 ms | **232.1 ms** | **0.97×** |
+| `log -l 100` (`file://`) | 20.8 ms | **15.3 ms** | **0.74×** |
+| `log -l 100` (`svn://`) | 45.1 ms | **13.6 ms** | **0.30×** |
+| `diff` (100 modified files) | **123.1 ms** | 144.7 ms | 1.18× |
+| `export` (5,000 files, `file://`) | **1,606.3 ms** | 2,649.4 ms | 1.65× |
+| `export` (5,000 files, `svn://`) | 1,452.9 ms | **1,313.6 ms** | **0.90×** |
+| `commit` (100 modified, `file://`)* | **992.6 ms** | 2,591.4 ms | 2.61× |
+| `update` (100 modified, `file://`)* | 1,001.9 ms | **647.2 ms** | **0.65×** |
 
 **Scalability takeaways:**
-- `log`, `info -R`, `update`, and `svn:// export` scale linearly and match or beat native C `svn 1.15.0` at 5,000 files.
-- `checkout` scales super-linearly (`0.75 s` at 500 files → `24.0 s` at 5,000 files, ~4.2–4.8× slower than `svn`) and is the #1 optimization target, followed by `commit` (`2.85×`) and `file:// export` (`1.71×`).
+- Fixing the flipped recursive CTE join (`CROSS JOIN` + `t.kind='dir'`) in `wc/update_editor.go` and batching `RunWorkQueue` cut 5,000-file `checkout` by **4.7×–5.4×** (`24.0 s` → `5.15 s` on `file://`, `22.3 s` → `4.14 s` on `svn://` — now faster than C `svn 1.15.0` over `svn://`!).
+- `log`, `info -R`, `update`, `svn:// checkout`, and `svn:// export` all beat native C `svn 1.15.0` at 5,000 files; `commit` (`2.61×`) and `file:// export` (`1.65×`) are the next optimization candidates.
 
 ### Performance Baseline
 
@@ -103,4 +103,4 @@ CGO_ENABLED=0 go test -run='^$' -bench='.' -benchmem -benchtime=500ms \
 | `repos` | `BenchmarkCheckAddedAncestor` | 34.8 ns | — | 0 B | 0 | — |
 | `repos` | `BenchmarkPhysicalReportOrder` | 31.3 µs | — | 2.25 KiB | 1 | — |
 | `mergeinfo` | `BenchmarkParseAndString` | 2.94 µs | — | 3.30 KiB | 56 | — |
-| `wc` | `BenchmarkCheckout10kFiles` | 73.3 s | — | 1.17 GiB | 9,784,073 | Syscall/SQLite-dominated; clear optimization target |
+| `wc` | `BenchmarkCheckout10kFiles` | 6.75 s | — | 928 MiB | 5,325,446 | **10.9× faster** vs pre-fix (`73.3 s` → `6.75 s`), **1.6× faster** than 2026-09-07 (`11.1 s`) |
