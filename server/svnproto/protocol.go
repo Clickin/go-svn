@@ -265,6 +265,9 @@ func configFailure(err error) error {
 
 // convert_case uses byte-wise APR functions.
 func foldUsername(user, mode string) string {
+	if mode == "" {
+		return user
+	}
 	folded := []byte(user)
 	for i, ch := range folded {
 		if mode == "upper" && 'a' <= ch && ch <= 'z' {
