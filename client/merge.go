@@ -931,18 +931,11 @@ func (m *mergeDriver) recordAddedSubtreeHistory(ctx context.Context, name string
 		return nil
 	}
 	// Added subtrees can only record revisions in which that path existed.
-	key := m.right.child(name, after.kind).Path
 	historyStart := m.start
 	if m.cousin != nil {
 		historyStart = m.cousin.Ancestor
 	}
-	var history mergeinfo.Rangelist
-	err := m.base.GetLocationSegments(ctx, key, m.end, m.end, historyStart, func(s ra.LocationSegment) error {
-		if strings.TrimPrefix(s.Path, "/") == key {
-			history = append(history, mergeinfo.Range{Start: s.RangeStart - 1, End: s.RangeEnd, Inheritable: true})
-		}
-		return nil
-	})
+	history, err := m.nameHistory(ctx, m.right.child(name, after.kind).Path, historyStart)
 	if err != nil {
 		return err
 	}

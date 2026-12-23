@@ -1038,16 +1038,23 @@ func (m *mergeDriver) recordableRange(ctx context.Context, name, key string, sta
 	return r, nil
 }
 
+// nameHistory returns the ranges since start in which the node was called key.
+func (m *mergeDriver) nameHistory(ctx context.Context, key string, start svn.Revnum) (mergeinfo.Rangelist, error) {
+	rel := strings.TrimPrefix(key, "/")
+	var history mergeinfo.Rangelist
+	err := m.base.GetLocationSegments(ctx, rel, m.end, m.end, start, func(seg ra.LocationSegment) error {
+		if strings.TrimPrefix(seg.Path, "/") == rel {
+			history = append(history, mergeinfo.Range{Start: seg.RangeStart - 1, End: seg.RangeEnd, Inheritable: true})
+		}
+		return nil
+	})
+	return history, err
+}
+
 func (m *mergeDriver) cousinRecordable(ctx context.Context, name, key string, start svn.Revnum) (mergeinfo.Rangelist, error) {
 	recordable := m.cousin.sourceHistory[m.source]
 	if name != "." && !m.added[name] {
-		var history mergeinfo.Rangelist
-		err := m.base.GetLocationSegments(ctx, strings.TrimPrefix(key, "/"), m.end, m.end, start, func(seg ra.LocationSegment) error {
-			if "/"+strings.TrimPrefix(seg.Path, "/") == key {
-				history = append(history, mergeinfo.Range{Start: seg.RangeStart - 1, End: seg.RangeEnd, Inheritable: true})
-			}
-			return nil
-		})
+		history, err := m.nameHistory(ctx, key, start)
 		if err != nil && !errors.Is(err, svn.ErrFSNotFound) {
 			return nil, err
 		}
