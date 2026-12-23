@@ -53,21 +53,21 @@ Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py 
 
 | Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
 | --- | ---: | ---: | ---: |
-| `checkout` (5,000 files, `file://`)* | 4,866.7 ms | **4,348.3 ms** | **0.89×** |
-| `checkout` (5,000 files, `svn://`)* | 4,807.1 ms | **4,020.4 ms** | **0.84×** |
-| `status` (clean, 5,000 files) | **40.4 ms** | 48.3 ms | 1.19× |
-| `status` (100 modified / 5,000 files) | **46.6 ms** | 58.1 ms | 1.25× |
-| `info -R` (5,000 files) | 238.9 ms | **216.5 ms** | **0.91×** |
-| `log -l 100` (`file://`) | 21.7 ms | **15.6 ms** | **0.72×** |
-| `log -l 100` (`svn://`) | 46.7 ms | **14.4 ms** | **0.31×** |
-| `diff` (100 modified files) | 88.1 ms | **85.7 ms** | **0.97×** |
-| `export` (5,000 files, `file://`) | 1,512.2 ms | **1,138.1 ms** | **0.75×** |
-| `export` (5,000 files, `svn://`) | 1,375.5 ms | **1,206.3 ms** | **0.88×** |
-| `commit` (100 modified, `file://`)* | 995.2 ms | **834.5 ms** | **0.84×** |
-| `update` (100 modified, `file://`)* | 999.3 ms | **316.9 ms** | **0.32×** |
+| `checkout` (5,000 files, `file://`)* | 5,063.8 ms | **4,359.9 ms** | **0.86×** |
+| `checkout` (5,000 files, `svn://`)* | 5,007.4 ms | **3,910.2 ms** | **0.78×** |
+| `status` (clean, 5,000 files) | 41.8 ms | **39.9 ms** | **0.95×** |
+| `status` (100 modified / 5,000 files) | 45.7 ms | **38.2 ms** | **0.84×** |
+| `info -R` (5,000 files) | 236.6 ms | **214.9 ms** | **0.91×** |
+| `log -l 100` (`file://`) | 20.7 ms | **15.5 ms** | **0.75×** |
+| `log -l 100` (`svn://`) | 47.4 ms | **13.2 ms** | **0.28×** |
+| `diff` (100 modified files) | 86.7 ms | **68.1 ms** | **0.79×** |
+| `export` (5,000 files, `file://`) | 1,466.8 ms | **1,127.1 ms** | **0.77×** |
+| `export` (5,000 files, `svn://`) | 1,619.0 ms | **1,422.1 ms** | **0.88×** |
+| `commit` (100 modified, `file://`)* | 984.8 ms | **429.5 ms** | **0.44×** |
+| `update` (100 modified, `file://`)* | 1,003.8 ms | **314.0 ms** | **0.31×** |
 
 **Scalability takeaways:**
-- Adding the refcounted `revFileCache` in `fs/fsfs` (plus the `CROSS JOIN` recursive CTE fix, batched `RunWorkQueue` and writable-`Status` `saveFileInfo` transactions, transactional `installCommittedPristines`, `stmtSubtreeBaseOnly`, and `ra/ralocal` FSFS + revprop caching) brought pure-Go (`CGO_ENABLED=0`) `gosvn` to **faster than native C Apache `svn 1.15.0` on 10 of 12 tasks** at 5,000 files, with `status` within `8–11 ms` (`1.19×`–`1.25×`).
+- Pure-Go (`CGO_ENABLED=0`) `gosvn` beats native C Apache `svn 1.15.0` on **all 12 of 12 tasks** at 5,000 files (`0.28×`–`0.95×`), driven by the `CROSS JOIN` recursive CTE fix in `wc/update_editor.go`, batched `RunWorkQueue` and writable-`Status` `saveFileInfo` transactions, transactional `installCommittedPristines`, `stmtSubtreeBaseOnly`, direct SHA-1 + size-mismatch + parallel `Lstat`/`ReadDir` in `wc/status.go`, `ra/ralocal` FSFS + revprop caching, and the refcounted `fs/fsfs` revfile handle cache.
 
 ### Performance Baseline
 

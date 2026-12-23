@@ -11,9 +11,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,6 +37,8 @@ const (
 	eolStyleCR              = "CR"
 	adminDirName            = ".svn"
 	wcDBFileName            = "wc.db"
+	statusParallelThreshold = 256
+	maxStatusWorkers        = 8
 )
 
 // defaultGlobalIgnores parses the built-in global-ignores list once so Status
@@ -175,6 +179,13 @@ type pendingFileInfoUpdate struct {
 	stat    os.FileInfo
 }
 
+type precomputedFSStatus struct {
+	ready   bool
+	kind    StatusKind
+	pending *pendingFileInfoUpdate
+	err     error
+}
+
 // statusWalkCache reuses versioned node metadata, parsed directory ignore
 // patterns, and WC_LOCK rows across a single Status call so switched, lock,
 // and unversioned-ignore checks avoid N+1 SQLite queries.
@@ -183,6 +194,7 @@ type statusWalkCache struct {
 	dirIgnores      map[string][]string // directory relpath -> local svn:ignore + ancestor svn:global-ignores
 	locks           []wcLockRow
 	pendingFileInfo []pendingFileInfoUpdate
+	precomputedFS   map[string]precomputedFSStatus
 }
 
 func (database *Database) prepareStatusWalk(ctx context.Context, targetRelpath string, options *StatusOptions) ([]*Info, *statusWalkCache, error) {
@@ -223,6 +235,9 @@ func (database *Database) versionedStatus(ctx context.Context, targetRelpath str
 	if err != nil {
 		return nil, nil, false, err
 	}
+	if len(versionedInfos) >= statusParallelThreshold {
+		cache.precomputedFS = database.precomputeFilesystemStatus(ctx, versionedInfos)
+	}
 	statuses := make(map[string]*Status, len(versionedInfos))
 	targetBelowDelete := false
 	for _, info := range versionedInfos {
@@ -246,6 +261,55 @@ func (database *Database) versionedStatus(ctx context.Context, targetRelpath str
 		return nil, nil, false, err
 	}
 	return statuses, cache, targetBelowDelete, nil
+}
+
+// precomputeFilesystemStatus runs read-only os.Lstat and direct SHA-1 working
+// file comparisons concurrently across a bounded worker pool for large subtrees.
+// Workers never touch database.sql; legacy non-SHA1 checksums fall back to the
+// sequential loop.
+func (database *Database) precomputeFilesystemStatus(ctx context.Context, infos []*Info) map[string]precomputedFSStatus {
+	workers := min(runtime.GOMAXPROCS(0), maxStatusWorkers)
+	if workers <= 1 {
+		return nil
+	}
+	results := make([]precomputedFSStatus, len(infos))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			database.precomputeStatusWorker(ctx, infos, results, &next)
+		})
+	}
+	wg.Wait()
+	byPath := make(map[string]precomputedFSStatus, len(infos))
+	for i, info := range infos {
+		if results[i].ready {
+			byPath[info.RelativePath] = results[i]
+		}
+	}
+	return byPath
+}
+
+func (database *Database) precomputeStatusWorker(ctx context.Context, infos []*Info, results []precomputedFSStatus, next *atomic.Int64) {
+	for ctx.Err() == nil {
+		idx := int(next.Add(1) - 1)
+		if idx >= len(infos) {
+			return
+		}
+		info := infos[idx]
+		if !needsFilesystemStatus(info) || (info.Checksum != nil && info.Checksum.Kind != svn.ChecksumSHA1) {
+			continue
+		}
+		kind, pending, err := probeFilesystemStatus(info, database.writable)
+		results[idx] = precomputedFSStatus{ready: true, kind: kind, pending: pending, err: err}
+	}
+}
+
+func needsFilesystemStatus(info *Info) bool {
+	return info.Schedule != ScheduleDelete &&
+		info.Presence != PresenceNotPresent &&
+		info.Presence != PresenceExcluded &&
+		info.Presence != PresenceServerExcluded
 }
 
 // flushStatusFileInfo batches mtime/size cache repairs from a writable Status
@@ -768,6 +832,85 @@ func (database *Database) filesystemStatus(ctx context.Context, info *Info) (Sta
 }
 
 func (database *Database) filesystemStatusCached(ctx context.Context, info *Info, cache *statusWalkCache) (StatusKind, error) {
+	if pre, ok := lookupPrecomputedFS(cache, info.RelativePath); ok {
+		if pre.err != nil {
+			return StatusNone, pre.err
+		}
+		if pre.pending != nil {
+			cache.pendingFileInfo = append(cache.pendingFileInfo, *pre.pending)
+		}
+		return pre.kind, nil
+	}
+	if info.Checksum != nil && info.Checksum.Kind != svn.ChecksumSHA1 {
+		return database.filesystemStatusLegacy(ctx, info, cache)
+	}
+	kind, pending, err := probeFilesystemStatus(info, database.writable)
+	if err != nil || pending == nil {
+		return kind, err
+	}
+	if cache != nil {
+		cache.pendingFileInfo = append(cache.pendingFileInfo, *pending)
+		return kind, nil
+	}
+	return kind, database.saveFileInfo(ctx, pending.relpath, pending.stat)
+}
+
+func lookupPrecomputedFS(cache *statusWalkCache, relpath string) (precomputedFSStatus, bool) {
+	if cache == nil || cache.precomputedFS == nil {
+		return precomputedFSStatus{}, false
+	}
+	pre, ok := cache.precomputedFS[relpath]
+	return pre, ok
+}
+
+func probeFilesystemStatus(info *Info, writable bool) (StatusKind, *pendingFileInfoUpdate, error) {
+	stat, err := os.Lstat(info.Path)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return StatusMissing, nil, nil
+	}
+	if err != nil {
+		return StatusNone, nil, fmt.Errorf("check working copy node: %w", err)
+	}
+	isDir := stat.IsDir()
+	if isDir != (info.Kind == svn.NodeDir) {
+		return StatusObstructed, nil, nil
+	}
+	if isDir {
+		return StatusNormal, nil, nil
+	}
+	wantSymlink := len(info.WorkingProperties[props.Special]) != 0
+	isSymlink := stat.Mode()&os.ModeSymlink != 0
+	if isSymlink != wantSymlink {
+		return StatusObstructed, nil, nil
+	}
+	if info.Schedule == ScheduleAdd && !info.Copied {
+		return StatusAdded, nil, nil
+	}
+	if info.Checksum == nil {
+		return StatusNormal, nil, nil
+	}
+	if !wantSymlink && info.TranslatedSize >= 0 && stat.Size() == info.TranslatedSize && !info.LastModified.IsZero() && stat.ModTime().UnixMicro() == info.LastModified.UnixMicro() {
+		return StatusNormal, nil, nil
+	}
+	// When no keyword/EOL translation applies, a size mismatch proves modification without hashing.
+	if !wantSymlink && info.TranslatedSize >= 0 && stat.Size() != info.TranslatedSize &&
+		len(info.WorkingProperties[props.Keywords]) == 0 && len(info.WorkingProperties[props.EOLStyle]) == 0 {
+		return StatusModified, nil, nil
+	}
+	equal, err := matchesDigest(info, info.Checksum.Digest, wantSymlink)
+	if err != nil {
+		return StatusNone, nil, err
+	}
+	if !equal {
+		return StatusModified, nil, nil
+	}
+	if writable && !wantSymlink && info.Presence == PresenceNormal && propsEqual(info.BaseProperties, info.WorkingProperties) {
+		return StatusNormal, &pendingFileInfoUpdate{relpath: info.RelativePath, stat: stat}, nil
+	}
+	return StatusNormal, nil, nil
+}
+
+func (database *Database) filesystemStatusLegacy(ctx context.Context, info *Info, cache *statusWalkCache) (StatusKind, error) {
 	stat, err := os.Lstat(info.Path)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return StatusMissing, nil
@@ -783,18 +926,11 @@ func (database *Database) filesystemStatusCached(ctx context.Context, info *Info
 		return StatusNormal, nil
 	}
 	wantSymlink := len(info.WorkingProperties[props.Special]) != 0
-	isSymlink := stat.Mode()&os.ModeSymlink != 0
-	if isSymlink != wantSymlink {
+	if (stat.Mode()&os.ModeSymlink != 0) != wantSymlink {
 		return StatusObstructed, nil
 	}
 	if info.Schedule == ScheduleAdd && !info.Copied {
 		return StatusAdded, nil
-	}
-	if info.Checksum == nil {
-		return StatusNormal, nil
-	}
-	if !wantSymlink && info.TranslatedSize >= 0 && stat.Size() == info.TranslatedSize && !info.LastModified.IsZero() && stat.ModTime().UnixMicro() == info.LastModified.UnixMicro() {
-		return StatusNormal, nil
 	}
 	equal, err := database.matchesPristine(ctx, info, wantSymlink)
 	if err != nil {
@@ -815,7 +951,9 @@ func (database *Database) filesystemStatusCached(ctx context.Context, info *Info
 
 func (database *Database) matchesPristine(ctx context.Context, info *Info, special bool) (bool, error) {
 	expected := info.Checksum.Digest
-	if !database.optional {
+	// WC-NG format 31/32 checksums are already SHA-1; only re-hash the pristine
+	// file for legacy non-SHA1 checksums.
+	if !database.optional && info.Checksum.Kind != svn.ChecksumSHA1 {
 		pristine, err := database.OpenPristine(ctx, *info.Checksum)
 		if err != nil {
 			return false, err
@@ -827,6 +965,10 @@ func (database *Database) matchesPristine(ctx context.Context, info *Info, speci
 		}
 		expected = hash.Sum(nil)
 	}
+	return matchesDigest(info, expected, special)
+}
+
+func matchesDigest(info *Info, expected []byte, special bool) (bool, error) {
 	if special {
 		target, err := os.Readlink(info.Path)
 		if err != nil {
@@ -883,6 +1025,16 @@ func (database *Database) addUnversionedCached(ctx context.Context, target strin
 	if cache == nil {
 		cache = &statusWalkCache{infos: make(map[string]*Info), dirIgnores: make(map[string][]string)}
 	}
+	if (options.Depth == svn.DepthEmpty || options.Depth == svn.DepthExclude) && statuses[target] != nil {
+		return nil
+	}
+	if targetStatus := statuses[target]; targetStatus != nil && targetStatus.Kind == svn.NodeDir && len(statuses) >= statusParallelThreshold {
+		return database.addUnversionedParallel(ctx, target, options, statuses, cache)
+	}
+	return database.walkUnversionedTree(ctx, target, options, statuses, cache)
+}
+
+func (database *Database) walkUnversionedTree(ctx context.Context, target string, options StatusOptions, statuses map[string]*Status, cache *statusWalkCache) error {
 	root := filepath.Join(database.wcRoot, filepath.FromSlash(target))
 	err := filepath.WalkDir(root, func(localPath string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -906,6 +1058,91 @@ func (database *Database) addUnversionedCached(ctx context.Context, target strin
 		return fmt.Errorf("walk working copy %q: %w", target, err)
 	}
 	return nil
+}
+
+type dirReadResult struct {
+	dir     *Status
+	entries []os.DirEntry
+	err     error
+}
+
+// addUnversionedParallel reads all existing versioned directories concurrently
+// via os.ReadDir instead of running a sequential filepath.WalkDir across the
+// entire working tree.
+func (database *Database) addUnversionedParallel(ctx context.Context, target string, options StatusOptions, statuses map[string]*Status, cache *statusWalkCache) error {
+	dirs := collectVersionedDirs(target, options.Depth, statuses)
+	if len(dirs) == 0 {
+		return nil
+	}
+	results := readDirsParallel(ctx, dirs)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, res := range results {
+		if res.err != nil {
+			if errors.Is(res.err, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("walk working copy %q: %w", target, res.err)
+		}
+		database.recordUnversionedEntries(ctx, target, res.dir, res.entries, &options, statuses, cache)
+	}
+	return nil
+}
+
+func collectVersionedDirs(target string, depth svn.Depth, statuses map[string]*Status) []*Status {
+	shallow := depth == svn.DepthFiles || depth == svn.DepthImmediates
+	dirs := make([]*Status, 0, 64)
+	for _, s := range statuses {
+		if s.Kind != svn.NodeDir || s.NodeStatus == StatusMissing || s.NodeStatus == StatusObstructed || s.NodeStatus == StatusDeleted {
+			continue
+		}
+		if shallow && s.RelativePath != target {
+			continue
+		}
+		dirs = append(dirs, s)
+	}
+	return dirs
+}
+
+func readDirsParallel(ctx context.Context, dirs []*Status) []dirReadResult {
+	results := make([]dirReadResult, len(dirs))
+	workers := min(runtime.GOMAXPROCS(0), maxStatusWorkers, len(dirs))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				idx := int(next.Add(1) - 1)
+				if idx >= len(dirs) {
+					return
+				}
+				entries, err := os.ReadDir(dirs[idx].Path)
+				results[idx] = dirReadResult{dir: dirs[idx], entries: entries, err: err}
+			}
+		})
+	}
+	wg.Wait()
+	return results
+}
+
+func (database *Database) recordUnversionedEntries(ctx context.Context, target string, dir *Status, entries []os.DirEntry, options *StatusOptions, statuses map[string]*Status, cache *statusWalkCache) {
+	for _, entry := range entries {
+		if entry.IsDir() && strings.EqualFold(entry.Name(), adminDirName) {
+			continue
+		}
+		relpath := entry.Name()
+		if dir.RelativePath != "" {
+			relpath = dir.RelativePath + "/" + entry.Name()
+		}
+		if statuses[relpath] != nil || !withinDepth(target, relpath, options.Depth, !entry.IsDir()) {
+			continue
+		}
+		localPath := filepath.Join(dir.Path, entry.Name())
+		if status := database.unversionedStatus(ctx, localPath, relpath, entry, relpath == target, options, cache); status != nil {
+			statuses[relpath] = status
+		}
+	}
 }
 
 func (database *Database) statusRelpath(localPath string) (string, error) {
