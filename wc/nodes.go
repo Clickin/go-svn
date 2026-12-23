@@ -218,26 +218,36 @@ func (database *Database) readSubtreeInfos(ctx context.Context, target string, d
 	return infos, nil
 }
 
-func (database *Database) hasWorkingLayers(ctx context.Context) (bool, error) {
-	prepared, err := database.prepare(ctx, stmtHasWorkingLayers) //nolint:sqlclosecheck // statement cached in Database.statements
+type subtreeTables struct {
+	hasWorking bool
+	hasActual  bool
+	hasLock    bool
+}
+
+func (database *Database) subtreeTableState(ctx context.Context) (subtreeTables, error) {
+	prepared, err := database.prepare(ctx, stmtSubtreeTableState) //nolint:sqlclosecheck // statement cached in Database.statements
 	if err != nil {
-		return false, err
+		return subtreeTables{}, err
 	}
-	var hasWorking bool
-	if scanErr := prepared.QueryRowContext(ctx, database.wcID).Scan(&hasWorking); scanErr != nil {
-		return false, fmt.Errorf("check working layers: %w", scanErr)
+	var state subtreeTables
+	if scanErr := prepared.QueryRowContext(ctx, database.wcID, database.wcID).Scan(&state.hasWorking, &state.hasActual, &state.hasLock); scanErr != nil {
+		return subtreeTables{}, fmt.Errorf("check subtree table state: %w", scanErr)
 	}
-	return hasWorking, nil
+	return state, nil
 }
 
 func (database *Database) scanSubtreeRows(ctx context.Context, target string, depth svn.Depth, hidden bool) ([]joinedSubtreeRow, error) {
-	hasWorking, err := database.hasWorkingLayers(ctx)
+	state, err := database.subtreeTableState(ctx)
 	if err != nil {
 		return nil, err
 	}
+	hasWorking := state.hasWorking
 	query, scanRow := stmtSubtreeBaseOnly, scanBaseOnlySubtreeRow
-	if hasWorking {
+	switch {
+	case hasWorking:
 		query, scanRow = stmtSubtreeNodes, scanJoinedSubtreeRow
+	case !state.hasActual && !state.hasLock:
+		query, scanRow = stmtSubtreePureBase, scanPureBaseSubtreeRow
 	}
 	prepared, err := database.prepare(ctx, query) //nolint:sqlclosecheck // statement cached in Database.statements
 	if err != nil {
@@ -310,6 +320,21 @@ func (database *Database) infoFromJoinedRow(ctx context.Context, r *joinedSubtre
 		preloadedLock = buildLock(reposPath, r.lockToken, r.lockOwner, r.lockComment, r.lockDate)
 	}
 	return database.infoFromRowsWithLock(ctx, &r.current, basePtr, actualPtr, true, preloadedLock)
+}
+
+func scanPureBaseSubtreeRow(rows *sql.Rows, r *joinedSubtreeRow) error {
+	if err := rows.Scan(
+		&r.current.relpath, &r.current.opDepth, &r.current.reposID, &r.current.reposPath,
+		&r.current.revision, &r.current.presence, &r.current.movedHere, &r.current.movedTo, &r.current.kind,
+		&r.current.properties, &r.current.depth, &r.current.checksum, &r.current.symlinkTarget,
+		&r.current.changedRevision, &r.current.changedDate, &r.current.changedAuthor,
+		&r.current.translatedSize, &r.current.lastModified, &r.current.fileExternal,
+	); err != nil {
+		return fmt.Errorf("scan pure base subtree node: %w", err)
+	}
+	r.hasBase = true
+	r.base = r.current
+	return nil
 }
 
 func scanBaseOnlySubtreeRow(rows *sql.Rows, r *joinedSubtreeRow) error {

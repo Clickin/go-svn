@@ -38,7 +38,7 @@ func (database *Database) Diff(ctx context.Context, targetPath string, depth svn
 }
 
 func (database *Database) diff(ctx context.Context, targetPath string, depth svn.Depth, selectNode func(*Status, *Info) (bool, error), callback DiffCallback) error {
-	return database.Status(ctx, targetPath, StatusOptions{Depth: depth, Verbose: true}, func(status *Status) error {
+	return database.Status(ctx, targetPath, StatusOptions{Depth: depth, skipUnversioned: true, keepCopiedClean: true}, func(status *Status) error {
 		if !status.Conflicted && !status.Copied && status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal {
 			return nil
 		}

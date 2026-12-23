@@ -74,6 +74,28 @@ Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py 
 - Buffering small (`<= 64 KiB`) incoming pristine deltas in memory for direct `O_CREATE|O_EXCL` installation, plus copy-on-write working file materialization (`clonefile(2)` on macOS APFS, `FICLONE` on Linux Btrfs/XFS) with parallel work-queue batching, brought 5,000-file `checkout` to **`1.51–1.88 s` (`0.30–0.40×`)**, `commit` to **`391 ms` (`0.39×`)**, `update` to **`260 ms` (`0.26×`)**, and `BenchmarkCheckout10kFiles` to **`1.90 s` / `211 MiB`** (`38.6×` faster than pre-fix `73.3 s`).
 - Driving repository directory exports through a `DoUpdate` report with a bounded async writer pool, plus consolidating `server/dav` `REPORT` FSFS lookups into a cached `UpdateMetaReader` and streaming `<S:txdelta>` in `radav`, cut `file:// export` to **`360 ms` (`0.25×`)**, `svn:// export` to **`410 ms` (`0.30×`)**, and `http:// export` by **20×** (`8,973 ms` → **`451 ms`**, **`0.32×`** vs C `svn`).
 
+#### Scalability Profile: `large` (20,000 files, 200 directories, 200 revisions, 200 modified)
+
+Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py --profile large --runs 2 --co-runs 1`:
+
+| Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
+| --- | ---: | ---: | ---: |
+| `checkout` (20,000 files, `file://`)* | 17,712.7 ms | **6,880.7 ms** | **0.39×** |
+| `checkout` (20,000 files, `svn://`)* | 17,017.6 ms | **6,079.3 ms** | **0.36×** |
+| `checkout` (20,000 files, `http://` `gosvn-httpd`)* | 17,555.2 ms | **6,437.3 ms** | **0.37×** |
+| `status` (clean, 20,000 files) | **96.8 ms** | 114.1 ms | 1.18× |
+| `status` (200 modified / 20,000 files) | **108.9 ms** | 114.1 ms | 1.05× |
+| `info -R` (20,000 files) | 901.9 ms | **470.7 ms** | **0.52×** |
+| `log -l 200` (`file://`) | 24.6 ms | **21.3 ms** | **0.86×** |
+| `log -l 200` (`svn://`) | 56.8 ms | **16.2 ms** | **0.29×** |
+| `log -l 200` (`http://` `gosvn-httpd`) | 33.9 ms | **25.3 ms** | **0.75×** |
+| `diff` (200 modified / 20,000 files) | 198.5 ms | **181.0 ms** | **0.91×** |
+| `export` (20,000 files, `file://`) | 5,916.8 ms | **1,354.1 ms** | **0.23×** |
+| `export` (20,000 files, `svn://`) | 5,079.2 ms | **1,675.9 ms** | **0.33×** |
+| `export` (20,000 files, `http://` `gosvn-httpd`) | 5,057.5 ms | **1,786.8 ms** | **0.35×** |
+| `commit` (200 modified, `file://`)* | **967.9 ms** | 1,080.8 ms | 1.12× |
+| `update` (200 modified, `file://`)* | 1,004.6 ms | **674.5 ms** | **0.67×** |
+
 ### Performance Baseline
 
 Measured `2026-12-23` on **macOS arm64 (Apple M1 Max)**, **Go 1.26.0**,

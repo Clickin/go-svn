@@ -70,7 +70,21 @@ const (
 		revision=excluded.revision, presence='normal', kind='file', properties=excluded.properties, checksum=excluded.checksum,
 		changed_revision=COALESCE(?, NODES.changed_revision), changed_date=COALESCE(excluded.changed_date, NODES.changed_date),
 		changed_author=COALESCE(excluded.changed_author, NODES.changed_author), translated_size=NULL, last_mod_time=NULL`
-	stmtHasWorkingLayers statement = `SELECT EXISTS(SELECT 1 FROM NODES WHERE wc_id = ? AND op_depth > 0)`
+	stmtSubtreeTableState statement = `SELECT
+		EXISTS(SELECT 1 FROM NODES WHERE wc_id = ? AND op_depth > 0),
+		EXISTS(SELECT 1 FROM ACTUAL_NODE WHERE wc_id = ?),
+		EXISTS(SELECT 1 FROM LOCK)`
+	// Fastest subtree query when no working layers, ACTUAL_NODE rows, or LOCK
+	// rows exist: scans NODES op_depth=0 directly with zero JOINs.
+	stmtSubtreePureBase statement = `SELECT
+		local_relpath, op_depth, COALESCE(repos_id, 0), COALESCE(repos_path, ''),
+		COALESCE(revision, -1), presence, COALESCE(moved_here, 0), COALESCE(moved_to, ''), kind,
+		COALESCE(properties, X''), COALESCE(depth, ''), COALESCE(checksum, ''), COALESCE(symlink_target, ''),
+		COALESCE(changed_revision, -1), COALESCE(changed_date, 0), COALESCE(changed_author, ''),
+		COALESCE(translated_size, -1), COALESCE(last_mod_time, 0), COALESCE(file_external, 0)
+		FROM NODES
+		WHERE wc_id = ? AND op_depth = 0
+		ORDER BY local_relpath`
 	// Fast-path subtree query when no op_depth > 0 working layers exist: avoids
 	// NODES_CURRENT's per-row correlated MAX(op_depth) subquery and the NODES_BASE self-join.
 	stmtSubtreeBaseOnly statement = `SELECT

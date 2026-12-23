@@ -85,6 +85,8 @@ type StatusOptions struct {
 	ShowUpdates          bool
 	Revision             *svn.Revnum
 	Session              ra.Session
+	skipUnversioned      bool // Internal: diff/commit ignore unversioned files, avoiding ReadDir walks.
+	keepCopiedClean      bool // Internal: diff needs copied nodes even when NodeStatus == StatusNormal.
 }
 
 // Status describes a working copy path and any changes reported by the repository.
@@ -137,8 +139,10 @@ func (database *Database) Status(ctx context.Context, targetPath string, options
 	if err != nil {
 		return err
 	}
-	if err := database.addUnversionedCached(ctx, targetRelpath, options, statuses, cache); err != nil {
-		return err
+	if !options.skipUnversioned {
+		if err := database.addUnversionedCached(ctx, targetRelpath, options, statuses, cache); err != nil {
+			return err
+		}
 	}
 	if err := database.addConflictVictimsCached(ctx, targetRelpath, options.Depth, statuses, cache); err != nil {
 		return err
@@ -238,7 +242,12 @@ func (database *Database) versionedStatus(ctx context.Context, targetRelpath str
 	if len(versionedInfos) >= statusParallelThreshold {
 		cache.precomputedFS = database.precomputeFilesystemStatus(ctx, versionedInfos)
 	}
-	statuses := make(map[string]*Status, len(versionedInfos))
+	keepAll := !options.skipUnversioned || options.Verbose || options.ShowUpdates || options.IncludeNotPresent
+	initialCap := 16
+	if keepAll {
+		initialCap = len(versionedInfos)
+	}
+	statuses := make(map[string]*Status, initialCap)
 	targetBelowDelete := false
 	for _, info := range versionedInfos {
 		if err := ctx.Err(); err != nil {
@@ -255,7 +264,9 @@ func (database *Database) versionedStatus(ctx context.Context, targetRelpath str
 		if relpath == targetRelpath && info.Schedule == ScheduleDelete {
 			targetBelowDelete = info.OperationDepth < relpathDepth(relpath)
 		}
-		statuses[relpath] = status
+		if keepAll || relpath == targetRelpath || !isCleanStatusForFilter(status, options) {
+			statuses[relpath] = status
+		}
 	}
 	if err := database.flushStatusFileInfo(ctx, cache.pendingFileInfo); err != nil {
 		return nil, nil, false, err
@@ -376,6 +387,16 @@ func reportStatuses(ctx context.Context, statuses map[string]*Status, targetRelp
 	return nil
 }
 
+func isCleanStatusForFilter(status *Status, options *StatusOptions) bool {
+	if options.keepCopiedClean && status.Copied {
+		return false
+	}
+	return status.Changelist == "" && !status.Conflicted &&
+		status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal &&
+		!status.WCInfoLocked && !status.Switched && status.Lock == nil &&
+		status.RepositoryStatus == StatusNone && status.RepositoryLock == nil
+}
+
 func skipReportedStatus(status, target *Status, targetRelpath string, targetBelowDelete bool, options *StatusOptions) bool {
 	relpath := status.RelativePath
 	if !options.Verbose && options.ShowUpdates && target != nil && target.NodeStatus == StatusDeleted &&
@@ -385,10 +406,7 @@ func skipReportedStatus(status, target *Status, targetRelpath string, targetBelo
 	if status.NodeStatus == StatusIgnored && !options.NoIgnore && relpath != targetRelpath && status.RepositoryStatus == StatusNone {
 		return true
 	}
-	return !options.Verbose && status.Changelist == "" && !status.Conflicted &&
-		status.NodeStatus == StatusNormal && status.PropertyStatus == StatusNormal &&
-		!status.WCInfoLocked && !status.Switched && status.Lock == nil &&
-		status.RepositoryStatus == StatusNone && status.RepositoryLock == nil
+	return !options.Verbose && isCleanStatusForFilter(status, options)
 }
 
 func (database *Database) remoteStatus(ctx context.Context, targetPath, targetRelpath string, options StatusOptions, statuses map[string]*Status) error {

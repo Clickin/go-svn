@@ -121,6 +121,19 @@ func (database *Database) RefreshExternals(ctx context.Context, targetPath strin
 }
 
 func (database *Database) collectExternals(ctx context.Context, target, base, anchor string) error {
+	// Fast check avoids scanning the NODES_CURRENT view (per-row MAX(op_depth))
+	// across large working copies that have no svn:externals definitions.
+	var hasExternals bool
+	if err := database.sql.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM EXTERNALS WHERE wc_id=?) OR
+		EXISTS(SELECT 1 FROM NODES WHERE wc_id=? AND kind='dir' AND instr(properties,'svn:externals')>0) OR
+		EXISTS(SELECT 1 FROM ACTUAL_NODE WHERE wc_id=? AND instr(properties,'svn:externals')>0)`,
+		database.wcID, database.wcID, database.wcID).Scan(&hasExternals); err != nil {
+		return sqlTargetError("query external definitions under", target, err)
+	}
+	if !hasExternals {
+		return nil
+	}
 	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
  FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
  WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal'

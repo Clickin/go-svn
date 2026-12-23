@@ -317,6 +317,14 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
 		}
 	}
 	depth := editor.options.Depth
+	// Fast path for full-WC non-switch updates with no skipped paths: avoids
+	// running two 20k-row recursive CTEs + json_each when a flat op_depth=0
+	// update over NODES is equivalent.
+	if target == "" && depth == svn.DepthInfinity && len(editor.skipped) == 0 && editor.options.SwitchURL == "" {
+		if done, fastErr := editor.bumpRevisionsFullWC(ctx); done || fastErr != nil {
+			return fastErr
+		}
+	}
 	skipped, err := json.Marshal(editor.skipped)
 	if err != nil {
 		return fmt.Errorf("encode skipped update paths: %w", err)
@@ -347,6 +355,27 @@ func (editor *updateEditor) bumpRevisions(ctx context.Context) error {
  WHERE wc_id=?1 AND op_depth=0 AND (revision IS NOT ?4 OR ?6 IS NOT NULL)
  AND local_relpath IN (SELECT local_relpath FROM tree)`, args...)
 	return sqlTargetError("update base revisions under", target, err)
+}
+
+func (editor *updateEditor) bumpRevisionsFullWC(ctx context.Context) (bool, error) {
+	db := editor.database
+	// Only use the flat SQL update when the root itself is normal/incomplete
+	// and there are no stale/excluded/non-normal BASE directories that would
+	// stop the recursive CTE from descending.
+	var hasSpecial bool
+	err := db.sql.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM NODES WHERE wc_id=? AND op_depth=0 AND presence NOT IN ('normal','incomplete')
+	)`, db.wcID).Scan(&hasSpecial)
+	if err != nil {
+		return false, sqlTargetError("check base presence under", "", err)
+	}
+	if hasSpecial {
+		return false, nil
+	}
+	_, err = db.sql.ExecContext(ctx, `UPDATE NODES SET revision=?
+		WHERE wc_id=? AND op_depth=0 AND COALESCE(file_external,0)=0 AND revision IS NOT ?`,
+		editor.target, db.wcID, editor.target)
+	return true, sqlTargetError("update base revisions under", "", err)
 }
 
 // Unchanged files may not receive an editor callback on switch. Close the
