@@ -32,7 +32,7 @@ func TestExternalPack(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	for i := svn.Revnum(0); i < 3; i++ {
+	for i := range svn.Revnum(3) {
 		txn, txnErr := f.BeginTxn(ctx, i)
 		if txnErr != nil {
 			t.Fatal(txnErr)

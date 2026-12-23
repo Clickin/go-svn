@@ -277,7 +277,7 @@ func apacheModuleDirectories(httpdPath, overrideDir, versionOutput string) []str
 
 func parseHTTPDDefine(output, name string) string {
 	prefix := "-D " + name + "=\""
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, prefix) && strings.HasSuffix(line, "\"") {
 			return strings.TrimSuffix(strings.TrimPrefix(line, prefix), "\"")
@@ -289,7 +289,7 @@ func parseHTTPDDefine(output, name string) string {
 func containsStaticModule(output, name string) bool {
 	wantSource := name + ".c"
 	wantIdentifier := name + "_module"
-	for _, line := range strings.Split(output, "\n") {
+	for line := range strings.SplitSeq(output, "\n") {
 		module := strings.TrimSpace(line)
 		if module == wantSource || module == wantIdentifier {
 			return true

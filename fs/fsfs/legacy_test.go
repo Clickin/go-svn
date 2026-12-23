@@ -71,7 +71,7 @@ func TestLegacyChangedPathKinds(t *testing.T) {
 	ctx := t.Context()
 	f, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{Format: 3})
 	txnOK(t, err)
-	for base := svn.Revnum(0); base < 2; base++ {
+	for base := range svn.Revnum(2) {
 		txn, err := f.BeginTxn(ctx, base)
 		txnOK(t, err)
 		root, err := txn.Root(ctx)
@@ -139,7 +139,7 @@ func TestLegacyWrites(t *testing.T) {
 			check(os.WriteFile(file, []byte("contents"), 0o600))
 			f, err := Open(ctx, repo)
 			check(err)
-			for base := svn.Revnum(0); base < 3; base++ {
+			for base := range svn.Revnum(3) {
 				txn, beginTxnErr := f.BeginTxn(ctx, base)
 				check(beginTxnErr)
 				if got := run("svnadmin", "lstxns", repo); got != txn.Name() {

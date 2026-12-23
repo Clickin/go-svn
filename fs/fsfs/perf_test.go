@@ -27,7 +27,7 @@ func BenchmarkFSFSHotPaths(b *testing.B) {
 	defer testutil.Close(b, f)
 	f.config.L2PPageSize = 8
 	data := bytes.Repeat([]byte("abcd"), 65536)
-	for rev := svn.Revnum(0); rev < 3; rev++ {
+	for rev := range svn.Revnum(3) {
 		tx, beginTxnErr := f.BeginTxn(ctx, rev)
 		check(beginTxnErr)
 		root, beginTxnErr := tx.Root(ctx)

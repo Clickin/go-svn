@@ -29,9 +29,7 @@ func TestWithWriteLockSerializes(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var wait sync.WaitGroup
-	wait.Add(1)
-	go func() {
-		defer wait.Done()
+	wait.Go(func() {
 		if err := withWriteLock(context.Background(), name, func() error {
 			close(entered)
 			<-release
@@ -39,20 +37,18 @@ func TestWithWriteLockSerializes(t *testing.T) {
 		}); err != nil {
 			t.Errorf("first lock: %v", err)
 		}
-	}()
+	})
 	<-entered
 
 	secondEntered := make(chan struct{})
-	wait.Add(1)
-	go func() {
-		defer wait.Done()
+	wait.Go(func() {
 		if err := withWriteLock(context.Background(), name, func() error {
 			close(secondEntered)
 			return nil
 		}); err != nil {
 			t.Errorf("second lock: %v", err)
 		}
-	}()
+	})
 	select {
 	case <-secondEntered:
 		t.Fatal("second writer entered before the first released the lock")

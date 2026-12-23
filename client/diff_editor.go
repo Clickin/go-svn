@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -356,9 +357,7 @@ func (n *diffItem) finish(ctx context.Context, kind svn.NodeKind, p svn.Props, o
 	}
 	before := diffNode{kind: kind, properties: regularProps(p), content: old}
 	after := diffNode{kind: kind, content: next, properties: make(svn.Props)}
-	for k, v := range before.properties {
-		after.properties[k] = v
-	}
+	maps.Copy(after.properties, before.properties)
 	for k, v := range n.changes {
 		if v == nil {
 			delete(after.properties, k)

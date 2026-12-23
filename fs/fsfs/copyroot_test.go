@@ -42,7 +42,7 @@ func TestClosestCopyNewChildren(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for base := svn.Revnum(0); base < 3; base++ {
+	for base := range svn.Revnum(3) {
 		txn, err := store.BeginTxn(ctx, base)
 		check(err)
 		root, err := txn.Root(ctx)

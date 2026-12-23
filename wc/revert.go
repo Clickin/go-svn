@@ -318,8 +318,8 @@ func (database *Database) removeRevertedAdditions(addedPaths []string, copiedDir
 		return fmt.Errorf("open wc root: %w", err)
 	}
 	defer func() { _ = root.Close() }()
-	for index := len(addedPaths) - 1; index >= 0; index-- {
-		added := addedPaths[index]
+	for _, added := range slices.Backward(addedPaths) {
+
 		name := filepath.FromSlash(added)
 		stat, err := root.Lstat(name)
 		if err == nil && stat.IsDir() == copiedDirs[added] {

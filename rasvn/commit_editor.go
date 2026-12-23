@@ -195,8 +195,7 @@ func (editor *commitEditor) finish(ctx context.Context, command string) error {
 func (editor *commitEditor) pendingResponse() error {
 	select {
 	case err := <-editor.response:
-		var peer *svn.Error
-		if !errors.As(err, &peer) {
+		if _, ok := errors.AsType[*svn.Error](err); !ok {
 			_ = editor.conn.closeStream()
 		}
 		if err == nil {

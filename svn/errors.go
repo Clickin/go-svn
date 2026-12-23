@@ -62,8 +62,7 @@ func Trace(err error) error {
 	if err == nil {
 		return nil
 	}
-	var svnError *Error
-	if errors.As(err, &svnError) {
+	if svnError, ok := errors.AsType[*Error](err); ok {
 		return &Error{Code: svnError.Code, Child: err}
 	}
 	return err
@@ -113,12 +112,10 @@ type errorDefinition struct {
 // ErrorCode returns the code of the first *Error in the chain of err, or else of the first
 // bare Code. The result is false when there is neither.
 func ErrorCode(err error) (Code, bool) {
-	var svnError *Error
-	if errors.As(err, &svnError) {
+	if svnError, ok := errors.AsType[*Error](err); ok {
 		return svnError.Code, true
 	}
-	var code Code
-	if errors.As(err, &code) {
+	if code, ok := errors.AsType[Code](err); ok {
 		return code, true
 	}
 	return 0, false

@@ -305,7 +305,7 @@ func (database *Database) resolveWorkPath(relpath string) (string, error) {
 		return "", fmt.Errorf("resolve parent of work path %q: %w", relpath, err)
 	}
 	if parent != "." {
-		for _, component := range strings.Split(parent, string(filepath.Separator)) {
+		for component := range strings.SplitSeq(parent, string(filepath.Separator)) {
 			current = filepath.Join(current, component)
 			info, err := os.Lstat(current)
 			if errors.Is(err, os.ErrNotExist) {

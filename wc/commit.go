@@ -458,8 +458,7 @@ func commitError(info *Info, err error) error {
 		}
 		fallthrough
 	case svn.ErrFSBadLockToken, svn.ErrFSLockOwnerMismatch, svn.ErrRANotLocked:
-		var cause *svn.Error
-		if errors.As(err, &cause) {
+		if cause, ok := errors.AsType[*svn.Error](err); ok {
 			return cause
 		}
 	case svn.ErrFSNotDirectory, svn.ErrFSNotFound, svn.ErrFSConflict, svn.ErrFSAlreadyExists,

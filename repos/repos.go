@@ -838,7 +838,7 @@ func (repository *Repository) GetInheritedProps(ctx context.Context, nodePath st
 		return result, nil
 	}
 	parts := strings.Split(nodePath, "/")
-	for index := 0; index < len(parts); index++ {
+	for index := range parts {
 		ancestor := strings.Join(parts[:index], "/")
 		props, err := root.NodeProps(ctx, ancestor)
 		if err != nil {

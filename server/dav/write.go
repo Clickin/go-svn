@@ -348,8 +348,7 @@ func (q *request) checkout() error {
 		Href    []string `xml:"DAV: activity-set>href"`
 	}
 	if decodeErr := q.decode(&body); decodeErr != nil || len(body.Href) != 1 {
-		var maxBytes *http.MaxBytesError
-		if errors.As(decodeErr, &maxBytes) {
+		if _, ok := errors.AsType[*http.MaxBytesError](decodeErr); ok {
 			return decodeErr
 		}
 		return svn.ErrIncorrectParams

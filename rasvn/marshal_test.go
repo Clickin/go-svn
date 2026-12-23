@@ -381,7 +381,7 @@ func FuzzReader(fuzz *testing.F) {
 			t.Skip()
 		}
 		reader := NewReader(bytes.NewReader(wire))
-		for count := 0; count < 1000; count++ {
+		for range 1000 {
 			if _, err := reader.Decode(); err != nil {
 				return
 			}

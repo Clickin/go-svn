@@ -130,11 +130,8 @@ func SkipUnlessIntegration(t testing.TB) {
 }
 
 func firstDifference(a, b []byte) int {
-	limit := len(a)
-	if len(b) < limit {
-		limit = len(b)
-	}
-	for index := 0; index < limit; index++ {
+	limit := min(len(b), len(a))
+	for index := range limit {
 		if a[index] != b[index] {
 			return index
 		}

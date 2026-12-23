@@ -617,7 +617,7 @@ func parseTrustFailures(value string) (uint32, error) {
 		"other":         auth.SSLTrustOther,
 	}
 	var failures uint32
-	for _, name := range strings.Split(value, ",") {
+	for name := range strings.SplitSeq(value, ",") {
 		name = strings.TrimSpace(name)
 		failure, ok := known[name]
 		if !ok {

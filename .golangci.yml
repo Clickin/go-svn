@@ -38,6 +38,7 @@ linters:
     - forcetypeassert
     - copyloopvar
     - durationcheck
+    - fatcontext
 
     # Readability, Simplicity & Local Reasoning
     - gocognit
@@ -50,6 +51,8 @@ linters:
     - ireturn
     - revive
     - gocritic
+    - modernize
+    - mirror
 
     # Architecture, Security, Resources & Hygiene
     - depguard
@@ -57,6 +60,7 @@ linters:
     - gomoddirectives
     - forbidigo
     - gosec
+    - bidichk
     - bodyclose
     - sqlclosecheck
     - rowserrcheck
@@ -112,7 +116,7 @@ linters:
         - (io/fs.File).Close
 
     gocognit:
-      min-complexity: 15 # Keeps functions easy to read in a single screen
+      min-complexity: 20 # Keeps functions readable without forcing trivial helper splits for defensive guards
 
     nestif:
       min-complexity: 4  # Encourages early-return guard clauses

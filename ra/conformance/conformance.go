@@ -411,10 +411,7 @@ func (fixture Fixture) checkUpdateAndReplay(t *testing.T, session ra.Session) {
 		t.Fatalf("updated content=%q", got)
 	}
 	replayed := delta.NewTreeBuilder()
-	replayRevision := fixture.Latest
-	if replayRevision > 1 {
-		replayRevision = 1
-	}
+	replayRevision := min(fixture.Latest, 1)
 	if err := session.Replay(ctx, replayRevision, 0, true, replayed); err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +498,7 @@ func open(t *testing.T, fixture Fixture) ra.Session {
 
 func treeFile(root *delta.TreeNode, name string) string {
 	current := root
-	for _, part := range bytes.Split([]byte(name), []byte{'/'}) {
+	for part := range bytes.SplitSeq([]byte(name), []byte{'/'}) {
 		if current == nil {
 			return ""
 		}

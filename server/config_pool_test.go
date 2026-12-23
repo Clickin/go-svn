@@ -15,9 +15,7 @@ func TestConfigPoolClearsInflightOnPanic(t *testing.T) {
 		release := make(chan struct{})
 
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			defer func() {
 				_ = recover()
 			}()
@@ -26,7 +24,7 @@ func TestConfigPoolClearsInflightOnPanic(t *testing.T) {
 				<-release
 				panic("sensitive parse failure")
 			})
-		}()
+		})
 
 		<-started
 		waiterDone := make(chan error, 1)

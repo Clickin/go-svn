@@ -76,7 +76,7 @@ func TestTreeBuilderOpenModifyDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	handler, err = file.ApplyTextDelta(ctx, ptrChecksum(svn.Sum(svn.ChecksumMD5, []byte("old"))))
+	handler, err = file.ApplyTextDelta(ctx, new(svn.Sum(svn.ChecksumMD5, []byte("old"))))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,5 +118,3 @@ func TestTreeBuilderRejectsInvalidOperations(t *testing.T) {
 		t.Fatalf("result checksum error = %v", err)
 	}
 }
-
-func ptrChecksum(checksum svn.Checksum) *svn.Checksum { return &checksum }

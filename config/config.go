@@ -381,8 +381,8 @@ func splitPhysicalLines(value string) []physicalLine {
 			break
 		}
 		raw, ending := value[:index], "\n"
-		if strings.HasSuffix(raw, "\r") {
-			raw, ending = strings.TrimSuffix(raw, "\r"), "\r\n"
+		if before, ok := strings.CutSuffix(raw, "\r"); ok {
+			raw, ending = before, "\r\n"
 		}
 		lines = append(lines, physicalLine{raw: raw, ending: ending})
 		value = value[index+1:]
@@ -406,7 +406,7 @@ func (config *Config) ServerGroups(host string) []string {
 			continue
 		}
 		group, patterns := item.option, document.values["groups"][item.option]
-		for _, pattern := range strings.Split(patterns, ",") {
+		for pattern := range strings.SplitSeq(patterns, ",") {
 			if hostMatch(strings.TrimSpace(pattern), host) {
 				groups = append(groups, group)
 				seen[group] = true

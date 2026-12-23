@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -216,8 +217,8 @@ func (conn *connection) readResponse() ([]Item, error) {
 func decodeFailure(items []Item) error {
 	var child error
 	var commandErr error
-	for index := len(items) - 1; index >= 0; index-- {
-		fields := items[index]
+	for _, fields := range slices.Backward(items) {
+
 		if fields.Kind != ListKind || len(fields.List) < 4 || fields.List[0].Kind != NumberKind || fields.List[1].Kind != StringKind || fields.List[0].Number > math.MaxInt32 {
 			return malformed("invalid error response")
 		}

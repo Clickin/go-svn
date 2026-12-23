@@ -155,8 +155,7 @@ func (q *request) readLockInfo(x *lockInfo) (bool, error) {
 	if errors.Is(err, io.EOF) && q.r.Header.Get("If") != "" {
 		return true, nil
 	}
-	var maxBytes *http.MaxBytesError
-	if errors.As(err, &maxBytes) {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		return false, err
 	}
 	if err != nil || x.Scope.Exclusive == nil || x.Type.Write == nil {

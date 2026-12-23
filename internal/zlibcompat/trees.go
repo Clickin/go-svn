@@ -1,6 +1,9 @@
 package zlibcompat
 
-import "math/bits"
+import (
+	"math/bits"
+	"slices"
+)
 
 type (
 	code struct{ width, value int }
@@ -116,8 +119,8 @@ func codeLengths(nodes []node, order []int, size, limit int) tree {
 	var counts [16]int
 	overflow := 0
 	t := make(tree, size)
-	for i := len(order) - 1; i >= 0; i-- {
-		j := order[i]
+	for _, j := range slices.Backward(order) {
+
 		n := nodes[nodes[j].parent].width + 1
 		if n > limit {
 			n = limit

@@ -234,7 +234,7 @@ func TestCRAMMD5RetriesNextCredential(t *testing.T) {
 	challenge := "<retry@example>"
 	go func() {
 		reader, writer := NewReader(serverStream), NewWriter(serverStream)
-		for attempt := 0; attempt < 2; attempt++ {
+		for attempt := range 2 {
 			response, err := reader.Decode()
 			if err != nil {
 				serverDone <- err

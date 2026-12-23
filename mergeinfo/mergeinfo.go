@@ -418,7 +418,7 @@ func parseRevision(value string) (svn.Revnum, error) {
 }
 
 func hasDotSegment(path string) bool {
-	for _, segment := range strings.Split(path, "/") {
+	for segment := range strings.SplitSeq(path, "/") {
 		if segment == "." || segment == ".." {
 			return true
 		}

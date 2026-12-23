@@ -622,10 +622,8 @@ func (editor *commitEditor) expectEmpty(ctx context.Context, method, resource st
 		return err
 	}
 	defer drainAndClose(response)
-	for _, status := range statuses {
-		if response.StatusCode == status {
-			return nil
-		}
+	if slices.Contains(statuses, response.StatusCode) {
+		return nil
 	}
 	return responseError(response)
 }

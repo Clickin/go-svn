@@ -65,7 +65,7 @@ func TestWindowOwnership(t *testing.T) {
 func TestTxDeltaRandomProperty(t *testing.T) {
 	stream := rand.NewChaCha8([32]byte{1})
 	random := rand.New(stream) //nolint:gosec // deterministic PRNG for unit test
-	for iteration := 0; iteration < 200; iteration++ {
+	for iteration := range 200 {
 		source := make([]byte, random.IntN(8192))
 		target := make([]byte, random.IntN(8192))
 		_, _ = stream.Read(source)

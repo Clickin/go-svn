@@ -51,7 +51,7 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 			return nil, collectErr
 		}
 		externalCommit = externals.last
-		targets = append(targets[:len(targets):len(targets)], externals.nested...)
+		targets = append(slices.Clip(targets), externals.nested...)
 	}
 	options.Notify = client.combineNotify(options.Notify)
 	committed, err := database.CommitTargets(ctx, session, targets, options)

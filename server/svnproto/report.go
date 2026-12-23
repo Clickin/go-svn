@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
@@ -278,10 +279,10 @@ func (p *editPeer) readStatus() (err error) {
 		return svn.ErrCancelled
 	case "failure":
 		var child error
-		for i := len(params) - 1; i >= 0; i-- {
+		for _, param := range slices.Backward(params) {
 			var code, line uint64
 			var message, file string
-			if params[i].Kind != rasvn.ListKind || rasvn.ParseTuple(params[i].List, "nccn", &code, &message, &file, &line) != nil || code > math.MaxInt32 {
+			if param.Kind != rasvn.ListKind || rasvn.ParseTuple(param.List, "nccn", &code, &message, &file, &line) != nil || code > math.MaxInt32 {
 				return svn.ErrRASvnMalformedData
 			}
 			child = &svn.Error{Code: svn.Code(code), Message: message, Child: child}

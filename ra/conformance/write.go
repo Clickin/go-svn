@@ -214,10 +214,7 @@ func writeFulltext(ctx context.Context, file delta.FileEditor, base *svn.Checksu
 		return err
 	}
 	for offset := 0; offset < len(content); offset += 32 * 1024 {
-		end := offset + 32*1024
-		if end > len(content) {
-			end = len(content)
-		}
+		end := min(offset+32*1024, len(content))
 		chunk := content[offset:end]
 		if err := windows.Window(&delta.Window{TargetLength: len(chunk), Ops: []delta.Op{{Kind: delta.OpNew, Length: len(chunk)}}, NewData: chunk}); err != nil {
 			return err

@@ -187,8 +187,8 @@ func parseCompression(document *config.Document, format int, result *Config) err
 		}
 		result.Compression, result.CompressionLevel = CompressionLZ4, 0
 	default:
-		if strings.HasPrefix(value, "zlib-") {
-			level, err := strconv.Atoi(strings.TrimPrefix(value, "zlib-"))
+		if after, ok := strings.CutPrefix(value, "zlib-"); ok {
+			level, err := strconv.Atoi(after)
 			if err == nil && level >= 1 && level <= 9 {
 				result.Compression, result.CompressionLevel = CompressionZlib, level
 				return nil

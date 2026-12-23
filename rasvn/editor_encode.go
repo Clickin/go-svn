@@ -230,8 +230,7 @@ func (deltaStream *wireDelta) Window(window *delta.Window) error {
 
 // The pipelined peer can reject an earlier edit during any svndiff write.
 func deltaError(err error) error {
-	var peer *svn.Error
-	if errors.As(err, &peer) {
+	if peer, ok := errors.AsType[*svn.Error](err); ok {
 		return peer
 	}
 	return err

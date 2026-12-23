@@ -46,7 +46,7 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 func (t *Transaction) walkPredecessors(ctx context.Context, base NodeRevision, walk int64, shardSize svn.Revnum) (NodeRevision, int, error) {
 	last := t.base / shardSize
 	jumps := 0
-	for i := int64(0); i < walk; i++ {
+	for i := range walk {
 		if err := ctx.Err(); err != nil {
 			return NodeRevision{}, 0, err
 		}

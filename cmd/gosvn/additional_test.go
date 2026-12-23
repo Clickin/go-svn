@@ -33,7 +33,7 @@ func TestAdditionalOptions(t *testing.T) {
 		"status":   "incremental changelist",
 		"update":   "editor-cmd",
 	} {
-		for _, name := range strings.Fields(names) {
+		for name := range strings.FieldsSeq(names) {
 			t.Run(command+"/"+name, func(t *testing.T) {
 				arg := "--" + name
 				if takesValue(name) {

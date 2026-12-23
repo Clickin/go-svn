@@ -351,12 +351,10 @@ func certificateKey(host string, certificate *x509.Certificate) string {
 }
 
 func certificateFailures(err error) uint32 {
-	var hostnameError x509.HostnameError
-	if errors.As(err, &hostnameError) {
+	if _, ok := errors.AsType[x509.HostnameError](err); ok {
 		return auth.SSLTrustCNMismatch
 	}
-	var unknownAuthority x509.UnknownAuthorityError
-	if errors.As(err, &unknownAuthority) {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](err); ok {
 		return auth.SSLTrustUnknownCA
 	}
 	var invalid x509.CertificateInvalidError
@@ -484,8 +482,7 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		var redirect *svn.Error
-		if errors.As(err, &redirect) {
+		if redirect, ok := errors.AsType[*svn.Error](err); ok {
 			return nil, redirect
 		}
 		return nil, svn.Wrap(svn.ErrRADAVRequestFailed, "", err)

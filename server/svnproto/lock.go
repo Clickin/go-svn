@@ -97,8 +97,7 @@ func (c *connection) lockError(ctx context.Context, name string, rev svn.Revnum,
 	case svn.ErrFSNotFile:
 		return c.notFileError(ctx, name, full, uuid, rev, err)
 	case svn.ErrFSBadLockToken:
-		var svnErr *svn.Error
-		if errors.As(err, &svnErr) {
+		if _, ok := errors.AsType[*svn.Error](err); ok {
 			return err
 		}
 		fallthrough

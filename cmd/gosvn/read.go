@@ -693,7 +693,7 @@ func parseRevisionRanges(value string) ([]svn.RevisionRange, error) {
 		return nil, nil
 	}
 	var ranges []svn.RevisionRange
-	for _, item := range strings.Split(value, ",") {
+	for item := range strings.SplitSeq(value, ",") {
 		start, end, err := parseRevisionRange(item)
 		if err != nil {
 			return nil, err

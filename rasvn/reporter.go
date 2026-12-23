@@ -82,8 +82,7 @@ func (reporter *reporter) FinishReport(ctx context.Context) (resultErr error) {
 		return err
 	}
 	editorErr := reporter.conn.driveEditor(ctx, reporter.editor, false)
-	var failure peerFailure
-	if errors.As(editorErr, &failure) {
+	if failure, ok := errors.AsType[peerFailure](editorErr); ok {
 		return failure.error
 	}
 	_, responseErr := reporter.conn.readResponse()

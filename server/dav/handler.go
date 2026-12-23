@@ -521,8 +521,7 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, q *request,
 	if q.started {
 		panic(http.ErrAbortHandler)
 	}
-	var maxBytes *http.MaxBytesError
-	if errors.As(e, &maxBytes) {
+	if _, ok := errors.AsType[*http.MaxBytesError](e); ok {
 		h.sendHTML(w, r, http.StatusRequestEntityTooLarge, "")
 		return
 	}
@@ -532,8 +531,7 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, q *request,
 	if isPublicDAVError(code) {
 		message = e.Error()
 	}
-	var de davError
-	if errors.As(e, &de) {
+	if de, ok := errors.AsType[davError](e); ok {
 		status, message, code = de.status, de.message, svn.ErrRADAVRequestFailed
 	}
 	if h.Logger != nil {
@@ -545,8 +543,7 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, q *request,
 		message = fmt.Sprintf("File not found: transaction '%s', path '/%s'", q.txn.Name(), q.name)
 	}
 	// mod_dav delegates these errors to httpd. Omit its server signature.
-	var htmlStatus httpError
-	if errors.As(e, &htmlStatus) {
+	if htmlStatus, ok := errors.AsType[httpError](e); ok {
 		h.sendHTML(w, r, int(htmlStatus), "")
 		return
 	}

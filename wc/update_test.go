@@ -1059,7 +1059,7 @@ func TestLargeCheckoutAndAlternatingUpdates(t *testing.T) {
 	if err := os.Mkdir(seed, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for index := 0; index < 1000; index++ {
+	for index := range 1000 {
 		name := filepath.Join(seed, fmt.Sprintf("file-%04d", index))
 		if err := os.WriteFile(name, fmt.Appendf(nil, "initial %d\n", index), 0o644); err != nil {
 			t.Fatal(err)

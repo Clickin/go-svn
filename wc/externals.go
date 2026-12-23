@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -443,8 +444,7 @@ func RemoveDirectoryExternal(ctx context.Context, targetPath string) error {
 	if err != nil {
 		return err
 	}
-	for i := len(paths) - 1; i >= 0; i-- {
-		s := paths[i]
+	for _, s := range slices.Backward(paths) {
 		if s.Kind == svn.NodeDir {
 			if s.Path != targetPath {
 				_ = removeDirectory(s.Path, false)

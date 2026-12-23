@@ -33,7 +33,7 @@ func TestParseImplicitAtomsAllCharacters(t *testing.T) {
 
 func TestParseExplicitAtomsAllBytesAndSeparators(t *testing.T) {
 	separators := []byte{'\t', '\n', '\f', '\r', ' '}
-	for value := 0; value < 256; value++ {
+	for value := range 256 {
 		for _, separator := range separators {
 			input := []byte{'1', separator, byte(value)}
 			node, err := Parse(input)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -72,8 +73,8 @@ func (t *Transaction) appendChange(node *txnNode, change fsapi.PathChange) error
 
 // Propagate new child IDs up to and including the first already-dirty parent.
 func (t *Transaction) persistParents(ancestors []*txnNode, child *txnNode, deleting bool) error {
-	for i := len(ancestors) - 1; i >= 0; i-- {
-		parent := ancestors[i]
+	for _, parent := range slices.Backward(ancestors) {
+
 		wasDirty := parent.dirty
 		parent.dirty = true
 		if err := t.updateChild(parent, child, deleting); err != nil {

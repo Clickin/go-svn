@@ -21,7 +21,7 @@ func TestReplayExpandedReplacements(t *testing.T) {
 	mustHistory(t, err)
 	store, err := fs.Open(ctx, dir)
 	mustHistory(t, err)
-	for rev := svn.Revnum(0); rev < 2; rev++ {
+	for rev := range svn.Revnum(2) {
 		txn, txnErr := store.BeginTxn(ctx, rev)
 		mustHistory(t, txnErr)
 		r, rootErr := txn.Root(ctx)

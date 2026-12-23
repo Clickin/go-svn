@@ -227,8 +227,7 @@ func verifySSHHostKey(ctx context.Context, khCallback ssh.HostKeyCallback, realm
 		if err == nil {
 			return nil
 		}
-		var revokedErr *knownhosts.RevokedError
-		if errors.As(err, &revokedErr) {
+		if _, ok := errors.AsType[*knownhosts.RevokedError](err); ok {
 			return svn.Wrap(svn.ErrRANotAuthorized, fmt.Sprintf("SSH host key revoked for %s", hostname), err)
 		}
 		var keyErr *knownhosts.KeyError

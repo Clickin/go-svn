@@ -92,16 +92,11 @@ jobs:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "1.26.x"
           check-latest: true
           cache: true
-      - name: Check formatting (gofmt)
-        shell: bash
-        run: test -z "$(gofmt -l .)"
       - name: Verify go.mod and go.sum
         run: |
           go mod verify
@@ -115,27 +110,22 @@ jobs:
         run: |
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
           actionlint
-      - run: go vet ./...
-      - run: go install honnef.co/go/tools/cmd/staticcheck@v0.8.1
-      - run: staticcheck ./...
       - name: Install golangci-lint
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
       - name: Check formatting (gofumpt + gci)
         run: golangci-lint fmt --diff
-      - name: golangci-lint (PR / push diff)
-        if: github.event_name == 'push' || github.event_name == 'pull_request'
-        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
-        with:
-          version: v2.15.0
-          install-mode: none
-          only-new-issues: true
-      - name: golangci-lint (scheduled / manual check)
-        if: github.event_name != 'push' && github.event_name != 'pull_request'
-        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
-        with:
-          version: v2.15.0
-          install-mode: none
-          args: --new-from-rev=HEAD~1
+      - name: golangci-lint (Linux)
+        env:
+          GOOS: linux
+        run: golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...
+      - name: golangci-lint (macOS)
+        env:
+          GOOS: darwin
+        run: golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...
+      - name: golangci-lint (Windows)
+        env:
+          GOOS: windows
+        run: golangci-lint run --max-issues-per-linter=0 --max-same-issues=0 ./...
 
   vulnerability-scan:
     name: Vulnerability scan
@@ -159,8 +149,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
-      GOOS: windows
-      GOARCH: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
@@ -168,7 +156,16 @@ jobs:
           go-version: "1.26.x"
           check-latest: true
           cache: true
-      - run: go build ./...
+      - name: Build windows/arm64
+        env:
+          GOOS: windows
+          GOARCH: arm64
+        run: go build ./...
+      - name: Build js/wasm (fs/fsfs)
+        env:
+          GOOS: js
+          GOARCH: wasm
+        run: go build -tags gosvn_no_modernc ./fs/fsfs
 
   integration:
     name: Integration harness
@@ -186,7 +183,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y subversion apache2 libapache2-mod-svn
-      - run: go test -tags integration -v ./internal/testutil/servers
+      - name: Run integration harness (PR / push)
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        run: go test -tags integration -v ./internal/testutil/servers
+      - name: Run full integration suite (scheduled / manual)
+        if: github.event_name != 'push' && github.event_name != 'pull_request'
+        run: go test -tags integration -timeout 20m ./...
 
   fuzz:
     name: Fuzz ${{ matrix.target }}

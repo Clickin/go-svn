@@ -45,7 +45,7 @@ func (conn *connection) authenticateWithPassword(ctx context.Context, serverReal
 		return err
 	}
 	var rejected []*auth.Credentials
-	for attempt := 0; attempt < maxSASLAttempts; attempt++ {
+	for range maxSASLAttempts {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}

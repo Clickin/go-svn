@@ -259,14 +259,15 @@ func infoWCItem(i *client.Info, item string) string {
 }
 
 func unknownInfoItemError(item string) error {
-	message := fmt.Sprintf("'%s' is not a valid value for --show-item", item)
+	var message strings.Builder
+	fmt.Fprintf(&message, "'%s' is not a valid value for --show-item", item)
 	for _, candidate := range []string{"wc-root", "wc-format", "repos-size", "repos-uuid", "repos-root-url", "last-changed-author", "last-changed-date", "last-changed-revision"} {
 		if strings.HasSuffix(candidate, "-"+item) {
-			message += fmt.Sprintf("; did you mean '%s'?", candidate)
+			fmt.Fprintf(&message, "; did you mean '%s'?", candidate)
 			break
 		}
 	}
-	return svn.NewError(svn.ErrCLArgParsingError, message)
+	return svn.NewError(svn.ErrCLArgParsingError, message.String())
 }
 
 func (cmd *command) cat(ctx context.Context, args []string) error {

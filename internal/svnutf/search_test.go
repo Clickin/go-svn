@@ -40,7 +40,7 @@ func TestLogSearchNilEntry(t *testing.T) {
 
 func TestHangul(t *testing.T) {
 	// Inverse of utf8proc/utf8proc.c:407-419, including syllables without a final.
-	for s := rune(0); s < 11172; s++ {
+	for s := range rune(11172) {
 		jamo := []rune{0x1100 + s/(21*28), 0x1161 + s/28%21}
 		if tail := s % 28; tail != 0 {
 			jamo = append(jamo, 0x11a7+tail)

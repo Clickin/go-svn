@@ -279,8 +279,8 @@ func (u *entriesUpgrade) stage(ctx context.Context, entries map[string]oldEntry,
 		return err
 	}
 	cleanup = true
-	for i := len(u.removed) - 1; i >= 0; i-- {
-		_ = removeDirectory(u.removed[i], false)
+	for _, v := range slices.Backward(u.removed) {
+		_ = removeDirectory(v, false)
 	}
 	if notify != nil {
 		for _, dir := range u.dirs {
@@ -321,8 +321,8 @@ func (u *entriesUpgrade) publish(stage, backup string) error {
 	admin := filepath.Join(stage, ".svn")
 	var moves [][2]string
 	rollback := func(err error) error {
-		for i := len(moves) - 1; i >= 0; i-- {
-			err = errors.Join(err, os.Rename(moves[i][1], moves[i][0]))
+		for _, move := range slices.Backward(moves) {
+			err = errors.Join(err, os.Rename(move[1], move[0]))
 		}
 		return err
 	}

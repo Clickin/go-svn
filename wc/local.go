@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/props"
@@ -263,12 +264,12 @@ func (database *Database) addParents(ctx context.Context, parentRelpath string, 
 			break
 		}
 	}
-	for index := len(missing) - 1; index >= 0; index-- {
-		stat, err := os.Stat(filepath.Join(database.wcRoot, filepath.FromSlash(missing[index])))
+	for _, m := range slices.Backward(missing) {
+		stat, err := os.Stat(filepath.Join(database.wcRoot, filepath.FromSlash(m)))
 		if err != nil || !stat.IsDir() {
-			return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("missing parent %s", missing[index]))
+			return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("missing parent %s", m))
 		}
-		if err := database.addPath(ctx, missing[index], stat, AddOptions{Depth: svn.DepthEmpty, Notify: fn}); err != nil {
+		if err := database.addPath(ctx, m, stat, AddOptions{Depth: svn.DepthEmpty, Notify: fn}); err != nil {
 			return err
 		}
 	}

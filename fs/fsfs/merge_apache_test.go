@@ -68,7 +68,7 @@ func TestApachePermanentIDs(t *testing.T) {
 		if err != nil {
 			t.Fatalf("svnlook: %v\n%s", err, out)
 		}
-		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 			path, id, ok := strings.Cut(line, " <")
 			path = "/" + strings.TrimPrefix(path, "/")
 			if !ok || id != ids[path]+">" {

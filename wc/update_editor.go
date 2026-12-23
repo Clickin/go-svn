@@ -1276,7 +1276,7 @@ func validateEditorPath(name string) error {
 	if strings.ContainsAny(name, "\\\x00") || path.IsAbs(name) || path.Clean(name) != name {
 		return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("unsafe editor path %q", name))
 	}
-	for _, component := range strings.Split(name, "/") {
+	for component := range strings.SplitSeq(name, "/") {
 		if component == ".." || strings.EqualFold(component, ".svn") {
 			return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("unsafe editor path %q", name))
 		}

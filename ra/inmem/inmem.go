@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -67,9 +68,7 @@ func NewRepository(rootURL, uuid string) *Repository {
 func Directory(children ...map[string]*Node) *Node {
 	node := &Node{Kind: svn.NodeDir, Props: make(svn.Props), Children: make(map[string]*Node), CreatedRev: svn.InvalidRevnum}
 	for _, entries := range children {
-		for name, child := range entries {
-			node.Children[name] = child
-		}
+		maps.Copy(node.Children, entries)
 	}
 	return node
 }
@@ -497,7 +496,7 @@ func (session *Session) pathMergeinfo(name string, revision svn.Revnum, inherita
 func (session *Session) GetInheritedProps(ctx context.Context, name string, revision svn.Revnum) ([]ra.InheritedProps, error) {
 	parts := strings.Split(clean(name), "/")
 	result := make([]ra.InheritedProps, 0)
-	for index := 0; index < len(parts); index++ {
+	for index := range parts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -1291,8 +1290,8 @@ func relativeURL(root, raw string) (string, bool) {
 	if raw == root {
 		return "", true
 	}
-	if strings.HasPrefix(raw, root+"/") {
-		return strings.TrimPrefix(raw, root+"/"), true
+	if after, ok := strings.CutPrefix(raw, root+"/"); ok {
+		return after, true
 	}
 	return "", false
 }

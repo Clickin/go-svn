@@ -574,7 +574,7 @@ func (client *Client) pinnedExternalActions(ctx context.Context, source, destina
 func (client *Client) pinDefinitions(ctx context.Context, value []byte, root, defining string) ([]byte, error) {
 	var out strings.Builder
 	changed := false
-	for _, line := range strings.Split(string(value), "\n") {
+	for line := range strings.SplitSeq(string(value), "\n") {
 		defs, err := wc.ParseExternals(line)
 		if err != nil {
 			return nil, err

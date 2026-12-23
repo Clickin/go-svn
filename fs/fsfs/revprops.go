@@ -367,7 +367,7 @@ var (
 
 func readPackedUint(reader *bytes.Reader) (uint64, error) {
 	var value uint64
-	for count := 0; count < 10; count++ {
+	for range 10 {
 		current, err := reader.ReadByte()
 		if err != nil || value > ^uint64(0)>>7 {
 			return 0, errInvalidPackedInteger
