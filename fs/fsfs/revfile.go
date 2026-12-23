@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -392,8 +393,20 @@ func readerRangeAllZero(reader io.ReaderAt, offset, size int64, buffer []byte) (
 	return true, nil
 }
 
+const fnvChecksumChunkSize = 64 << 10
+
+//nolint:gochecknoglobals // process-wide sync.Pool reusing 64 KiB FNV-1a-32x4 read buffers
+var fnvChecksumBufferPool = sync.Pool{
+	New: func() any { return new([fnvChecksumChunkSize]byte) },
+}
+
 func fnv1a32x4Reader(reader io.ReaderAt, offset, size int64) (uint32, error) {
-	return checksumRange(reader, offset, size, make([]byte, 64*1024))
+	buf, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
+	if !ok || buf == nil {
+		buf = new([fnvChecksumChunkSize]byte)
+	}
+	defer fnvChecksumBufferPool.Put(buf)
+	return checksumRange(reader, offset, size, buf[:])
 }
 
 func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint32, error) {
@@ -416,19 +429,20 @@ func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint3
 		}
 		read += int64(length)
 	}
-	combined := make([]byte, 16, 19)
+	var combinedBuf [19]byte
 	for index, hash := range hashes {
-		binary.BigEndian.PutUint32(combined[index*4:], hash)
+		binary.BigEndian.PutUint32(combinedBuf[index*4:], hash)
 	}
+	combinedLen := 16
 	if remainder := size - complete; remainder != 0 {
-		trailing := buffer[:remainder]
+		trailing := combinedBuf[combinedLen : combinedLen+int(remainder)]
 		if _, err := reader.ReadAt(trailing, offset+complete); err != nil {
 			return 0, err
 		}
-		combined = append(combined, trailing...)
+		combinedLen += int(remainder)
 	}
 	result := basis
-	for _, value := range combined {
+	for _, value := range combinedBuf[:combinedLen] {
 		result = (result ^ uint32(value)) * prime
 	}
 	return result, nil

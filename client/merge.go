@@ -898,17 +898,22 @@ func (m *mergeDriver) prepareAddedCopy(ctx context.Context, local string, source
 	return true, entry, regularProps(p), nil
 }
 
+const (
+	mergeDirMode  os.FileMode = 0o755
+	mergeFileMode os.FileMode = 0o644
+)
+
 func writeAddedNodeOnDisk(local string, after diffNode, existingDir bool) error {
 	if after.kind == svn.NodeDir {
 		if existingDir {
 			return nil
 		}
-		if err := os.Mkdir(local, 0o755); err != nil { //nolint:gosec // working-copy directory respects user umask
+		if err := os.Mkdir(local, mergeDirMode); err != nil {
 			return fmt.Errorf("create merged directory %s: %w", local, err)
 		}
 		return nil
 	}
-	f, err := os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644) //nolint:gosec // working-copy merged file respects umask
+	f, err := os.OpenFile(local, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mergeFileMode) //nolint:gosec // working-copy merged file respects umask
 	if err != nil {
 		return fmt.Errorf("create merged file %s: %w", local, err)
 	}
@@ -1166,7 +1171,12 @@ func (m *mergeDriver) mergeFileContents(ctx context.Context, name, local string,
 		return 0, err
 	}
 	eol, binary := resolveMergeEOL(info, before, after)
-	if err = translateMergeInputs(eol, binary, info, &mine, &before.content, &after.content); err != nil {
+	if !binary && eol != string(info.WorkingProperties[props.EOLStyle]) {
+		if err = internaldiff3.TranslateEOL(eol, &mine); err != nil {
+			return 0, err
+		}
+	}
+	if err = internaldiff3.TranslateEOL(eol, &before.content, &after.content); err != nil {
 		return 0, err
 	}
 	merged, err := m.runThreeWayMerge(ctx, local, binary, mine, before.content, after.content)
@@ -1202,15 +1212,6 @@ func resolveMergeEOL(info *wc.Info, before, after diffNode) (string, bool) {
 		return style, false
 	}
 	return eol, false
-}
-
-func translateMergeInputs(eol string, binary bool, info *wc.Info, mine, left, right *[]byte) error {
-	if !binary && eol != string(info.WorkingProperties[props.EOLStyle]) {
-		if err := internaldiff3.TranslateEOL(eol, mine); err != nil {
-			return err
-		}
-	}
-	return internaldiff3.TranslateEOL(eol, left, right)
 }
 
 func (m *mergeDriver) runThreeWayMerge(ctx context.Context, local string, binary bool, mine, left, right []byte) (internaldiff3.Result, error) {
@@ -1310,7 +1311,7 @@ func (m *mergeDriver) writeMergedContent(name, local string, working []byte, mer
 	if special {
 		return m.replaceMergedSymlink(local, merged)
 	}
-	if err := os.WriteFile(local, merged.Contents, 0o644); err != nil { //nolint:gosec // working-copy merged file respects user umask
+	if err := os.WriteFile(local, merged.Contents, mergeFileMode); err != nil {
 		return fmt.Errorf("write merged file %s: %w", local, err)
 	}
 	return nil
@@ -1357,7 +1358,7 @@ func (m *mergeDriver) retranslateEOLOnly(local string, info *wc.Info, afterProps
 		return 0, err
 	}
 	if !bytes.Equal(mine, translated) {
-		if err := os.WriteFile(local, translated, 0o644); err != nil { //nolint:gosec // working-copy merged file respects user umask
+		if err := os.WriteFile(local, translated, mergeFileMode); err != nil { //nolint:gosec // local is a validated working-copy path
 			return 0, fmt.Errorf("write EOL-translated file %s: %w", local, err)
 		}
 	}

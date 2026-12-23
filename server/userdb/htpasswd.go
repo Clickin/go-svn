@@ -3,19 +3,24 @@ package userdb
 import (
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"strings"
 
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/otuschhoff/go-svn/internal/flightlru"
 )
 
 const (
-	apr1Prefix   = "$apr1$"
-	apr1Rounds   = 1000
-	apr1HashLen  = 22
-	apr1MaxSalt  = 8
-	apr1Alphabet = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	apr1Prefix        = "$apr1$"
+	apr1Rounds        = 1000
+	apr1HashLen       = 22
+	apr1MaxSalt       = 8
+	apr1Alphabet      = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	bcryptCacheBudget = 1024
 )
 
 type htpasswdEntry struct {
@@ -25,10 +30,7 @@ type htpasswdEntry struct {
 	sha1Sum    []byte
 }
 
-// HTPasswdFile parses htpasswd entries supporting bcrypt ($2y$, $2a$, $2b$),
-// Apache APR1-MD5 ($apr1$), and legacy {SHA} hashes, returning a Basic
-// authentication verifier.
-func HTPasswdFile(data string) func(string, string) bool {
+func parseHTPasswdEntries(data string) map[string]htpasswdEntry {
 	users := map[string]htpasswdEntry{}
 	for line := range strings.Lines(data) {
 		trimmed := strings.TrimSpace(line)
@@ -43,6 +45,20 @@ func HTPasswdFile(data string) func(string, string) bool {
 			users[name] = entry
 		}
 	}
+	return users
+}
+
+// HTPasswdFile parses htpasswd entries supporting bcrypt ($2y$, $2a$, $2b$),
+// Apache APR1-MD5 ($apr1$), and legacy {SHA} hashes, returning a Basic
+// authentication verifier.
+func HTPasswdFile(data string) func(string, string) bool {
+	users := parseHTPasswdEntries(data)
+	// bcryptCache coalesces concurrent Basic Auth checks (e.g. parallel HTTPv2
+	// PROPFIND/GET/PUT requests) and caches only positive verifications (cost=1;
+	// failed checks return cost=0 so invalid passwords are never cached, cannot
+	// evict valid entries, and always pay full bcrypt cost). Scoping the cache to
+	// this closure ensures htpasswd file reloads automatically drop old entries.
+	var bcryptCache flightlru.Shard[[sha256.Size]byte, bool]
 	return func(name, password string) bool {
 		entry, ok := users[name]
 		if !ok {
@@ -50,7 +66,14 @@ func HTPasswdFile(data string) func(string, string) bool {
 		}
 		switch {
 		case len(entry.bcryptHash) != 0:
-			return bcrypt.CompareHashAndPassword(entry.bcryptHash, []byte(password)) == nil
+			valid, _ := bcryptCache.Do(bcryptCacheKey(name, password), bcryptCacheBudget, func() (bool, int, error) {
+				matched := bcrypt.CompareHashAndPassword(entry.bcryptHash, []byte(password)) == nil
+				if !matched {
+					return false, 0, nil
+				}
+				return true, 1, nil
+			})
+			return valid
 		case len(entry.apr1Hash) != 0:
 			got := encodeAPR1MD5(password, entry.apr1Salt)
 			return subtle.ConstantTimeCompare(got[:], entry.apr1Hash) == 1
@@ -59,6 +82,18 @@ func HTPasswdFile(data string) func(string, string) bool {
 			return subtle.ConstantTimeCompare(sum[:], entry.sha1Sum) == 1
 		}
 	}
+}
+
+func bcryptCacheKey(name, password string) [sha256.Size]byte {
+	h := sha256.New()
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(name)))
+	_, _ = h.Write(lenBuf[:])
+	_, _ = h.Write([]byte(name))
+	_, _ = h.Write([]byte(password))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 func parseHTPasswdHash(value string) (htpasswdEntry, bool) {

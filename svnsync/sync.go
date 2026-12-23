@@ -87,7 +87,9 @@ func newLockToken() ([]byte, error) {
 		return nil, fmt.Errorf("determine lock owner: %w", err)
 	}
 	var id [16]byte
-	rand.Read(id[:])
+	if _, err = rand.Read(id[:]); err != nil {
+		return nil, fmt.Errorf("generate lock token: %w", err)
+	}
 	id[6] = id[6]&15 | 64
 	id[8] = id[8]&63 | 128
 	return fmt.Appendf(nil, "%s:%x-%x-%x-%x-%x", host, id[:4], id[4:6], id[6:8], id[8:10], id[10:]), nil

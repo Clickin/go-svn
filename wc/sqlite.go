@@ -244,6 +244,7 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 }
 
 // Close releases cached statements and closes the database.
+// Callers must ensure no operations on database are still running concurrently.
 func (database *Database) Close() error {
 	database.mu.Lock()
 	defer database.mu.Unlock()

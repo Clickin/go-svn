@@ -986,20 +986,16 @@ func (m *mergeDriver) record(ctx context.Context, c *Client, name string) error 
 		return err
 	}
 	old := mergeinfo.String(p.current)
-	value := m.applyRecordedRange(p, key, r, start)
-	if value == old && start < m.end && info.Kind == svn.NodeFile {
-		return nil
-	}
-	return m.writeRecordedMergeinfo(ctx, c, info, name, local, old, value, p)
-}
-
-func (m *mergeDriver) applyRecordedRange(p *mergePath, key string, r mergeinfo.Rangelist, start svn.Revnum) string {
 	if start < m.end {
 		p.current[key] = mergeinfo.MergeRangelists(p.current[key], r)
 	} else {
 		p.current[key] = mergeinfo.RemoveRangelist(r, p.current[key], false)
 	}
-	return mergeinfo.String(p.current)
+	value := mergeinfo.String(p.current)
+	if value == old && start < m.end && info.Kind == svn.NodeFile {
+		return nil
+	}
+	return m.writeRecordedMergeinfo(ctx, c, info, name, local, old, value, p)
 }
 
 func (m *mergeDriver) writeRecordedMergeinfo(ctx context.Context, c *Client, info *wc.Info, name, local, old, value string, p *mergePath) error {

@@ -13,6 +13,19 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	// maxPatchStreamBytes bounds raw patch streams before splitting lines.
+	maxPatchStreamBytes    = maxPatchBinary
+	fileHunkMarker         = "@@"
+	propHunkMarker         = "##"
+	gitDiffHeaderPrefix    = "diff --git a/"
+	unifiedOldHeaderPrefix = "--- "
+	unifiedNewHeaderPrefix = "+++ "
+	propChangesPrefix      = "Property changes on: "
+)
+
+var errPatchTooLarge = errors.New("patch stream exceeds maximum size")
+
 // As in libsvn_diff/parse-diff.c, keep the original diff lines for rejects,
 // and separate original/modified views for forward and reverse matching.
 type patchHunk struct {
@@ -22,9 +35,9 @@ type patchHunk struct {
 }
 
 func (h patchHunk) header(prop string) string {
-	m := "@@"
+	m := fileHunkMarker
 	if prop != "" {
-		m = "##"
+		m = propHunkMarker
 	}
 	return fmt.Sprintf("%s -%d,%d +%d,%d %s", m, h.start, len(h.old), h.next, len(h.new), m)
 }
@@ -57,15 +70,18 @@ func patchLines(s string) []string {
 }
 
 func patchLinesReader(r io.Reader) ([]string, error) {
-	data, err := io.ReadAll(r)
+	data, err := io.ReadAll(io.LimitReader(r, maxPatchStreamBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read patch stream: %w", err)
+	}
+	if len(data) > maxPatchStreamBytes {
+		return nil, errPatchTooLarge
 	}
 	return patchLines(string(data)), nil
 }
 func noEOL(s string) string { return strings.TrimRight(s, "\r\n") }
 
-var patchHeader = regexp.MustCompile(`^(@@|##) -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? (@@|##)`)
+var patchHeader = regexp.MustCompile(`^(` + fileHunkMarker + `|` + propHunkMarker + `) -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? (` + fileHunkMarker + `|` + propHunkMarker + `)`)
 
 func readPatchHunk(lines []string, m []string, o PatchOptions) (patchHunk, int) {
 	nums, ok := parseHunkHeaderNums(m)
@@ -163,7 +179,7 @@ func (hp *hunkParser) classifyLine(c byte, body, line string) (byte, string, boo
 		oldCount, newCount = newCount, oldCount
 	}
 	if c != ' ' && c != '-' && c != '+' {
-		if oldCount >= hp.nums[1] || newCount >= hp.nums[3] || (!hp.opts.IgnoreWhitespace && noEOL(line) != "") || strings.HasPrefix(line, "@@") || strings.HasPrefix(line, "##") {
+		if oldCount >= hp.nums[1] || newCount >= hp.nums[3] || (!hp.opts.IgnoreWhitespace && noEOL(line) != "") || strings.HasPrefix(line, fileHunkMarker) || strings.HasPrefix(line, propHunkMarker) {
 			return 0, "", false
 		}
 		c = ' '
@@ -263,31 +279,32 @@ func parsePatchLines(lines []string, o PatchOptions) ([]filePatch, error) {
 func (pp *patchParser) parseLine(i int) (int, error) {
 	line := noEOL(pp.lines[i])
 	key, val, _ := strings.Cut(line, " ")
-	switch {
-	case strings.HasPrefix(line, "Index: "):
-		pp.cur = nil
-		return i, nil
-	case strings.HasPrefix(line, "diff --git a/"):
-		if a, b, ok := strings.Cut(line[13:], " b/"); ok {
+	if gitPaths, ok := strings.CutPrefix(line, gitDiffHeaderPrefix); ok {
+		if a, b, hasSep := strings.Cut(gitPaths, " b/"); hasSep {
 			pp.begin(a, b, true)
 		}
 		return i, nil
-	case strings.HasPrefix(line, "--- ") && i+1 < len(pp.lines) && strings.HasPrefix(pp.lines[i+1], "+++ "):
-		pp.openUnifiedHeader(val, pp.lines[i+1])
-		return i + 1, nil
-	case strings.HasPrefix(line, "Property changes on: "):
+	}
+	if name, ok := strings.CutPrefix(line, propChangesPrefix); ok {
 		if pp.cur == nil || pp.prop != "" {
-			name := strings.TrimPrefix(line, "Property changes on: ")
 			pp.begin(name, name, false)
 		}
 		pp.prop = ""
 		return i, nil
+	}
+	switch {
+	case strings.HasPrefix(line, "Index: "):
+		pp.cur = nil
+		return i, nil
+	case strings.HasPrefix(line, unifiedOldHeaderPrefix) && i+1 < len(pp.lines) && strings.HasPrefix(pp.lines[i+1], unifiedNewHeaderPrefix):
+		pp.openUnifiedHeader(val, pp.lines[i+1])
+		return i + 1, nil
 	case pp.cur == nil:
 		return i, nil
 	case key == "Added:" || key == "Modified:" || key == "Deleted:":
 		pp.prop = strings.TrimSpace(val)
 		return i, nil
-	case strings.HasPrefix(line, "@@") || strings.HasPrefix(line, "##"):
+	case strings.HasPrefix(line, fileHunkMarker) || strings.HasPrefix(line, propHunkMarker):
 		return pp.parseHunkAt(i, line)
 	case !pp.cur.git:
 		return i, nil
@@ -298,7 +315,7 @@ func (pp *patchParser) parseLine(i int) (int, error) {
 
 func (pp *patchParser) openUnifiedHeader(oldVal, nextLine string) {
 	a, _, _ := strings.Cut(oldVal, "\t")
-	b, _, _ := strings.Cut(noEOL(nextLine[4:]), "\t")
+	b, _, _ := strings.Cut(strings.TrimPrefix(noEOL(nextLine), unifiedNewHeaderPrefix), "\t")
 	if pp.cur == nil || !pp.cur.git || pp.paired {
 		pp.begin(a, b, false)
 	} else if !pp.cur.move && !pp.cur.copy {
@@ -316,7 +333,7 @@ func (pp *patchParser) parseHunkAt(i int, line string) (int, error) {
 		}
 		return i, nil
 	}
-	if m[1] == "@@" {
+	if m[1] == fileHunkMarker {
 		pp.prop = ""
 	} else if pp.prop == "" {
 		return i, nil
@@ -334,25 +351,37 @@ func (pp *patchParser) parseHunkAt(i int, line string) (int, error) {
 }
 
 func (pp *patchParser) parseGitLine(i int, line, key, val string) (int, error) {
-	switch {
-	case line == "GIT binary patch":
+	if line == "GIT binary patch" {
 		return pp.parseGitBinary(i)
-	case strings.HasPrefix(val, "from ") && (key == "rename" || key == "copy"):
-		pp.cur.old = trimCopyRev(val[5:], key == "copy")
-		pp.cur.move = key == "rename"
-		pp.cur.copy = key == "copy"
-	case strings.HasPrefix(val, "to ") && (key == "rename" || key == "copy"):
-		pp.cur.new = val[3:]
-	case strings.HasPrefix(line, "new file mode "):
-		pp.cur.add, pp.cur.newMode = true, line[14:]
-	case strings.HasPrefix(line, "deleted file mode "):
-		pp.cur.del, pp.cur.oldMode = true, line[18:]
-	case strings.HasPrefix(line, "old mode "):
-		pp.cur.oldMode = line[9:]
-	case strings.HasPrefix(line, "new mode "):
-		pp.cur.newMode = line[9:]
-	case key == "index":
-		if fields := strings.Fields(val); len(fields) == 2 && pp.cur.oldMode == "" {
+	}
+	if key == "rename" || key == "copy" {
+		if src, ok := strings.CutPrefix(val, "from "); ok {
+			pp.cur.old = trimCopyRev(src, key == "copy")
+			pp.cur.move = key == "rename"
+			pp.cur.copy = key == "copy"
+		} else if dst, ok := strings.CutPrefix(val, "to "); ok {
+			pp.cur.new = dst
+		}
+		return i, nil
+	}
+	if mode, ok := strings.CutPrefix(line, "new file mode "); ok {
+		pp.cur.add, pp.cur.newMode = true, mode
+		return i, nil
+	}
+	if mode, ok := strings.CutPrefix(line, "deleted file mode "); ok {
+		pp.cur.del, pp.cur.oldMode = true, mode
+		return i, nil
+	}
+	if mode, ok := strings.CutPrefix(line, "old mode "); ok {
+		pp.cur.oldMode = mode
+		return i, nil
+	}
+	if mode, ok := strings.CutPrefix(line, "new mode "); ok {
+		pp.cur.newMode = mode
+		return i, nil
+	}
+	if key == "index" && pp.cur.oldMode == "" {
+		if fields := strings.Fields(val); len(fields) == 2 {
 			pp.cur.oldMode, pp.cur.newMode = fields[1], fields[1]
 		}
 	}

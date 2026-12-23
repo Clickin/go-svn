@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -411,47 +412,60 @@ func (database *Database) versionedPaths(ctx context.Context, target string, dep
 	return result, rows.Err()
 }
 
+type conflictVictim struct {
+	rel      string
+	conflict *Conflict
+}
+
 // A merge can conflict on a path which never existed in this working copy.
 func (database *Database) addConflictVictims(ctx context.Context, target string, depth svn.Depth, statuses map[string]*Status) error {
-	victims, err := database.conflictVictimPaths(ctx, target, depth, statuses)
+	victims, err := database.statusConflictVictims(ctx, target, depth, statuses)
 	if err != nil {
 		return err
 	}
-	for _, rel := range victims {
-		row, err := database.readActual(ctx, rel)
+	for _, v := range victims {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		c := v.conflict
+		if c == nil || !c.Tree {
+			continue
+		}
+		if !withinDepth(target, v.rel, depth, c.Left.Kind != svn.NodeDir && c.Right.Kind != svn.NodeDir) {
+			continue
+		}
+		status, err := database.treeConflictStatus(ctx, v.rel, c, statuses[v.rel])
 		if err != nil {
 			return err
 		}
-		if row == nil || row.conflict == nil || !row.conflict.Tree {
-			continue
-		}
-		c := row.conflict
-		if !withinDepth(target, rel, depth, c.Left.Kind != svn.NodeDir && c.Right.Kind != svn.NodeDir) {
-			continue
-		}
-		status, err := database.treeConflictStatus(ctx, rel, c, statuses[rel])
-		if err != nil {
-			return err
-		}
-		statuses[rel] = status
+		statuses[v.rel] = status
 	}
 	return nil
 }
 
-func (database *Database) conflictVictimPaths(ctx context.Context, target string, depth svn.Depth, statuses map[string]*Status) ([]string, error) {
-	rows, err := database.sql.QueryContext(ctx, "SELECT local_relpath FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL", database.wcID)
+func (database *Database) statusConflictVictims(ctx context.Context, target string, depth svn.Depth, statuses map[string]*Status) ([]conflictVictim, error) {
+	rows, err := database.sql.QueryContext(ctx, `SELECT local_relpath, properties, conflict_old, conflict_new, conflict_working, prop_reject, changelist, tree_conflict_data, conflict_data
+		FROM ACTUAL_NODE WHERE wc_id=? AND conflict_data IS NOT NULL`, database.wcID)
 	if err != nil {
 		return nil, sqlTargetError("query conflict victims under", target, err)
 	}
 	defer func() { _ = rows.Close() }()
-	var victims []string
+	var victims []conflictVictim
 	for rows.Next() {
 		var rel string
-		if err := rows.Scan(&rel); err != nil {
+		var properties, conflictData []byte
+		var oldPath, newPath, workingPath, propertyPath, changelist, treeData sql.NullString
+		if err := rows.Scan(&rel, &properties, &oldPath, &newPath, &workingPath, &propertyPath, &changelist, &treeData, &conflictData); err != nil {
 			return nil, sqlTargetError("scan conflict victim under", target, err)
 		}
 		if s := statuses[rel]; (s == nil || s.NodeStatus == StatusUnversioned || s.NodeStatus == StatusIgnored) && withinDepth(target, rel, depth, true) {
-			victims = append(victims, rel)
+			row, decodeErr := decodeActualColumns(properties, oldPath, newPath, workingPath, propertyPath, changelist, treeData, conflictData)
+			if decodeErr != nil {
+				return nil, decodeErr
+			}
+			if row != nil && row.conflict != nil {
+				victims = append(victims, conflictVictim{rel: rel, conflict: row.conflict})
+			}
 		}
 	}
 	return victims, sqlTargetError("iterate conflict victims under", target, rows.Err())

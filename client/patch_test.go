@@ -2,6 +2,8 @@ package client
 
 import (
 	"bytes"
+	"errors"
+	"io"
 	"testing"
 )
 
@@ -93,6 +95,22 @@ func TestPatchMalformedHeader(t *testing.T) {
 		if err == nil && len(p) > 0 && len(p[0].hunks) > 0 {
 			t.Errorf("accepted %q", header)
 		}
+	}
+}
+
+type repeatByteReader struct{ b byte }
+
+func (r repeatByteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = r.b
+	}
+	return len(p), nil
+}
+
+func TestPatchLinesReaderRejectsOversizedStream(t *testing.T) {
+	_, err := patchLinesReader(io.LimitReader(repeatByteReader{'a'}, maxPatchStreamBytes+2))
+	if !errors.Is(err, errPatchTooLarge) {
+		t.Fatalf("oversized patch error = %v, want errPatchTooLarge", err)
 	}
 }
 

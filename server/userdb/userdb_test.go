@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/crypto/bcrypt"
@@ -165,4 +166,32 @@ func TestSHAFileRemainsSHAOnly(t *testing.T) {
 	if verify("bob", "new-secret") {
 		t.Fatal("SHAFile must not authenticate bcrypt-only user")
 	}
+}
+
+func TestHTPasswdFileConcurrentBcryptAndDelimiterSafety(t *testing.T) {
+	hashAB, err := bcrypt.GenerateFromPassword([]byte("cd"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHash, err := bcrypt.GenerateFromPassword([]byte("different"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify := HTPasswdFile("ab:" + string(hashAB) + "\na:" + string(otherHash) + "\n")
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			if !verify("ab", "cd") {
+				t.Error("expected valid credentials for user ab")
+			}
+			if verify("ab", "wrong") {
+				t.Error("unexpected success for wrong password")
+			}
+			// Length-prefixed cache key prevents ("ab", "cd") from colliding with ("a", "bcd").
+			if verify("a", "bcd") {
+				t.Error("cache key collision authenticated wrong user/password split")
+			}
+		})
+	}
+	wg.Wait()
 }

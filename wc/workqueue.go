@@ -754,12 +754,28 @@ func (database *Database) vacuumPristines(ctx context.Context) error {
 		return fmt.Errorf("close unreferenced pristine rows: %w", err)
 	}
 	for _, serialized := range checksums {
-		checksum, err := svn.ParseChecksum(serialized)
-		if err == nil {
-			hexValue := checksum.Hex()
-			_ = os.Remove(filepath.Join(database.wcRoot, ".svn", "pristine", hexValue[:2], hexValue+".svn-base"))
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		_, _ = database.sql.ExecContext(ctx, `DELETE FROM PRISTINE WHERE checksum = ? AND refcount <= 0`, serialized)
+		if err := database.removeVacuumedPristine(ctx, serialized); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (database *Database) removeVacuumedPristine(ctx context.Context, serialized string) error {
+	// Remove the file on disk before deleting the PRISTINE row so a transient
+	// filesystem error never orphans an untracked .svn-base file.
+	if checksum, err := svn.ParseChecksum(serialized); err == nil {
+		hexValue := checksum.Hex()
+		pristineFile := filepath.Join(database.wcRoot, ".svn", "pristine", hexValue[:2], hexValue+".svn-base")
+		if removeErr := os.Remove(pristineFile); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return fmt.Errorf("remove unreferenced pristine %q: %w", pristineFile, removeErr)
+		}
+	}
+	if _, err := database.sql.ExecContext(ctx, `DELETE FROM PRISTINE WHERE checksum = ? AND refcount <= 0`, serialized); err != nil {
+		return sqlError("delete unreferenced pristine", err)
 	}
 	return nil
 }
