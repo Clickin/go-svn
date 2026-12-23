@@ -47,6 +47,29 @@ using `python3 scripts/bench-vs-svn.py` (medians across repeated runs):
 (~1 s on macOS), which accounts for Apache `svn` clustering near 1,000 ms on
 those three tasks.*
 
+#### Scalability Profile: `medium` (5,000 files, 100 directories, 100 revisions, 100 modified)
+
+Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py --profile medium --runs 3 --co-runs 2`:
+
+| Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
+| --- | ---: | ---: | ---: |
+| `checkout` (5,000 files, `file://`)* | **5,714.9 ms** | 23,963.1 ms | 4.19× |
+| `checkout` (5,000 files, `svn://`)* | **4,620.8 ms** | 22,315.1 ms | 4.83× |
+| `status` (clean, 5,000 files) | **42.9 ms** | 65.3 ms | 1.52× |
+| `status` (100 modified / 5,000 files) | **60.3 ms** | 118.7 ms | 1.97× |
+| `info -R` (5,000 files) | 238.2 ms | **231.7 ms** | **0.97×** |
+| `log -l 100` (`file://`) | 20.9 ms | **15.8 ms** | **0.76×** |
+| `log -l 100` (`svn://`) | 46.3 ms | **14.8 ms** | **0.32×** |
+| `diff` (100 modified files) | **89.6 ms** | 102.2 ms | 1.14× |
+| `export` (5,000 files, `file://`) | **1,455.9 ms** | 2,485.9 ms | 1.71× |
+| `export` (5,000 files, `svn://`) | 1,555.1 ms | **1,305.9 ms** | **0.84×** |
+| `commit` (100 modified, `file://`)* | **998.9 ms** | 2,843.5 ms | 2.85× |
+| `update` (100 modified, `file://`)* | 999.8 ms | **675.6 ms** | **0.68×** |
+
+**Scalability takeaways:**
+- `log`, `info -R`, `update`, and `svn:// export` scale linearly and match or beat native C `svn 1.15.0` at 5,000 files.
+- `checkout` scales super-linearly (`0.75 s` at 500 files → `24.0 s` at 5,000 files, ~4.2–4.8× slower than `svn`) and is the #1 optimization target, followed by `commit` (`2.85×`) and `file:// export` (`1.71×`).
+
 ### Performance Baseline
 
 Measured `2026-12-23` on **macOS arm64 (Apple M1 Max)**, **Go 1.26.0**,

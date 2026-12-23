@@ -44,13 +44,34 @@ def bench(cmd: list[str], cwd: str | None = None, runs: int = 5) -> float:
     return statistics.median(times)
 
 
+PROFILES: dict[str, tuple[int, int, int, int]] = {
+    # (dirs, files_per_dir, revs, modified_files)
+    "small": (25, 20, 50, 25),       # 500 files, 50 revs
+    "medium": (100, 50, 100, 100),   # 5,000 files, 100 revs
+    "large": (200, 100, 200, 200),   # 20,000 files, 200 revs
+}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=sorted(PROFILES), default="small", help="repo scale profile (default: small)")
+    parser.add_argument("--dirs", type=int, default=None, help="override directory count")
+    parser.add_argument("--files-per-dir", type=int, default=None, help="override files per directory")
+    parser.add_argument("--revs", type=int, default=None, help="override total revision count")
+    parser.add_argument("--modified", type=int, default=None, help="override modified file count")
     parser.add_argument("--runs", type=int, default=5, help="repetitions per read-only task (default: 5)")
+    parser.add_argument("--co-runs", type=int, default=3, help="repetitions for checkout/export tasks (default: 3)")
     parser.add_argument("--svn", default=shutil.which("svn"), help="path to reference svn binary")
     parser.add_argument("--svnadmin", default=shutil.which("svnadmin"), help="path to reference svnadmin binary")
     parser.add_argument("--svnserve", default=shutil.which("svnserve"), help="path to reference svnserve binary")
     args = parser.parse_args()
+
+    p_dirs, p_fpd, p_revs, p_mod = PROFILES[args.profile]
+    num_dirs = args.dirs or p_dirs
+    files_per_dir = args.files_per_dir or p_fpd
+    num_revs = args.revs or p_revs
+    num_mod = min(args.modified or p_mod, num_dirs * files_per_dir)
+    total_files = num_dirs * files_per_dir
 
     if not args.svn or not args.svnadmin:
         print("error: svn and svnadmin must be installed and on PATH", file=sys.stderr)
@@ -75,22 +96,24 @@ def main() -> int:
             fh.write("[general]\nanon-access = write\nauth-access = write\n")
         file_url = "file://" + repo
 
-        # Seed 500 files across 25 directories (~2 KiB each) + 50 revisions.
+        # Seed total_files across num_dirs (~2 KiB each) + num_revs revisions.
+        # Disable Apache svn's timestamp sleep during fixture seeding only (never during timed runs).
+        seed_env = {**os.environ, "SVN_I_LOVE_CORRUPTED_WORKING_COPIES_SO_DISABLE_SLEEP_FOR_TIMESTAMPS": "yes"}
         seed_wc = os.path.join(root, "seed")
-        subprocess.run([args.svn, "co", "-q", file_url, seed_wc], check=True)
-        for d in range(25):
-            dp = os.path.join(seed_wc, f"dir{d:02d}")
+        subprocess.run([args.svn, "co", "-q", file_url, seed_wc], check=True, env=seed_env)
+        for d in range(num_dirs):
+            dp = os.path.join(seed_wc, f"dir{d:03d}")
             os.makedirs(dp)
-            for f in range(20):
-                with open(os.path.join(dp, f"file{f:02d}.txt"), "w") as fh:
+            for f in range(files_per_dir):
+                with open(os.path.join(dp, f"file{f:03d}.txt"), "w") as fh:
                     fh.write(f"dir={d} file={f}\n" + ("the quick brown fox jumps over the lazy dog\n" * 45))
-        subprocess.run([args.svn, "add", "-q"] + [os.path.join(seed_wc, f"dir{d:02d}") for d in range(25)], check=True)
-        subprocess.run([args.svn, "ci", "-q", seed_wc, "-m", "initial 500 files"], check=True)
-        for r in range(2, 51):
-            target = os.path.join(seed_wc, f"dir{r % 25:02d}", f"file{r % 20:02d}.txt")
+        subprocess.run([args.svn, "add", "-q"] + [os.path.join(seed_wc, f"dir{d:03d}") for d in range(num_dirs)], check=True, env=seed_env)
+        subprocess.run([args.svn, "ci", "-q", seed_wc, "-m", f"initial {total_files} files"], check=True, env=seed_env)
+        for r in range(2, num_revs + 1):
+            target = os.path.join(seed_wc, f"dir{r % num_dirs:03d}", f"file{r % files_per_dir:03d}.txt")
             with open(target, "a") as fh:
                 fh.write(f"rev {r}\n")
-            subprocess.run([args.svn, "ci", "-q", seed_wc, "-m", f"commit {r}"], check=True)
+            subprocess.run([args.svn, "ci", "-q", seed_wc, "-m", f"commit {r}"], check=True, env=seed_env)
 
         results: list[tuple[str, float, float]] = []
 
@@ -98,47 +121,48 @@ def main() -> int:
         co_times: dict[str, float] = {}
         for label, binpath in [("svn", args.svn), ("gosvn", gosvn)]:
             ts = []
-            for i in range(3):
+            for i in range(args.co_runs):
                 dst = os.path.join(root, f"co-{label}-{i}")
                 t0 = time.perf_counter()
                 subprocess.run([binpath, "co", "-q", file_url, dst], check=True)
                 ts.append((time.perf_counter() - t0) * 1000.0)
             co_times[label] = statistics.median(ts)
-        results.append(("checkout (500 files, file://)*", co_times["svn"], co_times["gosvn"]))
+        results.append((f"checkout ({total_files} files, file://)*", co_times["svn"], co_times["gosvn"]))
 
         wc_svn = os.path.join(root, "co-svn-0")
         wc_go = os.path.join(root, "co-gosvn-0")
 
-        results.append(("status (clean, 500 files)",
+        results.append((f"status (clean, {total_files} files)",
                         bench([args.svn, "st"], cwd=wc_svn, runs=args.runs),
                         bench([gosvn, "st"], cwd=wc_go, runs=args.runs)))
-        results.append(("info -R (500 files)",
+        results.append((f"info -R ({total_files} files)",
                         bench([args.svn, "info", "-R"], cwd=wc_svn, runs=args.runs),
                         bench([gosvn, "info", "-R"], cwd=wc_go, runs=args.runs)))
-        results.append(("log -l 50 (file://)",
-                        bench([args.svn, "log", "-l", "50", file_url], runs=args.runs),
-                        bench([gosvn, "log", "-l", "50", file_url], runs=args.runs)))
+        results.append((f"log -l {num_revs} (file://)",
+                        bench([args.svn, "log", "-l", str(num_revs), file_url], runs=args.runs),
+                        bench([gosvn, "log", "-l", str(num_revs), file_url], runs=args.runs)))
 
         exp_times: dict[str, float] = {}
         for label, binpath in [("svn", args.svn), ("gosvn", gosvn)]:
             ts = []
-            for i in range(3):
+            for i in range(args.co_runs):
                 dst = os.path.join(root, f"exp-{label}-{i}")
                 t0 = time.perf_counter()
                 subprocess.run([binpath, "export", "-q", file_url, dst], check=True)
                 ts.append((time.perf_counter() - t0) * 1000.0)
             exp_times[label] = statistics.median(ts)
-        results.append(("export (500 files, file://)", exp_times["svn"], exp_times["gosvn"]))
+        results.append((f"export ({total_files} files, file://)", exp_times["svn"], exp_times["gosvn"]))
 
         for wcdir in (wc_svn, wc_go):
-            for d in range(25):
-                with open(os.path.join(wcdir, f"dir{d:02d}", "file00.txt"), "a") as fh:
+            for i in range(num_mod):
+                d, f = i % num_dirs, (i // num_dirs) % files_per_dir
+                with open(os.path.join(wcdir, f"dir{d:03d}", f"file{f:03d}.txt"), "a") as fh:
                     fh.write("local modification\n")
 
-        results.append(("status (25 modified / 500 files)",
+        results.append((f"status ({num_mod} modified / {total_files} files)",
                         bench([args.svn, "st"], cwd=wc_svn, runs=args.runs),
                         bench([gosvn, "st"], cwd=wc_go, runs=args.runs)))
-        results.append(("diff (25 modified files)",
+        results.append((f"diff ({num_mod} modified files)",
                         bench([args.svn, "diff"], cwd=wc_svn, runs=args.runs),
                         bench([gosvn, "diff"], cwd=wc_go, runs=args.runs)))
 
@@ -152,17 +176,18 @@ def main() -> int:
             w2 = os.path.join(root, f"w2-{label}")
             subprocess.run([args.svn, "co", "-q", u_copy, w1], check=True)
             subprocess.run([args.svn, "co", "-q", u_copy, w2], check=True)
-            for d in range(25):
-                with open(os.path.join(w1, f"dir{d:02d}", "file01.txt"), "a") as fh:
+            for i in range(num_mod):
+                d, f = i % num_dirs, ((i // num_dirs) + 1) % files_per_dir
+                with open(os.path.join(w1, f"dir{d:03d}", f"file{f:03d}.txt"), "a") as fh:
                     fh.write("commit change\n")
             t0 = time.perf_counter()
-            subprocess.run([binpath, "ci", "-q", w1, "-m", "bench 25"], check=True)
+            subprocess.run([binpath, "ci", "-q", w1, "-m", f"bench {num_mod}"], check=True)
             ci_times[label] = (time.perf_counter() - t0) * 1000.0
             t0 = time.perf_counter()
             subprocess.run([binpath, "up", "-q", w2], check=True)
             up_times[label] = (time.perf_counter() - t0) * 1000.0
-        results.append(("commit (25 modified files, file://)*", ci_times["svn"], ci_times["gosvn"]))
-        results.append(("update (25 modified files, file://)*", up_times["svn"], up_times["gosvn"]))
+        results.append((f"commit ({num_mod} modified, file://)*", ci_times["svn"], ci_times["gosvn"]))
+        results.append((f"update ({num_mod} modified, file://)*", up_times["svn"], up_times["gosvn"]))
 
         # svn:// benchmarks against reference svnserve
         if args.svnserve:
@@ -174,24 +199,24 @@ def main() -> int:
             )
             wait_port(port)
             svn_url = f"svn://127.0.0.1:{port}/bench"
-            results.append(("log -l 50 (svn://)",
-                            bench([args.svn, "log", "-l", "50", svn_url], runs=args.runs),
-                            bench([gosvn, "log", "-l", "50", svn_url], runs=args.runs)))
+            results.append((f"log -l {num_revs} (svn://)",
+                            bench([args.svn, "log", "-l", str(num_revs), svn_url], runs=args.runs),
+                            bench([gosvn, "log", "-l", str(num_revs), svn_url], runs=args.runs)))
             co_svn_times: dict[str, float] = {}
             for label, binpath in [("svn", args.svn), ("gosvn", gosvn)]:
                 ts = []
-                for i in range(3):
+                for i in range(args.co_runs):
                     dst = os.path.join(root, f"cosvn-{label}-{i}")
                     t0 = time.perf_counter()
                     subprocess.run([binpath, "co", "-q", svn_url, dst], check=True)
                     ts.append((time.perf_counter() - t0) * 1000.0)
                 co_svn_times[label] = statistics.median(ts)
-            results.append(("checkout (500 files, svn://)*", co_svn_times["svn"], co_svn_times["gosvn"]))
-            results.append(("export (500 files, svn://)",
-                            bench([args.svn, "export", "-q", "--force", svn_url, os.path.join(root, "expsvn-svn")], runs=3),
-                            bench([gosvn, "export", "-q", "--force", svn_url, os.path.join(root, "expsvn-go")], runs=3)))
+            results.append((f"checkout ({total_files} files, svn://)*", co_svn_times["svn"], co_svn_times["gosvn"]))
+            results.append((f"export ({total_files} files, svn://)",
+                            bench([args.svn, "export", "-q", "--force", svn_url, os.path.join(root, "expsvn-svn")], runs=args.co_runs),
+                            bench([gosvn, "export", "-q", "--force", svn_url, os.path.join(root, "expsvn-go")], runs=args.co_runs)))
 
-        print(f"Reference Apache Subversion: {svn_ver}")
+        print(f"Reference Apache Subversion: {svn_ver} (profile={args.profile}, files={total_files}, revs={num_revs})")
         print(f"| {'Task':<38} | {'Apache svn (ms)':>15} | {'gosvn (ms)':>10} | {'Ratio (gosvn/svn)':>17} |")
         print(f"| {'-' * 38} | {'-' * 14}: | {'-' * 9}: | {'-' * 16}: |")
         for task, t_svn, t_go in results:
