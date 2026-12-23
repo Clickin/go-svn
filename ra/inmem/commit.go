@@ -99,7 +99,7 @@ func (editor *commitEditor) CloseEdit(context.Context) error {
 	}
 	revProps[props.Date] = []byte(svn.FormatDate(now))
 	revision := svn.Revnum(len(repository.revisions))
-	stampMetadata(editor.root, revision, now, string(revProps[propAuthor]))
+	stampMetadata(editor.root, revision, now, string(revProps[props.Author]))
 	repository.revisions = append(repository.revisions, Revision{Root: editor.root, Props: revProps, Time: now, Changes: append([]svn.ChangedPath(nil), editor.changes...)})
 	if !editor.keepLocks {
 		for changedPath := range changed {
@@ -110,7 +110,7 @@ func (editor *commitEditor) CloseEdit(context.Context) error {
 	}
 	repository.mu.Unlock()
 	if editor.callback != nil {
-		return editor.callback(&ra.CommitInfo{Revision: revision, Date: now, Author: string(revProps[propAuthor]), ReposRoot: repository.rootURL})
+		return editor.callback(&ra.CommitInfo{Revision: revision, Date: now, Author: string(revProps[props.Author]), ReposRoot: repository.rootURL})
 	}
 	return nil
 }

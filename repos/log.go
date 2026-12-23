@@ -15,8 +15,6 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
-const revPropAuthor = "svn:author"
-
 // Log reports revisions affecting the requested paths in start-to-end order.
 // A handler error stops traversal and is returned unchanged.
 //
@@ -349,7 +347,7 @@ func (walk *logWalk) sendEntry(ctx context.Context, rev svn.Revnum, access revis
 	}
 	revProps = filterProps(revProps, walk.options.RevProps)
 	entry := &svn.LogEntry{
-		Revision: rev, RevProps: revProps, Author: string(revProps[revPropAuthor]), Message: string(revProps[props.Log]),
+		Revision: rev, RevProps: revProps, Author: string(revProps[props.Author]), Message: string(revProps[props.Log]),
 		SubtractiveMerge: subtractive, HasChildren: hasChildren, ChangedPaths: walk.pending,
 	}
 	walk.pending = nil

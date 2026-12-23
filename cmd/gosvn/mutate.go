@@ -832,7 +832,7 @@ func commitProperties(flags *flag.FlagSet) func(string) svn.Props {
 		if !props.ValidPropertyName(name) {
 			return invalidPropertyName(name)
 		}
-		if name == props.Log || name == props.Date || name == "svn:author" {
+		if name == props.Log || name == props.Date || name == props.Author {
 			return fmt.Errorf("invalid commit revision property %q", name)
 		}
 		p[name] = []byte(v)

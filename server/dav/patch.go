@@ -142,7 +142,7 @@ func (q *request) rejectChange(c propChange) string {
 			e = svn.ErrMergeinfoParseError
 		}
 	}
-	if e == nil && (!q.stub() || c.name != "svn:author") {
+	if e == nil && (!q.stub() || c.name != props.Author) {
 		return ""
 	}
 	if code, _ := svn.ErrorCode(e); q.kind == "rev" && code == svn.ErrBadPropertyValue && c.name == props.Date {

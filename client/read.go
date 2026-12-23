@@ -1006,7 +1006,7 @@ func (client *Client) ChangeRevisionProperty(ctx context.Context, targetValue st
 	if value != nil && !props.ValidPropertyName(name) {
 		return svn.ErrClientPropertyName
 	}
-	if !force && name == "svn:author" && bytes.ContainsRune(value, '\n') {
+	if !force && name == props.Author && bytes.ContainsRune(value, '\n') {
 		return svn.ErrClientRevisionAuthorContainsNewline
 	}
 	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{})

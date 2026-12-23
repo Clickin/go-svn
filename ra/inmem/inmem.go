@@ -24,7 +24,6 @@ import (
 )
 
 const (
-	propAuthor          = "svn:author"
 	inmemLockOwner      = "inmem"
 	inmemLockTokenLabel = "opaquelocktoken:inmem-%d" //nolint:gosec // synthetic SVN opaquelocktoken URI format, not a credential
 )
@@ -86,7 +85,7 @@ func (repository *Repository) AddRevision(revision Revision) svn.Revnum {
 	defer repository.mu.Unlock()
 	number := svn.Revnum(len(repository.revisions))
 	cloned := cloneRevision(revision)
-	stampMetadata(cloned.Root, number, cloned.Time, string(cloned.Props[propAuthor]))
+	stampMetadata(cloned.Root, number, cloned.Time, string(cloned.Props[props.Author]))
 	repository.revisions = append(repository.revisions, cloned)
 	return number
 }
@@ -352,7 +351,7 @@ func (value *Revision) logEntry(revision svn.Revnum, options ra.LogOptions) *svn
 	entry := &svn.LogEntry{
 		Revision: revision,
 		RevProps: filterProps(value.Props, options.RevProps),
-		Author:   string(value.Props[propAuthor]),
+		Author:   string(value.Props[props.Author]),
 		Message:  string(value.Props[props.Log]),
 		Date:     value.Time,
 	}

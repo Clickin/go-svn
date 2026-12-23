@@ -20,11 +20,8 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
-const (
-	// separatorLine is the standard 72-hyphen Subversion CLI record divider.
-	separatorLine = "------------------------------------------------------------------------"
-	propAuthor    = "svn:author"
-)
+// separatorLine is the standard 72-hyphen Subversion CLI record divider.
+const separatorLine = "------------------------------------------------------------------------"
 
 // logRun holds the log options and the output state that entries share.
 type logRun struct {
@@ -253,7 +250,7 @@ func (l *logRun) selectRevprops(item *logXMLEntry, entry *svn.LogEntry) {
 	if len(names) == 0 && !l.noProps {
 		return
 	}
-	if !l.allProps && !slices.Contains(names, propAuthor) {
+	if !l.allProps && !slices.Contains(names, props.Author) {
 		item.Author = ""
 	}
 	if !l.allProps && !slices.Contains(names, props.Date) {
@@ -264,7 +261,7 @@ func (l *logRun) selectRevprops(item *logXMLEntry, entry *svn.LogEntry) {
 	}
 	var properties []propertyXML
 	for _, name := range names {
-		if v, ok := entry.RevProps[name]; ok && name != propAuthor && name != props.Date && name != props.Log {
+		if v, ok := entry.RevProps[name]; ok && name != props.Author && name != props.Date && name != props.Log {
 			properties = append(properties, xmlProperty(name, v))
 		}
 	}

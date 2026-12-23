@@ -327,7 +327,7 @@ func (repository *Repository) direntRevProps(ctx context.Context, created svn.Re
 		return err
 	}
 	if fields&svn.DirentLastAuthor != 0 {
-		entry.LastAuthor = strings.TrimSpace(string(props["svn:author"]))
+		entry.LastAuthor = strings.TrimSpace(string(props[svnprops.Author]))
 	}
 	if fields&svn.DirentTime != 0 {
 		entry.Time, err = revisionDate(props)

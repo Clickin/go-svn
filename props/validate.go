@@ -27,6 +27,7 @@ const (
 	Externals     = "svn:externals"
 	Mergeinfo     = "svn:mergeinfo"
 	AutoProps     = "svn:auto-props"
+	Author        = "svn:author"
 	Date          = "svn:date"
 	Log           = "svn:log"
 )

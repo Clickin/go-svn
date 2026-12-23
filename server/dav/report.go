@@ -24,8 +24,6 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const revPropAuthor = "svn:author"
-
 type report struct {
 	XMLName xml.Name
 	SendAll string    `xml:"send-all,attr"`
@@ -549,7 +547,7 @@ func logChangeActionTag(action svn.LogChangeAction) (string, bool) {
 
 func logRevPropTag(name string) string {
 	switch name {
-	case revPropAuthor:
+	case props.Author:
 		return "D:creator-displayname"
 	case props.Date:
 		return "S:date"
@@ -583,7 +581,7 @@ func (q *request) logReport(b *bufio.Writer, x *report) error {
 	if x.has("no-revprops") {
 		opts.RevProps = []string{}
 	} else if !x.has("all-revprops") && opts.RevProps == nil {
-		opts.RevProps = []string{props.Date, revPropAuthor, props.Log}
+		opts.RevProps = []string{props.Date, props.Author, props.Log}
 	}
 	if err := q.Log(q.ctx, opts, func(l *svn.LogEntry) error {
 		return writeLogEntry(q.ctx, b, l)
@@ -718,7 +716,7 @@ func (q *request) writeListItem(b *bufio.Writer, fields svn.DirentFields, p stri
 		return fmt.Errorf("write list item path: %w", err)
 	}
 	if fields&svn.DirentLastAuthor != 0 && i.LastAuthor != "" {
-		author, _, err := q.RevProp(q.ctx, i.CreatedRev, "svn:author")
+		author, _, err := q.RevProp(q.ctx, i.CreatedRev, props.Author)
 		if err != nil {
 			return fmt.Errorf("read list item author: %w", err)
 		}

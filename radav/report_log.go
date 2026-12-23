@@ -127,7 +127,7 @@ func decodeLogItem(item logItemXML) (*svn.LogEntry, error) {
 		entry.Date = parsed
 	}
 	if item.Author != "" {
-		entry.RevProps["svn:author"] = []byte(item.Author)
+		entry.RevProps[props.Author] = []byte(item.Author)
 	}
 	if date != "" {
 		entry.RevProps[props.Date] = []byte(date)

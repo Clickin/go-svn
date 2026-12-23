@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -160,7 +161,7 @@ func (options *HTTPDOptions) applyDefaults() {
 
 func (options HTTPDOptions) validate() error {
 	if strings.ContainsAny(options.Username+options.Password+options.Realm, "\r\n") {
-		return fmt.Errorf("HTTP credentials and realm must not contain newlines")
+		return errors.New("HTTP credentials and realm must not contain newlines")
 	}
 	if options.Auth != HTTPAuthBasic && options.Auth != HTTPAuthDigest {
 		return fmt.Errorf("unsupported HTTP auth type %q", options.Auth)

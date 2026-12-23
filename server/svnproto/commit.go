@@ -91,7 +91,7 @@ func commitProps(log string, items []rasvn.Item) (svn.Props, error) {
 			return nil, err
 		}
 		// SetUser supplies the author. CommitTxn removes svn:txn-* after pre-commit.
-		if name != revPropAuthor {
+		if name != props.Author {
 			if err := repos.ValidateWriteProp(name, value); err != nil {
 				return nil, err
 			}

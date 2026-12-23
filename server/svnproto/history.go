@@ -15,8 +15,6 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const revPropAuthor = "svn:author"
-
 // Streaming commands terminate the item list even on a repository failure.
 func (c *connection) done(err error) error {
 	if e := c.writer.Encode(rasvn.Word("done")); e != nil {
@@ -111,7 +109,7 @@ func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
 	}
 	switch mode {
 	case "":
-		o.RevProps = []string{revPropAuthor, props.Date, props.Log}
+		o.RevProps = []string{props.Author, props.Date, props.Log}
 	case "all-revprops":
 	case "revprops":
 		if len(params) < 9 {
@@ -144,7 +142,7 @@ func extraLogPropItems(revProps svn.Props) []rasvn.Item {
 	}
 	items := make([]rasvn.Item, 0, len(revProps))
 	for name, value := range revProps {
-		if name == revPropAuthor || name == props.Date || name == props.Log {
+		if name == props.Author || name == props.Date || name == props.Log {
 			continue
 		}
 		items = append(items, rasvn.List(str(name), rasvn.String(value)))
@@ -173,7 +171,7 @@ func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
 			changes = append(changes, rasvn.List(str(ch.Path), rasvn.Word(string(ch.Action)), from, flags))
 		}
 		revProps := entry.RevProps
-		author, date, msg := revProps[revPropAuthor], revProps[props.Date], revProps[props.Log]
+		author, date, msg := revProps[props.Author], revProps[props.Date], revProps[props.Log]
 		extra := extraLogPropItems(revProps)
 		return c.writer.Encode(rasvn.List(rasvn.List(changes...), rasvn.Number(uint64(max(entry.Revision, 0))),
 			optionalValue(author), optionalValue(date), optionalValue(msg), boolean(entry.HasChildren), boolean(!entry.Revision.IsValid()),

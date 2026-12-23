@@ -84,7 +84,7 @@ func removeR0(v []byte) ([]byte, error) {
 func filter(props svn.Props, custom, commit bool) svn.Props {
 	out := svn.Props{}
 	for k, v := range props {
-		atCommit := k == svnprops.Log || custom && k != "svn:author" && k != svnprops.Date && !strings.HasPrefix(k, prefix)
+		atCommit := k == svnprops.Log || custom && k != svnprops.Author && k != svnprops.Date && !strings.HasPrefix(k, prefix)
 		if atCommit == commit {
 			out[k] = v
 		}

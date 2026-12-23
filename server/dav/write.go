@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/internal/flightlru"
+	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/authz"
@@ -280,7 +281,7 @@ func (q *request) claimTxn() error {
 	if e != nil {
 		return e
 	}
-	if author, ok := props["svn:author"]; ok {
+	if author, ok := props[svnprops.Author]; ok {
 		if string(author) != user {
 			return davError{http.StatusNotImplemented, "Multi-author commits not supported."}
 		}
@@ -289,7 +290,7 @@ func (q *request) claimTxn() error {
 	if q.stub() {
 		return nil
 	}
-	return q.txn.ChangeProperty(q.ctx, "svn:author", []byte(user))
+	return q.txn.ChangeProperty(q.ctx, svnprops.Author, []byte(user))
 }
 
 func (q *request) target(raw string) (resource, error) {

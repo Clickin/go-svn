@@ -26,7 +26,7 @@ func (b *Report) revisionInfo(ctx context.Context, rev svn.Revnum) (svn.Props, e
 	if err != nil {
 		return nil, err
 	}
-	info := svn.Props{svnprops.Date: props[svnprops.Date], "svn:author": props["svn:author"]}
+	info := svn.Props{svnprops.Date: props[svnprops.Date], svnprops.Author: props[svnprops.Author]}
 	b.infos[rev] = info
 	return info, nil
 }
@@ -84,7 +84,7 @@ func (b *Report) revisionProps(ctx context.Context, from, to string, change func
 			return err
 		}
 	}
-	if author := info["svn:author"]; author != nil || from != "" {
+	if author := info[svnprops.Author]; author != nil || from != "" {
 		if err = change(ctx, "svn:entry:last-author", author); err != nil {
 			return err
 		}

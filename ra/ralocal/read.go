@@ -106,7 +106,7 @@ func (session *Session) entryProps(ctx context.Context, root fs.Root, full strin
 	if date, ok := info[props.Date]; ok {
 		entryProps[svn.EntryCommittedDate] = date
 	}
-	if author, ok := info["svn:author"]; ok {
+	if author, ok := info[props.Author]; ok {
 		entryProps[svn.EntryLastAuthor] = author
 	}
 	return entryProps, nil

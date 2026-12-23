@@ -104,5 +104,5 @@ func (repository *Repository) visibleProps(ctx context.Context, rev svn.Revnum, 
 	if err != nil || access == fullAccess {
 		return props, err
 	}
-	return filterProps(props, []string{"svn:author", svnprops.Date}), nil
+	return filterProps(props, []string{svnprops.Author, svnprops.Date}), nil
 }

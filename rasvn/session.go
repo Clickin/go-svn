@@ -527,8 +527,8 @@ func (session *Session) Log(ctx context.Context, options ra.LogOptions, handler 
 }
 
 func populateLogRevProps(entry *svn.LogEntry, names []string) {
-	if names == nil || slices.Contains(names, "svn:author") {
-		entry.RevProps["svn:author"] = []byte(entry.Author)
+	if names == nil || slices.Contains(names, props.Author) {
+		entry.RevProps[props.Author] = []byte(entry.Author)
 	}
 	if (names == nil || slices.Contains(names, props.Date)) && !entry.Date.IsZero() {
 		entry.RevProps[props.Date] = []byte(svn.FormatDate(entry.Date))

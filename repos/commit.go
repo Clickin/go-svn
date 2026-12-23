@@ -112,13 +112,13 @@ func (repository *Repository) commitProperties(props svn.Props) svn.Props {
 	}
 	props = maps.Clone(props)
 	if *repository.user == "" {
-		delete(props, "svn:author")
+		delete(props, svnprops.Author)
 		return props
 	}
 	if props == nil {
 		props = make(svn.Props)
 	}
-	props["svn:author"] = []byte(*repository.user)
+	props[svnprops.Author] = []byte(*repository.user)
 	return props
 }
 
@@ -143,7 +143,7 @@ func (repository *Repository) BeginTxnForCommit(ctx context.Context, options Com
 			return nil, err
 		}
 	}
-	author := string(options.Properties["svn:author"])
+	author := string(options.Properties[svnprops.Author])
 	if _, err := repository.RunHook(ctx, "start-commit", []string{repository.path, author, repository.capabilities, transaction.Name()}, nil); err != nil {
 		_ = transaction.Abort(context.WithoutCancel(ctx))
 		return nil, err
@@ -307,7 +307,7 @@ func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options
 		}
 	}
 	date, _ := revisionDate(properties)
-	info := &ra.CommitInfo{Revision: revision, Date: date, Author: string(properties["svn:author"]), ReposRoot: options.RepositoryURL}
+	info := &ra.CommitInfo{Revision: revision, Date: date, Author: string(properties[svnprops.Author]), ReposRoot: options.RepositoryURL}
 	// libsvn_repos/commit.c:735-795 reports the FS error first, then the hook's own message.
 	if fsErr != nil {
 		info.PostCommitError = "post commit FS processing had error:\n" + fsErr.Error()
