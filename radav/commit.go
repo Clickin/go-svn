@@ -23,6 +23,19 @@ import (
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
+const (
+	contentSkel            = "application/vnd.svn-skel"
+	headerSVNTxnName       = "SVN-Txn-Name"
+	headerSVNVTxnName      = "SVN-VTxn-Name"
+	headerSVNOptions       = "X-SVN-Options"
+	headerSVNVersionName   = "X-SVN-Version-Name"
+	headerSVNBaseMD5       = "X-SVN-Base-Fulltext-MD5"
+	headerSVNResultMD5     = "X-SVN-Result-Fulltext-MD5"
+	txnPropClientCompat    = "svn:txn-client-compat-version"
+	txnClientCompatVersion = "1.14.5"
+	txnPropUserAgent       = "svn:txn-user-agent"
+)
+
 type commitEditor struct {
 	session          *Session
 	revprops         svn.Props
@@ -88,8 +101,11 @@ func (session *Session) startCommit(revprops svn.Props, lockTokens map[string]st
 	if session.info.MeResource == "" || session.info.TxnRootStub == "" || session.info.TxnStub == "" {
 		return nil, svn.NewError(svn.ErrUnsupportedFeature, "server does not advertise Subversion HTTPv2 transaction resources")
 	}
-	for name := range lockTokens {
+	for name, token := range lockTokens {
 		if err := validateRelpath(name); err != nil {
+			return nil, err
+		}
+		if err := validateLockToken(token); err != nil {
 			return nil, err
 		}
 	}
@@ -98,8 +114,8 @@ func (session *Session) startCommit(revprops svn.Props, lockTokens map[string]st
 		properties = make(svn.Props)
 	}
 	if session.info.Capabilities[ra.CapabilityEphemeralTxnprops] {
-		properties["svn:txn-client-compat-version"] = []byte("1.14.5")
-		properties["svn:txn-user-agent"] = []byte(userAgent)
+		properties[txnPropClientCompat] = []byte(txnClientCompatVersion)
+		properties[txnPropUserAgent] = []byte(userAgent)
 	}
 	version, compression := 0, zlib.NoCompression
 	if session.info.Capabilities[ra.CapabilitySvndiff2] {
@@ -111,6 +127,20 @@ func (session *Session) startCommit(revprops svn.Props, lockTokens map[string]st
 		session: session, revprops: properties, lockTokens: maps.Clone(lockTokens), keepLocks: keepLocks, callback: callback,
 		temporaries: make(map[*commitFile]struct{}), deleted: make(map[string]bool), svndiffVersion: version, compressionLevel: compression,
 	}, nil
+}
+
+// validateLockToken rejects characters that would corrupt WebDAV If-header framing.
+func validateLockToken(token string) error {
+	if token == "" {
+		return nil
+	}
+	for i := range len(token) {
+		c := token[i]
+		if c <= ' ' || c == '<' || c == '>' || c == 0x7f {
+			return svn.NewError(svn.ErrIncorrectParams, "invalid lock token")
+		}
+	}
+	return nil
 }
 
 func (editor *commitEditor) SetTargetRevision(context.Context, svn.Revnum) error {
@@ -147,7 +177,7 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	response, err := editor.session.transport.request(ctx, http.MethodPost, resource, body, http.Header{"Content-Type": []string{"application/vnd.svn-skel"}})
+	response, err := editor.session.transport.request(ctx, http.MethodPost, resource, body, http.Header{"Content-Type": []string{contentSkel}})
 	if err != nil {
 		return err
 	}
@@ -155,10 +185,10 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if response.StatusCode != http.StatusCreated {
 		return responseError(response)
 	}
-	transactionName := response.Header.Get("SVN-Txn-Name")
+	transactionName := response.Header.Get(headerSVNTxnName)
 	rootStub, txnStub := editor.session.info.TxnRootStub, editor.session.info.TxnStub
 	if transactionName == "" {
-		transactionName = response.Header.Get("SVN-VTxn-Name")
+		transactionName = response.Header.Get(headerSVNVTxnName)
 		rootStub, txnStub = editor.session.info.VTxnRootStub, editor.session.info.VTxnStub
 	}
 	if transactionName == "" || rootStub == "" || txnStub == "" {
@@ -206,7 +236,7 @@ func (editor *commitEditor) CloseEdit(ctx context.Context) error {
 	body := editor.mergeBody()
 	headers := http.Header{"Content-Type": []string{contentXML}}
 	if !editor.keepLocks && len(editor.lockTokens) > 0 {
-		headers.Set("X-SVN-Options", "release-locks")
+		headers.Set(headerSVNOptions, "release-locks")
 	}
 	response, err := editor.session.transport.request(ctx, "MERGE", editor.session.url, body, headers)
 	if err != nil {
@@ -242,7 +272,10 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 		editor.done = true
 		return nil
 	}
-	if err := editor.deleteTransaction(ctx); err != nil {
+	// Protect transaction deletion when the caller's context is already canceled.
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortCleanupTimeout)
+	defer cancel()
+	if err := editor.deleteTransaction(cleanupCtx); err != nil {
 		return err
 	}
 	editor.done = true
@@ -311,9 +344,6 @@ func (directory *commitDir) ChangeProp(_ context.Context, name string, value []b
 		return svn.NewError(svn.ErrIncorrectParams, "directory is closed")
 	}
 	directory.properties[name] = append([]byte(nil), value...)
-	if value == nil {
-		directory.properties[name] = nil
-	}
 	return nil
 }
 
@@ -425,9 +455,6 @@ func (file *commitFile) ChangeProp(_ context.Context, name string, value []byte)
 		return svn.NewError(svn.ErrIncorrectParams, "file is closed")
 	}
 	file.properties[name] = append([]byte(nil), value...)
-	if value == nil {
-		file.properties[name] = nil
-	}
 	return nil
 }
 
@@ -462,10 +489,10 @@ func (file *commitFile) putRequest(ctx context.Context, checksum *svn.Checksum) 
 		headers.Set("Content-Type", davxml.Svndiff)
 	}
 	if file.baseChecksum != nil {
-		headers.Set("X-SVN-Base-Fulltext-MD5", file.baseChecksum.Hex())
+		headers.Set(headerSVNBaseMD5, file.baseChecksum.Hex())
 	}
 	if checksum != nil {
-		headers.Set("X-SVN-Result-Fulltext-MD5", checksum.Hex())
+		headers.Set(headerSVNResultMD5, checksum.Hex())
 	}
 	target := file.editor.nodeURL(file.name)
 	if file.deltaBuf != nil {
@@ -487,7 +514,7 @@ func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
 	if response.StatusCode != expected {
 		return responseError(response)
 	}
-	if remote := response.Header.Get("X-SVN-Result-Fulltext-MD5"); remote != "" && checksum != nil && remote != checksum.Hex() {
+	if remote := response.Header.Get(headerSVNResultMD5); remote != "" && checksum != nil && remote != checksum.Hex() {
 		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("result checksum mismatch for %s", file.name))
 	}
 	return nil
@@ -560,12 +587,12 @@ func (editor *commitEditor) copySourceURL(ctx context.Context, source *delta.Cop
 func (editor *commitEditor) mutationHeaders(name string, revision svn.Revnum) http.Header {
 	headers := make(http.Header)
 	if revision.IsValid() {
-		headers.Set("X-SVN-Version-Name", strconv.FormatInt(int64(revision), 10))
+		headers.Set(headerSVNVersionName, strconv.FormatInt(int64(revision), 10))
 	}
 	if token := editor.lockTokens[name]; token != "" && !editor.deleted[name] {
 		headers.Set("If", "<"+appendURLPath(editor.session.url, name)+"> (<"+token+">)")
 		if editor.keepLocks {
-			headers.Set("X-SVN-Options", "keep-locks")
+			headers.Set(headerSVNOptions, "keep-locks")
 		}
 	}
 	return headers
@@ -634,6 +661,7 @@ func checkProppatchResponse(response *http.Response) error {
 		}
 		return responseError(response)
 	}
+	// Close without draining so an oversized 207 response cannot force reading past maxDAVMetadataBytes.
 	defer response.Body.Close()
 	body, err := readDAVMetadataBody(response.Body, maxDAVMetadataBytes)
 	if err != nil {
@@ -692,7 +720,7 @@ func checkProppatchStatus(status string) error {
 	}
 	if fields := strings.Fields(status); len(fields) >= 2 {
 		code, err := strconv.Atoi(fields[1])
-		if err == nil && code >= 200 && code < 300 {
+		if err == nil && isHTTPSuccess(code) {
 			return nil
 		}
 	}
@@ -706,8 +734,7 @@ func (editor *commitEditor) mergeBody() []byte {
 	output.WriteString(`</D:href></D:source><D:no-auto-merge/><D:no-checkout/><D:prop><D:checked-in/><D:version-name/><D:resourcetype/><D:creationdate/><D:creator-displayname/></D:prop>`)
 	if len(editor.lockTokens) > 0 {
 		output.WriteString(`<S:lock-token-list>`)
-		paths := sortedDAVKeys(editor.lockTokens)
-		for _, name := range paths {
+		for _, name := range slices.Sorted(maps.Keys(editor.lockTokens)) {
 			output.WriteString(`<S:lock><S:lock-path>`)
 			_ = xml.EscapeText(&output, []byte(name))
 			output.WriteString(`</S:lock-path><S:lock-token>`)
@@ -721,19 +748,32 @@ func (editor *commitEditor) mergeBody() []byte {
 }
 
 func parseMergeResponse(response *http.Response, repositoryRoot string) (*ra.CommitInfo, error) {
+	body, err := readDAVMetadataBody(response.Body, maxDAVMetadataBytes)
+	if err != nil {
+		return nil, err
+	}
 	var parsed mergeResponse
-	if err := xml.NewDecoder(response.Body).Decode(&parsed); err != nil {
+	if err := xml.NewDecoder(bytes.NewReader(body)).Decode(&parsed); err != nil {
 		return nil, malformed("invalid MERGE response: %v", err)
 	}
 	for _, item := range parsed.Responses {
 		for _, stat := range item.Propstats {
-			if !strings.Contains(stat.Status, " 200 ") || strings.TrimSpace(stat.Props.Version) == "" {
+			if !isHTTPStatusCode(stat.Status, http.StatusOK) || strings.TrimSpace(stat.Props.Version) == "" {
 				continue
 			}
 			return stat.Props.commitInfo(repositoryRoot)
 		}
 	}
 	return nil, malformed("MERGE response contains no committed revision")
+}
+
+func isHTTPStatusCode(status string, want int) bool {
+	fields := strings.Fields(status)
+	if len(fields) < 2 {
+		return false
+	}
+	code, err := strconv.Atoi(fields[1])
+	return err == nil && code == want
 }
 
 func (props mergeProperties) commitInfo(repositoryRoot string) (*ra.CommitInfo, error) {
@@ -752,46 +792,43 @@ func (props mergeProperties) commitInfo(repositoryRoot string) (*ra.CommitInfo, 
 }
 
 func propertyUpdateXML(properties svn.Props, oldValues map[string]*[]byte) ([]byte, error) {
-	var sets, removes []string
-	for _, name := range sortedDAVKeys(properties) {
+	var sets, removes strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(properties)) {
 		value := properties[name]
 		old, hasOld := oldValues[name]
-		element, err := propertyElement(name, value, old, hasOld)
-		if err != nil {
-			return nil, err
-		}
+		dst := &removes
 		if value != nil || hasOld {
-			sets = append(sets, element)
-		} else {
-			removes = append(removes, element)
+			dst = &sets
+		}
+		if err := writePropertyElement(dst, name, value, old, hasOld); err != nil {
+			return nil, err
 		}
 	}
 	var output strings.Builder
 	output.WriteString(`<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="` + davxml.DAV + `" xmlns:V="` + davxml.DAVSVN + `" xmlns:C="` + davxml.Custom + `" xmlns:S="` + davxml.SVNProp + `">`)
-	if len(sets) > 0 {
+	if sets.Len() > 0 {
 		output.WriteString(`<D:set><D:prop>`)
-		output.WriteString(strings.Join(sets, ""))
+		output.WriteString(sets.String())
 		output.WriteString(`</D:prop></D:set>`)
 	}
-	if len(removes) > 0 {
+	if removes.Len() > 0 {
 		output.WriteString(`<D:remove><D:prop>`)
-		output.WriteString(strings.Join(removes, ""))
+		output.WriteString(removes.String())
 		output.WriteString(`</D:prop></D:remove>`)
 	}
 	output.WriteString(`</D:propertyupdate>`)
 	return []byte(output.String()), nil
 }
 
-func propertyElement(name string, value []byte, old *[]byte, hasOld bool) (string, error) {
+func writePropertyElement(output *strings.Builder, name string, value []byte, old *[]byte, hasOld bool) error {
 	wire := davxml.WireName(name)
 	prefix, local := "C", wire.Local
 	if wire.Space == davxml.SVNProp {
 		prefix = "S"
 	}
 	if local == "" || strings.ContainsAny(local, "<>\"' \t\r\n") {
-		return "", svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid property name %q", name))
 	}
-	var output strings.Builder
 	output.WriteByte('<')
 	output.WriteString(prefix)
 	output.WriteByte(':')
@@ -802,9 +839,13 @@ func propertyElement(name string, value []byte, old *[]byte, hasOld bool) (strin
 	} else if encoding != "" {
 		output.WriteString(` V:encoding="base64"`)
 	}
-	output.WriteString(">")
+	output.WriteByte('>')
 	if hasOld {
-		oldEncoded, oldEncoding := davxml.EncodeValue(pointerBytes(old))
+		var oldBytes []byte
+		if old != nil {
+			oldBytes = *old
+		}
+		oldEncoded, oldEncoding := davxml.EncodeValue(oldBytes)
 		output.WriteString(`<V:old-value`)
 		if old == nil {
 			output.WriteString(` V:` + davxml.Absent + `="1"`)
@@ -821,23 +862,7 @@ func propertyElement(name string, value []byte, old *[]byte, hasOld bool) (strin
 	output.WriteByte(':')
 	output.WriteString(local)
 	output.WriteByte('>')
-	return output.String(), nil
-}
-
-func pointerBytes(value *[]byte) []byte {
-	if value == nil {
-		return nil
-	}
-	return *value
-}
-
-func sortedDAVKeys[T any](values map[string]T) []string {
-	keys := make([]string, 0, len(values))
-	for key := range values {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
+	return nil
 }
 
 func cloneDAVProps(properties svn.Props) svn.Props {

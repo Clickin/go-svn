@@ -5,7 +5,9 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,7 +28,7 @@ type lockResponse struct {
 }
 
 func (session *Session) lock(ctx context.Context, pathRevisions map[string]svn.Revnum, comment string, steal bool, callback ra.LockCallback) error {
-	paths := sortedDAVKeys(pathRevisions)
+	paths := slices.Sorted(maps.Keys(pathRevisions))
 	var result error
 	for _, name := range paths {
 		if err := ctx.Err(); err != nil {
@@ -103,7 +105,7 @@ func decodeLock(response *http.Response, name string) (*svn.Lock, error) {
 }
 
 func (session *Session) unlock(ctx context.Context, pathTokens map[string]string, breakLock bool, callback ra.LockCallback) error {
-	paths := sortedDAVKeys(pathTokens)
+	paths := slices.Sorted(maps.Keys(pathTokens))
 	var result error
 	for _, name := range paths {
 		if err := ctx.Err(); err != nil {

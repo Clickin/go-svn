@@ -1,6 +1,7 @@
 package radav
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -366,5 +367,57 @@ func setHTTPv2Headers(header http.Header, withProps bool) {
 	header.Set("SVN-Txn-Stub", "/repo/!svn/txn")
 	if withProps {
 		header.Set("SVN-Supported-Posts", "create-txn-with-props")
+	}
+}
+
+func TestCommitRejectsInvalidLockToken(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodOptions {
+			setHTTPv2Headers(writer.Header(), true)
+			return
+		}
+		writer.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	session := openTestSession(t, server.URL+"/repo")
+	for _, bad := range []string{"tok>en", "tok<en", "tok en", "tok\nen"} {
+		if _, err := session.GetCommitEditor(t.Context(), nil, map[string]string{"file.txt": bad}, false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Fatalf("token %q: err=%v, want ErrIncorrectParams", bad, err)
+		}
+	}
+}
+
+func TestAbortEditDeletesTxnOnCanceledContext(t *testing.T) {
+	var deleted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodOptions:
+			setHTTPv2Headers(writer.Header(), true)
+		case http.MethodPost:
+			writer.Header().Set("SVN-Txn-Name", "1-1")
+			writer.WriteHeader(http.StatusCreated)
+		case http.MethodDelete:
+			deleted.Store(true)
+			writer.WriteHeader(http.StatusNoContent)
+		default:
+			writer.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer server.Close()
+	session := openTestSession(t, server.URL+"/repo")
+	editor, err := session.GetCommitEditor(t.Context(), nil, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = editor.OpenRoot(t.Context(), 0); err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err = editor.AbortEdit(canceled); err != nil {
+		t.Fatalf("AbortEdit with canceled ctx failed: %v", err)
+	}
+	if !deleted.Load() {
+		t.Fatal("expected DELETE transaction request even with canceled context")
 	}
 }
