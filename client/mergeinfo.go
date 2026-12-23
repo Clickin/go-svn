@@ -118,13 +118,13 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 	if plan != nil {
 		s.recorded = s.youngestRecorded()
 	}
-	coverage := &mergeinfoCoverage{catalog: make(mergeinfo.Catalog), sourceIsRoot: current == "", recursive: true}
+	coverage := &mergeinfoCoverage{catalog: make(mergeinfo.Catalog, len(catalog)), sourceIsRoot: current == "", recursive: true}
 	for name, info := range catalog {
 		coverage.catalog[path.Clean(name)] = info
 	}
 	youngest, oldest := yca, svn.InvalidRevnum
 	err = coverage.walk(ctx, source, yca+1, func(entry *svn.LogEntry, merged, eligible bool) {
-		if entry.Revision <= s.recorded {
+		if s.plan != nil && entry.Revision <= s.recorded {
 			s.findMissing(entry)
 		}
 		if merged {
@@ -174,18 +174,26 @@ func (s *mergeScan) findMissing(entry *svn.LogEntry) {
 			continue
 		}
 		for _, change := range entry.ChangedPaths {
-			rel, ok := svnpath.FspathSkipAncestor(key, change.Path)
-			if !ok {
-				continue
-			}
-			p, info := nearestMergeinfo(s.catalog, rel)
-			if p == "" {
-				info = s.catalog[""]
-			}
-			if revs := s.plan.missing[p]; !rangesCover(info[path.Join(key, p)], entry.Revision, p == rel) && !slices.Contains(revs, entry.Revision) {
-				s.plan.missing[p] = append(revs, entry.Revision)
-			}
+			s.recordMissingChange(key, change.Path, entry.Revision)
 		}
+	}
+}
+
+func (s *mergeScan) recordMissingChange(key, changePath string, revision svn.Revnum) {
+	rel, ok := svnpath.FspathSkipAncestor(key, changePath)
+	if !ok {
+		return
+	}
+	p, info := nearestMergeinfo(s.catalog, rel)
+	if p == "" {
+		info = s.catalog[""]
+	}
+	if rangesCover(info[path.Join(key, p)], revision, p == rel) {
+		return
+	}
+	// Log streams youngest-first, so duplicates within an entry only match the tail.
+	if revs := s.plan.missing[p]; len(revs) == 0 || revs[len(revs)-1] != revision {
+		s.plan.missing[p] = append(revs, revision)
 	}
 }
 

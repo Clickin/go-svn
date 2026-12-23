@@ -1251,6 +1251,9 @@ type mergeinfoCoverage struct {
 // walk visits the revisions of the source from its own down to start.
 func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, start svn.Revnum, visit func(entry *svn.LogEntry, merged, eligible bool)) error {
 	err := source.session.GetLocationSegments(ctx, source.path, source.revision, source.revision, start, func(s ra.LocationSegment) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		c.history = append(c.history, s)
 		return nil
 	})
@@ -1258,6 +1261,12 @@ func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, st
 		return err
 	}
 	return source.session.Log(ctx, ra.LogOptions{Paths: []string{source.path}, Start: source.revision, End: start, DiscoverChangedPaths: true}, func(entry *svn.LogEntry) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if entry == nil {
+			return nil
+		}
 		merged, eligible := c.entry(entry)
 		visit(entry, merged, eligible)
 		return nil
@@ -1267,7 +1276,11 @@ func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, st
 // entry reports whether a revision of the source is merged and whether it is
 // eligible, in whole or in part. Both are false for unrelated revisions.
 func (c *mergeinfoCoverage) entry(entry *svn.LogEntry) (bool, bool) {
+	if entry == nil {
+		return false, false
+	}
 	for len(c.history) > 0 && entry.Revision < c.history[0].RangeStart {
+		c.history[0] = ra.LocationSegment{}
 		c.history = c.history[1:]
 	}
 	if len(c.history) == 0 || entry.Revision > c.history[0].RangeEnd || c.history[0].Path == "" && !c.sourceIsRoot {
