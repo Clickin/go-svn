@@ -90,6 +90,9 @@ func (b *replay) readable(ctx context.Context, name string) (bool, error) {
 	if b.authz == nil {
 		return true, nil
 	}
+	if !strings.HasPrefix(name, "/") {
+		name = "/" + name
+	}
 	return b.authz(ctx, name)
 }
 
@@ -105,7 +108,7 @@ func (b *replay) relevantChanges(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		name = strings.TrimPrefix(name, "/")
-		ok, err := b.readable(ctx, "/"+name)
+		ok, err := b.readable(ctx, name)
 		if err != nil {
 			return nil, err
 		}

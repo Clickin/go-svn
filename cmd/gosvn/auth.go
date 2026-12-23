@@ -90,7 +90,7 @@ func (cmd *command) listAuth(ctx context.Context, args []string) error {
 }
 
 func (cmd *command) printCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Certificate, show bool) error {
-	fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
+	fmt.Fprintln(cmd.stdout, separatorLine)
 	fmt.Fprintf(cmd.stdout, "Credential kind: %s\nAuthentication realm: %s\n", kind, realm)
 	for _, key := range slices.Sorted(maps.Keys(p)) {
 		value := string(p[key])

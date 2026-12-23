@@ -15,8 +15,15 @@ import (
 
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/internal/svnutf"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+const (
+	// separatorLine is the standard 72-hyphen Subversion CLI record divider.
+	separatorLine = "------------------------------------------------------------------------"
+	propAuthor    = "svn:author"
 )
 
 // logRun holds the log options and the output state that entries share.
@@ -51,7 +58,7 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 		return l.writeXML()
 	}
 	if (l.printed || len(l.search) == 0) && !l.incremental {
-		fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
+		fmt.Fprintln(cmd.stdout, separatorLine)
 	}
 	return nil
 }
@@ -246,18 +253,18 @@ func (l *logRun) selectRevprops(item *logXMLEntry, entry *svn.LogEntry) {
 	if len(names) == 0 && !l.noProps {
 		return
 	}
-	if !l.allProps && !slices.Contains(names, "svn:author") {
+	if !l.allProps && !slices.Contains(names, propAuthor) {
 		item.Author = ""
 	}
-	if !l.allProps && !slices.Contains(names, "svn:date") {
+	if !l.allProps && !slices.Contains(names, props.Date) {
 		item.Date = ""
 	}
-	if !l.allProps && !slices.Contains(names, "svn:log") {
+	if !l.allProps && !slices.Contains(names, props.Log) {
 		item.Message = nil
 	}
 	var properties []propertyXML
 	for _, name := range names {
-		if v, ok := entry.RevProps[name]; ok && name != "svn:author" && name != "svn:date" && name != "svn:log" {
+		if v, ok := entry.RevProps[name]; ok && name != propAuthor && name != props.Date && name != props.Log {
 			properties = append(properties, xmlProperty(name, v))
 		}
 	}
@@ -817,7 +824,7 @@ func escapeLogMessage(message string) string {
 }
 
 func printLog(output interface{ Write([]byte) (int, error) }, entry *svn.LogEntry, verbose, quiet bool, parents ...svn.Revnum) {
-	fmt.Fprintln(output, strings.Repeat("-", 72))
+	fmt.Fprintln(output, separatorLine)
 	lines := strings.Count(entry.Message, "\n") + 1
 	author, date := entry.Author, "(no date)"
 	if author == "" {

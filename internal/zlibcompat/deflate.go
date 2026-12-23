@@ -19,6 +19,9 @@ const (
 	maxMatchLen     = 258
 	niceMatchLen    = 128
 	maxMinMatchDist = 4096
+	// RFC 1950 default zlib header: CMF=0x78 (deflate, 32 KiB window), FLG=0x9c (default level, valid FCHECK).
+	zlibHeaderCMF = 0x78
+	zlibHeaderFLG = 0x9c
 )
 
 //nolint:gochecknoglobals // process-wide sync.Pool reusing 512 KiB deflate matchers across Git patch compressions
@@ -196,7 +199,7 @@ func (m *matcher) release() {
 
 // Compress uses deflate_slow's one-byte lookahead and memLevel 8 block size.
 func Compress(ctx context.Context, data []byte) ([]byte, error) {
-	s := stream{data: []byte{0x78, 0x9c}}
+	s := stream{data: []byte{zlibHeaderCMF, zlibHeaderFLG}}
 	m := newMatcher(data)
 	defer m.release()
 	var b block

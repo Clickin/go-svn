@@ -565,8 +565,11 @@ func statusItem(s *wc.Status) wc.StatusKind {
 	return s.NodeStatus
 }
 
+// statusColumnTemplate holds the 7 blank Subversion CLI status columns.
+const statusColumnTemplate = "       "
+
 func statusColumns(status *wc.Status, updates bool) []byte {
-	line := []byte("       ")
+	line := []byte(statusColumnTemplate)
 	line[0] = statusCode(statusItem(status))
 	if status.NodeStatus != wc.StatusAdded {
 		line[1] = statusCode(status.PropertyStatus)

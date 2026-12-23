@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/svn"
@@ -85,7 +84,7 @@ func (cmd *command) printMergeinfoLog(entries []*svn.LogEntry, verbose, quiet, i
 		printLog(cmd.stdout, e, verbose, quiet)
 	}
 	if !incremental {
-		fmt.Fprintln(cmd.stdout, strings.Repeat("-", 72))
+		fmt.Fprintln(cmd.stdout, separatorLine)
 	}
 }
 
