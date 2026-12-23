@@ -87,7 +87,7 @@ func (database *Database) selectRevertTargets(ctx context.Context, relpath strin
 		if conflicted {
 			conflicts = append(conflicts, p)
 		}
-		if modified {
+		if modified && options.Notify != nil {
 			changed = append(changed, p)
 		}
 	}
