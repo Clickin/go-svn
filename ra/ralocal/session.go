@@ -20,6 +20,7 @@ import (
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
@@ -72,7 +73,11 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 	if err != nil {
 		return nil, "", err
 	}
-	repository, err := repos.Open(ctx, repositoryPath)
+	// Use Apache's default 16 MiB FSFS read cache for file:// sessions so
+	// multi-file exports, checkouts, and commits reuse directory and L2P pages.
+	repository, err := repos.OpenWithOptions(ctx, repositoryPath, repos.OpenOptions{
+		Cache: fsfs.NewCache(fsfs.DefaultCacheConfig()),
+	})
 	if err != nil {
 		return nil, "", err
 	}

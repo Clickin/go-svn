@@ -53,22 +53,22 @@ Measured `2026-12-23` on the same machine with `python3 scripts/bench-vs-svn.py 
 
 | Task | Apache `svn 1.15.0` | `gosvn` (`CGO_ENABLED=0`) | Ratio (`gosvn` / `svn`) |
 | --- | ---: | ---: | ---: |
-| `checkout` (5,000 files, `file://`)* | 5,018.0 ms | **5,153.9 ms** | **1.03×** |
-| `checkout` (5,000 files, `svn://`)* | 4,767.8 ms | **4,143.2 ms** | **0.87×** |
-| `status` (clean, 5,000 files) | **40.2 ms** | 63.1 ms | 1.57× |
-| `status` (100 modified / 5,000 files) | **49.1 ms** | 77.7 ms | 1.58× |
-| `info -R` (5,000 files) | 239.4 ms | **232.1 ms** | **0.97×** |
-| `log -l 100` (`file://`) | 20.8 ms | **15.3 ms** | **0.74×** |
-| `log -l 100` (`svn://`) | 45.1 ms | **13.6 ms** | **0.30×** |
-| `diff` (100 modified files) | **123.1 ms** | 144.7 ms | 1.18× |
-| `export` (5,000 files, `file://`) | **1,606.3 ms** | 2,649.4 ms | 1.65× |
-| `export` (5,000 files, `svn://`) | 1,452.9 ms | **1,313.6 ms** | **0.90×** |
-| `commit` (100 modified, `file://`)* | **992.6 ms** | 2,591.4 ms | 2.61× |
-| `update` (100 modified, `file://`)* | 1,001.9 ms | **647.2 ms** | **0.65×** |
+| `checkout` (5,000 files, `file://`)* | 4,857.0 ms | **5,047.6 ms** | **1.04×** |
+| `checkout` (5,000 files, `svn://`)* | 4,642.9 ms | **3,880.9 ms** | **0.84×** |
+| `status` (clean, 5,000 files) | **41.6 ms** | 61.2 ms | 1.47× |
+| `status` (100 modified / 5,000 files) | **44.5 ms** | 71.0 ms | 1.59× |
+| `info -R` (5,000 files) | 231.7 ms | **223.8 ms** | **0.97×** |
+| `log -l 100` (`file://`) | 20.3 ms | **15.6 ms** | **0.77×** |
+| `log -l 100` (`svn://`) | 47.1 ms | **14.2 ms** | **0.30×** |
+| `diff` (100 modified files) | **84.8 ms** | 99.0 ms | 1.17× |
+| `export` (5,000 files, `file://`) | **1,420.1 ms** | 2,253.2 ms | 1.59× |
+| `export` (5,000 files, `svn://`) | 1,329.9 ms | **1,202.2 ms** | **0.90×** |
+| `commit` (100 modified, `file://`)* | 986.7 ms | **826.9 ms** | **0.84×** |
+| `update` (100 modified, `file://`)* | 1,000.1 ms | **658.8 ms** | **0.66×** |
 
 **Scalability takeaways:**
-- Fixing the flipped recursive CTE join (`CROSS JOIN` + `t.kind='dir'`) in `wc/update_editor.go` and batching `RunWorkQueue` cut 5,000-file `checkout` by **4.7×–5.4×** (`24.0 s` → `5.15 s` on `file://`, `22.3 s` → `4.14 s` on `svn://` — now faster than C `svn 1.15.0` over `svn://`!).
-- `log`, `info -R`, `update`, `svn:// checkout`, and `svn:// export` all beat native C `svn 1.15.0` at 5,000 files; `commit` (`2.61×`) and `file:// export` (`1.65×`) are the next optimization candidates.
+- Fixing the flipped recursive CTE join (`CROSS JOIN` + `t.kind='dir'`) in `wc/update_editor.go`, batching `RunWorkQueue`, enabling `fsfs.DefaultCacheConfig()` (16 MiB) on `ra/ralocal` `file://` sessions, moving `installCommittedPristines` inside `finalizeCommittedMetadata`'s SQLite transaction, and batching `saveFileInfo` updates during writable `Status` walks cut 5,000-file `checkout` by **4.7×–5.7×** (`22.3 s` → `3.88 s` on `svn://`) and 100-file `commit` by **3.4×** (`2.84 s` → `0.83 s`).
+- **7 of 12** 5,000-file tasks now beat native C Apache `svn 1.15.0` (`svn:// checkout`, `commit`, `update`, `info -R`, `file://`/`svn:// log`, `svn:// export`), `file:// checkout` (`1.04×`) and `diff` (`1.17×`) are at parity, and only `file:// export` (`1.59×`) and `status` (`1.47×`–`1.59×`) remain modestly slower.
 
 ### Performance Baseline
 

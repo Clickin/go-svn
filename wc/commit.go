@@ -918,17 +918,38 @@ func (database *Database) installPristineReader(ctx context.Context, contents io
 	return sum, database.installPristine(ctx, f.Name(), sum, md5Sum, size)
 }
 
+func (database *Database) installPristineBytesOn(ctx context.Context, exec sqlExecer, contents []byte) (svn.Checksum, error) {
+	f, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "pristine-")
+	if err != nil {
+		return svn.Checksum{}, fmt.Errorf("create temporary pristine file: %w", err)
+	}
+	defer func() { _ = os.Remove(f.Name()) }()
+	size, err := f.Write(contents)
+	closeErr := f.Close()
+	if err != nil {
+		return svn.Checksum{}, fmt.Errorf("write temporary pristine file: %w", err)
+	}
+	if closeErr != nil {
+		return svn.Checksum{}, fmt.Errorf("close temporary pristine file: %w", closeErr)
+	}
+	sum := svn.Sum(svn.ChecksumSHA1, contents)
+	md5Sum := svn.Sum(svn.ChecksumMD5, contents)
+	return sum, database.installPristineOn(ctx, exec, f.Name(), sum, md5Sum, int64(size))
+}
+
 // Collapse only harvested layers into BASE, as in libsvn_wc/wc_db.c global_commit.
 func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes map[string]*commitNode, repositoryBase string, lockTokens map[string]string, committed *ra.CommitInfo, options CommitOptions) error {
-	checksums, err := database.installCommittedPristines(ctx, nodes)
-	if err != nil {
-		return err
-	}
 	transaction, err := database.sql.BeginTx(ctx, nil)
 	if err != nil {
 		return sqlError("begin committed metadata update", err)
 	}
 	defer func() { _ = transaction.Rollback() }()
+	// Install pristine rows inside the commit metadata transaction so multi-file
+	// commits avoid N separate autocommitted SQLite journal fsyncs.
+	checksums, err := database.installCommittedPristines(ctx, transaction, nodes)
+	if err != nil {
+		return err
+	}
 	var committedDate int64
 	if !committed.Date.IsZero() {
 		committedDate = committed.Date.UnixMicro()
@@ -955,7 +976,7 @@ func (database *Database) finalizeCommittedMetadata(ctx context.Context, nodes m
 	return sqlError("commit metadata update", transaction.Commit())
 }
 
-func (database *Database) installCommittedPristines(ctx context.Context, nodes map[string]*commitNode) (map[string]svn.Checksum, error) {
+func (database *Database) installCommittedPristines(ctx context.Context, exec sqlExecer, nodes map[string]*commitNode) (map[string]svn.Checksum, error) {
 	checksums := make(map[string]svn.Checksum, len(nodes))
 	for _, node := range nodes {
 		if err := ctx.Err(); err != nil {
@@ -968,12 +989,12 @@ func (database *Database) installCommittedPristines(ctx context.Context, nodes m
 			// A property-only commit sends no text, even if translation rules changed.
 			checksums[node.path] = *node.info.Checksum
 		case node.stagedPath != "":
-			if err := database.installPristine(ctx, node.stagedPath, node.workingSHA1, node.workingMD5, node.workingSize); err != nil {
+			if err := database.installPristineOn(ctx, exec, node.stagedPath, node.workingSHA1, node.workingMD5, node.workingSize); err != nil {
 				return nil, err
 			}
 			checksums[node.info.RelativePath] = node.workingSHA1
 		default:
-			sum, err := database.installPristineBytes(ctx, nil)
+			sum, err := database.installPristineBytesOn(ctx, exec, nil)
 			if err != nil {
 				return nil, err
 			}

@@ -665,7 +665,15 @@ const (
 	pristineFileMode os.FileMode = 0o444
 )
 
+type sqlExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
 func (database *Database) installPristine(ctx context.Context, source string, sha1Checksum, md5Checksum svn.Checksum, size int64) error {
+	return database.installPristineOn(ctx, database.sql, source, sha1Checksum, md5Checksum, size)
+}
+
+func (database *Database) installPristineOn(ctx context.Context, exec sqlExecer, source string, sha1Checksum, md5Checksum svn.Checksum, size int64) error {
 	hexValue := sha1Checksum.Hex()
 	directory := filepath.Join(database.wcRoot, ".svn", "pristine", hexValue[:2])
 	if err := os.MkdirAll(directory, pristineDirMode); err != nil {
@@ -677,9 +685,9 @@ func (database *Database) installPristine(ctx context.Context, source string, sh
 			return err
 		}
 	}
-	_, err := database.sql.ExecContext(ctx, `INSERT OR IGNORE INTO PRISTINE (checksum, compression, size, refcount, md5_checksum) VALUES (?, NULL, ?, 0, ?)`, sha1Checksum.Serialize(), size, md5Checksum.Serialize())
+	_, err := exec.ExecContext(ctx, `INSERT OR IGNORE INTO PRISTINE (checksum, compression, size, refcount, md5_checksum) VALUES (?, NULL, ?, 0, ?)`, sha1Checksum.Serialize(), size, md5Checksum.Serialize())
 	if err == nil && database.optional {
-		_, err = database.sql.ExecContext(ctx, "UPDATE PRISTINE SET hydrated=1 WHERE checksum=?", sha1Checksum.Serialize())
+		_, err = exec.ExecContext(ctx, "UPDATE PRISTINE SET hydrated=1 WHERE checksum=?", sha1Checksum.Serialize())
 	}
 	if err != nil {
 		return fmt.Errorf("record pristine: %w", err)

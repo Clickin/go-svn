@@ -170,13 +170,19 @@ type wcLockRow struct {
 	levels  int
 }
 
+type pendingFileInfoUpdate struct {
+	relpath string
+	stat    os.FileInfo
+}
+
 // statusWalkCache reuses versioned node metadata, parsed directory ignore
 // patterns, and WC_LOCK rows across a single Status call so switched, lock,
 // and unversioned-ignore checks avoid N+1 SQLite queries.
 type statusWalkCache struct {
-	infos      map[string]*Info    // nil entry records a known ErrWCPathNotFound miss
-	dirIgnores map[string][]string // directory relpath -> local svn:ignore + ancestor svn:global-ignores
-	locks      []wcLockRow
+	infos           map[string]*Info    // nil entry records a known ErrWCPathNotFound miss
+	dirIgnores      map[string][]string // directory relpath -> local svn:ignore + ancestor svn:global-ignores
+	locks           []wcLockRow
+	pendingFileInfo []pendingFileInfoUpdate
 }
 
 func (database *Database) prepareStatusWalk(ctx context.Context, targetRelpath string, options *StatusOptions) ([]*Info, *statusWalkCache, error) {
@@ -236,7 +242,36 @@ func (database *Database) versionedStatus(ctx context.Context, targetRelpath str
 		}
 		statuses[relpath] = status
 	}
+	if err := database.flushStatusFileInfo(ctx, cache.pendingFileInfo); err != nil {
+		return nil, nil, false, err
+	}
 	return statuses, cache, targetBelowDelete, nil
+}
+
+// flushStatusFileInfo batches mtime/size cache repairs from a writable Status
+// walk (such as commit harvesting) into a single SQLite savepoint transaction.
+func (database *Database) flushStatusFileInfo(ctx context.Context, updates []pendingFileInfoUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	if _, err := database.sql.ExecContext(ctx, "SAVEPOINT status_fileinfo"); err != nil {
+		return fmt.Errorf("begin status file info batch: %w", err)
+	}
+	for _, u := range updates {
+		if err := database.saveFileInfo(ctx, u.relpath, u.stat); err != nil {
+			noCancel := context.WithoutCancel(ctx)
+			_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT status_fileinfo")
+			_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT status_fileinfo")
+			return err
+		}
+	}
+	if _, err := database.sql.ExecContext(ctx, "RELEASE SAVEPOINT status_fileinfo"); err != nil {
+		noCancel := context.WithoutCancel(ctx)
+		_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT status_fileinfo")
+		_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT status_fileinfo")
+		return fmt.Errorf("commit status file info batch: %w", err)
+	}
+	return nil
 }
 
 func (options *StatusOptions) handleAbsent(info *Info, statuses map[string]*Status) bool {
@@ -603,7 +638,7 @@ func (database *Database) statusForInfoCached(ctx context.Context, info *Info, c
 		status.PropertyStatus = propertyStatus(info.BaseProperties, info.WorkingProperties)
 	}
 	if info.Schedule != ScheduleDelete && info.Presence != PresenceNotPresent && info.Presence != PresenceExcluded && info.Presence != PresenceServerExcluded {
-		filesystemStatus, fsErr := database.filesystemStatus(ctx, info)
+		filesystemStatus, fsErr := database.filesystemStatusCached(ctx, info, cache)
 		if fsErr != nil {
 			return nil, fsErr
 		}
@@ -729,6 +764,10 @@ func (status *Status) applyFilesystemStatus(item StatusKind) {
 }
 
 func (database *Database) filesystemStatus(ctx context.Context, info *Info) (StatusKind, error) {
+	return database.filesystemStatusCached(ctx, info, nil)
+}
+
+func (database *Database) filesystemStatusCached(ctx context.Context, info *Info, cache *statusWalkCache) (StatusKind, error) {
 	stat, err := os.Lstat(info.Path)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return StatusMissing, nil
@@ -765,6 +804,10 @@ func (database *Database) filesystemStatus(ctx context.Context, info *Info) (Sta
 		return StatusModified, nil
 	}
 	if database.writable && !wantSymlink && info.Presence == PresenceNormal && propsEqual(info.BaseProperties, info.WorkingProperties) {
+		if cache != nil {
+			cache.pendingFileInfo = append(cache.pendingFileInfo, pendingFileInfoUpdate{relpath: info.RelativePath, stat: stat})
+			return StatusNormal, nil
+		}
 		return StatusNormal, database.saveFileInfo(ctx, info.RelativePath, stat)
 	}
 	return StatusNormal, nil
