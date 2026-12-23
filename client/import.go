@@ -116,6 +116,9 @@ func (client *Client) Import(ctx context.Context, source, repositoryURL, destina
 		if walkErr != nil {
 			return walkErr
 		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		relative, err := filepath.Rel(source, filename)
 		if err != nil || relative == "." {
 			return err
@@ -186,14 +189,15 @@ func importFileActions(filename, destination, basename string, options ImportOpt
 			return nil, err
 		}
 		properties[props.Special] = []byte("*")
-		content := []byte("link " + target)
+		content := props.EncodeSpecial(target)
 		return buildImportActions(destination, properties, Action{Kind: ActionPut, Path: destination, Content: content, RequireNew: true}), nil
 	}
 	sample, err := readImportSample(filename)
 	if err != nil {
 		return nil, err
 	}
-	if info.Mode()&0o100 != 0 {
+	const importOwnerExecBit os.FileMode = 0o100
+	if info.Mode()&importOwnerExecBit != 0 {
 		properties[props.Executable] = []byte{}
 	}
 	if detected := props.DetectMIMEType("", sample); props.IsBinaryMIMEType(detected) {

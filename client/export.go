@@ -108,9 +108,12 @@ func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedT
 	client.notify(notify.Notify{Action: notify.ActionUpdateAdd, Path: displayDest, Kind: svn.NodeDir})
 	entries, _, properties, err := target.session.GetDir(ctx, repositoryPath, target.revision, svn.DirentKind)
 	if err != nil {
-		return fmt.Errorf("read export directory %s: %w", repositoryPath, err)
+		return err
 	}
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !filepath.IsLocal(entry.Path) || strings.ContainsAny(entry.Path, "/\\") || entry.Path == "." || strings.EqualFold(entry.Path, ".svn") {
 			return svn.ErrRAIllegalURL
 		}
@@ -132,9 +135,12 @@ func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedT
 func (client *Client) exportRepositoryExternals(ctx context.Context, target *resolvedTarget, definingURL, rawExternals string, exportRoot *os.Root, relDest, displayDest string, options ExportOptions, visited map[string]bool) error {
 	definitions, err := wc.ParseExternals(rawExternals)
 	if err != nil {
-		return fmt.Errorf("parse export externals: %w", err)
+		return err
 	}
 	for _, definition := range definitions {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := client.exportSingleExternal(ctx, target.repositoryRoot, definingURL, definition, exportRoot, relDest, displayDest, options, visited); err != nil {
 			return err
 		}
@@ -169,7 +175,7 @@ func (client *Client) exportSingleExternal(ctx context.Context, repositoryRoot, 
 
 	kind, err := resolved.session.CheckPath(ctx, resolved.path, resolved.revision)
 	if err != nil {
-		return fmt.Errorf("check external %s: %w", externalURL, err)
+		return err
 	}
 	localRel := filepath.Join(relDest, filepath.FromSlash(definition.LocalPath))
 	localDisplay := filepath.Join(displayDest, filepath.FromSlash(definition.LocalPath))
@@ -182,7 +188,7 @@ func (client *Client) exportRepositoryFile(ctx context.Context, target *resolved
 
 	_, properties, err := target.session.GetFile(ctx, repositoryPath, target.revision, &contents, true)
 	if err != nil {
-		return fmt.Errorf("get export file %s: %w", repositoryPath, err)
+		return err
 	}
 	if exported, symErr := tryExportSymlink(exportRoot, relDest, &contents, properties, options.Force); symErr != nil {
 		return symErr

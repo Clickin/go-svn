@@ -1,7 +1,6 @@
 package client
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -38,7 +37,10 @@ type filePatch struct {
 }
 
 func patchLines(s string) []string {
-	var lines []string
+	if s == "" {
+		return nil
+	}
+	lines := make([]string, 0, strings.Count(s, "\n")+1)
 	for len(s) > 0 {
 		i := strings.IndexAny(s, "\r\n")
 		if i < 0 {
@@ -55,34 +57,11 @@ func patchLines(s string) []string {
 }
 
 func patchLinesReader(r io.Reader) ([]string, error) {
-	br := bufio.NewReaderSize(r, 32<<10)
-	var lines []string
-	var cur strings.Builder
-	for {
-		b, err := br.ReadByte()
-		if errors.Is(err, io.EOF) {
-			if cur.Len() > 0 {
-				lines = append(lines, cur.String())
-			}
-			return lines, nil
-		}
-		if err != nil {
-			return nil, fmt.Errorf("read patch stream: %w", err)
-		}
-		cur.WriteByte(b)
-		switch b {
-		case '\r':
-			if next, peekErr := br.Peek(1); peekErr == nil && next[0] == '\n' {
-				_, _ = br.ReadByte()
-				cur.WriteByte('\n')
-			}
-			lines = append(lines, cur.String())
-			cur.Reset()
-		case '\n':
-			lines = append(lines, cur.String())
-			cur.Reset()
-		}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("read patch stream: %w", err)
 	}
+	return patchLines(string(data)), nil
 }
 func noEOL(s string) string { return strings.TrimRight(s, "\r\n") }
 
@@ -107,17 +86,20 @@ func readPatchHunk(lines []string, m []string, o PatchOptions) (patchHunk, int) 
 	i := 0
 	for ; i < len(lines); i++ {
 		line := lines[i]
+		if len(line) == 0 {
+			break
+		}
 		c := line[0]
 		body := line[1:]
 		if noEOL(line) == line {
 			body += "\n"
 		}
 		if c == '\\' && last != 0 {
-			if last != '+' {
+			if last != '+' && len(h.old) > 0 {
 				j := len(h.old) - 1
 				h.old[j] = noEOL(h.old[j])
 			}
-			if last != '-' {
+			if last != '-' && len(h.new) > 0 {
 				j := len(h.new) - 1
 				h.new[j] = noEOL(h.new[j])
 			}

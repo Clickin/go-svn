@@ -92,8 +92,11 @@ func (b *replay) relevantChanges(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var paths []string
+	paths := make([]string, 0, len(changes))
 	for name, change := range changes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		name = strings.TrimPrefix(name, "/")
 		if b.authz != nil {
 			ok, err := b.authz(ctx, "/"+name)
