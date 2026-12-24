@@ -15,12 +15,13 @@ import (
 )
 
 const (
-	apr1Prefix        = "$apr1$"
-	apr1Rounds        = 1000
-	apr1HashLen       = 22
-	apr1MaxSalt       = 8
-	apr1Alphabet      = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	bcryptCacheBudget = 1024
+	apr1Prefix               = "$apr1$"
+	apr1Rounds               = 1000
+	apr1HashLen              = 22
+	apr1MaxSalt              = 8
+	apr1Alphabet             = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	authCacheBudget          = 1024
+	maxHTPasswdPasswordBytes = 4096
 )
 
 type htpasswdEntry struct {
@@ -53,20 +54,24 @@ func parseHTPasswdEntries(data string) map[string]htpasswdEntry {
 // authentication verifier.
 func HTPasswdFile(data string) func(string, string) bool {
 	users := parseHTPasswdEntries(data)
-	// bcryptCache coalesces concurrent Basic Auth checks (e.g. parallel HTTPv2
-	// PROPFIND/GET/PUT requests) and caches only positive verifications (cost=1;
-	// failed checks return cost=0 so invalid passwords are never cached, cannot
-	// evict valid entries, and always pay full bcrypt cost). Scoping the cache to
-	// this closure ensures htpasswd file reloads automatically drop old entries.
-	var bcryptCache flightlru.Shard[[sha256.Size]byte, bool]
+	// authCache coalesces concurrent Basic Auth checks (e.g. parallel HTTPv2
+	// PROPFIND/GET/PUT requests) for stretched hashes (bcrypt and $apr1$) and
+	// caches only positive verifications (cost=1; failed checks return cost=0 so
+	// invalid passwords are never cached, cannot evict valid entries, and always
+	// pay full stretch cost). Scoping the cache to this closure ensures htpasswd
+	// file reloads automatically drop old entries.
+	var authCache flightlru.Shard[[sha256.Size]byte, bool]
 	return func(name, password string) bool {
+		if len(password) > maxHTPasswdPasswordBytes {
+			return false
+		}
 		entry, ok := users[name]
 		if !ok {
 			return false
 		}
 		switch {
 		case len(entry.bcryptHash) != 0:
-			valid, _ := bcryptCache.Do(bcryptCacheKey(name, password), bcryptCacheBudget, func() (bool, int, error) {
+			valid, _ := authCache.Do(bcryptCacheKey(name, password), authCacheBudget, func() (bool, int, error) {
 				matched := bcrypt.CompareHashAndPassword(entry.bcryptHash, []byte(password)) == nil
 				if !matched {
 					return false, 0, nil
@@ -75,8 +80,14 @@ func HTPasswdFile(data string) func(string, string) bool {
 			})
 			return valid
 		case len(entry.apr1Hash) != 0:
-			got := encodeAPR1MD5(password, entry.apr1Salt)
-			return subtle.ConstantTimeCompare(got[:], entry.apr1Hash) == 1
+			valid, _ := authCache.Do(bcryptCacheKey(name, password), authCacheBudget, func() (bool, int, error) {
+				got := encodeAPR1MD5(password, entry.apr1Salt)
+				if subtle.ConstantTimeCompare(got[:], entry.apr1Hash) != 1 {
+					return false, 0, nil
+				}
+				return true, 1, nil
+			})
+			return valid
 		default:
 			sum := sha1.Sum([]byte(password))
 			return subtle.ConstantTimeCompare(sum[:], entry.sha1Sum) == 1
@@ -219,6 +230,9 @@ func SHAFile(data string) func(string, string) bool {
 		}
 	}
 	return func(name, password string) bool {
+		if len(password) > maxHTPasswdPasswordBytes {
+			return false
+		}
 		want, ok := users[name]
 		if !ok {
 			return false

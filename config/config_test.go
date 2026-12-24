@@ -203,3 +203,41 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte("# comment\n[one]\nx: y\\\nz\n"))
 	f.Fuzz(func(_ *testing.T, data []byte) { _, _ = Parse(bytes.NewReader(data)) })
 }
+
+func TestExpandMemoizesDAGAndCapsAmplification(t *testing.T) {
+	t.Parallel()
+	// Shared DAG within maxExpandedBytes evaluates in linear time via memoization.
+	dag := "[s]\na0 = x\na1 = %(a0)s%(a0)s\na2 = %(a1)s%(a1)s\na3 = %(a2)s%(a2)s\n"
+	doc, err := Parse(strings.NewReader(dag))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.Get("s", "a3", "fallback"); got != "xxxxxxxx" {
+		t.Fatalf("DAG expansion = %q, want 8 x's", got)
+	}
+
+	// 12-level 10x amplification (~10^13 bytes) must abort cleanly at maxExpandedBytes.
+	var bomb strings.Builder
+	bomb.WriteString("[s]\nb0 = 0123456789\n")
+	for i := 1; i <= 12; i++ {
+		prev := "%(b" + string(rune('0'+(i-1)/10))
+		if i-1 < 10 {
+			prev = "%(b" + string(rune('0'+i-1)) + ")s"
+		} else {
+			prev += string(rune('0'+(i-1)%10)) + ")s"
+		}
+		cur := "b"
+		if i >= 10 {
+			cur += string(rune('0' + i/10))
+		}
+		cur += string(rune('0' + i%10))
+		bomb.WriteString(cur + " = " + strings.Repeat(prev, 10) + "\n")
+	}
+	bombDoc, err := Parse(strings.NewReader(bomb.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := bombDoc.Lookup("s", "b12"); !ok || got != "" {
+		t.Fatalf("oversized expansion = (%q, %t), want (\"\", true)", got, ok)
+	}
+}

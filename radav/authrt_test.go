@@ -377,3 +377,69 @@ func digestHash(algorithm string) func(string) string {
 		return hex.EncodeToString(digest[:])
 	}
 }
+
+type trackedReadCloser struct {
+	io.Reader
+	closed *atomic.Int32
+}
+
+func (t *trackedReadCloser) Close() error {
+	t.closed.Add(1)
+	return nil
+}
+
+func TestAuthExhaustionClosesAllGetBodyHandlesAndDigestMonotonicNonceCount(t *testing.T) {
+	t.Parallel()
+
+	// 1. Exhausting maxAuthAttempts must close every GetBody() reader it opens.
+	var opened, closed atomic.Int32
+	rt := newAuthRoundTripper(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		h := make(http.Header)
+		h.Set("WWW-Authenticate", `Basic realm="r"`)
+		return &http.Response{StatusCode: http.StatusUnauthorized, Header: h, Body: http.NoBody, Request: req}, nil
+	}), &auth.Baton{Prompt: auth.Prompt{Simple: func(_ context.Context, _, _ string, _ bool) (*auth.Credentials, error) {
+		n := opened.Load()
+		return &auth.Credentials{Username: "u", Password: string('a' + n)}, nil
+	}}})
+
+	origClosed := &atomic.Int32{}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://example.com/svn/me", &trackedReadCloser{Reader: strings.NewReader("x"), closed: origClosed})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.GetBody = func() (io.ReadCloser, error) {
+		opened.Add(1)
+		return &trackedReadCloser{Reader: strings.NewReader("x"), closed: &closed}, nil
+	}
+	res, rtErr := rt.RoundTrip(req)
+	if res != nil {
+		drainAndClose(res)
+	}
+	if !errors.Is(rtErr, svn.ErrRANotAuthorized) {
+		t.Fatalf("exhaustion err = %v, want ErrRANotAuthorized", rtErr)
+	}
+	if opened.Load() != closed.Load() || origClosed.Load() != 1 {
+		t.Fatalf("body leak: opened=%d closed=%d origClosed=%d", opened.Load(), closed.Load(), origClosed.Load())
+	}
+
+	// 2. Out-of-order Digest completion (MaySave=true) must never roll stored nonceCount backwards.
+	authRT := newAuthRoundTripper(http.DefaultTransport, &auth.Baton{}).(*authRoundTripper)
+	key := "http://example.com:80"
+	authRT.remember(key, &authState{
+		challenge:   authChallenge{scheme: "digest", parameters: map[string]string{"nonce": "n1", "realm": "r"}},
+		credentials: &auth.Credentials{Username: "u", Password: "p", MaySave: true},
+		nonceCount:  5,
+	})
+	staleSnapshot := &authState{
+		challenge:   authChallenge{scheme: "digest", parameters: map[string]string{"nonce": "n1", "realm": "r"}},
+		credentials: &auth.Credentials{Username: "u", Password: "p", MaySave: true},
+		nonceCount:  2,
+	}
+	authRT.recordAuthSuccess(t.Context(), &http.Response{StatusCode: http.StatusOK, Header: make(http.Header)}, key, "proxy|"+key, staleSnapshot, nil)
+	if got := authRT.state(key).nonceCount; got != 5 {
+		t.Fatalf("Digest nonceCount rolled back to %d, want 5", got)
+	}
+}

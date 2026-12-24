@@ -36,7 +36,10 @@ type line struct {
 	removed      bool
 }
 
-const maxConfigBytes = 16 << 20
+const (
+	maxConfigBytes   = 16 << 20
+	maxExpandedBytes = 1 << 20
+)
 
 // ErrConfigTooLarge is returned when a configuration file exceeds maxConfigBytes.
 var ErrConfigTooLarge = errors.New("config exceeds maximum size")
@@ -241,7 +244,10 @@ func (document *Document) Lookup(section, option string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	expanded, valid := document.expand(section, value, map[string]bool{section + "\x00" + option: true})
+	if !strings.Contains(value, "%(") {
+		return value, true
+	}
+	expanded, valid := document.expand(section, value, map[string]bool{section + "\x00" + option: true}, make(map[string]string))
 	if !valid {
 		return "", true
 	}
@@ -431,41 +437,63 @@ func (config *Config) ServerOption(host, option, fallback string) string {
 	return result
 }
 
-func (document *Document) expand(section, value string, seen map[string]bool) (string, bool) {
+// expand resolves %(name)s interpolations with cycle detection, per-lookup
+// DAG memoization, and a maxExpandedBytes output cap so nested expansions
+// cannot trigger exponential CPU/memory amplification.
+func (document *Document) expand(section, value string, seen map[string]bool, memo map[string]string) (string, bool) {
 	var result strings.Builder
 	for {
 		start := strings.Index(value, "%(")
 		if start < 0 {
+			if result.Len()+len(value) > maxExpandedBytes {
+				return "", false
+			}
 			result.WriteString(value)
 			break
 		}
 		end := strings.Index(value[start+2:], ")s")
 		if end < 0 {
+			if result.Len()+len(value) > maxExpandedBytes {
+				return "", false
+			}
 			result.WriteString(value)
 			break
 		}
 		end += start + 2
+		if result.Len()+start > maxExpandedBytes {
+			return "", false
+		}
 		result.WriteString(value[:start])
 		name := normalize(value[start+2 : end])
-		replacement, ok := document.rawValue(section, name)
-		key := section + "\x00" + name
-		switch {
-		case !ok:
-			result.WriteString(value[start : end+2])
-		case seen[key]:
+		expanded, valid := document.resolveToken(section, name, value[start:end+2], seen, memo)
+		if !valid || result.Len()+len(expanded) > maxExpandedBytes {
 			return "", false
-		default:
-			seen[key] = true
-			expanded, valid := document.expand(section, replacement, seen)
-			delete(seen, key)
-			if !valid {
-				return "", false
-			}
-			result.WriteString(expanded)
 		}
+		result.WriteString(expanded)
 		value = value[end+2:]
 	}
 	return result.String(), true
+}
+
+func (document *Document) resolveToken(section, name, literal string, seen map[string]bool, memo map[string]string) (string, bool) {
+	key := section + "\x00" + name
+	if cached, ok := memo[key]; ok {
+		return cached, true
+	}
+	replacement, ok := document.rawValue(section, name)
+	if !ok {
+		return literal, true
+	}
+	if seen[key] {
+		return "", false
+	}
+	seen[key] = true
+	expanded, valid := document.expand(section, replacement, seen, memo)
+	delete(seen, key)
+	if valid {
+		memo[key] = expanded
+	}
+	return expanded, valid
 }
 
 func (document *Document) rawValue(section, option string) (string, bool) {

@@ -23,9 +23,19 @@ import (
 )
 
 const (
-	maxPackedRevpropBytes             = 64 << 20
-	revpropFileMode       os.FileMode = 0o444
+	maxPackedRevpropBytes                 = 64 << 20
+	maxLooseRevpropBytes      int64       = 64 << 20
+	maxPackedRevpropFileBytes int64       = maxPackedRevpropBytes + 16
+	looseRevpropReadRetries               = 1
+	packedRevpropReadRetries              = 9
+	revpropFileMode           os.FileMode = 0o444
 )
+
+// emptyZlibStream is a valid 8-byte zlib stream (empty deflate block + Adler-32)
+// used to detach pooled zlib readers from large packed-revprop byte slices.
+//
+//nolint:gochecknoglobals // immutable zero-payload zlib header+trailer for sync.Pool reset
+var emptyZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
 
 //nolint:gochecknoglobals // process-wide sync.Pool reusing zlib readers for packed revprops
 var revpropZlibReaderPool = sync.Pool{}
@@ -66,8 +76,11 @@ func (filesystem *FS) writeRevisionProps(revision svn.Revnum, properties svn.Pro
 	if manifest == nil {
 		return writeFileAtomic(filename, encoded.Bytes(), revpropFileMode)
 	}
-	packed, err := svnio.ReadFile(filename)
+	packed, err := svnio.ReadFileLimit(filename, maxPackedRevpropFileBytes)
 	if err != nil {
+		if errors.Is(err, svnio.ErrFileTooLarge) {
+			return packedRevpropError("packed revprop file exceeds size limit")
+		}
 		return err
 	}
 	start, values, err := filesystem.decodeRevpropPack(packed, revision)
@@ -101,7 +114,7 @@ func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error)
 		return filepath.Join(base, strconv.FormatInt(shard, 10), strconv.FormatInt(int64(revision), 10)), nil, nil
 	}
 	packDirectory := filepath.Join(base, strconv.FormatInt(shard, 10)+".pack")
-	manifest, err := svnio.ReadFile(filepath.Join(packDirectory, "manifest"))
+	manifest, err := svnio.ReadFileLimit(filepath.Join(packDirectory, "manifest"), maxPackManifestBytes)
 	if err != nil {
 		return "", nil, svn.Wrap(svn.ErrFSCorruptRevpropManifest, fmt.Sprintf("%s: %s", svn.ErrFSCorruptRevpropManifest, err), err)
 	}
@@ -156,7 +169,7 @@ func (filesystem *FS) decodeRevpropPack(packed []byte, revision svn.Revnum) (int
 // revprops.c:write_packed_revprop balances two packs, isolating an oversized edit.
 func packEnds(values [][]byte, changed int, limit int64) []int {
 	const overhead = 21 // SVN_INT64_BUFFER_SIZE
-	total := int64((len(values) + 2) * overhead)
+	total := int64(len(values)+2) * overhead
 	for _, v := range values {
 		total += int64(len(v))
 	}
@@ -290,15 +303,18 @@ func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		code, retries := svn.ErrFSNoSuchRevision, 1
+		code, retries, limit := svn.ErrFSNoSuchRevision, looseRevpropReadRetries, maxLooseRevpropBytes
 		if manifest != nil {
-			code, retries = svn.ErrFSPackedRevpropReadFailure, 9
+			code, retries, limit = svn.ErrFSPackedRevpropReadFailure, packedRevpropReadRetries, maxPackedRevpropFileBytes
 		}
-		data, err := svnio.ReadFile(name)
+		data, err := svnio.ReadFileLimit(name, limit)
 		if errors.Is(err, os.ErrNotExist) && attempt < retries {
 			continue
 		}
 		if err != nil {
+			if errors.Is(err, svnio.ErrFileTooLarge) && manifest == nil {
+				code = svn.ErrFSCorrupt
+			}
 			return nil, svn.Wrap(code, fmt.Sprintf("%s: %s", code, err), err)
 		}
 		if manifest == nil {
@@ -353,7 +369,9 @@ func inflatePackedRevprops(payload []byte, origLen int) ([]byte, error) {
 	var extra [1]byte
 	extraN, extraErr := compressed.Read(extra[:])
 	closeErr := compressed.Close()
-	revpropZlibReaderPool.Put(compressed)
+	if resetter, ok := compressed.(zlib.Resetter); ok && resetter.Reset(bytes.NewReader(emptyZlibStream), nil) == nil {
+		revpropZlibReaderPool.Put(compressed)
+	}
 	if readErr != nil || closeErr != nil || extraN > 0 || (extraErr != nil && !errors.Is(extraErr, io.EOF)) {
 		return nil, packedRevpropError("packed revprop size mismatch")
 	}
@@ -389,7 +407,7 @@ func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error)
 		return 0, nil, err
 	}
 	count, err := readContainerNumber(reader)
-	if err != nil || start < 1 || count <= 0 || revision < svn.Revnum(start) || revision >= svn.Revnum(start+count) {
+	if err != nil || start < 1 || count <= 0 || revision < svn.Revnum(start) || int64(revision)-start >= count {
 		return 0, nil, packedRevpropError("invalid packed revprop revision range")
 	}
 	if count > int64(len(data)) {
@@ -426,13 +444,24 @@ func parseRevpropPack(data []byte, revision svn.Revnum) (int64, [][]byte, error)
 }
 
 func readContainerNumber(reader *bufio.Reader) (int64, error) {
-	line, err := reader.ReadString('\n')
+	line, err := reader.ReadSlice('\n')
 	if err != nil {
 		return 0, packedRevpropError("truncated packed revprop header")
 	}
-	value, err := strconv.ParseInt(strings.TrimSuffix(line, "\n"), 10, 64)
-	if err != nil {
+	digits := line[:len(line)-1]
+	if len(digits) == 0 {
 		return 0, packedRevpropError("invalid packed revprop number")
+	}
+	var value int64
+	for _, b := range digits {
+		if b < '0' || b > '9' {
+			return 0, packedRevpropError("invalid packed revprop number")
+		}
+		d := int64(b - '0')
+		if value > (math.MaxInt64-d)/10 {
+			return 0, packedRevpropError("invalid packed revprop number")
+		}
+		value = value*10 + d
 	}
 	return value, nil
 }

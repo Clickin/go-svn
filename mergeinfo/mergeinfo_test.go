@@ -3,6 +3,8 @@ package mergeinfo
 import (
 	"math"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -155,6 +157,49 @@ func TestParseRejectsInvalidMergeinfo(t *testing.T) {
 	}
 	if info, err := Parse("/:path:3"); err != nil || info["/:path"].String() != "3" {
 		t.Fatalf("colon path = %#v, %v", info, err)
+	}
+}
+
+func TestLargeCherryPickRangelistScaling(t *testing.T) {
+	t.Parallel()
+	const count = 2500
+	var bA, bB strings.Builder
+	for i := range count {
+		if i > 0 {
+			bA.WriteByte(',')
+			bB.WriteByte(',')
+		}
+		revA := int64(i*4 + 1)
+		bA.WriteString(strconv.FormatInt(revA, 10))
+		bA.WriteByte('-')
+		bA.WriteString(strconv.FormatInt(revA+1, 10))
+		if i%2 == 0 {
+			bA.WriteByte('*')
+		}
+		revB := int64(i*4 + 2)
+		bB.WriteString(strconv.FormatInt(revB, 10))
+		bB.WriteByte('-')
+		bB.WriteString(strconv.FormatInt(revB+2, 10))
+	}
+	first, err := ParseRangelist(bA.String())
+	if err != nil {
+		t.Fatalf("ParseRangelist first: %v", err)
+	}
+	second, err := ParseRangelist(bB.String())
+	if err != nil {
+		t.Fatalf("ParseRangelist second: %v", err)
+	}
+	merged := MergeRangelists(first, second)
+	if len(merged) == 0 {
+		t.Fatal("expected non-empty merged rangelist")
+	}
+	inter := IntersectRangelists(first, second, false)
+	if len(inter) != count {
+		t.Fatalf("intersection count = %d, want %d", len(inter), count)
+	}
+	rem := RemoveRangelist(second, first, false)
+	if len(rem) != count {
+		t.Fatalf("remaining count = %d, want %d", len(rem), count)
 	}
 }
 

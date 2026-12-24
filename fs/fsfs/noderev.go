@@ -61,9 +61,11 @@ type nodeRevFields struct {
 	extra        map[string]string
 }
 
-func (f *nodeRevFields) set(name, value string) bool {
+func (f *nodeRevFields) set(nameBytes, valBytes []byte) bool {
 	var slot *string
-	switch name {
+	// Switch on string(nameBytes) directly so Go compares against ASCII literals
+	// on the stack without allocating a heap string for every header key.
+	switch string(nameBytes) {
 	case "id":
 		slot = &f.id
 	case "type":
@@ -85,7 +87,7 @@ func (f *nodeRevFields) set(name, value string) bool {
 	case "minfo-cnt":
 		slot = &f.minfoCnt
 	case "minfo-here":
-		if f.hasMinfoHere && value != "" {
+		if f.hasMinfoHere && len(valBytes) != 0 {
 			return false
 		}
 		f.hasMinfoHere = true
@@ -94,16 +96,17 @@ func (f *nodeRevFields) set(name, value string) bool {
 		if f.extra == nil {
 			f.extra = make(map[string]string, 2)
 		}
+		name := string(nameBytes)
 		if f.extra[name] != "" {
 			return false
 		}
-		f.extra[name] = value
+		f.extra[name] = string(valBytes)
 		return true
 	}
 	if *slot != "" {
 		return false
 	}
-	*slot = value
+	*slot = string(valBytes)
 	return true
 }
 
@@ -119,7 +122,7 @@ func (f *nodeRevFields) parse(data []byte) error {
 			break
 		}
 		nameBytes, valBytes, ok := bytes.Cut(rawLine, []byte(": "))
-		if !ok || !f.set(string(nameBytes), string(valBytes)) {
+		if !ok || !f.set(nameBytes, valBytes) {
 			return invalidField(svn.ErrFSCorrupt, "node-revision field", string(rawLine))
 		}
 	}

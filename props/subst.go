@@ -188,8 +188,18 @@ func (state *translationState) writePlainPrefix(buffered *bufio.Reader) (bool, e
 }
 
 func plainSpanLen(chunk []byte, hasKeywords bool) int {
+	if !hasKeywords {
+		span := len(chunk)
+		if idx := bytes.IndexByte(chunk, '\n'); idx >= 0 {
+			span = idx
+		}
+		if idx := bytes.IndexByte(chunk[:span], '\r'); idx >= 0 {
+			span = idx
+		}
+		return span
+	}
 	for i, b := range chunk {
-		if b == '\r' || b == '\n' || (hasKeywords && b == '$') {
+		if b == '\r' || b == '\n' || b == '$' {
 			return i
 		}
 	}

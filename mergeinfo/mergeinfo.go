@@ -1,6 +1,7 @@
 package mergeinfo
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -82,14 +83,40 @@ func ParseRangelist(value string) (Rangelist, error) {
 		}
 		ranges = append(ranges, item)
 	}
-	for index, first := range ranges {
-		for _, second := range ranges[index+1:] {
-			if first.Start < second.End && second.Start < first.End && first.Inheritable != second.Inheritable {
-				return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse overlapping revision ranges '%s' and '%s' with different inheritance types", Rangelist{first}, Rangelist{second}))
-			}
-		}
+	if first, second, conflict := findInheritanceConflict(ranges); conflict {
+		return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Unable to parse overlapping revision ranges '%s' and '%s' with different inheritance types", Rangelist{first}, Rangelist{second}))
 	}
 	return Normalize(ranges), nil
+}
+
+// findInheritanceConflict checks in O(N log N) whether any two overlapping
+// ranges disagree on Inheritable, preserving original input order in the pair.
+func findInheritanceConflict(ranges Rangelist) (Range, Range, bool) {
+	if len(ranges) < 2 {
+		return Range{}, Range{}, false
+	}
+	order := make([]int, len(ranges))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return cmp.Or(cmp.Compare(ranges[a].Start, ranges[b].Start), cmp.Compare(a, b))
+	})
+	maxByInh := [2]int{-1, -1}
+	for _, idx := range order {
+		cur := ranges[idx]
+		slot := 0
+		if cur.Inheritable {
+			slot = 1
+		}
+		if other := maxByInh[1-slot]; other >= 0 && ranges[other].End > cur.Start {
+			return ranges[min(idx, other)], ranges[max(idx, other)], true
+		}
+		if prev := maxByInh[slot]; prev < 0 || cur.End > ranges[prev].End {
+			maxByInh[slot] = idx
+		}
+	}
+	return Range{}, Range{}, false
 }
 
 func parseRange(field string) (Range, error) {
@@ -123,7 +150,7 @@ func String(info Mergeinfo) string {
 	slices.Sort(paths)
 	var result strings.Builder
 	for _, path := range paths {
-		ranges := Normalize(info[path])
+		ranges := normalizedView(info[path])
 		if len(ranges) == 0 {
 			continue
 		}
@@ -171,33 +198,83 @@ func (ranges Rangelist) String() string {
 	return string(buf)
 }
 
-// Normalize returns ranges sorted and coalesced, dropping empty, reversed and invalid ones.
+func isNormalized(ranges Rangelist) bool {
+	for i, item := range ranges {
+		if item.Start < 0 || item.End <= item.Start {
+			return false
+		}
+		if i > 0 {
+			prev := ranges[i-1]
+			if item.Start < prev.End || (item.Start == prev.End && item.Inheritable == prev.Inheritable) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func coalesceHomogeneous(ranges Rangelist) Rangelist {
+	if len(ranges) == 0 {
+		return nil
+	}
+	slices.SortFunc(ranges, func(a, b Range) int {
+		return cmp.Or(cmp.Compare(a.Start, b.Start), cmp.Compare(a.End, b.End))
+	})
+	out := ranges[:1]
+	for _, item := range ranges[1:] {
+		last := &out[len(out)-1]
+		if item.Start <= last.End {
+			last.End = max(last.End, item.End)
+		} else {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// Normalize returns ranges sorted and coalesced in O(N log N), dropping empty,
+// reversed and invalid ones. Inheritable ranges dominate overlapping non-inheritable ones.
 func Normalize(ranges Rangelist) Rangelist {
-	boundaries := make([]svn.Revnum, 0, len(ranges)*2)
+	if len(ranges) == 0 {
+		return nil
+	}
+	if isNormalized(ranges) {
+		return slices.Clone(ranges)
+	}
+	var inh, nonInh Rangelist
 	for _, item := range ranges {
 		if item.Start < 0 || item.End <= item.Start {
 			continue
 		}
-		boundaries = append(boundaries, item.Start, item.End)
-	}
-	return combine(boundaries, func(start, end svn.Revnum) (bool, bool) {
-		present, inheritable := false, false
-		for _, item := range ranges {
-			if item.Start <= start && item.End >= end {
-				present = true
-				inheritable = inheritable || item.Inheritable
-			}
+		if item.Inheritable {
+			inh = append(inh, item)
+		} else {
+			nonInh = append(nonInh, item)
 		}
-		return present, inheritable
+	}
+	inh = coalesceHomogeneous(inh)
+	nonInh = coalesceHomogeneous(nonInh)
+	if len(nonInh) == 0 {
+		return inh
+	}
+	if len(inh) == 0 {
+		return nonInh
+	}
+	return combineNormalized(inh, nonInh, func(pa, ia, pb, ib bool) (bool, bool) {
+		return pa || pb, ia || ib
 	})
+}
+
+func normalizedView(ranges Rangelist) Rangelist {
+	if isNormalized(ranges) {
+		return ranges
+	}
+	return Normalize(ranges)
 }
 
 // MergeRangelists returns the union. A range is inheritable if either input says so.
 func MergeRangelists(first, second Rangelist) Rangelist {
-	boundaries := collectBoundaries(first, second)
-	return combine(boundaries, func(start, end svn.Revnum) (bool, bool) {
-		pa, ia := covers(first, start, end)
-		pb, ib := covers(second, start, end)
+	return combineNormalized(normalizedView(first), normalizedView(second), func(pa, ia, pb, ib bool) (bool, bool) {
 		return pa || pb, ia || ib
 	})
 }
@@ -205,10 +282,7 @@ func MergeRangelists(first, second Rangelist) Rangelist {
 // IntersectRangelists returns the revisions in both lists. With considerInheritance, only
 // those with equal inheritability.
 func IntersectRangelists(first, second Rangelist, considerInheritance bool) Rangelist {
-	boundaries := collectBoundaries(first, second)
-	return combine(boundaries, func(start, end svn.Revnum) (bool, bool) {
-		pa, ia := covers(first, start, end)
-		pb, ib := covers(second, start, end)
+	return combineNormalized(normalizedView(first), normalizedView(second), func(pa, ia, pb, ib bool) (bool, bool) {
 		if considerInheritance && ia != ib {
 			return false, false
 		}
@@ -224,10 +298,7 @@ func DiffRangelists(from, to Rangelist, considerInheritance bool) (Rangelist, Ra
 // RemoveRangelist returns whiteboard without the revisions in eraser. With
 // considerInheritance, ranges of different inheritability do not erase each other.
 func RemoveRangelist(eraser, whiteboard Rangelist, considerInheritance bool) Rangelist {
-	boundaries := collectBoundaries(eraser, whiteboard)
-	return combine(boundaries, func(start, end svn.Revnum) (bool, bool) {
-		white, whiteInherited := covers(whiteboard, start, end)
-		erase, eraseInherited := covers(eraser, start, end)
+	return combineNormalized(normalizedView(whiteboard), normalizedView(eraser), func(white, whiteInherited, erase, eraseInherited bool) (bool, bool) {
 		if considerInheritance && whiteInherited != eraseInherited {
 			erase = false
 		}
@@ -248,8 +319,9 @@ func Reverse(ranges Rangelist) Rangelist {
 
 // Inheritable returns the normalized ranges that apply to child paths.
 func Inheritable(ranges Rangelist) Rangelist {
-	result := make(Rangelist, 0, len(ranges))
-	for _, item := range Normalize(ranges) {
+	norm := normalizedView(ranges)
+	result := make(Rangelist, 0, len(norm))
+	for _, item := range norm {
 		if item.Inheritable {
 			result = append(result, item)
 		}
@@ -260,7 +332,7 @@ func Inheritable(ranges Rangelist) Rangelist {
 // ToRevs lists every revision covered by ranges in ascending order.
 func ToRevs(ranges Rangelist) []svn.Revnum {
 	var revisions []svn.Revnum
-	for _, item := range Normalize(ranges) {
+	for _, item := range normalizedView(ranges) {
 		if item.Start >= item.End {
 			continue
 		}
@@ -363,19 +435,19 @@ func combineMergeinfo(first, second Mergeinfo, operation func(Rangelist, Rangeli
 	return result
 }
 
-func collectBoundaries(lists ...Rangelist) []svn.Revnum {
-	var values []svn.Revnum
-	for _, list := range lists {
-		for _, item := range Normalize(list) {
-			values = append(values, item.Start, item.End)
-		}
-	}
-	return values
-}
-
-func combine(boundaries []svn.Revnum, predicate func(svn.Revnum, svn.Revnum) (bool, bool)) Rangelist {
-	if len(boundaries) == 0 {
+// combineNormalized sweeps two already-normalized (sorted, disjoint) rangelists
+// with two monotonic cursors so each boundary interval evaluates in O(1)
+// amortized time without re-normalizing inputs inside the loop.
+func combineNormalized(first, second Rangelist, predicate func(bool, bool, bool, bool) (bool, bool)) Rangelist {
+	if len(first) == 0 && len(second) == 0 {
 		return nil
+	}
+	boundaries := make([]svn.Revnum, 0, (len(first)+len(second))*2)
+	for _, item := range first {
+		boundaries = append(boundaries, item.Start, item.End)
+	}
+	for _, item := range second {
+		boundaries = append(boundaries, item.Start, item.End)
 	}
 	slices.Sort(boundaries)
 	unique := boundaries[:0]
@@ -385,9 +457,12 @@ func combine(boundaries []svn.Revnum, predicate func(svn.Revnum, svn.Revnum) (bo
 		}
 	}
 	var result Rangelist
+	idxA, idxB := 0, 0
 	for index := 0; index+1 < len(unique); index++ {
 		start, end := unique[index], unique[index+1]
-		present, inherited := predicate(start, end)
+		pa, ia := advanceCover(first, &idxA, start, end)
+		pb, ib := advanceCover(second, &idxB, start, end)
+		present, inherited := predicate(pa, ia, pb, ib)
 		if !present {
 			continue
 		}
@@ -400,11 +475,12 @@ func combine(boundaries []svn.Revnum, predicate func(svn.Revnum, svn.Revnum) (bo
 	return result
 }
 
-func covers(ranges Rangelist, start, end svn.Revnum) (bool, bool) {
-	for _, item := range Normalize(ranges) {
-		if item.Start <= start && item.End >= end {
-			return true, item.Inheritable
-		}
+func advanceCover(norm Rangelist, idx *int, start, end svn.Revnum) (bool, bool) {
+	for *idx < len(norm) && norm[*idx].End <= start {
+		*idx++
+	}
+	if *idx < len(norm) && norm[*idx].Start <= start && norm[*idx].End >= end {
+		return true, norm[*idx].Inheritable
 	}
 	return false, false
 }

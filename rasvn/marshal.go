@@ -18,6 +18,7 @@ const (
 	MaxStringLength = 64 << 20
 	MaxNestingDepth = 64
 	maxWordLength   = 31
+	maxUint64Digits = 20
 )
 
 // ItemKind identifies the representation of a wire item.
@@ -163,7 +164,7 @@ func (decoder *Decoder) decodeNumberOrString(first byte) (Item, error) {
 		}
 		if value >= '0' && value <= '9' {
 			digit := uint64(value - '0')
-			if digits == 20 || number > (math.MaxUint64-digit)/10 {
+			if digits == maxUint64Digits || number > (math.MaxUint64-digit)/10 {
 				return Item{}, malformed("number is larger than maximum")
 			}
 			number = number*10 + digit

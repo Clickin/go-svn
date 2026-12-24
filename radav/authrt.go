@@ -24,9 +24,14 @@ import (
 )
 
 const (
-	maxAuthAttempts = 8
-	maxAuthStates   = 256
-	authLockStripes = 64
+	maxAuthAttempts   = 8
+	maxAuthStates     = 256
+	authLockStripes   = 64
+	digestCNonceBytes = 16
+	defaultHTTPPort   = "80"
+	defaultHTTPSPort  = "443"
+	fnvOffset64       = 14695981039346656037
+	fnvPrime64        = 1099511628211
 )
 
 type authChallenge struct {
@@ -67,12 +72,14 @@ func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.R
 	originKey := canonicalOrigin(original.URL)
 	proxyKey := "proxy|" + originKey
 	originState, proxyState := roundTripper.state(originKey), roundTripper.state(proxyKey)
-	request, err := roundTripper.prepareRequest(original, originKey, proxyKey, originState, proxyState)
-	if err != nil {
-		return nil, err
-	}
 	rejected := map[bool][]*auth.Credentials{false: nil, true: nil}
+	// Prepare each attempt right before transport.RoundTrip consumes request.Body
+	// so exhausting maxAuthAttempts never leaks an unclosed GetBody() handle.
 	for range maxAuthAttempts {
+		request, err := roundTripper.prepareRequest(original, originKey, proxyKey, originState, proxyState)
+		if err != nil {
+			return nil, err
+		}
 		response, rtErr := roundTripper.transport.RoundTrip(request)
 		if rtErr != nil {
 			return nil, fmt.Errorf("http round trip: %w", rtErr)
@@ -90,9 +97,6 @@ func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.R
 			proxyState = nextState
 		default:
 			originState = nextState
-		}
-		if request, err = roundTripper.prepareRequest(original, originKey, proxyKey, originState, proxyState); err != nil {
-			return nil, err
 		}
 	}
 	return nil, svn.NewError(svn.ErrRANotAuthorized, "too many HTTP authentication attempts")
@@ -129,20 +133,40 @@ func (roundTripper *authRoundTripper) authorizeWithNonce(request *http.Request, 
 }
 
 func (roundTripper *authRoundTripper) recordAuthSuccess(ctx context.Context, response *http.Response, originKey, proxyKey string, originState, proxyState *authState) {
-	if originState != nil {
-		roundTripper.applyNextNonce(response, originState, false)
-		if response.StatusCode < http.StatusBadRequest && originState.credentials.MaySave {
-			roundTripper.auth.Accepted(ctx, originState.credentials)
-			saved := *originState.credentials
-			saved.MaySave = false
-			originState.credentials = &saved
-		}
-		roundTripper.remember(originKey, originState)
-	}
-	if proxyState != nil {
-		roundTripper.applyNextNonce(response, proxyState, true)
+	if proxyState != nil && roundTripper.applyNextNonce(response, proxyState, true) {
 		roundTripper.remember(proxyKey, proxyState)
 	}
+	if originState == nil {
+		return
+	}
+	nonceChanged := roundTripper.applyNextNonce(response, originState, false)
+	maySave := response.StatusCode < http.StatusBadRequest && originState.credentials != nil && originState.credentials.MaySave
+	if maySave {
+		if roundTripper.claimSave(originKey) {
+			roundTripper.auth.Accepted(ctx, originState.credentials)
+		}
+		saved := *originState.credentials
+		saved.MaySave = false
+		originState.credentials = &saved
+	}
+	// Avoid mutex contention, maps.Clone heap churn, and out-of-order Digest
+	// nonceCount rollbacks on steady-state 200 OK responses when nothing changed.
+	if nonceChanged || maySave {
+		roundTripper.remember(originKey, originState)
+	}
+}
+
+func (roundTripper *authRoundTripper) claimSave(key string) bool {
+	roundTripper.mutex.Lock()
+	defer roundTripper.mutex.Unlock()
+	stored := roundTripper.states[key]
+	if stored == nil || stored.credentials == nil || !stored.credentials.MaySave {
+		return false
+	}
+	saved := *stored.credentials
+	saved.MaySave = false
+	stored.credentials = &saved
+	return true
 }
 
 func (roundTripper *authRoundTripper) handleChallenge(
@@ -221,10 +245,10 @@ func (roundTripper *authRoundTripper) resolveChallengeState(
 }
 
 func (roundTripper *authRoundTripper) originLock(key string) *sync.Mutex {
-	h := uint64(14695981039346656037)
+	h := uint64(fnvOffset64)
 	for i := range len(key) {
 		h ^= uint64(key[i])
-		h *= 1099511628211
+		h *= fnvPrime64
 	}
 	return &roundTripper.originLocks[h%authLockStripes]
 }
@@ -263,7 +287,7 @@ func (roundTripper *authRoundTripper) authorize(request *http.Request, state *au
 		request.Header.Set(header, "Basic "+base64.StdEncoding.EncodeToString([]byte(state.credentials.Username+":"+state.credentials.Password)))
 	case "digest":
 		state.nonceCount++
-		cnonceBytes := make([]byte, 16)
+		cnonceBytes := make([]byte, digestCNonceBytes)
 		if _, err := io.ReadFull(roundTripper.random, cnonceBytes); err != nil {
 			return err
 		}
@@ -296,7 +320,14 @@ func (roundTripper *authRoundTripper) remember(key string, state *authState) {
 	defer roundTripper.mutex.Unlock()
 	cloned := *state
 	cloned.challenge.parameters = maps.Clone(state.challenge.parameters)
-	if _, exists := roundTripper.states[key]; !exists {
+	if existing, exists := roundTripper.states[key]; exists {
+		// Never roll Digest nonceCount backwards when an older concurrent request
+		// finishes after newer ones under the same server nonce.
+		if existing != nil && existing.challenge.scheme == "digest" && cloned.challenge.scheme == "digest" &&
+			existing.challenge.parameters["nonce"] == cloned.challenge.parameters["nonce"] {
+			cloned.nonceCount = max(existing.nonceCount, cloned.nonceCount)
+		}
+	} else {
 		if len(roundTripper.states) >= maxAuthStates && len(roundTripper.stateOrder) > 0 {
 			evict := roundTripper.stateOrder[0]
 			roundTripper.stateOrder[0] = ""
@@ -308,16 +339,22 @@ func (roundTripper *authRoundTripper) remember(key string, state *authState) {
 	roundTripper.states[key] = &cloned
 }
 
-func (roundTripper *authRoundTripper) applyNextNonce(response *http.Response, state *authState, proxy bool) {
+func (roundTripper *authRoundTripper) applyNextNonce(response *http.Response, state *authState, proxy bool) bool {
 	header := "Authentication-Info"
 	if proxy {
 		header = "Proxy-Authentication-Info"
 	}
-	parameters := parseAuthParameters(response.Header.Get(header))
-	if nonce := parameters["nextnonce"]; nonce != "" {
+	raw := response.Header.Get(header)
+	if raw == "" {
+		return false
+	}
+	parameters := parseAuthParameters(raw)
+	if nonce := parameters["nextnonce"]; nonce != "" && nonce != state.challenge.parameters["nonce"] {
 		state.challenge.parameters["nonce"] = nonce
 		state.nonceCount = 0
+		return true
 	}
+	return false
 }
 
 func cloneAuthRequest(request *http.Request) (*http.Request, error) {
@@ -346,9 +383,9 @@ func serverRealm(u *url.URL) string {
 	if port == "" {
 		switch scheme {
 		case "https":
-			port = "443"
+			port = defaultHTTPSPort
 		case "http":
-			port = "80"
+			port = defaultHTTPPort
 		default:
 			return scheme + "://" + strings.ToLower(u.Host)
 		}

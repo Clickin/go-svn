@@ -14,7 +14,13 @@ func Rename(from, to string) error {
 
 // ReadFile reads path, retrying transient sharing errors on Windows.
 func ReadFile(path string) ([]byte, error) {
-	data, err := os.ReadFile(path) //nolint:gosec // callers pass validated repository paths
+	return ReadFileLimit(path, 0)
+}
+
+// ReadFileLimit reads path up to maxBytes (unlimited when maxBytes <= 0),
+// returning ErrFileTooLarge if the file exceeds maxBytes.
+func ReadFileLimit(path string, maxBytes int64) ([]byte, error) {
+	data, err := readFileBounded(path, maxBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}

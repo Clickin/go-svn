@@ -55,7 +55,11 @@ func (transport *transport) origin() string {
 	return ""
 }
 
-const defaultMaxIdleConnsPerHost = max(8, skeltaPrefetchWorkers*2)
+const (
+	defaultMaxIdleConnsPerHost = max(8, skeltaPrefetchWorkers*2)
+	maxDiscoveryRedirects      = 3
+	maxCertAuthorityBytes      = 16 << 20
+)
 
 type parsedTransportConfig struct {
 	proxyURL       *url.URL
@@ -106,7 +110,11 @@ func parseTransportConfig(servers *config.Config, host string) (parsedTransportC
 		parsed.maxConnections = count
 	}
 	var err error
-	parsed.trustDefault, err = parseConfigBool(servers.ServerOption(host, "ssl-trust-default-ca", "yes"))
+	rawTrustDefault := servers.ServerOption(host, "ssl-trust-default-ca", "yes")
+	if strings.TrimSpace(rawTrustDefault) == "" {
+		return parsed, svn.Wrap(svn.ErrRADAVInvalidConfigValue, "", errors.New(`invalid boolean ""`))
+	}
+	parsed.trustDefault, err = config.ParseBool(rawTrustDefault, true)
 	if err != nil {
 		return parsed, svn.Wrap(svn.ErrRADAVInvalidConfigValue, "", err)
 	}
@@ -118,6 +126,22 @@ func (p parsedTransportConfig) requiresHTTPTransport(callbacks *ra.Callbacks) bo
 	return p.proxyURL != nil || p.maxConnections > 0 || !p.trustDefault || len(p.authorityFiles) > 0 || hasSSLTrustProvider(callbacks)
 }
 
+func readBoundedCertFile(filename string) ([]byte, error) {
+	file, err := os.Open(filename) //nolint:gosec // operator-configured ssl-authority-files path
+	if err != nil {
+		return nil, fmt.Errorf("read ssl authority file %s: %w", filename, err)
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, maxCertAuthorityBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read ssl authority file %s: %w", filename, err)
+	}
+	if len(data) > maxCertAuthorityBytes {
+		return nil, svn.NewError(svn.ErrRADAVInvalidConfigValue, fmt.Sprintf("ssl authority file %s exceeds %d bytes", filename, maxCertAuthorityBytes))
+	}
+	return data, nil
+}
+
 func loadCertRoots(parsed parsedTransportConfig) (*x509.CertPool, error) {
 	var roots *x509.CertPool
 	if parsed.trustDefault {
@@ -127,9 +151,9 @@ func loadCertRoots(parsed parsedTransportConfig) (*x509.CertPool, error) {
 		roots = x509.NewCertPool()
 	}
 	for _, filename := range parsed.authorityFiles {
-		data, err := os.ReadFile(filename) //nolint:gosec // operator-configured ssl-authority-files path
+		data, err := readBoundedCertFile(filename)
 		if err != nil {
-			return nil, fmt.Errorf("read ssl authority file %s: %w", filename, err)
+			return nil, err
 		}
 		if !roots.AppendCertsFromPEM(data) {
 			return nil, svn.NewError(svn.ErrRADAVInvalidConfigValue, fmt.Sprintf("no certificates in %s", filename))
@@ -367,17 +391,6 @@ func certificateFailures(err error) uint32 {
 	return auth.SSLTrustOther
 }
 
-func parseConfigBool(value string) (bool, error) {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "yes", "true", "on", "1":
-		return true, nil
-	case "no", "false", "off", "0":
-		return false, nil
-	default:
-		return false, fmt.Errorf("invalid boolean %q", value)
-	}
-}
-
 func proxyExcluded(host, patterns string) bool {
 	for _, pattern := range strings.FieldsFunc(patterns, func(value rune) bool { return value == ',' || value == ' ' || value == '\t' }) {
 		matched, err := filepath.Match(strings.ToLower(pattern), strings.ToLower(host))
@@ -389,7 +402,7 @@ func proxyExcluded(host, patterns string) bool {
 }
 
 func canFollowDiscoveryRedirect(request, previous *http.Request, viaCount int) bool {
-	if previous.Method != http.MethodOptions || request.Response.StatusCode != http.StatusMovedPermanently || viaCount >= 3 || request.URL.User != nil {
+	if previous.Method != http.MethodOptions || request.Response.StatusCode != http.StatusMovedPermanently || viaCount >= maxDiscoveryRedirects || request.URL.User != nil {
 		return false
 	}
 	return !strings.EqualFold(previous.URL.Scheme, "https") || strings.EqualFold(request.URL.Scheme, "https")

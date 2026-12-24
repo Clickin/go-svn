@@ -31,9 +31,15 @@ func Rename(from, to string) error {
 // ReadFile retries transient sharing/access errors while another writer
 // replaces a small metadata file (such as db/current) (libsvn_subr/io.c:92-138).
 func ReadFile(path string) ([]byte, error) {
+	return ReadFileLimit(path, 0)
+}
+
+// ReadFileLimit reads path up to maxBytes (unlimited when maxBytes <= 0),
+// retrying transient sharing/access errors on Windows.
+func ReadFileLimit(path string, maxBytes int64) ([]byte, error) {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
-		data, err := os.ReadFile(path) //nolint:gosec // callers pass validated repository paths
+		data, err := readFileBounded(path, maxBytes)
 		if err == nil {
 			return data, nil
 		}

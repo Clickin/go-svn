@@ -194,4 +194,10 @@ func TestHTPasswdFileConcurrentBcryptAndDelimiterSafety(t *testing.T) {
 		})
 	}
 	wg.Wait()
+
+	// Oversized passwords (> maxHTPasswdPasswordBytes) are rejected before APR1 stretching.
+	apr1Verify := HTPasswdFile("u:$apr1$saltsalt$abcdefghijklmnopqrstuv\n")
+	if apr1Verify("u", strings.Repeat("p", maxHTPasswdPasswordBytes+1)) {
+		t.Fatal("oversized password unexpectedly accepted")
+	}
 }

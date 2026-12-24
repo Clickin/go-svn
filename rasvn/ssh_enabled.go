@@ -403,9 +403,11 @@ func appendSSHAgentMethod(ctx context.Context, methods []ssh.AuthMethod) ([]ssh.
 	if err != nil {
 		return methods, func() {}
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	ag := agent.NewClient(conn)
 	signers, err := ag.Signers()
-	if err != nil || len(signers) == 0 {
+	stop()
+	if err != nil || len(signers) == 0 || ctx.Err() != nil {
 		_ = conn.Close()
 		return methods, func() {}
 	}
@@ -427,6 +429,9 @@ func loadSSHIdentitySigners(ctx context.Context, explicit []string, callbacks *r
 	}
 	var signers []ssh.Signer
 	for _, keyPath := range paths {
+		if ctx.Err() != nil {
+			break
+		}
 		signers = appendIdentitySigner(ctx, signers, keyPath, callbacks)
 	}
 	return signers
