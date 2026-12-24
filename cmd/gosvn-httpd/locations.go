@@ -36,7 +36,7 @@ func configure(file string, base dav.Handler, passwords string, mount func(strin
 		Locations []location
 		Redirects []redirect
 	}
-	data, err := os.ReadFile(file) //nolint:gosec // operator-configured locations.json path
+	data, err := readBoundedConfigFile(file)
 	if err != nil {
 		return nil, fmt.Errorf("read locations config: %w", err)
 	}

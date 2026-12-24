@@ -91,6 +91,10 @@ func (s *Shard[K, V]) Do(key K, budget int, load func() (V, int, error)) (V, err
 
 // DoContext returns a cached value or coalesces concurrent misses while allowing waiters to respect ctx cancellation.
 func (s *Shard[K, V]) DoContext(ctx context.Context, key K, budget int, load func() (V, int, error)) (V, error) {
+	if err := ctx.Err(); err != nil {
+		var zero V
+		return zero, err
+	}
 	s.mu.Lock()
 	if e := s.entries[key]; e != nil {
 		if e != s.head {
@@ -104,6 +108,11 @@ func (s *Shard[K, V]) DoContext(ctx context.Context, key K, budget int, load fun
 	if call := s.inflight[key]; call != nil {
 		s.mu.Unlock()
 		return waitInflight(ctx, call)
+	}
+	if load == nil {
+		s.mu.Unlock()
+		var zero V
+		return zero, ErrAborted
 	}
 	if s.inflight == nil {
 		s.inflight = make(map[K]*inflightCall[V])

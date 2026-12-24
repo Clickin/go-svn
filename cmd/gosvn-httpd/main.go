@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -265,6 +266,27 @@ func (r *passwordReloader) check(name, password string) bool {
 	return fn(name, password)
 }
 
+const maxHTTPDConfigBytes = 16 << 20
+
+func readBoundedConfigFile(path string) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // operator-configured server config/password path
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxHTTPDConfigBytes+1))
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read %s: %w", path, readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close %s: %w", path, closeErr)
+	}
+	if len(data) > maxHTTPDConfigBytes {
+		return nil, fmt.Errorf("%s exceeds %d byte limit", path, maxHTTPDConfigBytes)
+	}
+	return data, nil
+}
+
 func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -276,7 +298,7 @@ func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
 	if statErr != nil || (st.ModTime().Equal(r.modTime) && st.Size() == r.size) {
 		return r.verify
 	}
-	if raw, readErr := os.ReadFile(r.filePath); readErr == nil {
+	if raw, readErr := readBoundedConfigFile(r.filePath); readErr == nil {
 		r.verify = userdb.HTPasswdFile(string(raw))
 		r.modTime, r.size = st.ModTime(), st.Size()
 	}
@@ -291,7 +313,7 @@ func reloadingVerifier(filePath string) (string, func(string, string) bool, erro
 	if err != nil {
 		return "", nil, fmt.Errorf("stat password file: %w", err)
 	}
-	data, err := os.ReadFile(filePath) //nolint:gosec // operator-configured --password-file
+	data, err := readBoundedConfigFile(filePath)
 	if err != nil {
 		return "", nil, fmt.Errorf("read password file: %w", err)
 	}

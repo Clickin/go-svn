@@ -341,12 +341,14 @@ func writePID(path string) error {
 	return nil
 }
 
+const serveShutdownTimeout = 5 * time.Second
+
 func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, once bool, identity string, stdin io.Reader, stdout io.Writer) error {
 	done := make(chan error, 1)
 	go func() {
 		defer func() {
-			if recover() != nil {
-				done <- errors.New("gosvnserve: serve panic")
+			if r := recover(); r != nil {
+				done <- fmt.Errorf("gosvnserve: serve panic: %v", r)
 			}
 		}()
 		done <- serveTransport(ctx, s, l, once, identity, stdin, stdout)
@@ -363,7 +365,7 @@ func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, o
 	} else if l == nil {
 		closeStreams(stdin, stdout)
 	}
-	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), serveShutdownTimeout)
 	defer cancel()
 	return s.Shutdown(shutdown)
 }
