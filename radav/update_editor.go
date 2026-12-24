@@ -720,6 +720,14 @@ func (d *editorDriver) handlePropStart(ctx context.Context, value xml.StartEleme
 	return nil
 }
 
+const (
+	// Cap inline base64 <S:txdelta> XML bodies to prevent unbounded memory
+	// growth from malformed or hostile DAV servers, and release oversized
+	// scratch buffers once decoded.
+	maxBulkTxdeltaBytes     = 256 << 20
+	maxRetainedDeltaBufSize = 1 << 20
+)
+
 func (d *editorDriver) handleDeltaStart(ctx context.Context, value xml.StartElement) error {
 	node, err := d.topFile("txdelta")
 	if err != nil {
@@ -728,7 +736,7 @@ func (d *editorDriver) handleDeltaStart(ctx context.Context, value xml.StartElem
 	// Read character data directly into a reusable buffer to avoid per-file
 	// reflection and string allocation from xml.Decoder.DecodeElement.
 	d.deltaBuf.Reset()
-	if err := readElementText(d.decoder, &d.deltaBuf); err != nil {
+	if err := readElementText(d.decoder, &d.deltaBuf, maxBulkTxdeltaBytes); err != nil {
 		return fmt.Errorf("decode txdelta: %w", err)
 	}
 	checksum := attribute(value, "base-checksum")
@@ -736,10 +744,14 @@ func (d *editorDriver) handleDeltaStart(ctx context.Context, value xml.StartElem
 		checksum = attribute(value, "checksum")
 	}
 	node.fetchFile = false
-	return applyEncodedDeltaBytes(ctx, node.file, checksum, d.deltaBuf.Bytes())
+	applyErr := applyEncodedDeltaBytes(ctx, node.file, checksum, d.deltaBuf.Bytes())
+	if d.deltaBuf.Cap() > maxRetainedDeltaBufSize {
+		d.deltaBuf = bytes.Buffer{}
+	}
+	return applyErr
 }
 
-func readElementText(decoder *xml.Decoder, dst *bytes.Buffer) error {
+func readElementText(decoder *xml.Decoder, dst *bytes.Buffer, maxBytes int) error {
 	depth := 1
 	for depth > 0 {
 		token, err := decoder.Token()
@@ -749,6 +761,9 @@ func readElementText(decoder *xml.Decoder, dst *bytes.Buffer) error {
 		switch value := token.(type) {
 		case xml.CharData:
 			if depth == 1 {
+				if dst.Len()+len(value) > maxBytes {
+					return svn.NewError(svn.ErrRADAVMalformedData, fmt.Sprintf("inline txdelta exceeds %d bytes", maxBytes))
+				}
 				dst.Write(value)
 			}
 		case xml.StartElement:

@@ -7,10 +7,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
@@ -187,12 +185,21 @@ func (database *Database) prepareReportNodes(ctx context.Context, nodes []report
 	return nil
 }
 
+const minParallelCrawlNodes = 16
+
 func (database *Database) restoreMissingNodes(ctx context.Context, nodes []reportNode, update *UpdateOptions) error {
-	workers := min(runtime.GOMAXPROCS(0), 8)
-	if workers <= 1 || len(nodes) <= 16 {
-		return database.restoreMissingSequential(ctx, nodes, update)
+	if len(nodes) <= minParallelCrawlNodes {
+		for index := range nodes {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := database.restoreMissing(ctx, nodes[index].row, update); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	missing, probeErrs := database.probeMissingNodes(nodes, workers)
+	missing, probeErrs := database.probeMissingNodes(ctx, nodes)
 	for i := range nodes {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -209,53 +216,24 @@ func (database *Database) restoreMissingNodes(ctx context.Context, nodes []repor
 	return nil
 }
 
-func (database *Database) restoreMissingSequential(ctx context.Context, nodes []reportNode, update *UpdateOptions) error {
-	for index := range nodes {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := database.restoreMissing(ctx, nodes[index].row, update); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (database *Database) probeMissingNodes(nodes []reportNode, workers int) ([]bool, []error) {
+func (database *Database) probeMissingNodes(ctx context.Context, nodes []reportNode) ([]bool, []error) {
 	missing := make([]bool, len(nodes))
 	probeErrs := make([]error, len(nodes))
-	jobs := make(chan int, len(nodes))
-	for i := range nodes {
+	runParallel(ctx, len(nodes), func(i int) {
 		row := nodes[i].row
-		if row.presentForReport() && row.relpath != "" {
-			jobs <- i
+		if !row.presentForReport() || row.relpath == "" {
+			return
 		}
-	}
-	close(jobs)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				database.probeOneMissingNode(nodes[i].row.relpath, &missing[i], &probeErrs[i])
-			}
-		}()
-	}
-	wg.Wait()
+		_, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(row.relpath)))
+		switch {
+		case err == nil || errors.Is(err, syscall.ENOTDIR):
+		case errors.Is(err, os.ErrNotExist):
+			missing[i] = true
+		default:
+			probeErrs[i] = fmt.Errorf("check for missing node: %w", err)
+		}
+	})
 	return missing, probeErrs
-}
-
-func (database *Database) probeOneMissingNode(relpath string, isMissing *bool, errOut *error) {
-	name := filepath.Join(database.wcRoot, filepath.FromSlash(relpath))
-	_, err := os.Lstat(name)
-	switch {
-	case err == nil || errors.Is(err, syscall.ENOTDIR):
-	case errors.Is(err, os.ErrNotExist):
-		*isMissing = true
-	default:
-		*errOut = fmt.Errorf("check for missing node: %w", err)
-	}
 }
 
 func (row *nodeRow) reportDepth() (svn.Depth, error) {

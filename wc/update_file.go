@@ -187,6 +187,9 @@ func (windows *updateWindows) writeTarget(target []byte) error {
 		_, _ = windows.inlineBuf.Write(target)
 		return nil
 	}
+	if windows.file == nil || windows.file.editor == nil || windows.file.editor.database == nil {
+		return errInvalidTextDeltaWindow
+	}
 	tmp, err := os.CreateTemp(filepath.Join(windows.file.editor.database.wcRoot, ".svn", "tmp"), "update-")
 	if err != nil {
 		return svn.Wrap(svn.ErrFSGeneral, "Unable to create pristine install stream: "+err.Error(), err)

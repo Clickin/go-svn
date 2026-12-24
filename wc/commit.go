@@ -13,9 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"slices"
-	"sync"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
@@ -1089,19 +1087,20 @@ func (database *Database) installPristineInlineOn(ctx context.Context, exec sqlE
 
 func (database *Database) writePristineFileInline(sha1Value svn.Checksum, data []byte) error {
 	destination := database.pristinePath(sha1Value)
-	_, err := os.Stat(destination)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("check pristine file: %w", err)
-	}
-	if mkErr := os.MkdirAll(filepath.Dir(destination), workingDirectoryMode); mkErr != nil {
-		return fmt.Errorf("create pristine shard directory: %w", mkErr)
-	}
-	dst, openErr := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444) //nolint:gosec // pristine files are read-only
+	// Try creating directly first so existing shard directories avoid a
+	// redundant os.Stat + os.MkdirAll on every checked-out or committed file.
+	dst, openErr := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, pristineFileMode) //nolint:gosec // pristine files are read-only
 	if errors.Is(openErr, os.ErrExist) {
 		return nil
+	}
+	if errors.Is(openErr, os.ErrNotExist) {
+		if mkErr := os.MkdirAll(filepath.Dir(destination), workingDirectoryMode); mkErr != nil {
+			return fmt.Errorf("create pristine shard directory: %w", mkErr)
+		}
+		dst, openErr = os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, pristineFileMode) //nolint:gosec // pristine files are read-only
+		if errors.Is(openErr, os.ErrExist) {
+			return nil
+		}
 	}
 	if openErr != nil {
 		return fmt.Errorf("create pristine file: %w", openErr)
@@ -1192,49 +1191,13 @@ func (database *Database) recordCommittedPristine(ctx context.Context, exec sqlE
 }
 
 func (database *Database) writeInlinePristinesParallel(ctx context.Context, nodes []*commitNode) error {
-	workers := min(runtime.GOMAXPROCS(0), 8, len(nodes))
-	if workers <= 1 {
-		return database.writeInlinePristinesSequential(ctx, nodes)
-	}
 	errs := make([]error, len(nodes))
-	jobs := make(chan int, len(nodes))
-	for i := range nodes {
-		jobs <- i
-	}
-	close(jobs)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				errs[idx] = database.writePristineFileInline(nodes[idx].workingSHA1, nodes[idx].workingBytes)
-			}
-		}()
-	}
-	wg.Wait()
+	runParallel(ctx, len(nodes), func(idx int) {
+		errs[idx] = database.writePristineFileInline(nodes[idx].workingSHA1, nodes[idx].workingBytes)
+	})
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return firstError(errs)
-}
-
-func (database *Database) writeInlinePristinesSequential(ctx context.Context, nodes []*commitNode) error {
-	for _, node := range nodes {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := database.writePristineFileInline(node.workingSHA1, node.workingBytes); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func firstError(errs []error) error {
 	for _, err := range errs {
 		if err != nil {
 			return err

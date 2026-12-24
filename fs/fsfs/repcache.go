@@ -16,6 +16,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const emptySHA1Hex = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
 func ensureRepCacheFile(dir, path string) error {
 	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
 		return nil
@@ -265,7 +267,7 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 		}
 	}
 	// Legacy PLAIN reps used zero to denote an uncompressed payload.
-	if r.ExpandedSize == 0 && hash != "da39a3ee5e6b4b0d3255bfef95601890afd80709" {
+	if r.ExpandedSize == 0 && hash != emptySHA1Hex {
 		r.ExpandedSize = r.Length
 	}
 	return repCandidate{rep: r}, nil

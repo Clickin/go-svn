@@ -111,12 +111,19 @@ func (client *Client) exportRepositoryNode(ctx context.Context, target *resolved
 	return client.exportRepositoryFile(ctx, target, repositoryPath, nodeURL, exportRoot, relDest, displayDest, kind, name != "", options)
 }
 
+const (
+	exportCopyBufSize   = 32 * 1024
+	exportWriteQueueCap = 32
+	maxExportWorkers    = 8
+	exportTempPattern   = "gosvn-export-*"
+)
+
 // exportCopyBufPool reuses 32 KiB scratch buffers for file export copies.
 //
 //nolint:gochecknoglobals // process-wide sync.Pool for export I/O scratch buffers
 var exportCopyBufPool = sync.Pool{
 	New: func() any {
-		buf := make([]byte, 32*1024)
+		buf := make([]byte, exportCopyBufSize)
 		return &buf
 	},
 }
@@ -129,8 +136,8 @@ func (client *Client) exportRepositoryDir(ctx context.Context, target *resolvedT
 	if options.Depth != nil && *options.Depth != svn.DepthUnknown {
 		depth = *options.Depth
 	}
-	editor := newExportEditor(client, target, exportRoot, relDest, displayDest, repositoryPath, options)
-	defer editor.abortWriters()
+	editor := newExportEditor(ctx, client, target, exportRoot, relDest, displayDest, repositoryPath, options)
+	defer func() { _ = editor.waitWriters() }()
 	reportTarget := path.Join(target.path, name)
 	reporter, err := target.session.DoUpdate(ctx, target.revision, reportTarget, depth, false, false, editor)
 	if err != nil {
@@ -178,6 +185,7 @@ type exportWriteJob struct {
 }
 
 type exportEditor struct {
+	ctx             context.Context
 	client          *Client
 	target          *resolvedTarget
 	exportRoot      *os.Root
@@ -196,8 +204,9 @@ type exportEditor struct {
 	writeErr  error
 }
 
-func newExportEditor(client *Client, target *resolvedTarget, exportRoot *os.Root, baseRelDest, baseDisplayDest, baseRepoPath string, options ExportOptions) *exportEditor {
+func newExportEditor(ctx context.Context, client *Client, target *resolvedTarget, exportRoot *os.Root, baseRelDest, baseDisplayDest, baseRepoPath string, options ExportOptions) *exportEditor {
 	e := &exportEditor{
+		ctx:             ctx,
 		client:          client,
 		target:          target,
 		exportRoot:      exportRoot,
@@ -205,38 +214,57 @@ func newExportEditor(client *Client, target *resolvedTarget, exportRoot *os.Root
 		baseDisplayDest: baseDisplayDest,
 		baseRepoPath:    baseRepoPath,
 		options:         options,
-		jobs:            make(chan exportWriteJob, 32),
+		jobs:            make(chan exportWriteJob, exportWriteQueueCap),
 	}
-	workers := min(runtime.GOMAXPROCS(0), 8)
-	e.wg.Add(workers)
+	workers := min(runtime.GOMAXPROCS(0), maxExportWorkers)
 	for range workers {
-		go e.runWriter()
+		e.wg.Go(e.runWriter)
 	}
 	return e
 }
 
 func (e *exportEditor) runWriter() {
-	defer e.wg.Done()
 	for job := range e.jobs {
-		err := e.writeExportJob(&job)
+		written, err := e.writeExportJobSafe(&job)
 		_ = job.contents.Close()
 		if err != nil {
 			e.recordWriteErr(err)
 			continue
 		}
-		e.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: job.displayDest, Kind: svn.NodeFile})
+		if written {
+			e.notifyLocked(notify.Notify{Action: notify.ActionUpdateAdd, Path: job.displayDest, Kind: svn.NodeFile})
+		}
 	}
 }
 
-func (e *exportEditor) writeExportJob(job *exportWriteJob) error {
+func (e *exportEditor) writeExportJobSafe(job *exportWriteJob) (bool, error) {
 	if e.failed.Load() {
-		return nil
+		return false, nil
 	}
-	reader, err := job.contents.Reader()
-	if err != nil {
-		return fmt.Errorf("open staged export buffer: %w", err)
+	if err := e.ctx.Err(); err != nil {
+		return false, err
 	}
-	return writeExportedFile(e.exportRoot, job.relDest, reader, job.properties, job.keywords, true, e.options)
+	var written bool
+	var writeErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				written = false
+				writeErr = fmt.Errorf("export writer panic on %s: %v", job.relDest, r)
+			}
+		}()
+		reader, err := job.contents.Reader()
+		if err != nil {
+			writeErr = fmt.Errorf("open staged export buffer: %w", err)
+			return
+		}
+		if err := writeExportedFile(e.exportRoot, job.relDest, reader, job.properties, job.keywords, true, e.options); err != nil {
+			writeErr = err
+			return
+		}
+		written = true
+	}()
+	return written, writeErr
 }
 
 func (e *exportEditor) recordWriteErr(err error) {
@@ -256,16 +284,12 @@ func (e *exportEditor) waitWriters() error {
 	return e.writeErr
 }
 
-func (e *exportEditor) abortWriters() {
-	e.closeOnce.Do(func() { close(e.jobs) })
-	e.wg.Wait()
-}
-
 func (e *exportEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
 func (e *exportEditor) CloseEdit(context.Context) error                     { return e.waitWriters() }
 
 func (e *exportEditor) AbortEdit(context.Context) error {
-	e.abortWriters()
+	e.failed.Store(true)
+	_ = e.waitWriters()
 	return nil
 }
 
@@ -349,7 +373,7 @@ func (d *exportDirEditor) AddFile(_ context.Context, name string, _ *delta.CopyS
 		relDest:     filepath.Join(d.editor.baseRelDest, filepath.FromSlash(name)),
 		displayDest: filepath.Join(d.editor.baseDisplayDest, filepath.FromSlash(name)),
 		properties:  make(svn.Props),
-		contents:    spillbuf.Buffer{Pattern: "gosvn-export-*"},
+		contents:    spillbuf.Buffer{Pattern: exportTempPattern},
 	}, nil
 }
 
@@ -576,7 +600,11 @@ func writeExportedFile(exportRoot *os.Root, relDest string, reader io.Reader, pr
 	}
 	var writeErr error
 	if len(keywords) == 0 && eol == "" {
-		bufPtr, _ := exportCopyBufPool.Get().(*[]byte)
+		bufPtr, ok := exportCopyBufPool.Get().(*[]byte)
+		if !ok || bufPtr == nil {
+			buf := make([]byte, exportCopyBufSize)
+			bufPtr = &buf
+		}
 		_, writeErr = io.CopyBuffer(output, reader, *bufPtr)
 		exportCopyBufPool.Put(bufPtr)
 	} else {

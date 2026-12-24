@@ -303,22 +303,16 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	// cleanup and external packing when callers omit FS.Close(). Keep revfile
 	// handle caching enabled on POSIX platforms only.
 	if runtime.GOOS == "windows" {
-		return filesystem.openRevisionUncached(ctx, revision)
+		file, _, err := filesystem.openRevisionUncached(ctx, revision)
+		return file, err
 	}
 	pool := filesystem.ensureRevFileCache()
 	if cached := filesystem.cachedRevisionFile(ctx, pool, revision); cached != nil {
 		return cached, nil
 	}
-	file, info, err := filesystem.openRevisionData(ctx, revision)
+	file, info, err := filesystem.openRevisionUncached(ctx, revision)
 	if err != nil {
 		return nil, err
-	}
-	if filesystem.format.Addressing == AddressingLogical {
-		filesystem.attachBlockCache(file)
-		if err := filesystem.readIndex(ctx, file, file.reader.Name(), info); err != nil {
-			_ = file.reader.Close()
-			return nil, err
-		}
 	}
 	entry := pool.put(&cachedRevFile{
 		key:   file.reader.Name(),
@@ -337,19 +331,19 @@ func (filesystem *FS) openRevision(ctx context.Context, revision svn.Revnum) (*r
 	return file, nil
 }
 
-func (filesystem *FS) openRevisionUncached(ctx context.Context, revision svn.Revnum) (*revisionFile, error) {
+func (filesystem *FS) openRevisionUncached(ctx context.Context, revision svn.Revnum) (*revisionFile, os.FileInfo, error) {
 	file, info, err := filesystem.openRevisionData(ctx, revision)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if filesystem.format.Addressing == AddressingLogical {
 		filesystem.attachBlockCache(file)
 		if err := filesystem.readIndex(ctx, file, file.reader.Name(), info); err != nil {
 			_ = file.reader.Close()
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return file, nil
+	return file, info, nil
 }
 
 func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum) (*revisionFile, os.FileInfo, error) {

@@ -18,6 +18,14 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
+const (
+	txnChangesFile = "changes"
+	txnNextIDsFile = "next-ids"
+	txnL2PFile     = "index.l2p"
+	txnP2LFile     = "index.p2l"
+	txnItemIdxFile = "itemidx"
+)
+
 // transaction.c: svn_fs_fs__put_node_revision, set_entry and write_change_entry.
 // Only the first mutation of a child changes its ID in the parent.
 func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *txnNode, kind fsapi.ChangeKind, text, props bool) error {
@@ -51,7 +59,7 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 		}
 	}
 	if t.nextNode != t.persistedNextNode || t.nextCopy != t.persistedNextCopy {
-		if err := os.WriteFile(t.path("next-ids"), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0o666); err != nil { //nolint:gosec // repository-internal txn file respecting umask
+		if err := os.WriteFile(t.path(txnNextIDsFile), []byte(strconv.FormatInt(t.nextNode, 36)+" "+strconv.FormatInt(t.nextCopy, 36)+"\n\x00"), 0o666); err != nil { //nolint:gosec // repository-internal txn file respecting umask
 			return fmt.Errorf("write next transaction IDs: %w", err)
 		}
 		t.persistedNextNode = t.nextNode
@@ -66,32 +74,10 @@ func (t *Transaction) appendChange(node *txnNode, change fsapi.PathChange) error
 	id := t.currentNodeID(node)
 	t.rememberLegacyID(change.Path, id)
 	t.writeChange(&data, id, change)
-	if err := t.writeChangesBytes(data.Bytes()); err != nil {
+	if err := t.appendTxnFile(&t.changesFile, txnChangesFile, data.Bytes()); err != nil {
 		return err
 	}
 	t.changeSize += int64(data.Len())
-	return nil
-}
-
-// writeChangesBytes appends directly to txn/changes without userspace
-// buffering so external pre-commit hooks and OpenTxn always observe each
-// change immediately. On POSIX, the append handle is kept open across writes
-// to avoid N open/close syscalls; on Windows, files are closed per write so
-// abandoned test transactions never block TempDir cleanup.
-func (t *Transaction) writeChangesBytes(data []byte) error {
-	if runtime.GOOS == "windows" {
-		return appendFile(t.path("changes"), data)
-	}
-	if t.changesFile == nil {
-		f, err := os.OpenFile(t.path("changes"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, txnFileMode)
-		if err != nil {
-			return fmt.Errorf("open txn changes: %w", err)
-		}
-		t.changesFile = f
-	}
-	if _, err := t.changesFile.Write(data); err != nil {
-		return fmt.Errorf("append txn changes: %w", err)
-	}
 	return nil
 }
 
@@ -241,15 +227,20 @@ func (t *Transaction) appendIndexes(e p2lEntry) error {
 	put(p2l[16:], e.kind)
 	put(p2l[24:], uint64(e.checksum))
 	put(p2l[40:], uint64(e.item))
-	if err := t.appendTxnFile(&t.l2pFile, "index.l2p", l2p[:]); err != nil {
+	if err := t.appendTxnFile(&t.l2pFile, txnL2PFile, l2p[:]); err != nil {
 		return err
 	}
-	if err := t.appendTxnFile(&t.p2lFile, "index.p2l", p2l[:]); err != nil {
+	if err := t.appendTxnFile(&t.p2lFile, txnP2LFile, p2l[:]); err != nil {
 		return err
 	}
 	return t.writeItemIdx(e.item + 1)
 }
 
+// appendTxnFile appends directly without userspace buffering so external
+// pre-commit hooks and OpenTxn observe each write immediately. On POSIX, the
+// handle stays open across writes to avoid N open/close syscalls; on Windows,
+// files are closed per write so abandoned test transactions never block
+// TempDir cleanup.
 func (t *Transaction) appendTxnFile(slot **os.File, name string, data []byte) error {
 	if runtime.GOOS == "windows" {
 		return appendFile(t.path(name), data)
@@ -271,13 +262,13 @@ func (t *Transaction) writeItemIdx(next int64) error {
 	var buf [24]byte
 	data := strconv.AppendInt(buf[:0], next, 10)
 	if runtime.GOOS == "windows" {
-		if err := os.WriteFile(t.path("itemidx"), data, txnFileMode); err != nil {
+		if err := os.WriteFile(t.path(txnItemIdxFile), data, txnFileMode); err != nil {
 			return fmt.Errorf("write txn itemidx: %w", err)
 		}
 		return nil
 	}
 	if t.itemIdxFile == nil {
-		f, err := os.OpenFile(t.path("itemidx"), os.O_CREATE|os.O_WRONLY, txnFileMode)
+		f, err := os.OpenFile(t.path(txnItemIdxFile), os.O_CREATE|os.O_WRONLY, txnFileMode)
 		if err != nil {
 			return fmt.Errorf("open txn itemidx: %w", err)
 		}

@@ -10,11 +10,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -197,11 +195,11 @@ func (database *Database) runWorkQueueBatch(ctx context.Context, deleteStmt *sql
 		return fmt.Errorf("begin work queue batch: %w", err)
 	}
 	completed, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
-	return database.finishWorkQueueBatch(completed, runErr)
+	return database.finishWorkQueueBatch(ctx, completed, runErr)
 }
 
-func (database *Database) finishWorkQueueBatch(completed int, runErr error) error {
-	noCancel := context.WithoutCancel(context.Background())
+func (database *Database) finishWorkQueueBatch(ctx context.Context, completed int, runErr error) error {
+	noCancel := context.WithoutCancel(ctx)
 	if completed == 0 && runErr != nil {
 		_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT workqueue_batch")
 		_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch")
@@ -337,38 +335,19 @@ func (database *Database) runPendingFileCommits(ctx context.Context, deleteStmt 
 		}
 		items[i] = preparedFileCommit{pending: p, name: name, info: info, err: err}
 	}
-	database.verifyPreparedCommits(items)
+	database.verifyPreparedCommits(ctx, items)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	return database.finishPreparedCommits(ctx, deleteStmt, items)
 }
 
-func (database *Database) verifyPreparedCommits(items []preparedFileCommit) {
-	workers := min(runtime.GOMAXPROCS(0), 8, len(items))
-	if workers <= 1 {
-		for i := range items {
-			if items[i].err == nil {
-				database.verifyCommittedFile(&items[i])
-			}
+func (database *Database) verifyPreparedCommits(ctx context.Context, items []preparedFileCommit) {
+	runParallel(ctx, len(items), func(idx int) {
+		if items[idx].err == nil {
+			database.verifyCommittedFile(&items[idx])
 		}
-		return
-	}
-	jobs := make(chan int, len(items))
-	for i := range items {
-		if items[i].err == nil {
-			jobs <- i
-		}
-	}
-	close(jobs)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				database.verifyCommittedFile(&items[idx])
-			}
-		}()
-	}
-	wg.Wait()
+	})
 }
 
 func (database *Database) verifyCommittedFile(item *preparedFileCommit) {
@@ -503,38 +482,19 @@ func (database *Database) runPendingFileInstalls(ctx context.Context, deleteStmt
 		info, sourcePath, err := database.prepareInstallMeta(ctx, p, seenDirs)
 		items[i] = preparedFileInstall{pending: p, info: info, sourcePath: sourcePath, err: err}
 	}
-	database.materializePreparedInstalls(items)
+	database.materializePreparedInstalls(ctx, items)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	return database.commitPreparedInstalls(ctx, deleteStmt, items)
 }
 
-func (database *Database) materializePreparedInstalls(items []preparedFileInstall) {
-	workers := min(runtime.GOMAXPROCS(0), 8, len(items))
-	if workers <= 1 {
-		for i := range items {
-			if items[i].err == nil {
-				items[i].stat, items[i].err = database.materializeWorkingFile(&items[i])
-			}
+func (database *Database) materializePreparedInstalls(ctx context.Context, items []preparedFileInstall) {
+	runParallel(ctx, len(items), func(idx int) {
+		if items[idx].err == nil {
+			items[idx].stat, items[idx].err = database.materializeWorkingFile(&items[idx])
 		}
-		return
-	}
-	jobs := make(chan int, len(items))
-	for i := range items {
-		if items[i].err == nil {
-			jobs <- i
-		}
-	}
-	close(jobs)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for idx := range jobs {
-				items[idx].stat, items[idx].err = database.materializeWorkingFile(&items[idx])
-			}
-		}()
-	}
-	wg.Wait()
+	})
 }
 
 func (database *Database) commitPreparedInstalls(ctx context.Context, deleteStmt *sql.Stmt, items []preparedFileInstall) (int, error) {
@@ -1129,13 +1089,7 @@ func syncFileFlagsForInfo(info *Info) error {
 	if !stat.Mode().IsRegular() {
 		return svn.ErrNodeUnexpectedKind
 	}
-	mode := workingFileMode
-	if _, ok := info.WorkingProperties[props.Executable]; ok {
-		mode = workingExecutableMode
-	}
-	if info.Schedule == ScheduleNormal && len(info.BaseProperties[props.NeedsLock]) != 0 && len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil {
-		mode &^= 0o222
-	}
+	mode := targetWorkingFileMode(info)
 	if err := os.Chmod(info.Path, mode); err != nil {
 		return fmt.Errorf("sync working file flags: %w", err)
 	}

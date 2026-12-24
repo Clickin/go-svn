@@ -28,17 +28,18 @@ import (
 )
 
 const (
-	configFileName          = "config"
-	configSectionMiscellany = "miscellany"
-	configOptionIgnores     = "global-ignores"
-	nodesBaseView           = "NODES_BASE"
-	eolStyleLF              = "LF"
-	eolStyleCRLF            = "CRLF"
-	eolStyleCR              = "CR"
-	adminDirName            = ".svn"
-	wcDBFileName            = "wc.db"
-	statusParallelThreshold = 256
-	maxStatusWorkers        = 8
+	configFileName            = "config"
+	configSectionMiscellany   = "miscellany"
+	configOptionIgnores       = "global-ignores"
+	nodesBaseView             = "NODES_BASE"
+	eolStyleLF                = "LF"
+	eolStyleCRLF              = "CRLF"
+	eolStyleCR                = "CR"
+	adminDirName              = ".svn"
+	wcDBFileName              = "wc.db"
+	statusParallelThreshold   = 256
+	maxStatusWorkers          = maxWCWorkers
+	maxLeanStatusDirtyDivisor = 4
 )
 
 // defaultGlobalIgnores parses the built-in global-ignores list once so Status
@@ -220,7 +221,7 @@ type leanStatusRow struct {
 // only 8 columns and parallel-probing os.Lstat, constructing full Info/Status
 // objects only for nodes that are modified, switched, special, or missing.
 func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath string, options *StatusOptions, callback func(*Status) error) (bool, error) {
-	if !canUsePureBaseStatus(options) {
+	if options.Verbose || options.ShowUpdates || options.IncludeNotPresent || options.Excluded != nil || options.IncludeHiddenDeletes {
 		return false, nil
 	}
 	ok, err := database.isPureBaseStatusEligible(ctx, targetRelpath, options.skipUnversioned)
@@ -235,7 +236,7 @@ func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath s
 	// If many rows have stale/mismatched mtimes (e.g. after touch or an Apache
 	// svn checkout with coarser mtime precision), fall back to the bulk query +
 	// parallel SHA-1 worker pool instead of issuing N individual Info() queries.
-	if len(dirty) > len(rows)/4 {
+	if len(dirty) > len(rows)/maxLeanStatusDirtyDivisor {
 		return false, nil
 	}
 	statuses, cache, dirs, err := database.resolveDirtyLeanRows(ctx, rows, dirty, dirs, targetRelpath, options)
@@ -248,11 +249,6 @@ func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath s
 		}
 	}
 	return true, reportStatuses(ctx, statuses, targetRelpath, false, options, callback)
-}
-
-func canUsePureBaseStatus(options *StatusOptions) bool {
-	return !options.Verbose && !options.ShowUpdates && !options.IncludeNotPresent &&
-		options.Excluded == nil && !options.IncludeHiddenDeletes
 }
 
 func (database *Database) isPureBaseStatusEligible(ctx context.Context, targetRelpath string, ignoreWCLocks bool) (bool, error) {
@@ -391,23 +387,11 @@ func (database *Database) probeLeanStatusRows(ctx context.Context, rows []leanSt
 
 func (database *Database) markDirtyLeanRows(ctx context.Context, rows []leanStatusRow, rootReposPath string) []bool {
 	isDirty := make([]bool, len(rows))
-	workers := min(runtime.GOMAXPROCS(0), maxStatusWorkers)
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for ctx.Err() == nil {
-				idx := int(next.Add(1) - 1)
-				if idx >= len(rows) {
-					return
-				}
-				if !isLeanRowClean(database.wcRoot, rootReposPath, &rows[idx]) {
-					isDirty[idx] = true
-				}
-			}
-		})
-	}
-	wg.Wait()
+	runParallel(ctx, len(rows), func(idx int) {
+		if !isLeanRowClean(database.wcRoot, rootReposPath, &rows[idx]) {
+			isDirty[idx] = true
+		}
+	})
 	return isDirty
 }
 
