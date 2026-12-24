@@ -268,21 +268,25 @@ func (r *passwordReloader) check(name, password string) bool {
 
 const maxHTTPDConfigBytes = 16 << 20
 
-func readBoundedConfigFile(path string) ([]byte, error) {
+// readBoundedConfigFile reads an operator-configured file up to
+// maxHTTPDConfigBytes. Error messages use label rather than formatting path so
+// filenames from --password-file are not interpolated directly into logs
+// (avoiding redundant path repetition and CodeQL go/clear-text-logging taint).
+func readBoundedConfigFile(path, label string) ([]byte, error) {
 	f, err := os.Open(path) //nolint:gosec // operator-configured server config/password path
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
+		return nil, fmt.Errorf("open %s: %w", label, err)
 	}
 	data, readErr := io.ReadAll(io.LimitReader(f, maxHTTPDConfigBytes+1))
 	closeErr := f.Close()
 	if readErr != nil {
-		return nil, fmt.Errorf("read %s: %w", path, readErr)
+		return nil, fmt.Errorf("read %s: %w", label, readErr)
 	}
 	if closeErr != nil {
-		return nil, fmt.Errorf("close %s: %w", path, closeErr)
+		return nil, fmt.Errorf("close %s: %w", label, closeErr)
 	}
 	if len(data) > maxHTTPDConfigBytes {
-		return nil, fmt.Errorf("%s exceeds %d byte limit", path, maxHTTPDConfigBytes)
+		return nil, fmt.Errorf("%s exceeds %d byte limit", label, maxHTTPDConfigBytes)
 	}
 	return data, nil
 }
@@ -298,7 +302,7 @@ func (r *passwordReloader) refresh(now time.Time) func(string, string) bool {
 	if statErr != nil || (st.ModTime().Equal(r.modTime) && st.Size() == r.size) {
 		return r.verify
 	}
-	if raw, readErr := readBoundedConfigFile(r.filePath); readErr == nil {
+	if raw, readErr := readBoundedConfigFile(r.filePath, "password file"); readErr == nil {
 		r.verify = userdb.HTPasswdFile(string(raw))
 		r.modTime, r.size = st.ModTime(), st.Size()
 	}
@@ -313,9 +317,9 @@ func reloadingVerifier(filePath string) (string, func(string, string) bool, erro
 	if err != nil {
 		return "", nil, fmt.Errorf("stat password file: %w", err)
 	}
-	data, err := readBoundedConfigFile(filePath)
+	data, err := readBoundedConfigFile(filePath, "password file")
 	if err != nil {
-		return "", nil, fmt.Errorf("read password file: %w", err)
+		return "", nil, err
 	}
 	initial := string(data)
 	reloader := &passwordReloader{

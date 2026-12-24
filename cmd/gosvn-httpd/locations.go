@@ -36,9 +36,9 @@ func configure(file string, base dav.Handler, passwords string, mount func(strin
 		Locations []location
 		Redirects []redirect
 	}
-	data, err := readBoundedConfigFile(file)
+	data, err := readBoundedConfigFile(file, "locations config")
 	if err != nil {
-		return nil, fmt.Errorf("read locations config: %w", err)
+		return nil, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
