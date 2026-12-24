@@ -59,6 +59,9 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 	}
 	options := wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force, Format: format, StorePristine: setting}
 	for i, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !isURL(target) {
 			return svn.NewError(svn.ErrBadURL, fmt.Sprintf("'%s' does not appear to be a URL", target))
 		}
@@ -765,27 +768,43 @@ func (cmd *command) resolveAll(ctx context.Context, targets []string, choice wc.
 	}
 	failed := false
 	for _, target := range targets {
-		if mustExist {
-			if _, err := cmd.client.DescribeConflict(ctx, target); err != nil {
-				return err
-			}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		descriptions, err := cmd.client.DescribeConflicts(ctx, target, depth)
+		targetFailed, err := cmd.resolveTarget(ctx, target, choice, depth, mustExist)
 		if err != nil {
 			return err
 		}
-		for _, d := range descriptions {
-			ok, err := cmd.resolveOne(ctx, d.Path, choice)
-			if err != nil {
-				return err
-			}
-			failed = failed || !ok
-		}
+		failed = failed || targetFailed
 	}
 	if failed {
 		return svn.NewError(svn.ErrWCConflictResolverFailure, "Failure occurred resolving one or more conflicts")
 	}
 	return nil
+}
+
+func (cmd *command) resolveTarget(ctx context.Context, target string, choice wc.ConflictChoice, depth svn.Depth, mustExist bool) (bool, error) {
+	if mustExist {
+		if _, err := cmd.client.DescribeConflict(ctx, target); err != nil {
+			return false, err
+		}
+	}
+	descriptions, err := cmd.client.DescribeConflicts(ctx, target, depth)
+	if err != nil {
+		return false, err
+	}
+	failed := false
+	for _, d := range descriptions {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		ok, err := cmd.resolveOne(ctx, d.Path, choice)
+		if err != nil {
+			return false, err
+		}
+		failed = failed || !ok
+	}
+	return failed, nil
 }
 
 // resolveOne reports false, after a warning, if the choice does not apply to the conflict.
