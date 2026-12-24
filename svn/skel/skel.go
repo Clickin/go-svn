@@ -29,7 +29,7 @@ type Node struct {
 
 // NewAtom makes an atom from a copy of value.
 func NewAtom(value []byte) *Node {
-	return &Node{Atom: append([]byte(nil), value...)}
+	return &Node{Atom: bytes.Clone(value)}
 }
 
 // NewString makes an atom from the bytes of value.
@@ -74,13 +74,20 @@ func PropsToProplist(properties svn.Props) *Node {
 }
 
 // ProplistToProps copies name-value pairs from node, keeping the last value for each name.
+// Empty atoms decode as non-nil []byte{} so callers distinguish set empty
+// properties from deleted (nil) properties in svn.Props.
 func ProplistToProps(node *Node) (svn.Props, error) {
 	if !IsValidProplist(node) {
 		return nil, malformed("invalid property-list skeleton")
 	}
 	properties := make(svn.Props, len(node.Children)/2)
 	for index := 0; index < len(node.Children); index += 2 {
-		properties[string(node.Children[index].Atom)] = append([]byte(nil), node.Children[index+1].Atom...)
+		raw := node.Children[index+1].Atom
+		if len(raw) == 0 {
+			properties[string(node.Children[index].Atom)] = []byte{}
+		} else {
+			properties[string(node.Children[index].Atom)] = bytes.Clone(raw)
+		}
 	}
 	return properties, nil
 }

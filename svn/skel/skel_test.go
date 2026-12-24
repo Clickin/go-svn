@@ -130,6 +130,18 @@ func TestProplistConversion(t *testing.T) {
 	if properties["binary"][0] != 0 {
 		t.Fatal("proplist result aliases input properties")
 	}
+	emptyEncoded, err := PropsToProplist(svn.Props{"empty": {}}).MarshalBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyParsed, err := Parse(emptyEncoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyProps, err := ProplistToProps(emptyParsed)
+	if err != nil || emptyProps["empty"] == nil || len(emptyProps["empty"]) != 0 {
+		t.Fatalf("empty proplist value = %#v, err = %v; want non-nil empty slice", emptyProps["empty"], err)
+	}
 	for _, invalid := range []*Node{nil, NewAtom([]byte("x")), NewList(NewString("key")), NewList(NewList(), NewString("value"))} {
 		if IsValidProplist(invalid) {
 			t.Errorf("IsValidProplist(%#v) = true", invalid)

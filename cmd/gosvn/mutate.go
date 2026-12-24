@@ -270,6 +270,9 @@ func (cmd *command) updateTargets(ctx context.Context, targets []string, rev svn
 	var summary strings.Builder
 	missing := 0
 	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		updated, found, err := cmd.updateTarget(ctx, target, rev, options, tool, conflicts.add)
 		if err != nil {
 			cmd.printConflicts(conflicts)

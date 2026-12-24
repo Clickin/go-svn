@@ -13,9 +13,21 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const maxStdinInputBytes = 64 << 20
+
 func readInput(stdin io.Reader, name string) ([]byte, error) {
 	if name == "-" {
-		return io.ReadAll(stdin)
+		if stdin == nil {
+			return nil, nil
+		}
+		data, err := io.ReadAll(io.LimitReader(stdin, maxStdinInputBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("read stdin: %w", err)
+		}
+		if len(data) > maxStdinInputBytes {
+			return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("standard input exceeds %d bytes", maxStdinInputBytes))
+		}
+		return data, nil
 	}
 	return os.ReadFile(name) //nolint:gosec,wrapcheck // the user names the file, and the error repeats its name
 }

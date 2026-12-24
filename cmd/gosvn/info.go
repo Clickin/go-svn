@@ -102,6 +102,7 @@ func validateInfoFlags(opts infoFlags, multiple bool) error {
 		return svn.NewError(svn.ErrCLArgParsingError, "--incremental is only valid in --xml mode")
 	}
 	if opts.raw && opts.item == "" {
+		// Intentional unmatched quote: matches Apache svn 1.15.0 (subversion/svn/info-cmd.c).
 		return svn.NewError(svn.ErrCLArgParsingError, "--no-newline' is only valid with --show-item")
 	}
 	if opts.raw && multiple {

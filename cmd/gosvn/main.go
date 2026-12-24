@@ -108,7 +108,8 @@ func reportRunError(stderr io.Writer, err error) {
 	if errors.Is(err, svn.ErrWCUpgradeRequired) {
 		fmt.Fprintf(stderr, "%s: E155036: Please see the 'svn upgrade' command\n", diagnosticName())
 	}
-	for err != nil {
+	const maxErrorChainDepth = 16
+	for depth := 0; err != nil && depth < maxErrorChainDepth; depth++ {
 		fmt.Fprintf(stderr, "%s: E%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
 		e, ok := errors.AsType[*svn.Error](err)
 		if !ok || !printsCause(e.Code) && e.Child != svn.ErrIllegalTarget { //nolint:errorlint // only the bare code, not a cause with a message
@@ -128,10 +129,13 @@ func errorText(err error) string {
 
 // printsCause tells whether the cause of an error adds something to its message.
 func printsCause(code svn.Code) bool {
-	return slices.Contains([]svn.Code{
-		svn.ErrRACannotCreateSession, svn.ErrMergeinfoParseError, svn.ErrWCNotUpToDate, svn.ErrWCCorruptTextBase,
-		svn.ErrReposPostLockHookFailed, svn.ErrReposPostUnlockHookFailed, svn.ErrCLArgParsingError, svn.ErrCLInsufficientArgs,
-	}, code)
+	switch code { //nolint:exhaustive // only codes whose wrapped child adds distinct diagnostic detail
+	case svn.ErrRACannotCreateSession, svn.ErrMergeinfoParseError, svn.ErrWCNotUpToDate, svn.ErrWCCorruptTextBase,
+		svn.ErrReposPostLockHookFailed, svn.ErrReposPostUnlockHookFailed, svn.ErrCLArgParsingError, svn.ErrCLInsufficientArgs:
+		return true
+	default:
+		return false
+	}
 }
 
 // helpHint adds the line that svn prints before the wrong arguments of a command.
