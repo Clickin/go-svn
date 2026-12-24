@@ -966,7 +966,7 @@ func parseProps(items []Item) (svn.Props, error) {
 		if item.Kind != ListKind || len(item.List) != 2 || item.List[0].Kind != StringKind || item.List[1].Kind != StringKind {
 			return nil, malformed("invalid property list")
 		}
-		props[string(item.List[0].String)] = append([]byte(nil), item.List[1].String...)
+		props[string(item.List[0].String)] = bytes.Clone(item.List[1].String)
 	}
 	return props, nil
 }

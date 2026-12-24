@@ -1,6 +1,7 @@
 package rasvn
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -285,7 +286,7 @@ func optionalText(value string) Item {
 func cloneProps(props svn.Props) svn.Props {
 	clone := make(svn.Props, len(props)+2)
 	for name, value := range props {
-		clone[name] = append([]byte(nil), value...)
+		clone[name] = bytes.Clone(value)
 	}
 	return clone
 }

@@ -201,7 +201,7 @@ func (session *Session) ChangeRevProp(_ context.Context, revision svn.Revnum, na
 	if value == nil {
 		delete(revProps, name)
 	} else {
-		revProps[name] = append([]byte(nil), value...)
+		revProps[name] = bytes.Clone(value)
 	}
 	return nil
 }
@@ -1242,7 +1242,7 @@ func filterProps(props svn.Props, names []string) svn.Props {
 	result := make(svn.Props)
 	for _, name := range names {
 		if value, ok := props[name]; ok {
-			result[name] = append([]byte(nil), value...)
+			result[name] = bytes.Clone(value)
 		}
 	}
 	return result

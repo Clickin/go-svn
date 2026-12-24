@@ -22,6 +22,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/fs/fsfs"
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
@@ -651,12 +652,16 @@ type fileRevisionBase struct {
 	path     string
 	checksum *svn.Checksum
 	props    svn.Props
-	file     *os.File
+	buf      *spillbuf.Buffer
 }
 
 func (session *Session) sendFileRevisions(ctx context.Context, points []fileRevisionPoint, includeMerged bool, handler ra.FileRevHandler) error {
 	base := fileRevisionBase{props: make(svn.Props)}
-	defer func() { closeTemporaryFile(base.file) }()
+	defer func() {
+		if base.buf != nil {
+			_ = base.buf.Close()
+		}
+	}()
 	for _, point := range points {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -683,10 +688,10 @@ func (session *Session) sendFileRevision(ctx context.Context, point fileRevision
 		return err
 	}
 	textChanged := base.checksum == nil || checksum == nil || !base.checksum.Equal(*checksum) || includeMerged && base.path != point.path
-	var currentFile *os.File
+	var currentBuf *spillbuf.Buffer
 	var deltaReader delta.WindowReader
 	if textChanged {
-		currentFile, deltaReader, err = fileRevisionDelta(ctx, root, point.path, base.file)
+		currentBuf, deltaReader, err = fileRevisionDelta(ctx, root, point.path, base.buf)
 		if err != nil {
 			return err
 		}
@@ -696,12 +701,16 @@ func (session *Session) sendFileRevision(ctx context.Context, point fileRevision
 		err = handler(ctx, ra.FileRevision{Path: point.path, Revision: point.revision, RevProps: revprops, PropDiffs: propertyDiff(base.props, props), Merged: point.merged, Delta: deltaReader})
 	}
 	if err != nil {
-		closeTemporaryFile(currentFile)
+		if currentBuf != nil {
+			_ = currentBuf.Close()
+		}
 		return err
 	}
 	if textChanged {
-		closeTemporaryFile(base.file)
-		base.file = currentFile
+		if base.buf != nil {
+			_ = base.buf.Close()
+		}
+		base.buf = currentBuf
 		if checksum != nil {
 			base.checksum = new(*checksum)
 		} else {
@@ -713,51 +722,41 @@ func (session *Session) sendFileRevision(ctx context.Context, point fileRevision
 	return nil
 }
 
-func fileRevisionDelta(ctx context.Context, root fs.Root, name string, previous *os.File) (*os.File, delta.WindowReader, error) {
-	current, err := rootToTemporaryFile(ctx, root, name)
-	if err != nil {
+// fileRevisionDelta stages each revision in pooled memory (spilling to disk
+// only above spillbuf.MaxInMemoryBytes) so blame/GetFileRevs avoids per-rev
+// temp files for typical source files.
+func fileRevisionDelta(ctx context.Context, root fs.Root, name string, previous *spillbuf.Buffer) (*spillbuf.Buffer, delta.WindowReader, error) {
+	current := spillbuf.New("go-svn-file-rev-*")
+	if err := root.FileContents(ctx, name, current); err != nil {
+		_ = current.Close()
 		return nil, nil, err
 	}
 	var source io.Reader
 	if previous != nil {
-		if _, err := previous.Seek(0, io.SeekStart); err != nil {
-			closeTemporaryFile(current)
+		var err error
+		if source, err = previous.Reader(); err != nil {
+			_ = current.Close()
 			return nil, nil, fmt.Errorf("rewind delta source for %q: %w", name, err)
 		}
-		source = previous
 	}
-	return current, delta.NewTxDeltaStream(source, current), nil
-}
-
-func rootToTemporaryFile(ctx context.Context, root fs.Root, nodePath string) (*os.File, error) {
-	file, err := os.CreateTemp("", "go-svn-file-rev-*")
+	target, err := current.Reader()
 	if err != nil {
-		return nil, fmt.Errorf("create temporary delta file for %q: %w", nodePath, err)
+		_ = current.Close()
+		return nil, nil, fmt.Errorf("rewind delta target for %q: %w", name, err)
 	}
-	if err := root.FileContents(ctx, nodePath, file); err != nil {
-		closeTemporaryFile(file)
-		return nil, err
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		closeTemporaryFile(file)
-		return nil, fmt.Errorf("rewind delta target for %q: %w", nodePath, err)
-	}
-	return file, nil
-}
-
-func closeTemporaryFile(file *os.File) {
-	if file != nil {
-		name := file.Name()
-		_ = file.Close()
-		_ = os.Remove(name)
-	}
+	return current, delta.NewTxDeltaStream(source, target), nil
 }
 
 func propertyDiff(previous, current svn.Props) svn.Props {
 	result := make(svn.Props)
 	for name, value := range current {
-		if !bytes.Equal(previous[name], value) {
-			result[name] = append([]byte(nil), value...)
+		if prev, existed := previous[name]; !existed || !bytes.Equal(prev, value) {
+			// Preserve non-nil []byte{} so empty values are not encoded as deletions.
+			if len(value) == 0 {
+				result[name] = []byte{}
+			} else {
+				result[name] = bytes.Clone(value)
+			}
 		}
 	}
 	for name := range previous {

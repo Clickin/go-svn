@@ -48,7 +48,7 @@ func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnu
 		if value == nil {
 			delete(properties, name)
 		} else {
-			properties[name] = append([]byte(nil), value...)
+			properties[name] = bytes.Clone(value)
 		}
 		return filesystem.writeRevisionProps(revision, properties)
 	})

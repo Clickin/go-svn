@@ -154,7 +154,7 @@ func (b *blameRun) addRevision(ctx context.Context, revision ra.FileRevision) er
 		if value == nil {
 			delete(b.properties, name)
 		} else {
-			b.properties[name] = append([]byte(nil), value...)
+			b.properties[name] = bytes.Clone(value)
 		}
 	}
 	next, nextBuf, err := b.applyDelta(revision)

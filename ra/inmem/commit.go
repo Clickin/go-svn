@@ -358,6 +358,6 @@ func changeNodeProp(node *Node, name string, value []byte) {
 	if value == nil {
 		delete(node.Props, name)
 	} else {
-		node.Props[name] = append([]byte(nil), value...)
+		node.Props[name] = bytes.Clone(value)
 	}
 }

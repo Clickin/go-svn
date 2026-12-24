@@ -171,7 +171,7 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 		if value == nil {
 			delete(properties, name)
 		} else {
-			properties[name] = append([]byte(nil), value...)
+			properties[name] = bytes.Clone(value)
 		}
 		return writeTxnHash(transaction.path("props"), properties)
 	})

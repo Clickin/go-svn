@@ -29,6 +29,9 @@ const (
 //
 // Ported from subversion/libsvn_repos/authz.c (1.15.0): svn_repos_authz_check_access
 func (a *Authz) Check(repo, path, user string, required Access) bool {
+	if a == nil {
+		return false
+	}
 	if path != "" && !canonical(path) {
 		return false
 	}

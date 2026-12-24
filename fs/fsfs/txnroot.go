@@ -278,7 +278,7 @@ func (root *TxnRoot) ChangeNodeProp(ctx context.Context, nodePath, name string, 
 		if value == nil {
 			delete(node.properties, name)
 		} else {
-			node.properties[name] = append([]byte(nil), value...)
+			node.properties[name] = bytes.Clone(value)
 		}
 		node.propsModified = true
 		return root.persist(ctx, ancestors, node, fsapi.ChangeModify, false, true)

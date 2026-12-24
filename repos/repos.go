@@ -947,7 +947,7 @@ func filterProps(properties svn.Props, names []string) svn.Props {
 	result := make(svn.Props)
 	for _, name := range names {
 		if value, ok := properties[name]; ok {
-			result[name] = append([]byte(nil), value...)
+			result[name] = bytes.Clone(value)
 		}
 	}
 	return result

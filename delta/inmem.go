@@ -1,6 +1,7 @@
 package delta
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -238,7 +239,7 @@ func changeNodeProp(node *TreeNode, name string, value []byte) {
 		delete(node.Props, name)
 		return
 	}
-	node.Props[name] = append([]byte(nil), value...)
+	node.Props[name] = bytes.Clone(value)
 }
 
 func cloneCopySource(source *CopySource) *CopySource {

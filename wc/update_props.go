@@ -330,7 +330,7 @@ func propertyEqual(left []byte, leftOK bool, right []byte, rightOK bool) bool {
 
 func setPropertyValue(properties svn.Props, name string, value []byte, present bool) {
 	if present {
-		properties[name] = append([]byte(nil), value...)
+		properties[name] = bytes.Clone(value)
 	} else {
 		delete(properties, name)
 	}

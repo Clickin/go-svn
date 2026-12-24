@@ -1,6 +1,7 @@
 package wc
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
@@ -231,7 +232,7 @@ func applyAddAutoProps(relpath string, patterns map[string]svn.Props, properties
 			continue
 		}
 		for name, value := range values {
-			properties[name] = append([]byte(nil), value...)
+			properties[name] = bytes.Clone(value)
 		}
 	}
 }
