@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -60,6 +61,43 @@ func StartDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 	return startDockerServers(t, repositoriesRoot, options, "")
 }
 
+func chmodDockerWritable(root string) error {
+	if err := os.Chmod(root, 0o777); err != nil { //nolint:gosec // Docker bind-mount fixture dir must be writable by container www-data
+		return fmt.Errorf("chmod Docker root %s: %w", root, err)
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return fmt.Errorf("open Docker root %s: %w", root, err)
+	}
+	defer func() { _ = r.Close() }()
+	err = fs.WalkDir(r.FS(), ".", func(rel string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if rel == "." {
+			return nil
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			return fmt.Errorf("stat %s: %w", rel, infoErr)
+		}
+		mode := info.Mode().Perm()
+		if entry.IsDir() {
+			mode |= 0o777
+		} else {
+			mode |= 0o666
+		}
+		if chmodErr := r.Chmod(rel, mode); chmodErr != nil {
+			return fmt.Errorf("chmod %s: %w", rel, chmodErr)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("walk Docker root %s: %w", root, err)
+	}
+	return nil
+}
+
 // StartAnonymousDockerServers is StartDockerServers with "Satisfy Any", so that mod_authz_svn can
 // allow requests without credentials.
 func StartAnonymousDockerServers(t testing.TB, repositoriesRoot string, options DockerOptions) *DockerServers {
@@ -72,6 +110,11 @@ func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 	docker := testutil.RequireTool(t, "docker", "GOSVN_DOCKER_BIN")
 	options.applyDefaults()
 	repositoriesRoot = absoluteDirectory(t, repositoriesRoot)
+	// Docker httpd runs as www-data (UID 33), which needs write access to
+	// bind-mounted repository temp dirs created by the host runner UID.
+	if err := chmodDockerWritable(repositoriesRoot); err != nil {
+		t.Fatalf("chmod Docker repositories root: %v", err)
+	}
 	composePath := dockerComposePath(t)
 
 	if output, err := exec.Command(docker, "info", "--format", "{{.ServerVersion}}").CombinedOutput(); err != nil { //nolint:gosec // Runs the docker client selected for the tests.

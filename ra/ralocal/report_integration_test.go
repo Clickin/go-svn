@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -22,6 +23,26 @@ import (
 	_ "github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+// normalizeSiblingDeletes sorts runs of consecutive DeleteEntry calls within
+// the same directory. SVN's delta.Editor treats sibling delete order as
+// unordered, and Apache svnserve 1.14 (Ubuntu) vs 1.15.0 differ in hash order.
+func normalizeSiblingDeletes(calls []string) []string {
+	out := slices.Clone(calls)
+	for i := 0; i < len(out); {
+		if !strings.HasPrefix(out[i], "delete ") {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(out) && strings.HasPrefix(out[j], "delete ") {
+			j++
+		}
+		slices.Sort(out[i:j])
+		i = j
+	}
+	return out
+}
 
 func TestReportsSvnserve(t *testing.T) {
 	admin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
@@ -156,7 +177,7 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string, pris
 			}
 			return e.calls
 		}
-		want, got := run(apache), run(local)
+		want, got := normalizeSiblingDeletes(run(apache)), normalizeSiblingDeletes(run(local))
 		if slices.Equal(want, got) {
 			return
 		}

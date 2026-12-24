@@ -246,6 +246,18 @@ func TestApacheDAV(t *testing.T) {
 							for _, label := range labels {
 								want := p.run(t, a.HTTPURL, anonymous, label)
 								got := p.run(t, g.URL+"/svn/", anonymous, label)
+								// gosvn-httpd intentionally adds CSP sandbox + nosniff on raw
+								// GET/HEAD responses (documented in docs/conformance.md).
+								if (p.method == "GET" || p.method == "HEAD") && got.status == http.StatusOK {
+									if got.headers.Get("Content-Security-Policy") != "sandbox" {
+										t.Errorf("Label=%q missing Content-Security-Policy: sandbox on Go response", label)
+									}
+									if got.headers.Get("X-Content-Type-Options") != "nosniff" {
+										t.Errorf("Label=%q missing X-Content-Type-Options: nosniff on Go response", label)
+									}
+									got.headers.Del("Content-Security-Policy")
+									got.headers.Del("X-Content-Type-Options")
+								}
 								if !reflect.DeepEqual(got, want) {
 									t.Errorf("Label=%q Apache: %+v\nGo: %+v", label, want, got)
 								}

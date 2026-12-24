@@ -31,6 +31,7 @@ type connection struct {
 	output               io.Writer
 	maxResponse, sent    int64
 	session              *ralocal.Session
+	repository           io.Closer
 	root                 string
 	cfg                  *server.RepoConfig
 	repo, user           string
@@ -247,6 +248,7 @@ func (c *connection) open(ctx context.Context, s *Server, url string, hooks []st
 		return c.reject(err)
 	}
 	c.session = session
+	c.repository = loc.Repository
 	return nil
 }
 

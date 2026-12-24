@@ -351,6 +351,9 @@ func (s *Server) runSession(ctx context.Context, c *connection, timed *timedConn
 	if c.session != nil {
 		defer func() { _ = c.session.Close() }()
 	}
+	if c.repository != nil {
+		defer func() { _ = c.repository.Close() }()
+	}
 	if err != nil {
 		return err
 	}
