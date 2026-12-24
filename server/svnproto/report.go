@@ -263,7 +263,8 @@ func (p *editPeer) readStatus() (err error) {
 	// This read runs outside ServeConn's recovery frame.
 	defer func() {
 		if r := recover(); r != nil {
-			p.c.logEvent(p.c.ctx, slog.LevelError, fmt.Sprintf("panic in edit peer status read: %v", r), int(svn.ErrRASvnConnectionClosed))
+			// Never log raw panic payloads, which could contain credentials or paths.
+			p.c.logEvent(p.c.ctx, slog.LevelError, "panic in edit peer status read", int(svn.ErrRASvnConnectionClosed))
 			err = svn.ErrRASvnConnectionClosed
 		}
 	}()

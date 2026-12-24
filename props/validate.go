@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"mime"
 	"net/url"
+	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
@@ -167,12 +168,45 @@ func Validate(name string, value []byte, kind svn.NodeKind) error {
 
 // IsBinaryMIMEType reports whether Subversion treats a valid MIME type as binary.
 func IsBinaryMIMEType(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	// Fast-path parameterless ASCII media types (e.g. "text/plain",
+	// "application/octet-stream") without allocating mime.ParseMediaType's map.
+	if strings.IndexByte(value, ';') < 0 && isSimpleMediaType(value) {
+		return isBinaryMediaTypeASCII(value)
+	}
 	mediaType, _, err := mime.ParseMediaType(value)
 	if err != nil {
 		return false
 	}
-	mediaType = strings.ToLower(mediaType)
-	return !strings.HasPrefix(mediaType, "text/") && mediaType != "image/x-xbitmap" && mediaType != "image/x-xpixmap"
+	return isBinaryMediaTypeASCII(mediaType)
+}
+
+func isSimpleMediaType(value string) bool {
+	slash := strings.IndexByte(value, '/')
+	if slash <= 0 || slash == len(value)-1 || strings.IndexByte(value[slash+1:], '/') >= 0 {
+		return false
+	}
+	return isMIMEToken(value[:slash]) && isMIMEToken(value[slash+1:])
+}
+
+func isMIMEToken(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || strings.IndexByte(`()<>@,;:\"/[]?=`, c) >= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isBinaryMediaTypeASCII(mediaType string) bool {
+	if len(mediaType) >= 5 && strings.EqualFold(mediaType[:5], "text/") {
+		return false
+	}
+	return !strings.EqualFold(mediaType, "image/x-xbitmap") && !strings.EqualFold(mediaType, "image/x-xpixmap")
 }
 
 // DetectMIMEType uses the filename extension, falling back to a check for binary control bytes.
@@ -259,37 +293,124 @@ func validateExternals(value string) error {
 }
 
 func validateExternal(line string) error {
-	fields := strings.Fields(line)
-	if len(fields) < 2 {
+	fields, err := splitPropExternalFields(line)
+	if err != nil || len(fields) < 2 {
 		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external %q", line))
 	}
-	for len(fields) > 0 && strings.HasPrefix(fields[0], "-r") {
-		if fields[0] == "-r" {
-			fields = fields[1:]
-			if len(fields) == 0 {
+	revIndex := -1
+	for index := range min(len(fields), 2) {
+		revStr, ok := strings.CutPrefix(fields[index], "-r")
+		if !ok {
+			continue
+		}
+		next := index + 1
+		if revStr == "" {
+			if next == len(fields) {
 				return svn.NewError(svn.ErrBadPropertyValue, "missing external revision")
 			}
+			revStr = fields[next]
+			next++
 		}
-		revision := strings.TrimPrefix(fields[0], "-r")
-		if _, err := strconv.ParseInt(revision, 10, 64); err != nil {
-			return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external revision %q", revision))
+		if _, revErr := svn.ParseRevision(revStr); revErr != nil {
+			return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external revision %q", revStr))
 		}
-		fields = fields[1:]
+		revIndex = index
+		fields = append(fields[:index], fields[next:]...)
+		break
 	}
 	if len(fields) != 2 {
 		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external %q", line))
 	}
-	return validateExternalURL(fields[1])
+	if strings.Contains(fields[0], "://") && strings.Contains(fields[1], "://") {
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external %q", line))
+	}
+	legacy := revIndex == 1 || !isExternalRemoteField(fields[0]) && isExternalRemoteField(fields[1])
+	remote, local := fields[0], fields[1]
+	if legacy {
+		local, remote = fields[0], fields[1]
+	}
+	if err := validateExternalLocalPath(local); err != nil {
+		return err
+	}
+	return validateExternalURL(remote)
+}
+
+func isExternalRemoteField(field string) bool {
+	if strings.Contains(field, "://") || strings.HasPrefix(field, "^/") || strings.HasPrefix(field, "../") || strings.HasPrefix(field, "//") || strings.HasPrefix(field, "/") {
+		return true
+	}
+	parsed, err := url.Parse(field)
+	return err == nil && parsed.Scheme != ""
+}
+
+func validateExternalLocalPath(local string) error {
+	if local == "" || strings.Contains(local, "://") || strings.HasPrefix(local, "/") || strings.HasPrefix(local, `\`) || strings.ContainsRune(local, '\\') {
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external target %q", local))
+	}
+	cleaned := path.Clean(local)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external target %q", local))
+	}
+	for part := range strings.SplitSeq(cleaned, "/") {
+		if part == "" || part == "." || part == ".." || part == ".svn" {
+			return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external target %q", local))
+		}
+	}
+	return nil
+}
+
+func splitPropExternalFields(line string) ([]string, error) {
+	var fields []string
+	var field strings.Builder
+	var quote rune
+	escaped := false
+	flush := func() {
+		if field.Len() != 0 {
+			fields = append(fields, field.String())
+			field.Reset()
+		}
+	}
+	for _, ch := range line {
+		switch {
+		case escaped:
+			field.WriteRune(ch)
+			escaped = false
+		case ch == '\\':
+			escaped = true
+		case quote != 0 && ch == quote:
+			quote = 0
+		case quote != 0:
+			field.WriteRune(ch)
+		case field.Len() == 0 && (ch == '\'' || ch == '"'):
+			quote = ch
+		case unicode.IsSpace(ch):
+			flush()
+		default:
+			field.WriteRune(ch)
+		}
+	}
+	if escaped || quote != 0 {
+		return nil, svn.NewError(svn.ErrBadPropertyValue, "unterminated quote or escape in external")
+	}
+	flush()
+	return fields, nil
 }
 
 func validateExternalURL(value string) error {
-	base, peg, _ := strings.Cut(value, "@")
-	if base != "" && peg != "" {
-		if _, err := strconv.ParseInt(peg, 10, 64); err != nil {
-			return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid peg revision %q", peg))
+	base := value
+	if at := strings.LastIndexByte(value, '@'); at > strings.LastIndexByte(value, '/') {
+		base = value[:at]
+		peg := value[at+1:]
+		if peg != "" {
+			if _, err := svn.ParseRevision(peg); err != nil {
+				return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid peg revision %q", peg))
+			}
 		}
 	}
-	if parsed, err := url.Parse(value); err != nil || parsed.Scheme != "" && parsed.Host == "" {
+	if base == "" {
+		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external URL %q", value))
+	}
+	if parsed, err := url.Parse(base); err != nil || parsed.Scheme != "" && parsed.Scheme != "file" && parsed.Host == "" {
 		return svn.NewError(svn.ErrBadPropertyValue, fmt.Sprintf("invalid external URL %q", value))
 	}
 	return nil

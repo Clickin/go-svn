@@ -17,6 +17,15 @@ import (
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
+const (
+	wcLegacyXMLFormat           = 4
+	wcMinNGDevFormat            = 12
+	wcBumpScriptFormat          = 19
+	wcMinSupportedUpgradeFormat = 29
+	wcFormat31                  = 31
+	maxUpgradeExternalDepth     = 32
+)
+
 func checkoutFormat(format int, store *bool) (int, error) {
 	if store != nil && !*store {
 		if format == 0 {
@@ -59,7 +68,7 @@ func entriesFormat(root string) (int, error) {
 	}
 	line, _, _ := strings.Cut(string(b[:n]), "\n")
 	if strings.HasPrefix(line, "<?xml") {
-		return 4, nil
+		return wcLegacyXMLFormat, nil
 	}
 	format, err := strconv.Atoi(strings.TrimSpace(line))
 	if err != nil {
@@ -69,7 +78,14 @@ func entriesFormat(root string) (int, error) {
 }
 
 // Upgrade migrates a working copy root; zero selects the default without downgrading.
-func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, notify func(string, bool)) (resultErr error) {
+func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, notify func(string, bool)) error {
+	return upgradeWithVisited(ctx, target, format, cb, notify, make(map[string]bool))
+}
+
+func upgradeWithVisited(ctx context.Context, target string, format int, cb *ra.Callbacks, notify func(string, bool), visited map[string]bool) (resultErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	root, err := filepath.Abs(target)
 	if err != nil {
 		return fmt.Errorf("resolve upgrade target %q: %w", target, err)
@@ -77,6 +93,12 @@ func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, n
 	if format != 0 && format != CurrentFormat && format != MaxFormat {
 		return svn.ErrWCUnsupportedFormat
 	}
+	if visited[root] || len(visited) >= maxUpgradeExternalDepth {
+		return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external upgrade %s", root))
+	}
+	visited[root] = true
+	defer delete(visited, root)
+
 	legacy, err := checkUpgradeRoot(root)
 	if err != nil {
 		return err
@@ -106,7 +128,10 @@ func Upgrade(ctx context.Context, target string, format int, cb *ra.Callbacks, n
 		return err
 	}
 	for _, ext := range externals {
-		if err = db.upgradeExternal(ctx, ext, legacy, format, cb, notify); err != nil {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = db.upgradeExternal(ctx, ext, legacy, format, cb, notify, visited); err != nil {
 			return err
 		}
 	}
@@ -139,7 +164,7 @@ func checkUpgradeRoot(root string) (bool, error) {
 	return true, nil
 }
 
-func (db *Database) upgradeExternal(ctx context.Context, ext External, legacy bool, format int, cb *ra.Callbacks, notify func(string, bool)) error {
+func (db *Database) upgradeExternal(ctx context.Context, ext External, legacy bool, format int, cb *ra.Callbacks, notify func(string, bool), visited map[string]bool) error {
 	if ext.Kind != svn.NodeDir {
 		return nil
 	}
@@ -154,7 +179,7 @@ func (db *Database) upgradeExternal(ctx context.Context, ext External, legacy bo
 	if err != nil {
 		return fmt.Errorf("stat external .svn %s: %w", dir, err)
 	}
-	if err = Upgrade(ctx, dir, format, cb, notify); err != nil {
+	if err = upgradeWithVisited(ctx, dir, format, cb, notify, visited); err != nil {
 		return err
 	}
 	if !legacy || strings.Contains(ext.DefinitionReposPath, "://") {
@@ -215,14 +240,14 @@ func upgradeRoot(ctx context.Context, target, root string, format int, notify fu
 }
 
 func upgradeFormat(target, root string, old, format int) (int, error) {
-	if old >= 12 && old < 29 {
+	if old >= wcMinNGDevFormat && old < wcMinSupportedUpgradeFormat {
 		step := "use a Subversion 1.7-1.9 client"
-		if old < 19 {
+		if old < wcBumpScriptFormat {
 			step = "use a format 18 client, then use 'tools/dev/wc-ng/bump-to-19.py'"
 		}
 		return 0, svn.NewError(svn.ErrWCUpgradeRequired, fmt.Sprintf("Working copy '%s' is an old development version (format %d); to upgrade it, %s, then use the current client", root, old, step))
 	}
-	if old < 29 || old > MaxFormat {
+	if old < wcMinSupportedUpgradeFormat || old > MaxFormat {
 		return 0, formatError(root, old)
 	}
 	if format == 0 {
@@ -245,7 +270,7 @@ func upgradeSchema(ctx context.Context, tx *sql.Tx, old, format int) error {
 	if pending {
 		return svn.ErrWCCleanupRequired
 	}
-	if old == 29 {
+	if old == wcMinSupportedUpgradeFormat {
 		if _, err := tx.ExecContext(ctx, upgrade30); err != nil {
 			return sqlError("upgrade schema to format 30", err)
 		}
@@ -253,7 +278,7 @@ func upgradeSchema(ctx context.Context, tx *sql.Tx, old, format int) error {
 			return err
 		}
 	}
-	if old < 31 {
+	if old < wcFormat31 {
 		if _, err := tx.ExecContext(ctx, upgrade31); err != nil {
 			return sqlError("upgrade schema to format 31", err)
 		}

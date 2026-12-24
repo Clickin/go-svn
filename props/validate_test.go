@@ -76,7 +76,7 @@ func TestDetectMIMEType(t *testing.T) {
 			t.Errorf("%q should be binary", value)
 		}
 	}
-	for _, value := range []string{"text/plain", "image/x-xbitmap", "image/x-xpixmap"} {
+	for _, value := range []string{"", "text/plain", "TEXT/PLAIN", "text/plain; charset=utf-8", "image/x-xbitmap", "IMAGE/X-XPIXMAP"} {
 		if IsBinaryMIMEType(value) {
 			t.Errorf("%q should be textual", value)
 		}
@@ -88,6 +88,10 @@ func TestComplexPropertyValidation(t *testing.T) {
 		{Mergeinfo, "/trunk:1-4,7*"},
 		{Externals, "-r 12 https://example.com/repo@14 vendor/repo"},
 		{Externals, "# comment\n-r12 vendor https://example.com/repo@14"},
+		{Externals, "^/library@HEAD vendor/dir@v2"},
+		{Externals, `"^/my lib" "vendor/my lib"`},
+		{Externals, "vendor/lib -r 5 https://user@example.com/repo@14"},
+		{Externals, "-r {2026-01-02} ^/lib vendor/lib"},
 		{AutoProps, "*.sh = svn:executable; ;"},
 		{AutoProps, "*.txt = svn:eol-style=native;svn:mime-type=text/plain"},
 		{Ignore, "*.o\nbuild"},
@@ -95,7 +99,7 @@ func TestComplexPropertyValidation(t *testing.T) {
 	for _, test := range valid {
 		kind := svn.NodeDir
 		if _, err := Canonicalize(test.name, []byte(test.value), kind); err != nil {
-			t.Errorf("%s: %v", test.name, err)
+			t.Errorf("%s (%q): %v", test.name, test.value, err)
 		}
 	}
 	invalid := []struct{ name, value string }{
@@ -105,6 +109,10 @@ func TestComplexPropertyValidation(t *testing.T) {
 		{Externals, "-r1 -r"},
 		{Externals, "vendor https://example.com/repo@bad"},
 		{Externals, "vendor https:/repo"},
+		{Externals, "https://example.com/repo ../escape"},
+		{Externals, "https://example.com/repo /abs/target"},
+		{Externals, "https://example.com/repo .svn/sub"},
+		{Externals, `"^/unterminated vendor/lib`},
 		{AutoProps, "*.txt"},
 		{AutoProps, "*.txt = ok; bad name=value"},
 		{AutoProps, "*.txt = svn:mime-type=not-a-mime"},

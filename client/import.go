@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/props"
@@ -52,8 +54,15 @@ func (client *Client) Import(ctx context.Context, source, repositoryURL, destina
 		return nil, fmt.Errorf("inspect import source: %w", err)
 	}
 	i := &importer{client: client, source: source, destination: destination, options: options, dir: stat.IsDir(), seen: map[string]bool{}}
+	var session ra.Session
 	if !options.NoAutoProps || !options.NoIgnore {
-		if err = i.readRules(ctx, repositoryURL); err != nil {
+		var openErr error
+		session, _, openErr = ra.Open(ctx, repositoryURL, client.Callbacks)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer func() { _ = session.Close() }()
+		if err = i.readRules(ctx, session); err != nil {
 			return nil, err
 		}
 	}
@@ -72,16 +81,11 @@ func (client *Client) Import(ctx context.Context, source, repositoryURL, destina
 	if len(i.actions) == 0 {
 		return &ra.CommitInfo{Revision: svn.InvalidRevnum}, nil
 	}
-	return client.Mucc(ctx, repositoryURL, i.actions, MuccOptions{RevisionProperties: options.RevisionProperties, BaseRevision: svn.InvalidRevnum})
+	return client.muccWithSession(ctx, session, repositoryURL, i.actions, MuccOptions{RevisionProperties: options.RevisionProperties, BaseRevision: svn.InvalidRevnum}, nil)
 }
 
 // import.c:966: read rules once at the nearest existing directory.
-func (i *importer) readRules(ctx context.Context, repositoryURL string) error {
-	session, _, err := ra.Open(ctx, repositoryURL, i.client.Callbacks)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = session.Close() }()
+func (i *importer) readRules(ctx context.Context, session ra.Session) error {
 	rev, err := session.LatestRevision(ctx)
 	if err != nil {
 		return err
@@ -267,7 +271,7 @@ func importFileActions(filename, destination, basename string, options ImportOpt
 
 // importProperties detects the properties of a file and applies the auto-props rules.
 func importProperties(filename, basename string, mode os.FileMode, options ImportOptions, sources [][]byte) (svn.Props, error) {
-	sample, err := readImportSample(filename)
+	detected, err := detectImportMIMEType(filename)
 	if err != nil {
 		return nil, err
 	}
@@ -276,7 +280,7 @@ func importProperties(filename, basename string, mode os.FileMode, options Impor
 	if mode&importOwnerExecBit != 0 {
 		properties[props.Executable] = []byte{}
 	}
-	if detected := props.DetectMIMEType("", sample); props.IsBinaryMIMEType(detected) {
+	if props.IsBinaryMIMEType(detected) {
 		properties[props.MIMEType] = []byte(detected)
 	}
 	if options.NoAutoProps {
@@ -298,25 +302,27 @@ func importProperties(filename, basename string, mode os.FileMode, options Impor
 func buildImportActions(destination string, properties svn.Props, put Action) []Action {
 	actions := make([]Action, 0, 1+len(properties))
 	actions = append(actions, put)
-	for propertyName, value := range properties {
-		actions = append(actions, Action{Kind: ActionSetProperty, Path: destination, PropertyName: propertyName, PropertyValue: value})
+	for _, propertyName := range slices.Sorted(maps.Keys(properties)) {
+		actions = append(actions, Action{Kind: ActionSetProperty, Path: destination, PropertyName: propertyName, PropertyValue: properties[propertyName]})
 	}
 	return actions
 }
 
-func readImportSample(filename string) ([]byte, error) {
+// detectImportMIMEType sniffs up to 8 KiB on the stack without allocating a
+// heap slice per imported file.
+func detectImportMIMEType(filename string) (string, error) {
 	const binarySniffBytes = 8192
 	f, err := os.Open(filename) //nolint:gosec // user-selected import source file
 	if err != nil {
-		return nil, fmt.Errorf("open import sample %s: %w", filename, err)
+		return "", fmt.Errorf("open import sample %s: %w", filename, err)
 	}
 	defer func() { _ = f.Close() }()
 	var buf [binarySniffBytes]byte
 	n, readErr := io.ReadFull(f, buf[:])
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return nil, fmt.Errorf("read import sample %s: %w", filename, readErr)
+		return "", fmt.Errorf("read import sample %s: %w", filename, readErr)
 	}
-	return append([]byte(nil), buf[:n]...), nil
+	return props.DetectMIMEType("", buf[:n]), nil
 }
 
 func validateImportEOL(filename, basename, style, keywordSpec string) error {

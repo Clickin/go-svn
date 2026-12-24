@@ -106,3 +106,26 @@ func TestUpgradeSentinels(t *testing.T) {
 		t.Fatalf("empty entries = %v, want direct io.EOF", err)
 	}
 }
+
+func TestUpgradeDetectsExternalCycle(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	db := createTestWorkingCopy(t)
+	root := db.RootPath()
+	childPath := filepath.Join(root, "ext")
+	childDB, err := Create(ctx, childPath, CreateOptions{RepositoryRoot: db.RepositoryRoot(), RepositoryUUID: db.RepositoryUUID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Close(t, childDB)
+	if err = db.recordUpdateExternals(ctx, "", "", []byte("^/ext ext")); err != nil {
+		t.Fatal(err)
+	}
+	testutil.Close(t, db)
+
+	// Pre-seeding visited with childPath simulates a cyclic EXTERNALS graph back to childPath.
+	visited := map[string]bool{childPath: true}
+	if err = upgradeWithVisited(ctx, root, 0, nil, nil, visited); !errors.Is(err, svn.ErrClientCycleDetected) {
+		t.Fatalf("cyclic external upgrade = %v, want ErrClientCycleDetected", err)
+	}
+}

@@ -109,9 +109,9 @@ func (database *Database) mergeFileExternal(ctx context.Context, editor *updateE
 	editor.options.SwitchURL = repositoryRoot + "/" + editor.repositoryBase
 	file.baseChecksum, file.baseRevision = modified.Checksum, modified.Revision
 	file.baseProps, file.workingProps = modified.BaseProperties, modified.WorkingProperties
-	theirs, err := os.ReadFile(database.pristinePath(sha1Checksum))
+	theirs, err := readBoundedWCMergeFile("read file external pristine", database.pristinePath(sha1Checksum))
 	if err != nil {
-		return "", fmt.Errorf("read file external pristine: %w", err)
+		return "", err
 	}
 	return file.mergeLocalChanges(ctx, theirs)
 }
@@ -170,7 +170,9 @@ func ParseExternals(value string) ([]ExternalDefinition, error) {
 
 func parseExternals(value, defining string) ([]ExternalDefinition, error) {
 	var definitions []ExternalDefinition
-	for lineNumber, rawLine := range strings.Split(value, "\n") {
+	lineNumber := 0
+	for rawLine := range strings.SplitSeq(value, "\n") {
+		lineNumber++
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
@@ -183,7 +185,7 @@ func parseExternals(value, defining string) ([]ExternalDefinition, error) {
 				}
 				return nil, svn.NewError(svn.ErrClientInvalidExternalsDescription, fmt.Sprintf("Error parsing svn:externals property on '%s': '%s'", defining, line))
 			}
-			return nil, fmt.Errorf("invalid svn:externals line %d: %w", lineNumber+1, err)
+			return nil, fmt.Errorf("invalid svn:externals line %d: %w", lineNumber, err)
 		}
 		definitions = append(definitions, definition)
 	}

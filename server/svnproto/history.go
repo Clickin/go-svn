@@ -135,6 +135,8 @@ func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
 	if err != nil {
 		return o, err
 	}
+	// serve.c:log_cmd maps limit > INT_MAX (including UnspecifiedNumber and
+	// legacy clients sending UINT32_MAX) to 0 (unlimited).
 	if limit <= math.MaxInt32 {
 		o.Limit = int(limit)
 	}

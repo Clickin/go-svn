@@ -219,6 +219,9 @@ func (c *connection) lockMany(ctx context.Context, params []rasvn.Item, unlock b
 		err = c.session.Lock(ctx, targets.revisions, comment, force, record)
 	}
 	for i, name := range targets.names {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		r, ok := results[name]
 		original := string(requests[i].List[0].String)
 		if !ok || r.missing(unlock) {

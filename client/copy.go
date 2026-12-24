@@ -67,7 +67,7 @@ func (client *Client) CopyToURL(ctx context.Context, root string, sources []stri
 			return nil, err
 		}
 	}
-	return client.mucc(ctx, root, c.actions, MuccOptions{RevisionProperties: opts.RevisionProperties, BaseRevision: head}, c.localPaths)
+	return client.muccWithSession(ctx, session, root, c.actions, MuccOptions{RevisionProperties: opts.RevisionProperties, BaseRevision: head}, c.localPaths)
 }
 
 func (c *urlCopy) addParents() {

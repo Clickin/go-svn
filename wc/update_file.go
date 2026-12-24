@@ -362,13 +362,35 @@ func verifyExpectedChecksum(expected *svn.Checksum, sha1Value, md5Value svn.Chec
 	return nil
 }
 
+const maxWCMergeFileBytes = 256 << 20
+
+func readBoundedWCMergeStream(op string, r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxWCMergeFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	if len(data) > maxWCMergeFileBytes {
+		return nil, svn.NewError(svn.ErrMalformedFile, "working copy merge input exceeds maximum size")
+	}
+	return data, nil
+}
+
+func readBoundedWCMergeFile(op, path string) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // caller-validated working copy or .svn/pristine path
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	defer func() { _ = f.Close() }()
+	return readBoundedWCMergeStream(op, f)
+}
+
 func (file *updateFile) maybeMergeIncoming(ctx context.Context, name string) (string, error) {
 	if !file.localModified || file.conflicted || (file.baseChecksum == nil && !file.adopted) {
 		return "", nil
 	}
-	incoming, err := os.ReadFile(name) //nolint:gosec // temp file created in .svn/tmp
+	incoming, err := readBoundedWCMergeFile("read incoming text", name)
 	if err != nil {
-		return "", fmt.Errorf("read incoming text: %w", err)
+		return "", err
 	}
 	return file.mergeLocalChanges(ctx, incoming)
 }
@@ -560,10 +582,10 @@ func (file *updateFile) readMergeInputs(ctx context.Context) ([]byte, []byte, er
 		if err != nil {
 			return nil, nil, err
 		}
-		base, err = io.ReadAll(baseReader)
+		base, err = readBoundedWCMergeStream("read pristine base", baseReader)
 		_ = baseReader.Close()
 		if err != nil {
-			return nil, nil, fmt.Errorf("read pristine base: %w", err)
+			return nil, nil, err
 		}
 	}
 	local := file.editor.localPath(file.path)
@@ -574,9 +596,9 @@ func (file *updateFile) readMergeInputs(ctx context.Context) ([]byte, []byte, er
 		}
 		return base, props.EncodeSpecial(target), nil
 	}
-	mine, err := os.ReadFile(local) //nolint:gosec // local WC path resolved from editor
+	mine, err := readBoundedWCMergeFile("read working file "+local, local)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read working file %s: %w", local, err)
+		return nil, nil, err
 	}
 	return base, mine, nil
 }

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -357,10 +356,10 @@ func (db *Database) prepareMovedText(ctx context.Context, target string, old, ba
 	if err != nil {
 		return "", false, err
 	}
-	incoming, err := io.ReadAll(reader)
+	incoming, err := readBoundedWCMergeStream(fmt.Sprintf("read incoming pristine for %q", target), reader)
 	_ = reader.Close()
 	if err != nil {
-		return "", false, fmt.Errorf("read incoming pristine for %q: %w", target, err)
+		return "", false, err
 	}
 	editor := db.movedUpdateEditor(target, old, base)
 	file := updateFile{editor: &editor, path: target, baseRevision: old.CopyFromRevision, baseChecksum: old.Checksum, props: base.BaseProperties, workingProps: old.WorkingProperties}

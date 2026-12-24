@@ -70,14 +70,23 @@ func (client *Client) Mucc(ctx context.Context, repositoryURL string, actions []
 }
 
 func (client *Client) mucc(ctx context.Context, repositoryURL string, actions []Action, options MuccOptions, localPaths map[string]string) (*ra.CommitInfo, error) {
+	return client.muccWithSession(ctx, nil, repositoryURL, actions, options, localPaths)
+}
+
+func (client *Client) muccWithSession(ctx context.Context, session ra.Session, repositoryURL string, actions []Action, options MuccOptions, localPaths map[string]string) (*ra.CommitInfo, error) {
 	if len(actions) == 0 {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "no repository actions")
 	}
-	session, err := client.openEditorSession(ctx, repositoryURL, actions[0].Path)
-	if err != nil {
-		return nil, err
+	if session == nil {
+		opened, openErr := client.openEditorSession(ctx, repositoryURL, actions[0].Path)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer func() { _ = opened.Close() }()
+		session = opened
+	} else if u := redirectedURL(session); u != "" {
+		return nil, svn.NewError(svn.ErrRASessionURLMismatch, fmt.Sprintf("Repository moved permanently to '%s'", u))
 	}
-	defer func() { _ = session.Close() }()
 	root, err := session.RepositoryRoot(ctx)
 	if err != nil {
 		return nil, err
