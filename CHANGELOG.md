@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-24
+
+### Added
+- Interactive line-oriented conflict resolver for `gosvn resolve` and multi-range `gosvn merge` (`p`, `df`, `e`, `m`, `r`, `mc`, `tc`, `mf`, `tf`, `base`, `s`, `q`, `?`), using stdlib `bufio` and existing `golang.org/x/term` with zero new dependencies.
+- Multi-URL `gosvn checkout URL... [PATH]` support with percent-decoded default directory names and `E125002` validation (`#244`).
+- Exported `client.ErrConflictsUnresolved` and optional `fs.DirEntry.ID` for zero-lookup unchanged-child skipping in `repos` directory diffs.
+- Official Apache Subversion `1.15.0` conformance workflow (`.github/workflows/conformance.yml`, **50 / 50 packages passing**), CLI differential parity suite (`TestCLIParityWithSVN`), reproducible `scripts/bench-vs-svn.py` (`small`/`medium`/`large` profiles across `file://`, `svn://`, and `http://`), and documented conformance/benchmark baselines with per-case scaling charts in `docs/conformance.md` and `docs/conformance-results.md`.
+
+### Changed
+- **Major pure-Go (`CGO_ENABLED=0`) performance overhaul — 45 / 45 benchmark sweep vs. native C Apache `svn 1.15.0` across 500, 5,000, and 20,000 files (`file://`, `svn://`, `http://`):**
+  - Fixed `O(N²)` recursive CTE join in `wc/update_editor.go` (`CROSS JOIN` + `t.kind='dir'`), added a flat full-WC `bumpRevisionsFullWC` fast path and `collectExternals` short-circuit, batched `RunWorkQueue`/`Revert`/legacy `entriesUpgrade`/`vacuumPristines` in SQLite `SAVEPOINT` transactions, cached checkout SQLite statements, and enabled `PRAGMA cache_size=-16384` + `PRAGMA mmap_size=67108864` on `wc.db` and `rep-cache.db` (`BenchmarkCheckout10kFiles`: `73.3 s` → **`1.90 s`**, **38.6× faster**).
+  - Parallelized `file-install`, `file-commit`, `Status` `Lstat`/`ReadDir`, `update` missing-file crawl, and commit pristine writes via shared lock-free `wc/parallel.go` (`runParallel`), added copy-on-write working file clones (`clonefile(2)` on macOS APFS, `FICLONE` on Linux Btrfs/XFS), direct `O_CREATE|O_EXCL` + `Fstat` installs, inline `<= 64 KiB` delta/pristine staging, and lean 8-column pure-BASE `tryPureBaseStatus`.
+  - Replaced sequential `GetDir`/`GetFile` walks in `client.Export` with a single `DoUpdate`-driven `exportEditor` + bounded async writer pool, consolidated `server/dav` `REPORT` FSFS lookups via `ralocal.UpdateMetaReader`, and streamed `<S:txdelta>` in `radav` (5k `http:// export`: `8,973 ms` → **`447 ms`**, **20× faster**).
+  - Exposed FSFS `DirEntry.ID` so `repos` `deltaDirs` skips unchanged children in memory without opening both nodes (20k `update`: `668 ms` → **`352 ms`**), added refcounted POSIX `revFileCache` + cached `txn` index handles + prepared `rep-cache.db` lookups in `fs/fsfs`, buffered `gosvn` stdout (32 KiB), and switched `ra/ralocal` `GetFileRevs` staging from temp files to `spillbuf.Buffer`.
+- Extracted `Cleanup` and `vacuumPristines` from `wc/workqueue.go` into `wc/cleanup.go`, streamed `O(1)`-memory SHA-1 in `verifyCommittedFile`, and removed struct-stored `ctx` from `svnsync.operation`.
+
+### Fixed
+- **Subversion 1.15.0 merge, conflict & CLI parity (`#236`–`#249`):** drove all subtree merge ranges in a single editor drive (`#241`), fixed binary/tree conflict data loss under `--accept=theirs-conflict`/`mine-conflict`/`theirs-full`/`mine-full` (`#240`, `#246`), aligned `--accept=working`, file text/EOL/property merging, executable-bit sync on merge-added files, automatic vs. reintegrate detection, `status` deleted-subtree collapsing (`#245`), CLI option/usage/error-message parity (`#242`, `#243`), HTTP `List` absolute paths/depths (`#247`), and eliminated false tree conflicts on unchanged locally deleted/obstructed directories (`#249`).
+- **Empty property preservation repo-wide (`#248` + follow-up):** replaced `append([]byte(nil), value...)` with `bytes.Clone(value)` across `radav`, `rasvn`, `ra/ralocal`, `ra/inmem`, `client`, `repos`, `fs/fsfs`, `wc`, `delta`, and `svn/skel` (`ProplistToProps` / `propertyDiff`) so empty property values (`[]byte{}`) are never silently turned into `nil` deletions.
+- **Security, panic safety & resource lifecycle:** hardened `wc/workqueue.go` skel validation (`len(arguments)`, `.IsAtom()`, `maxWorkItemDepth`), `workPath` error propagation, and `resolveWorkPath` containment (including `installPropertyReject`); bounded inline `<S:txdelta>` (256 MiB), legacy `.svn/entries` (64 MiB), `gosvn` `-F -` stdin (64 MiB), and `gosvn-httpd` config/password reads (16 MiB); guarded nil pointers/slices across `client/patch.go`, `client/merge_driver.go`, `wc/update_file.go`, `delta/svndiff_read.go`, `internal/flightlru`, `server/authz`, and `repos`; fixed `server/svnproto` repository close on disconnect (`TestSoak` FD leak), Windows `revFileCache` handle retention, format-32 optional pristine staging, and resolved CodeQL alert `#35` (**0 open alerts**).
+
 ## [0.2.2] - 2026-12-23
 
 ### Added
