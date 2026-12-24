@@ -208,7 +208,7 @@ func (o *options) serve(handler http.Handler) error {
 	defer stop()
 	go func() {
 		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 		defer cancel()
 		_ = s.Shutdown(shutdownCtx)
 	}()
