@@ -475,13 +475,20 @@ func (database *Database) copyOptionalPristine(ctx context.Context, dst *Databas
 		return err
 	}
 	defer func() { _ = source.Close() }()
-	file, err := os.CreateTemp(filepath.Join(dst.wcRoot, ".svn", "tmp"), "pristine-")
+	file, err := os.CreateTemp(filepath.Join(dst.wcRoot, adminDirName, adminTmpDirName), "pristine-")
 	if err != nil {
 		return fmt.Errorf("stage copied pristine: %w", err)
 	}
-	defer func() { _ = os.Remove(file.Name()) }()
+	installed := false
+	defer func() {
+		if !installed {
+			_ = os.Remove(file.Name())
+		}
+	}()
 	sha1Hash, md5Hash := sha1.New(), md5.New()
-	size, copyErr := io.Copy(io.MultiWriter(file, sha1Hash, md5Hash), source)
+	bufPtr := acquireCopyBuf()
+	size, copyErr := io.CopyBuffer(io.MultiWriter(file, sha1Hash, md5Hash), source, *bufPtr)
+	releaseCopyBuf(bufPtr)
 	closeErr := file.Close()
 	if copyErr != nil {
 		return copyErr
@@ -492,7 +499,11 @@ func (database *Database) copyOptionalPristine(ctx context.Context, dst *Databas
 	if !sum.Equal(svn.Checksum{Kind: svn.ChecksumSHA1, Digest: sha1Hash.Sum(nil)}) {
 		return svn.ErrChecksumMismatch
 	}
-	return dst.installPristine(ctx, file.Name(), sum, svn.Checksum{Kind: svn.ChecksumMD5, Digest: md5Hash.Sum(nil)}, size)
+	if err := dst.installPristineOn(ctx, dst.sql, file.Name(), sum, svn.Checksum{Kind: svn.ChecksumMD5, Digest: md5Hash.Sum(nil)}, size, true); err != nil {
+		return err
+	}
+	installed = true
+	return nil
 }
 
 // Copy copies a versioned path with history and local changes.
@@ -741,7 +752,10 @@ func (database *Database) openCopyDestination(ctx context.Context, destinationPa
 
 func (op *copyMetadata) syncDestination(ctx context.Context, dstAbs string, partial error) error {
 	for rel, node := range op.origins {
-		if node.kind != "file" || node.presence != "normal" || !strings.Contains(node.properties, props.NeedsLock) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if node.kind != svn.NodeFile.String() || node.presence != string(PresenceNormal) || !strings.Contains(node.properties, props.NeedsLock) {
 			continue
 		}
 		if err := op.dst.syncFileFlags(ctx, rel); err != nil {

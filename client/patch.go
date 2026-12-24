@@ -34,7 +34,7 @@ type patchRun struct {
 
 // Patch applies a unified or Git diff to a working copy directory. Rejected
 // hunks are reported through Notify and saved alongside the target.
-func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, options PatchOptions) error {
+func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, options PatchOptions) (resultErr error) {
 	if options.Strip < 0 {
 		return svn.NewError(svn.ErrIncorrectParams, "strip count must be positive")
 	}
@@ -50,7 +50,11 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	if err != nil {
 		return err
 	}
-	defer func() { _ = db.Close() }()
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil && resultErr == nil {
+			resultErr = closeErr
+		}
+	}()
 	r := patchRun{options, db, root, map[string]bool{}, map[string]bool{}}
 	for _, p := range patches {
 		if err := ctx.Err(); err != nil {
@@ -434,7 +438,9 @@ func (r *patchRun) readTargetSource(t *patchTarget) error {
 		Path: t.info.RepositoryPath, Revision: t.info.ChangedRevision, RootURL: t.info.RepositoryRoot, URL: t.info.URL,
 	})
 	if len(t.keywords) > 0 && len(t.patch.hunks[""]) > 0 {
-		contractPatchKeywords(t)
+		if err := contractPatchKeywords(t); err != nil {
+			return err
+		}
 	}
 	t.result = t.source
 	return nil
@@ -461,20 +467,28 @@ func readPatchFileSource(path string, exists, dir, link, gitLink bool) (string, 
 	return string(data), nil
 }
 
-func contractPatchKeywords(t *patchTarget) {
-	contract := func(s string) string {
+func contractPatchKeywords(t *patchTarget) error {
+	contract := func(s string) (string, error) {
 		var b strings.Builder
-		_ = props.Translate(strings.NewReader(s), &b, "", t.keywords, false, true)
-		return b.String()
+		if err := props.Translate(strings.NewReader(s), &b, "", t.keywords, false, true); err != nil {
+			return "", fmt.Errorf("contract patch keywords: %w", err)
+		}
+		return b.String(), nil
 	}
-	t.source = contract(t.source)
+	var err error
+	if t.source, err = contract(t.source); err != nil {
+		return err
+	}
 	for _, h := range t.patch.hunks[""] {
 		for _, view := range [][]string{h.old, h.new} {
 			for i, s := range view {
-				view[i] = contract(s)
+				if view[i], err = contract(s); err != nil {
+					return err
+				}
 			}
 		}
 	}
+	return nil
 }
 
 func (r *patchRun) computePatchResult(t *patchTarget) (bool, error) {
@@ -498,6 +512,9 @@ func (r *patchRun) computePatchResult(t *patchTarget) (bool, error) {
 }
 
 func applyBinaryPatch(t *patchTarget) bool {
+	if len(t.patch.binary) < 2 {
+		return false
+	}
 	result, err := t.patch.binary[0].apply(t.source)
 	old, revErr := t.patch.binary[1].apply(result)
 	if err == nil && revErr == nil && old == t.source {
@@ -818,6 +835,9 @@ func (r *patchRun) parents(ctx context.Context, path string) error {
 	}
 	slices.Reverse(dirs)
 	for _, d := range dirs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !r.DryRun {
 			if err := r.db.Mkdir(ctx, d, false); err != nil {
 				return err
@@ -831,7 +851,10 @@ func (r *patchRun) parents(ctx context.Context, path string) error {
 
 func (r *patchRun) missingParentDirs(ctx context.Context, path string) ([]string, error) {
 	var dirs []string
-	for d := filepath.Dir(path); d != r.root && !r.added[d]; d = filepath.Dir(d) {
+	for d := filepath.Dir(path); d != r.root && !r.added[d]; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		_, statErr := os.Lstat(d)
 		if statErr == nil {
 			if _, infoErr := r.db.Info(ctx, d); infoErr != nil {
@@ -848,13 +871,21 @@ func (r *patchRun) missingParentDirs(ctx context.Context, path string) ([]string
 			return nil, e
 		}
 		dirs = append(dirs, d)
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+		d = parent
 	}
 	return dirs, nil
 }
 
 func (r *patchRun) prune(ctx context.Context, path string) error {
 	r.deleted[path] = true
-	for d := filepath.Dir(path); d != r.root; d = filepath.Dir(d) {
+	for d := filepath.Dir(path); d != r.root; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		empty, err := r.isPrunableDir(ctx, d)
 		if err != nil || !empty {
 			return err
@@ -866,6 +897,11 @@ func (r *patchRun) prune(ctx context.Context, path string) error {
 		}
 		r.deleted[d] = true
 		r.status(d, 'D', ' ')
+		parent := filepath.Dir(d)
+		if parent == d {
+			break
+		}
+		d = parent
 	}
 	return nil
 }

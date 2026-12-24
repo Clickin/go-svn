@@ -24,15 +24,17 @@ import (
 )
 
 const (
-	contentSkel            = "application/vnd.svn-skel"
-	headerSVNTxnName       = "SVN-Txn-Name"
-	headerSVNVTxnName      = "SVN-VTxn-Name"
-	headerSVNOptions       = "X-SVN-Options"
-	headerSVNVersionName   = "X-SVN-Version-Name"
-	headerSVNBaseMD5       = "X-SVN-Base-Fulltext-MD5"
-	headerSVNResultMD5     = "X-SVN-Result-Fulltext-MD5"
-	txnPropClientCompat    = "svn:txn-client-compat-version"
-	txnClientCompatVersion = "1.14.5"
+	contentSkel          = "application/vnd.svn-skel"
+	headerSVNTxnName     = "SVN-Txn-Name"
+	headerSVNVTxnName    = "SVN-VTxn-Name"
+	headerSVNOptions     = "X-SVN-Options"
+	headerSVNVersionName = "X-SVN-Version-Name"
+	headerSVNBaseMD5     = "X-SVN-Base-Fulltext-MD5"
+	headerSVNResultMD5   = "X-SVN-Result-Fulltext-MD5"
+	txnPropClientCompat  = "svn:txn-client-compat-version"
+	// Advertise 1.15.0 compatibility (our Apache SVN conformance target) for
+	// pre-commit hook svn:txn-client-compat-version checks.
+	txnClientCompatVersion = "1.15.0"
 	txnPropUserAgent       = "svn:txn-user-agent"
 )
 
