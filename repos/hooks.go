@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,6 +56,7 @@ type hookOutput struct {
 
 const (
 	maxHookOutputBytes     = 16 << 20
+	maxHooksEnvBytes       = 1 << 20
 	hookExecFailedExitCode = 255
 	postHookTimeout        = 5 * time.Minute
 )
@@ -166,7 +168,12 @@ func hookFailure(name string, code int, stderr string) error {
 }
 
 func (repository *Repository) hookEnvironment(hookName string) ([]string, error) {
-	// A nil Cmd.Env inherits the parent environment, as APR does on Windows.
+	// Match APR + libsvn_repos/hooks.c: when hooks-env is absent or has no
+	// matching section entries, nil Cmd.Env on Windows inherits the parent
+	// environment (whereas Unix passes an empty environment). When hooks-env
+	// supplies entries, both OSes pass only those explicit variables to isolate
+	// hooks from parent vars (Go's os/exec still preserves SYSTEMROOT on Windows,
+	// and hookCommand resolves COMSPEC in the parent process).
 	var environment []string
 	if runtime.GOOS != "windows" {
 		environment = []string{}
@@ -187,6 +194,10 @@ func (repository *Repository) hookEnvironment(hookName string) ([]string, error)
 	if err != nil {
 		return nil, err
 	}
+	if len(values) == 0 {
+		return environment, nil
+	}
+	environment = make([]string, 0, len(values))
 	for name, value := range values {
 		environment = append(environment, name+"="+value)
 	}
@@ -196,8 +207,12 @@ func (repository *Repository) hookEnvironment(hookName string) ([]string, error)
 func readHookEnvironment(file *os.File, hookName string) (map[string]string, error) {
 	sections := map[string]map[string]string{"default": {}, hookName: {}}
 	section := ""
-	scanner := bufio.NewScanner(file)
+	limited := &io.LimitedReader{R: file, N: maxHooksEnvBytes + 1}
+	scanner := bufio.NewScanner(limited)
 	for scanner.Scan() {
+		if limited.N <= 0 {
+			return nil, svn.NewError(svn.ErrMalformedFile, "hooks-env file exceeds maximum size")
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue

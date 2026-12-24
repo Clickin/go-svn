@@ -33,6 +33,11 @@ func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
 		if err != nil {
 			return err
 		}
+		// Ensure verifyPack covers rev and strictly advances; checking end-first < count
+		// before first+count guarantees rev cannot stall or overflow svn.Revnum.
+		if count <= 0 || first > rev || rev-first >= count {
+			return svn.ErrFSCorrupt
+		}
 		if end-first < count {
 			return nil
 		}

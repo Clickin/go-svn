@@ -20,6 +20,7 @@ import (
 
 const (
 	protocolVersion = 2
+	defaultSVNPort  = "3690"
 	// maxClientResponseBytes caps a single decoded svn:// server wire item.
 	// It accommodates MaxStringLength (64 MiB) plus list/property framing while
 	// preventing an unbounded peer reply from exhausting client memory.
@@ -50,7 +51,7 @@ type handshakeInfo struct {
 func svnEndpoint(parsed *url.URL) (string, string) {
 	port := strings.TrimLeft(parsed.Port(), "0")
 	if port == "" {
-		port = "3690"
+		port = defaultSVNPort
 	}
 	host := parsed.Hostname()
 	return net.JoinHostPort(host, port), "<svn://" + host + ":" + port + "> "
@@ -111,7 +112,7 @@ func (conn *connection) handshake(ctx context.Context, rawURL string) (_ *handsh
 		Word("edit-pipeline"), Word("svndiff1"), Word("accepts-svndiff2"), Word("absent-entries"),
 		Word("depth"), Word("mergeinfo"), Word("log-revprops"),
 	)
-	response := List(Number(protocolVersion), capabilities, String([]byte(rawURL)), String([]byte("go-svn/0")), List())
+	response := List(Number(protocolVersion), capabilities, String([]byte(rawURL)), String([]byte(txnUserAgent)), List())
 	if err = conn.write(response); err != nil {
 		return nil, err
 	}

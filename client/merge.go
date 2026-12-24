@@ -2,7 +2,6 @@ package client
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -1357,18 +1356,24 @@ func textModified(info *wc.Info, mine []byte) (bool, error) {
 	return !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)), nil
 }
 
-// libsvn_wc/merge.c:detranslate_wc_file. A style set by the merge replaces that of the file.
+// libsvn_wc/merge.c:detranslate_wc_file. A style or MIME type set or deleted
+// by the merge overrides that of the working file.
 func mergeEOLStyle(info *wc.Info, before, after diffNode) (string, bool, bool) {
-	incoming := func(name string) string {
-		if value := after.properties[name]; !bytes.Equal(value, before.properties[name]) {
-			return string(value)
+	incoming := func(name string) (string, bool) {
+		afterVal, afterOK := after.properties[name]
+		beforeVal, beforeOK := before.properties[name]
+		if afterOK != beforeOK || !bytes.Equal(afterVal, beforeVal) {
+			return string(afterVal), true
 		}
-		return ""
+		return "", false
 	}
-	mime := cmp.Or(incoming(props.MIMEType), string(info.WorkingProperties[props.MIMEType]))
+	mime := string(info.WorkingProperties[props.MIMEType])
+	if incMime, changed := incoming(props.MIMEType); changed {
+		mime = incMime
+	}
 	binary := props.IsBinaryMIMEType(mime)
-	if style := incoming(props.EOLStyle); style != "" {
-		return style, true, binary
+	if style, changed := incoming(props.EOLStyle); changed {
+		return style, style != "", binary
 	}
 	return string(info.WorkingProperties[props.EOLStyle]), false, binary
 }

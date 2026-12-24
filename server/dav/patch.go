@@ -113,7 +113,10 @@ func (u *propertyUpdate) changes() ([]propChange, error) {
 
 func (x element) change(set bool) (propChange, error) {
 	c := propChange{name: davxml.PropertyName(x.XMLName), cas: x.Old != nil}
-	if c.name == "" {
+	// Reject both empty/unsafe property names and smuggled __svn_colon__ names
+	// (e.g. <C:svn__svn_colon__1bad> -> "svn:1bad") whose WireName local part
+	// ("1bad") would emit invalid <S:1bad/> XML in 207 Multi-Status responses.
+	if !safePropTag(c.name) || !safePropTag(davxml.WireName(c.name).Local) {
 		return c, svn.ErrIncorrectParams
 	}
 	var e error
@@ -151,16 +154,24 @@ func (q *request) rejectChange(c propChange) string {
 	return "Could not execute PROPPATCH."
 }
 
+// writePropTag emits the property tag inside a 207 Multi-Status PROPPATCH
+// response. A rejected custom tag such as <C:svn:1bad> decodes to "svn:1bad",
+// whose stripped local part "1bad" is not a valid XML Name start after "S:",
+// so fall back to "C:<name>" whenever WireName's local part fails safePropTag.
 func writePropTag(tags *strings.Builder, name string) {
 	wire := davxml.WireName(name)
-	prefix := byte('C')
+	prefix, local := byte('C'), wire.Local
 	if wire.Space == davxml.SVNProp {
-		prefix = 'S'
+		if safePropTag(wire.Local) {
+			prefix = 'S'
+		} else {
+			local = name
+		}
 	}
 	tags.WriteByte('<')
 	tags.WriteByte(prefix)
 	tags.WriteByte(':')
-	tags.WriteString(wire.Local)
+	tags.WriteString(local)
 	tags.WriteString("/>")
 }
 

@@ -19,7 +19,12 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const maxTunnelStderrBytes = 8 << 10
+const (
+	maxTunnelStderrBytes = 8 << 10
+	minTCPPort           = 1
+	maxTCPPort           = 65535
+	tunnelCloseTimeout   = time.Second
+)
 
 var (
 	errEmptyTunnelEnvVar = errors.New("empty tunnel environment variable")
@@ -56,7 +61,7 @@ func parseTunnelPort(rawPort string) (int, error) {
 		return 0, nil
 	}
 	port, err := strconv.Atoi(rawPort)
-	if err != nil || port < 1 || port > 65535 {
+	if err != nil || port < minTCPPort || port > maxTCPPort {
 		return 0, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid tunnel port %q", rawPort))
 	}
 	return port, nil
@@ -96,9 +101,9 @@ func openTunnelProcessWithCommand(ctx context.Context, tunnelName, commandLine s
 	if commandLine == "" {
 		return nil, svn.NewError(svn.ErrRACannotCreateTunnel, fmt.Sprintf("undefined tunnel scheme %q", tunnelName))
 	}
-	arguments, err := splitCommand(commandLine)
+	arguments, err := cmdsplit.Split(commandLine)
 	if err != nil {
-		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "", err)
+		return nil, svn.Wrap(svn.ErrRACannotCreateTunnel, "", fmt.Errorf("split command: %w", err))
 	}
 	if len(arguments) == 0 {
 		return nil, svn.NewError(svn.ErrRACannotCreateTunnel, "empty tunnel command")
@@ -109,7 +114,7 @@ func openTunnelProcessWithCommand(ctx context.Context, tunnelName, commandLine s
 	}
 	arguments = append(arguments, host, "svnserve", "-t")
 	command := exec.Command(arguments[0], arguments[1:]...) //nolint:gosec // user-configured [tunnels] or SVN_SSH command
-	command.WaitDelay = time.Second
+	command.WaitDelay = tunnelCloseTimeout
 	stdin, err := command.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("open tunnel stdin: %w", err)
@@ -168,14 +173,6 @@ func resolveTunnelCommand(commandLine string) (string, error) {
 	return fallback, nil
 }
 
-func splitCommand(command string) ([]string, error) {
-	parts, err := cmdsplit.Split(command)
-	if err != nil {
-		return nil, fmt.Errorf("split command: %w", err)
-	}
-	return parts, nil
-}
-
 type cappedBuffer struct {
 	mu    sync.Mutex
 	buf   bytes.Buffer
@@ -218,7 +215,7 @@ func (stream *processStream) Close() error {
 			}()
 			done <- stream.command.Wait()
 		}()
-		timer := time.NewTimer(time.Second)
+		timer := time.NewTimer(tunnelCloseTimeout)
 		defer timer.Stop()
 		select {
 		case stream.err = <-done:

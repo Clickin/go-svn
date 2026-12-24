@@ -173,9 +173,13 @@ func (filesystem *FS) updateLockParents(nodePath, childDigest string, add bool) 
 	}
 }
 
-// maxLockFileBytes caps lock and parent-index file reads so corrupt files
-// cannot exhaust memory.
-const maxLockFileBytes int64 = 16 << 20
+const (
+	// maxLockFileBytes caps lock and parent-index file reads so corrupt files
+	// cannot exhaust memory.
+	maxLockFileBytes   int64 = 16 << 20
+	lockShardDirPerm         = 0o755
+	lockShardPrefixLen       = 3
+)
 
 func updateLockIndex(name, childDigest string, add bool) error {
 	values := make(svn.Props)
@@ -214,7 +218,7 @@ func updateLockIndex(name, childDigest string, add bool) error {
 }
 
 func writeLockFile(name string, values svn.Props) error {
-	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil { //nolint:gosec // FSFS lock shards use repository directory permissions subject to umask.
+	if err := os.MkdirAll(filepath.Dir(name), lockShardDirPerm); err != nil {
 		return fmt.Errorf("create lock shard: %w", err)
 	}
 	return writeHashAtomic(name, values)
@@ -233,7 +237,11 @@ func lockDigest(nodePath string) string {
 }
 
 func (filesystem *FS) lockPath(digest string) string {
-	return filepath.Join(filesystem.path, "db", "locks", digest[:3], digest)
+	prefix := digest
+	if len(prefix) > lockShardPrefixLen {
+		prefix = prefix[:lockShardPrefixLen]
+	}
+	return filepath.Join(filesystem.path, "db", "locks", prefix, digest)
 }
 
 // GetLocks lists active locks at and below nodePath within the requested depth.

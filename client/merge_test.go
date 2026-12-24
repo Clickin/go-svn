@@ -1371,3 +1371,57 @@ func TestMergeRecordsTreeConflictForIncomingDelete(t *testing.T) {
 		t.Fatalf("local contents = %q, error = %v", contents, err)
 	}
 }
+
+func TestMergeDeletesEOLStyleAndBinaryMIMEType(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	// r1: file has both CRLF eol-style and binary mime-type on source and target.
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "src"},
+		{Kind: client.ActionMkdir, Path: "dst"},
+		{Kind: client.ActionPut, Path: "src/f.txt", Content: []byte("a\nb\nc\n")},
+		{Kind: client.ActionSetProperty, Path: "src/f.txt", PropertyName: props.EOLStyle, PropertyValue: []byte("CRLF")},
+		{Kind: client.ActionSetProperty, Path: "src/f.txt", PropertyName: props.MIMEType, PropertyValue: []byte("application/octet-stream")},
+		{Kind: client.ActionPut, Path: "dst/f.txt", Content: []byte("a\nb\nc\n")},
+		{Kind: client.ActionSetProperty, Path: "dst/f.txt", PropertyName: props.EOLStyle, PropertyValue: []byte("CRLF")},
+		{Kind: client.ActionSetProperty, Path: "dst/f.txt", PropertyName: props.MIMEType, PropertyValue: []byte("application/octet-stream")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{props.Log: []byte("r1")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// r2: src removes binary mime-type and CRLF eol-style (nil PropertyValue) and updates line 3.
+	_, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionPut, Path: "src/f.txt", Content: []byte("a\nb\nc-src\n")},
+		{Kind: client.ActionSetProperty, Path: "src/f.txt", PropertyName: props.EOLStyle},
+		{Kind: client.ActionSetProperty, Path: "src/f.txt", PropertyName: props.MIMEType},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{props.Log: []byte("r2")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	working := filepath.Join(t.TempDir(), "wc")
+	if _, err = instance.Checkout(ctx, rootURL+"/dst", working, 2, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(working, "f.txt")
+	// Local edit on line 1 (with LF); 3-way text merge succeeds only when the deleted
+	// binary mime-type and deleted CRLF eol-style override WorkingProperties.
+	if err = os.WriteFile(file, []byte("a-local\nb\nc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err = instance.Merge(ctx, rootURL+"/src", working, client.MergeOptions{
+		Depth:  svn.DepthInfinity,
+		Ranges: []svn.RevisionRange{{Start: svn.Revision{Kind: svn.RevisionNumber, Number: 1}, End: svn.Revision{Kind: svn.RevisionNumber, Number: 2}}},
+	}); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	got, err := os.ReadFile(file) //nolint:gosec // the test names the file
+	if err != nil || string(got) != "a-local\nb\nc-src\n" {
+		t.Fatalf("merged content = %q, err = %v; want LF 3-way merge without CRLF translation", got, err)
+	}
+}

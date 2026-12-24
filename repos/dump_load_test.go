@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -158,5 +159,51 @@ func TestDumpLoadsWithSVNAdmin(t *testing.T) {
 			t.Fatalf("svnadmin load (deltas=%t): %v\n%s\ndump:\n%s", useDeltas, err, output, dump.Bytes())
 		}
 		verifyRepository(t, svnadmin, targetPath)
+	}
+}
+
+func TestLoadPreservesEmptyProperties(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	target, err := Create(ctx, filepath.Join(t.TempDir(), "empty-props"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, target)
+
+	const r0Props = "K 8\nsvn:date\nV 27\n2020-01-01T00:00:00.000000Z\nK 12\ncustom:empty\nV 0\n\nPROPS-END\n"
+	const r1Props = "K 7\nsvn:log\nV 4\ntest\nPROPS-END\n"
+	const nodeProps = "K 10\nnode:empty\nV 0\n\nPROPS-END\n"
+	const nodeText = "hello\n"
+	stream := fmt.Sprintf(
+		"SVN-fs-dump-format-version: 2\n\n"+
+			"Revision-number: 0\nProp-content-length: %d\nContent-length: %d\n\n%s\n"+
+			"Revision-number: 1\nProp-content-length: %d\nContent-length: %d\n\n%s\n"+
+			"Node-path: f.txt\nNode-kind: file\nNode-action: add\nProp-content-length: %d\nText-content-length: %d\nContent-length: %d\n\n%s%s\n",
+		len(r0Props), len(r0Props), r0Props,
+		len(r1Props), len(r1Props), r1Props,
+		len(nodeProps), len(nodeText), len(nodeProps)+len(nodeText), nodeProps, nodeText,
+	)
+
+	if err = target.Load(ctx, strings.NewReader(stream), LoadOptions{}); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	revProps, err := target.RevisionProps(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if val, ok := revProps["custom:empty"]; !ok || val == nil || len(val) != 0 {
+		t.Fatalf("r0 custom:empty = %v (present=%t), want empty []byte{}", val, ok)
+	}
+	root, _, err := target.Root(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotNodeProps, err := root.NodeProps(ctx, "/f.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if val, ok := gotNodeProps["node:empty"]; !ok || val == nil || len(val) != 0 {
+		t.Fatalf("f.txt node:empty = %v (present=%t), want empty []byte{}", val, ok)
 	}
 }

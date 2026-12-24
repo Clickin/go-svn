@@ -76,11 +76,12 @@ func (q *request) fulltext(a resource) *io.PipeReader {
 		var err error
 		defer func() {
 			if recovered := recover(); recovered != nil {
+				// Never log raw panic values or request payloads/credentials (matches recoverPanic).
 				logger := q.logger
 				if logger == nil {
 					logger = slog.Default()
 				}
-				logger.Error("dav: stream panic", "panic", recovered)
+				logger.Error("dav: stream panic")
 				err = errDAVStreamPanic
 			}
 			_ = w.CloseWithError(err)
@@ -134,6 +135,17 @@ const indexDTD = `<!DOCTYPE svn [
 ]>
 `
 
+func isDirOrSymlinkDir(path string, entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return true
+	}
+	if entry.Type()&os.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
 // mod_dav_svn/repos.c:2231-2252,3718-3771. Check each child as a GET.
 func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 	user := ""
@@ -171,11 +183,15 @@ func (h *Handler) parentIndex(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil {
 			return
 		}
-		dir := filepath.Join(h.ParentPath, d.Name())
-		if info, e := os.Stat(dir); e != nil || !info.IsDir() || diskRulesFailed || !h.parentEntryAllowed(ctx, dir, d.Name(), user, diskRules) {
+		name := d.Name()
+		if !filepath.IsLocal(name) || name == "." || !validRepoSegment.MatchString(name) {
 			continue
 		}
-		fmt.Fprintf(w, "  <li><a href=\"%s/\">%s/</a></li>\n", escape(uri(d.Name())), escape(d.Name()))
+		dir := filepath.Join(h.ParentPath, name)
+		if !isDirOrSymlinkDir(dir, d) || diskRulesFailed || !h.parentEntryAllowed(ctx, dir, name, user, diskRules) {
+			continue
+		}
+		fmt.Fprintf(w, "  <li><a href=\"%s/\">%s/</a></li>\n", escape(uri(name)), escape(name))
 	}
 	fmt.Fprint(w, " </ul>\n</body></html>")
 }

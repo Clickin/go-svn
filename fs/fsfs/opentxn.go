@@ -18,10 +18,39 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
+const (
+	maxTxnSmallFileBytes  int64 = 64 << 10
+	maxTxnNodeFileBytes   int64 = 16 << 20
+	maxTxnChangesBytes    int64 = 256 << 20
+	maxTxnIndexBytes      int64 = 256 << 20
+	maxTxnTreeDepth             = 4096
+	protoFirstDynamicItem       = 3
+	protoL2PEntrySize           = 16
+	protoP2LEntrySize           = 48
+	protoLegacyP2LSize          = 44
+	protoLegacySizeDelta        = protoP2LEntrySize - protoLegacyP2LSize
+	protoP2LChecksumBack        = 24
+	protoP2LItemBack            = 8
+	protoP2LSizeOffset          = 8
+	protoP2LKindOffset          = 16
+	protoL2PItemOffset          = 8
+)
+
 var (
 	txnName = regexp.MustCompile(`^[0-9]+-[0-9a-z]+$`)
 	txnPart = regexp.MustCompile(`^(_[0-9a-z]+|[0-9a-z]+(-[0-9]+)?)$`)
 )
+
+func readTxnFile(op, filePath string, limit int64) ([]byte, error) {
+	data, err := readBoundedFile(filePath, limit)
+	if err != nil {
+		if errors.Is(err, svn.ErrFSCorrupt) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	return data, nil
+}
 
 // OpenTxn resumes a transaction from its FSFS files, not from a process cache.
 // libsvn_fs_fs/transaction.c:4065-4104,1295-1315; tree.c:538-557.
@@ -91,9 +120,9 @@ func (t *Transaction) load(ctx context.Context) error {
 		return err
 	}
 	// transaction.c:1354-1422 reserves node and copy IDs independently.
-	data, err := os.ReadFile(t.path("next-ids"))
+	data, err := readTxnFile("read next transaction IDs", t.path("next-ids"), maxTxnSmallFileBytes)
 	if err != nil {
-		return fmt.Errorf("read next transaction IDs: %w", err)
+		return err
 	}
 	ids := strings.Fields(strings.TrimSuffix(string(data), "\x00"))
 	if len(ids) != 2 {
@@ -109,15 +138,16 @@ func (t *Transaction) load(ctx context.Context) error {
 		return err
 	}
 	t.root = &TxnRoot{transaction: t}
-	data, err = os.ReadFile(t.path("changes"))
+	data, err = readTxnFile("read transaction changes", t.path("changes"), maxTxnChangesBytes)
 	if err != nil {
-		return fmt.Errorf("read transaction changes: %w", err)
+		return err
 	}
 	t.changeSize = int64(len(data))
 	if _, err = readChanges(data, t.root); err != nil {
 		return err
 	}
-	t.root.node, err = t.restoreNode(ctx, base, "/", "/", root)
+	seen := make(map[ID]bool)
+	t.root.node, err = t.restoreNode(ctx, base, "/", "/", root, seen, 0)
 	return err
 }
 
@@ -133,9 +163,9 @@ func parseNodeID(value, txn string) (ID, error) {
 }
 
 func (t *Transaction) readMutable(id ID) (NodeRevision, error) {
-	data, err := os.ReadFile(t.path("node." + id.Node + "." + id.Copy))
+	data, err := readTxnFile("read mutable node revision", t.path("node."+id.Node+"."+id.Copy), maxTxnNodeFileBytes)
 	if err != nil {
-		return NodeRevision{}, fmt.Errorf("read mutable node revision: %w", err)
+		return NodeRevision{}, err
 	}
 	n, err := readNodeRevision(data, t.name)
 	if err == nil && n.ID != id {
@@ -146,13 +176,16 @@ func (t *Transaction) readMutable(id ID) (NodeRevision, error) {
 
 // Rebuild only the mutable subtree. Immutable descendants retain the source
 // root and path so edits below a copy read the right predecessor.
-func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest string, r NodeRevision) (*txnNode, error) {
+// Tracking seen mutable node IDs and depth prevents stack overflow on corrupt
+// cyclic .children graphs (mutable FSFS node-revs are strictly tree-shaped).
+func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest string, r NodeRevision, seen map[ID]bool, depth int) (*txnNode, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if r.CreatedPath != dest {
+	if depth > maxTxnTreeDepth || seen[r.ID] || r.CreatedPath != dest {
 		return nil, svn.ErrFSCorrupt
 	}
+	seen[r.ID] = true
 	if r.CopyFromRev.IsValid() {
 		v, err := t.filesystem.revisionRoot(ctx, r.CopyFromRev)
 		if err != nil {
@@ -180,7 +213,7 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 	case n.kind == svn.NodeFile:
 		err = t.restoreFileText(n, r.Text)
 	case r.Text != nil && !r.Text.Revision.IsValid():
-		err = t.restoreChildren(ctx, n)
+		err = t.restoreChildren(ctx, n, seen, depth+1)
 	}
 	if err != nil {
 		return nil, err
@@ -200,7 +233,7 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 	n.copyFromRev, n.copyFromPath = r.CopyFromRev, r.CopyFromPath
 	if strings.HasPrefix(r.ID.Copy, "_") {
 		id, err := strconv.ParseInt(r.ID.Copy[1:], 36, 64)
-		if err != nil {
+		if err != nil || id < 0 || id == math.MaxInt64 {
 			return svn.ErrFSCorrupt
 		}
 		// Older Go transactions shared the node and copy sequence.
@@ -208,7 +241,7 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 	}
 	if r.Predecessor == nil {
 		id, err := strconv.ParseInt(strings.TrimPrefix(r.ID.Node, "_"), 36, 64)
-		if !strings.HasPrefix(r.ID.Node, "_") || err != nil || id >= t.nextNode {
+		if !strings.HasPrefix(r.ID.Node, "_") || err != nil || id < 0 || id >= t.nextNode {
 			return svn.NewError(svn.ErrFSCorrupt, svn.ErrFSCorrupt.DefaultMessage()+": invalid new node ID "+r.ID.Node)
 		}
 		n.newNode = true
@@ -246,12 +279,14 @@ func (t *Transaction) restoreFileText(n *txnNode, rep *Representation) error {
 	}
 	n.offset = rep.Item
 	if t.filesystem.format.Addressing == AddressingLogical {
-		if rep.Item < 3 || rep.Item-3 >= int64(len(t.entries)) {
+		if rep.Item < protoFirstDynamicItem || rep.Item-protoFirstDynamicItem >= int64(len(t.entries)) {
 			return svn.ErrFSCorrupt
 		}
-		n.offset = t.entries[rep.Item-3].offset
+		n.offset = t.entries[rep.Item-protoFirstDynamicItem].offset
 	}
-	if n.offset >= t.protoSize || rep.Length > t.protoSize-n.offset {
+	// Guard negative offset/length before subtracting from protoSize so physical
+	// addressing with corrupt negative rep.Item cannot wrap int64 subtraction.
+	if n.offset < 0 || rep.Length < 0 || n.offset >= t.protoSize || rep.Length > t.protoSize-n.offset {
 		return svn.ErrFSCorrupt
 	}
 	if rep.SHA1 != "" && t.filesystem.config.EnableRepSharing {
@@ -263,7 +298,7 @@ func (t *Transaction) restoreFileText(n *txnNode, rep *Representation) error {
 	return nil
 }
 
-func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode) error {
+func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode, seen map[ID]bool, depth int) error {
 	entries, err := t.readChildren(n)
 	if err != nil {
 		return err
@@ -274,7 +309,7 @@ func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode) error {
 		if name == "" || name == "." || name == ".." || strings.Contains(name, "/") {
 			return svn.ErrFSCorrupt
 		}
-		child, err := t.restoreChild(ctx, n, name, entry)
+		child, err := t.restoreChild(ctx, n, name, entry, seen, depth)
 		if err != nil {
 			return err
 		}
@@ -286,7 +321,7 @@ func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode) error {
 	return nil
 }
 
-func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name string, entry directoryEntry) (*txnNode, error) {
+func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name string, entry directoryEntry, seen map[ID]bool, depth int) (*txnNode, error) {
 	if entry.id.Revision.IsValid() {
 		return parent.immutableChild(name, entry), nil
 	}
@@ -294,7 +329,7 @@ func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name st
 	if err != nil {
 		return nil, err
 	}
-	return t.restoreNode(ctx, parent.base, path.Join(parent.basePath, name), path.Join(parent.createdPath, name), rev)
+	return t.restoreNode(ctx, parent.base, path.Join(parent.basePath, name), path.Join(parent.createdPath, name), rev, seen, depth)
 }
 
 func (t *Transaction) readChildren(n *txnNode) (map[string]directoryEntry, error) {
@@ -328,23 +363,23 @@ func (t *Transaction) loadIndexes() error {
 	if t.filesystem.format.Addressing == AddressingPhysical {
 		return nil
 	}
-	p, err := os.ReadFile(t.path("index.p2l"))
+	p, err := readTxnFile("read physical-to-logical transaction index", t.path("index.p2l"), maxTxnIndexBytes)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("read physical-to-logical transaction index: %w", err)
+		return err
 	}
 	if len(p) == 0 {
 		t.protoSize = 0
 		return nil
 	}
-	l, err := os.ReadFile(t.path("index.l2p"))
+	l, err := readTxnFile("read logical-to-physical transaction index", t.path("index.l2p"), maxTxnIndexBytes)
 	if err != nil {
-		return fmt.Errorf("read logical-to-physical transaction index: %w", err)
+		return err
 	}
 	next, err := readNumber(t.path("itemidx"))
 	if err != nil {
 		return err
 	}
-	if len(l)%16 != 0 || next != 3+int64(len(l)/16) {
+	if len(l)%protoL2PEntrySize != 0 || next != protoFirstDynamicItem+int64(len(l)/protoL2PEntrySize) {
 		return svn.ErrFSCorrupt
 	}
 	return t.decodeProtoIndexes(p, l)
@@ -352,20 +387,28 @@ func (t *Transaction) loadIndexes() error {
 
 func (t *Transaction) decodeProtoIndexes(p, l []byte) error {
 	// Earlier Go writers used a 32-bit type and checksum plus 12 padding bytes.
-	legacyBytes := len(l)/16*48 - len(p)
-	if legacyBytes < 0 || legacyBytes%4 != 0 || legacyBytes/4 > len(l)/16 {
+	// Compute in int64 so entryCount * 48 cannot overflow on 32-bit platforms.
+	entrySliceCap := len(l) / protoL2PEntrySize
+	entryCount := int64(entrySliceCap)
+	legacyBytes := entryCount*protoP2LEntrySize - int64(len(p))
+	if legacyBytes < 0 || legacyBytes%protoLegacySizeDelta != 0 || legacyBytes/protoLegacySizeDelta > entryCount {
 		return svn.ErrFSCorrupt
 	}
+	legacyEntries := int(legacyBytes / protoLegacySizeDelta)
+	t.entries = make([]p2lEntry, 0, entrySliceCap)
 	u := binary.LittleEndian.Uint64
 	var end int64
 	for len(p) > 0 {
-		width := 48
-		if len(t.entries) < legacyBytes/4 {
-			width = 44
+		width := protoP2LEntrySize
+		if len(t.entries) < legacyEntries {
+			width = protoLegacyP2LSize
 		}
-		item := int64(len(t.entries)) + 3
-		checksum := binary.LittleEndian.Uint32(p[width-24:])
-		rawSize := u(p[8:])
+		if len(p) < width || len(l) < protoL2PEntrySize {
+			return svn.ErrFSCorrupt
+		}
+		item := int64(len(t.entries)) + protoFirstDynamicItem
+		checksum := binary.LittleEndian.Uint32(p[width-protoP2LChecksumBack:])
+		rawSize := u(p[protoP2LSizeOffset:])
 		if rawSize == 0 || rawSize > math.MaxInt64 {
 			return svn.ErrFSCorrupt
 		}
@@ -373,14 +416,17 @@ func (t *Transaction) decodeProtoIndexes(p, l []byte) error {
 		if size > t.protoSize-end {
 			return svn.ErrFSIndexInconsistent
 		}
-		if u(p) != uint64(end) || binary.LittleEndian.Uint32(p[16:]) != p2lFileRepresentation ||
-			u(p[width-8:]) != uint64(item) || u(l) != uint64(end+1) || u(l[8:]) != uint64(item) {
+		if u(p) != uint64(end) || binary.LittleEndian.Uint32(p[protoP2LKindOffset:]) != p2lFileRepresentation ||
+			u(p[width-protoP2LItemBack:]) != uint64(item) || u(l) != uint64(end+1) || u(l[protoL2PItemOffset:]) != uint64(item) {
 			return svn.ErrFSCorrupt
 		}
 		t.entries = append(t.entries, p2lEntry{offset: end, size: size, kind: p2lFileRepresentation, checksum: checksum, item: item})
 		end += size
 		p = p[width:]
-		l = l[16:]
+		l = l[protoL2PEntrySize:]
+	}
+	if len(l) != 0 {
+		return svn.ErrFSCorrupt
 	}
 	t.protoSize = end
 	return nil

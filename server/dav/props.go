@@ -54,12 +54,14 @@ const maxDAVPropXMLBytes = 1_000_000
 func (q *request) decodeProperties(v any) error {
 	body, err := io.ReadAll(io.LimitReader(q.r.Body, maxDAVPropXMLBytes+1))
 	if err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			// writeError maps *http.MaxBytesError to 413 Request Entity Too Large.
+			return err
+		}
 		return svn.ErrIncorrectParams
 	}
 	if len(body) > maxDAVPropXMLBytes {
-		q.w.WriteHeader(http.StatusRequestEntityTooLarge)
-		q.started = true
-		return nil
+		return httpError(http.StatusRequestEntityTooLarge)
 	}
 
 	return decodeXML(davxml.PropertyDecoder(body), v)
@@ -73,9 +75,6 @@ func (q *request) propfind() error {
 	var f find
 	if e := q.decodeProperties(&f); e != nil && !errors.Is(e, io.EOF) {
 		return e
-	}
-	if q.started {
-		return nil
 	}
 	if f.Prop != nil {
 		for i := range f.Prop.Items {
@@ -649,7 +648,7 @@ func (pc *propCollector) writeMissingProps(b *bytes.Buffer) {
 	spaces := make(map[string]int)
 	for _, el := range pc.f.Prop.Items {
 		n := el.XMLName
-		if pc.seen[n] {
+		if pc.seen[n] || !safePropTag(n.Local) {
 			continue
 		}
 		if n.Space == "" {

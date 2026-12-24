@@ -237,7 +237,9 @@ func reconcileLoadedProps(ctx context.Context, current, desired svn.Props, apply
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if bytes.Equal(current[name], value) {
+		// Check map presence explicitly: bytes.Equal(nil, []byte{}) is true, which
+		// would otherwise silently drop newly added 0-byte properties on load.
+		if cur, exists := current[name]; exists && bytes.Equal(cur, value) {
 			continue
 		}
 		if err := apply(name, value); err != nil {

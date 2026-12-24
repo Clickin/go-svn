@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -323,6 +324,51 @@ func TestOpenTxnPhysical(t *testing.T) {
 	if got.String() != "new" {
 		t.Fatal(got.String())
 	}
+}
+
+func TestOpenTxnCorruptBoundsAndCycle(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("negative physical rep offset", func(t *testing.T) {
+		t.Parallel()
+		repo := filepath.Join(t.TempDir(), "repo")
+		f, err := Create(ctx, repo, CreateOptions{Format: 6})
+		txnOK(t, err)
+		defer func() { _ = f.Close() }()
+		tx, err := f.BeginTxn(ctx, 0)
+		txnOK(t, err)
+		r, err := tx.Root(ctx)
+		txnOK(t, err)
+		txnOK(t, r.MakeFile(ctx, "/a"))
+		txnOK(t, r.ApplyText(ctx, "/a", strings.NewReader("payload")))
+		raw := tx.(*Transaction)
+		nodeFile := raw.path("node._0.0")
+		data := testutil.ReadFile(t, nodeFile)
+		// Replace "text: -1 0 " with MinInt64 so protoSize - n.offset would overflow without a < 0 guard.
+		corrupt := strings.Replace(string(data), "text: -1 0 ", "text: -1 -9223372036854775808 ", 1)
+		txnOK(t, os.WriteFile(nodeFile, []byte(corrupt), 0o600))
+		if _, err = f.OpenTxn(ctx, tx.Name()); !errors.Is(err, svn.ErrFSCorrupt) {
+			t.Fatalf("negative offset OpenTxn = %v, want ErrFSCorrupt", err)
+		}
+	})
+
+	t.Run("cyclic mutable directory children", func(t *testing.T) {
+		t.Parallel()
+		f := concurrentRepo(t)
+		tx, err := f.BeginTxn(ctx, 0)
+		txnOK(t, err)
+		r, err := tx.Root(ctx)
+		txnOK(t, err)
+		txnOK(t, r.MakeDir(ctx, "/sub"))
+		raw := tx.(*Transaction)
+		// Point /sub's children hash back at the mutable root node ID 0.0.t<txn>.
+		cycleChildren := "K 4\nloop\nV " + strconv.Itoa(len("dir 0.0.t"+tx.Name())) + "\ndir 0.0.t" + tx.Name() + "\nEND\n"
+		txnOK(t, os.WriteFile(raw.path("node._0.0.children"), []byte(cycleChildren), 0o600))
+		if _, err = f.OpenTxn(ctx, tx.Name()); !errors.Is(err, svn.ErrFSCorrupt) {
+			t.Fatalf("cyclic children OpenTxn = %v, want ErrFSCorrupt", err)
+		}
+	})
 }
 
 func TestOpenTxnApache(t *testing.T) {

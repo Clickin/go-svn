@@ -127,6 +127,14 @@ func TestHookEnvironmentScanError(t *testing.T) {
 	if got, err := repo.hookEnvironment("pre-commit"); got != nil || !errors.Is(err, bufio.ErrTooLong) {
 		t.Fatalf("oversized line: got %q, %v; want no environment and a scanner error", got, err)
 	}
+
+	oversizedFile := "[default]\n" + strings.Repeat("KEY=value\n", maxHooksEnvBytes/10+16)
+	if err := os.WriteFile(path, []byte(oversizedFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := repo.hookEnvironment("pre-commit"); got != nil || !errors.Is(err, svn.ErrMalformedFile) {
+		t.Fatalf("oversized file: got %q, %v; want ErrMalformedFile", got, err)
+	}
 }
 
 func commitHookFile(repository *Repository, callback func(*ra.CommitInfo) error) error {

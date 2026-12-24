@@ -198,7 +198,24 @@ func (q *request) validateReportArgs(name string, x *report) error {
 	return nil
 }
 
+func isSupportedHistoryReport(name string) bool {
+	switch name {
+	case "dated-rev-report", "get-deleted-rev-report", "get-locations", "get-location-segments",
+		"mergeinfo-report", "inherited-props-report", "get-locks-report", "log-report",
+		"list-report", "file-revs-report":
+		return true
+	default:
+		return false
+	}
+}
+
 func (q *request) writeHistoryReport(b *bufio.Writer, name string, x *report) error {
+	// Validate the report tag before Reparent or writing the XML envelope: an
+	// unknown element name larger than b's 32 KiB buffer would otherwise flush
+	// 200 OK + arbitrary tag bytes before q.history returns ErrUnsupportedFeature.
+	if !isSupportedHistoryReport(name) {
+		return svn.ErrUnsupportedFeature
+	}
 	if q.name != "" {
 		if err := q.Reparent(q.ctx, q.URL()+"/"+uri(q.name)); err != nil {
 			return fmt.Errorf("reparent report session: %w", err)

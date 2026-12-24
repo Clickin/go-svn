@@ -111,7 +111,7 @@ func (b *Baton) defaults(d *DiskProvider, kind Kind, realm, name string) (*Crede
 		c.MaySave = supplied
 		return c, name
 	}
-	hasCachedPassword := name == cached && string(p["passtype"]) == "simple" && p["password"] != nil
+	hasCachedPassword := name == cached && string(p["passtype"]) == authSimplePassType && p["password"] != nil
 	switch {
 	case b.DefaultPassword != nil:
 		c.Password = *b.DefaultPassword

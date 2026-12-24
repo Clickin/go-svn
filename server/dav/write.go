@@ -3,6 +3,7 @@ package dav
 import (
 	"context"
 	"crypto/md5"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ const (
 	maxSweepEntries       = 512
 	maxTrackedSweepDirs   = 256
 	maxActivityFileBytes  = 4 << 10
+	activitiesDirPerm     = 0o750
 )
 
 type activitySweepGate struct {
@@ -78,13 +80,14 @@ func (q *request) allowed(p string, need authz.Access) bool {
 
 // activity.c:50-68,188-222; repos.c:2364-2370. The alias must work across processes.
 func (q *request) activity(id string) string {
-	return filepath.Join(q.repository.Path(), "dav", "activities.d", fmt.Sprintf("%x", md5.Sum([]byte(id))))
+	sum := md5.Sum([]byte(id))
+	return filepath.Join(q.repository.Path(), "dav", "activities.d", hex.EncodeToString(sum[:]))
 }
 
 func (q *request) storeActivity(id, name string) error {
 	file := q.activity(id)
 	dir := filepath.Dir(file)
-	if e := os.MkdirAll(dir, 0o750); e != nil {
+	if e := os.MkdirAll(dir, activitiesDirPerm); e != nil {
 		return fmt.Errorf("create activities directory: %w", e)
 	}
 	maybeSweepActivities(q.ctx, q.repository, dir, time.Now())

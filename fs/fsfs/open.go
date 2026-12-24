@@ -308,6 +308,8 @@ func (filesystem *FS) currentUUID() string {
 	return filesystem.uuid
 }
 
+const uuidFilePerm = 0o666
+
 // SetUUID replaces the repository UUID without changing its instance ID.
 func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 	if err := ctx.Err(); err != nil {
@@ -321,7 +323,7 @@ func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
 		if filesystem.instanceID != "" {
 			data += filesystem.instanceID + "\n"
 		}
-		if err := writeFileAtomic(filepath.Join(filesystem.path, "db", "uuid"), []byte(data), 0o666); err != nil {
+		if err := writeFileAtomic(filepath.Join(filesystem.path, "db", "uuid"), []byte(data), uuidFilePerm); err != nil {
 			return err
 		}
 		filesystem.uuidMu.Lock()

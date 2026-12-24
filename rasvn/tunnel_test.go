@@ -8,10 +8,12 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/otuschhoff/go-svn/internal/cmdsplit"
 )
 
 func TestSplitTunnelCommand(t *testing.T) {
-	got, err := splitCommand(`ssh -i "key with spaces" 'host alias' escaped\ value`)
+	got, err := cmdsplit.Split(`ssh -i "key with spaces" 'host alias' escaped\ value`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -19,7 +21,7 @@ func TestSplitTunnelCommand(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("arguments = %#v, want %#v", got, want)
 	}
-	if _, err := splitCommand(`ssh "unterminated`); err == nil {
+	if _, err := cmdsplit.Split(`ssh "unterminated`); err == nil {
 		t.Fatal("expected unterminated quote error")
 	}
 }
