@@ -910,7 +910,10 @@ func (m *mergeDriver) movedReason(ctx context.Context, local, reason string) (st
 	if reason != "deleted" && reason != "added" {
 		return reason, nil
 	}
-	for ; ; local = filepath.Dir(local) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		info, err := m.db.InfoIncludingConflicts(ctx, local)
 		switch {
 		case errors.Is(err, svn.ErrWCPathNotFound):
@@ -924,6 +927,11 @@ func (m *mergeDriver) movedReason(ctx context.Context, local, reason string) (st
 		case info.Schedule == wc.ScheduleNormal && !info.Copied || info.Path == m.db.RootPath():
 			return reason, nil
 		}
+		parent := filepath.Dir(local)
+		if parent == local {
+			return reason, nil
+		}
+		local = parent
 	}
 }
 

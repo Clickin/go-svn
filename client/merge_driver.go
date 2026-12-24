@@ -42,7 +42,8 @@ type mergeDriver struct {
 	touched                  map[string]bool
 	single, sameRepository   bool
 	lastHeader               string
-	wholeFile                map[string]bool // binary conflicts that the accept option cannot resolve by hunks
+	wholeFile                map[string]bool                // binary conflicts that the accept option cannot resolve by hunks
+	ownHistory               map[string]mergeinfo.Mergeinfo // cached branchHistory per anchor/switched path
 }
 
 type mergeSourceVersion wc.ConflictVersion
@@ -393,7 +394,10 @@ func (m *mergeDriver) buildMergePath(ctx context.Context, c *Client, s *wc.Statu
 func (m *mergeDriver) naturalHistory(ctx context.Context, c *Client, localPath string, info *wc.Info, name string, lookup bool, p *mergePath) (mergeinfo.Rangelist, error) {
 	if name != "." && !p.switched {
 		// merge.c:inherit_implicit_mergeinfo_from_parent.
-		return m.nearestPath(path.Dir(name)).implicit, nil
+		if parent := m.nearestPath(path.Dir(name)); parent != nil {
+			return parent.implicit, nil
+		}
+		return nil, nil
 	}
 	lo := min(m.start, m.end)
 	if info.Revision <= lo && !lookup || info.Schedule != wc.ScheduleNormal || info.Copied {
@@ -694,6 +698,9 @@ func (m *mergeDriver) checkFutureHistory(ctx context.Context, plan *mergeDrivePl
 		return nil
 	}
 	for _, name := range plan.names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if len(m.paths[name].remaining) > 0 {
 			continue
 		}
@@ -846,6 +853,9 @@ func (m *mergeDriver) runDrivePlan(ctx context.Context, c *Client, a, b *resolve
 		start, end = m.nextInterval()
 	}
 	for start.IsValid() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !plan.sourceStart.IsValid() {
 			plan.sourceStart = start
 		}
@@ -925,7 +935,11 @@ func (m *mergeDriver) reportedPaths(left, right svn.Revnum) []reportedPath {
 			continue
 		}
 		first, _, ok := p.next(reverse)
-		parentFirst, _, parentOK := m.reportedParent(name).next(reverse)
+		var parentFirst svn.Revnum
+		var parentOK bool
+		if parent := m.reportedParent(name); parent != nil {
+			parentFirst, _, parentOK = parent.next(reverse)
+		}
 		later := ok && (reverse && first < m.end || !reverse && first > m.end)
 		if later || ok == parentOK && first == parentFirst {
 			continue
@@ -933,12 +947,15 @@ func (m *mergeDriver) reportedPaths(left, right svn.Revnum) []reportedPath {
 		paths = append(paths, reportedPath{name, m.reportedStart(p, left, right)})
 	}
 	slices.SortFunc(paths, func(a, b reportedPath) int {
-		return slices.Compare(strings.Split(a.name, "/"), strings.Split(b.name, "/"))
+		return compareSlashPath(a.name, b.name)
 	})
 	return paths
 }
 
 func (m *mergeDriver) reportedStart(p *mergePath, left, right svn.Revnum) svn.Revnum {
+	if p == nil {
+		return right
+	}
 	reverse := m.start > m.end
 	first, _, ok := p.next(reverse)
 	switch {
@@ -1155,36 +1172,46 @@ func (m *mergeDriver) recordAddedChildren(ctx context.Context) error {
 		return nil
 	}
 	for _, name := range slices.Sorted(maps.Keys(m.added)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if m.paths[name] != nil || m.deleted[name] || m.blocked[name] != "" {
 			continue
 		}
-		local := mergeLocalPath(m.root, name)
-		parent, err := m.db.Info(ctx, filepath.Dir(local))
-		if err != nil {
+		if err := m.recordOneAddedChild(ctx, name, start); err != nil {
 			return err
 		}
-		if !bytes.Contains(parent.WorkingProperties[props.Mergeinfo], []byte("*")) {
-			continue
-		}
-		info, err := m.db.Info(ctx, local)
-		if err != nil {
-			return err
-		}
-		key := path.Join(m.source, name)
-		history, err := nameHistory(ctx, m.base, key, start, m.end)
-		if err != nil {
-			return err
-		}
-		history = mergeinfo.IntersectRangelists(history, mergeinfo.Rangelist{{Start: start, End: m.end, Inheritable: true}}, false)
-		for i := range history {
-			history[i].Inheritable = info.Kind == svn.NodeFile || m.options.Depth != svn.DepthInfinity && m.options.Depth != svn.DepthImmediates
-		}
-		value := mergeinfo.String(mergeinfo.Mergeinfo{key: history})
-		if err = m.db.SetProperty(ctx, local, props.Mergeinfo, []byte(value), false); err != nil {
-			return err
-		}
-		m.options.Notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: local, PropertyState: 'U'})
 	}
+	return nil
+}
+
+func (m *mergeDriver) recordOneAddedChild(ctx context.Context, name string, start svn.Revnum) error {
+	local := mergeLocalPath(m.root, name)
+	parent, err := m.db.Info(ctx, filepath.Dir(local))
+	if err != nil {
+		return err
+	}
+	if !bytes.Contains(parent.WorkingProperties[props.Mergeinfo], []byte("*")) {
+		return nil
+	}
+	info, err := m.db.Info(ctx, local)
+	if err != nil {
+		return err
+	}
+	key := path.Join(m.source, name)
+	history, err := nameHistory(ctx, m.base, key, start, m.end)
+	if err != nil {
+		return err
+	}
+	history = mergeinfo.IntersectRangelists(history, mergeinfo.Rangelist{{Start: start, End: m.end, Inheritable: true}}, false)
+	for i := range history {
+		history[i].Inheritable = info.Kind == svn.NodeFile || m.options.Depth != svn.DepthInfinity && m.options.Depth != svn.DepthImmediates
+	}
+	value := mergeinfo.String(mergeinfo.Mergeinfo{key: history})
+	if err = m.db.SetProperty(ctx, local, props.Mergeinfo, []byte(value), false); err != nil {
+		return err
+	}
+	m.options.Notify(notify.Notify{Action: notify.ActionUpdateUpdate, Path: local, PropertyState: 'U'})
 	return nil
 }
 
@@ -1254,7 +1281,7 @@ func (m *mergeDriver) snapshotInheritedMergeinfo(ctx context.Context, c *Client,
 
 func (m *mergeDriver) markSwitchedParents(names []string) {
 	// svn forgets missing children only after the merge touched the directory.
-	if root := m.paths["."]; root.missingChild && !root.touched {
+	if root := m.paths["."]; root != nil && root.missingChild && !root.touched {
 		root.inheritable = false
 	}
 	for _, name := range names {
@@ -1461,8 +1488,17 @@ func (m *mergeDriver) withoutOwnHistory(ctx context.Context, name, source string
 	for name != "." && (m.paths[name] == nil || !m.paths[name].switched) {
 		name = path.Dir(name)
 	}
+	if history, ok := m.ownHistory[name]; ok {
+		if history == nil {
+			return ranges, nil
+		}
+		return mergeinfo.RemoveRangelist(history[path.Join(source, name)], ranges, false), nil
+	}
 	info, err := m.db.Info(ctx, mergeLocalPath(m.root, name))
 	if err != nil || !info.Revision.IsValid() || info.Copied {
+		if err == nil {
+			m.cacheOwnHistory(name, nil)
+		}
 		return ranges, err
 	}
 	target := resolvedTarget{session: m.base, path: info.RepositoryPath, revision: info.Revision, url: info.URL, repositoryRoot: info.RepositoryRoot}
@@ -1470,7 +1506,15 @@ func (m *mergeDriver) withoutOwnHistory(ctx context.Context, name, source string
 	if err != nil {
 		return nil, err
 	}
+	m.cacheOwnHistory(name, history)
 	return mergeinfo.RemoveRangelist(history[path.Join(source, name)], ranges, false), nil
+}
+
+func (m *mergeDriver) cacheOwnHistory(name string, history mergeinfo.Mergeinfo) {
+	if m.ownHistory == nil {
+		m.ownHistory = make(map[string]mergeinfo.Mergeinfo)
+	}
+	m.ownHistory[name] = history
 }
 
 func (m *mergeDriver) mergeExistingWorkingMergeinfo(info *wc.Info, name string, p *mergePath) error {
