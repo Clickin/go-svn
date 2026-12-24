@@ -40,7 +40,11 @@ func Lines(data []byte) []string {
 	if len(data) == 0 {
 		return nil
 	}
-	lines := make([]string, 0, bytes.Count(data, []byte{'\n'})+1)
+	lineCount := bytes.Count(data, []byte{'\n'})
+	if lineCount == 0 {
+		lineCount = bytes.Count(data, []byte{'\r'})
+	}
+	lines := make([]string, 0, lineCount+1)
 	for s := string(data); len(s) > 0; {
 		i := strings.IndexAny(s, "\r\n")
 		if i < 0 {

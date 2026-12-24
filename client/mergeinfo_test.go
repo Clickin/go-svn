@@ -79,3 +79,49 @@ func TestWorkingCopyMergeinfoInheritanceAndElision(t *testing.T) {
 		t.Fatalf("incorrect switched elision %+v %v", explicit, err)
 	}
 }
+
+func TestMergeinfoLogStreamsEntriesAndNonInheritableFlag(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repository, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repository"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootURL := repository.URL()
+	instance := client.New(nil)
+	if _, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionMkdir, Path: "src"},
+		{Kind: client.ActionPut, Path: "src/f", Content: []byte("1\n")},
+	}, client.MuccOptions{RevisionProperties: svn.Props{props.Log: []byte("r1")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionCopy, Path: "dst", Source: rootURL + "/src", Revision: 1, NodeKind: svn.NodeDir},
+	}, client.MuccOptions{BaseRevision: 1, RevisionProperties: svn.Props{props.Log: []byte("r2")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionPut, Path: "src/f", Content: []byte("3\n")},
+	}, client.MuccOptions{BaseRevision: 2, RevisionProperties: svn.Props{props.Log: []byte("r3")}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = instance.Mucc(ctx, rootURL, []client.Action{
+		{Kind: client.ActionPut, Path: "src/f", Content: []byte("4\n")},
+		{Kind: client.ActionSetProperty, Path: "dst", PropertyName: props.Mergeinfo, PropertyValue: []byte("/src:3*")},
+	}, client.MuccOptions{BaseRevision: 3, RevisionProperties: svn.Props{props.Log: []byte("r4")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	var mergedRevs []svn.Revnum
+	var nonInh []bool
+	if err = instance.MergeinfoLogDepth(ctx, rootURL+"/src", rootURL+"/dst", svn.Revision{}, true, 0, svn.InvalidRevnum, svn.DepthInfinity, func(entry *svn.LogEntry) error {
+		mergedRevs = append(mergedRevs, entry.Revision)
+		nonInh = append(nonInh, entry.NonInheritable)
+		return nil
+	}); err != nil {
+		t.Fatalf("MergeinfoLogDepth: %v", err)
+	}
+	if len(mergedRevs) != 1 || mergedRevs[0] != 3 || !nonInh[0] {
+		t.Fatalf("mergedRevs=%v nonInh=%v, want [3] and [true]", mergedRevs, nonInh)
+	}
+}

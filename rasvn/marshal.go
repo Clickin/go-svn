@@ -582,6 +582,11 @@ func assignTupleString(item Item, code byte, destination any) error {
 	if !ok {
 		return malformed("destination for s is %T", destination)
 	}
+	// Preserve non-nil []byte{} for present 0-length wire strings so callers can
+	// distinguish an empty value from an omitted ?s optional string (nil).
+	if *pointer == nil {
+		*pointer = []byte{}
+	}
 	*pointer = append((*pointer)[:0], item.String...)
 	return nil
 }

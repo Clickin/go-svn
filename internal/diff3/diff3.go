@@ -207,7 +207,7 @@ func differences(ctx context.Context, base, target []byte, options diff.Options,
 	for _, op := range ops {
 		if op.Kind == diff.Equal {
 			// Preserve the working spelling of lines equal under -x.
-			if local != nil {
+			if local != nil && pos < len(baseLines) && i < len(local) {
 				baseLines[pos] = local[i]
 			}
 			i++

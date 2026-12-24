@@ -61,6 +61,8 @@ func externalDefinedBelow(database *wc.Database, target string, external wc.Exte
 	return filepath.IsLocal(rel), nil
 }
 
+const maxExternalsDepth = 32
+
 // processExternal reports problems of one external as failure, so that the
 // others are still processed, and returns err for problems that stop the run.
 func (client *Client) processExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, visited map[string]bool, dirsOnly bool) (failure error, err error) { //nolint:nonamedreturns // tells the two errors apart
@@ -75,7 +77,7 @@ func (client *Client) processExternal(ctx context.Context, database *wc.Database
 	if err != nil {
 		return nil, err
 	}
-	if visited[repositoryURL] {
+	if visited[repositoryURL] || len(visited) >= maxExternalsDepth {
 		return nil, svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external %s", destination))
 	}
 	visited[repositoryURL] = true

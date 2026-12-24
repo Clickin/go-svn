@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -63,5 +65,45 @@ func TestWireItemParsersRejectMalformedFieldKinds(t *testing.T) {
 	// Non-string copyfrom path in changed-path entry.
 	if _, err := parseChangedPath(List(String([]byte("/a")), Word("A"), List(Number(1), Number(2)))); !errors.Is(err, svn.ErrRASvnMalformedData) {
 		t.Fatalf("parseChangedPath non-string copyfrom path error = %v", err)
+	}
+}
+
+func TestParseTuplePreservesEmptyByteStringAndReparentValidation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Present 0-byte wire string must decode to non-nil []byte{}, whereas omitted ?s is nil.
+	var present, omitted []byte
+	if err := ParseTuple([]Item{String([]byte{})}, "s?s", &present, &omitted); err != nil {
+		t.Fatalf("ParseTuple: %v", err)
+	}
+	if present == nil || len(present) != 0 || omitted != nil {
+		t.Fatalf("present=%#v omitted=%#v, want []byte{} and nil", present, omitted)
+	}
+
+	// Reparent rejects embedded credentials (without leaking them) and cross-repo paths.
+	wire := &bufferStream{new(bytes.Buffer)}
+	sess := &Session{
+		conn:          newConnection(wire, nil, "", "", false),
+		url:           "svn://example.com/repo/trunk",
+		repositoryURL: "svn://example.com/repo",
+	}
+	credErr := sess.Reparent(ctx, "svn://alice:topsecret@example.com/repo/sub")
+	if !errors.Is(credErr, svn.ErrRAIllegalURL) || strings.Contains(credErr.Error(), "topsecret") || wire.Len() != 0 {
+		t.Fatalf("Reparent userinfo err = %v, wireBytes = %d", credErr, wire.Len())
+	}
+	if crossErr := sess.Reparent(ctx, "svn://example.com/other"); !errors.Is(crossErr, svn.ErrRAIllegalURL) || wire.Len() != 0 {
+		t.Fatalf("Reparent cross-repo err = %v, wireBytes = %d", crossErr, wire.Len())
+	}
+
+	// Duplicate active directory token in DriveEditor fails with ErrRASvnMalformedData.
+	inBuf := &bufferStream{new(bytes.Buffer)}
+	inWriter := NewWriter(inBuf)
+	_ = writeTestItem(inWriter, List(Word("open-root"), List(List(), String([]byte("d0")))))
+	_ = writeTestItem(inWriter, List(Word("add-dir"), List(String([]byte("sub")), String([]byte("d0")), String([]byte("d0")), List())))
+	_ = writeTestItem(inWriter, List(Word("abort-edit"), List()))
+	outBuf := &bufferStream{new(bytes.Buffer)}
+	if driveErr := DriveEditor(ctx, NewReader(inBuf), NewWriter(outBuf), delta.Noop(), false); !errors.Is(driveErr, svn.ErrRASvnMalformedData) {
+		t.Fatalf("duplicate dir token DriveEditor err = %v, want ErrRASvnMalformedData", driveErr)
 	}
 }

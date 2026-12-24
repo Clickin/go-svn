@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -12,6 +13,7 @@ import (
 )
 
 func TestHTTPv1BaselineDiscovery(t *testing.T) {
+	var rootPropfinds atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.Method {
 		case "OPTIONS":
@@ -20,6 +22,7 @@ func TestHTTPv1BaselineDiscovery(t *testing.T) {
 			writer.WriteHeader(http.StatusMultiStatus)
 			switch request.URL.Path {
 			case "/repo":
+				rootPropfinds.Add(1)
 				_, _ = io.WriteString(writer, multistatusXML(propResponseXML("/repo", `<D:version-controlled-configuration><D:href>/repo/!svn/vcc/default</D:href></D:version-controlled-configuration><V:repository-uuid>legacy-uuid</V:repository-uuid><V:baseline-relative-path></V:baseline-relative-path>`)))
 			case "/repo/!svn/vcc/default":
 				if request.Header.Get("Label") == "4" {
@@ -80,5 +83,8 @@ func TestHTTPv1BaselineDiscovery(t *testing.T) {
 	revision, _, err := session.GetFile(ctx, "file", svn.InvalidRevnum, &output, false)
 	if err != nil || revision != 4 || output.String() != "content" {
 		t.Fatalf("revision=%d output=%q error=%v", revision, output.String(), err)
+	}
+	if got := rootPropfinds.Load(); got != 1 {
+		t.Fatalf("HTTPv1 root PROPFIND count = %d, want 1 (cached VCC)", got)
 	}
 }

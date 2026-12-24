@@ -243,6 +243,12 @@ func URIToDirent(value string) (string, error) {
 	return DirentCanonicalize(decoded), nil
 }
 
+const (
+	defaultHTTPPort  = "80"
+	defaultHTTPSPort = "443"
+	defaultSVNPort   = "3690"
+)
+
 // DirentToFileURL converts an absolute local path to a canonical file URL.
 func DirentToFileURL(value string) (string, error) {
 	value = DirentCanonicalize(value)
@@ -250,17 +256,24 @@ func DirentToFileURL(value string) (string, error) {
 		return "", fmt.Errorf("dirent %q is not absolute", value)
 	}
 	if runtime.GOOS == "windows" {
-		if isUNC(value) {
-			parts := strings.SplitN(value[2:], "/", 3)
-			path := ""
-			if len(parts) == 3 {
-				path = "/" + parts[2]
-			}
-			return URICanonicalize("file://" + parts[0] + "/" + parts[1] + path), nil
-		}
-		return URICanonicalize("file:///" + value), nil
+		return windowsDirentToFileURL(value), nil
 	}
 	return URICanonicalize("file://" + URIEncode(value)), nil
+}
+
+// windowsDirentToFileURL percent-encodes Windows drive and UNC path segments
+// before URICanonicalize so literal %XX sequences on disk are not misinterpreted
+// as existing percent-escapes by normalizeURIEscapes.
+func windowsDirentToFileURL(value string) string {
+	if isUNC(value) {
+		parts := strings.SplitN(value[2:], "/", 3)
+		encoded := parts[0] + "/" + URIEncode(parts[1])
+		if len(parts) == 3 {
+			encoded += "/" + URIEncode(parts[2])
+		}
+		return URICanonicalize("file://" + encoded)
+	}
+	return URICanonicalize("file:///" + URIEncode(value))
 }
 
 func uriRoot(value string) string {
@@ -278,11 +291,11 @@ func uriRoot(value string) string {
 func defaultSchemePort(scheme string) (string, bool) {
 	switch scheme {
 	case "http":
-		return "80", true
+		return defaultHTTPPort, true
 	case "https":
-		return "443", true
+		return defaultHTTPSPort, true
 	case "svn":
-		return "3690", true
+		return defaultSVNPort, true
 	default:
 		return "", false
 	}

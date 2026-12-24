@@ -125,7 +125,7 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 		coverage.catalog[path.Clean(name)] = info
 	}
 	youngest, oldest := yca, svn.InvalidRevnum
-	err = coverage.walk(ctx, source, yca+1, func(entry *svn.LogEntry, merged, eligible bool) {
+	err = coverage.walk(ctx, source, yca+1, func(entry *svn.LogEntry, merged, eligible bool) error {
 		if s.plan != nil && entry.Revision <= s.recorded {
 			s.findMissing(entry)
 		}
@@ -135,6 +135,7 @@ func lastMergedLocation(ctx context.Context, source, target *resolvedTarget, his
 		if eligible {
 			oldest = entry.Revision // youngest first
 		}
+		return nil
 	})
 	if err != nil {
 		return 0, err

@@ -159,7 +159,7 @@ func (session *Session) legacyLatestRevision(ctx context.Context) (svn.Revnum, e
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
-	baseline, ok := responsePropertyHref(responses, nsDAV, "checked-in")
+	baseline, ok := responseDAVHref(responses, "checked-in")
 	if !ok {
 		return svn.InvalidRevnum, malformed("checked-in baseline is missing")
 	}
@@ -193,15 +193,23 @@ func (session *Session) reportResource(ctx context.Context) (string, error) {
 }
 
 func (session *Session) legacyVCC(ctx context.Context) (string, error) {
+	if cached := session.legacyVCCURL.Load(); cached != nil {
+		return *cached, nil
+	}
 	ancestor, responses, err := session.legacyAncestor(ctx)
 	if err != nil {
 		return "", err
 	}
-	vcc, ok := responsePropertyHref(responses, nsDAV, "version-controlled-configuration")
+	vcc, ok := responseDAVHref(responses, "version-controlled-configuration")
 	if !ok {
 		return "", malformed("version-controlled configuration is missing")
 	}
-	return resolveURL(ancestor, vcc)
+	resolved, err := resolveURL(ancestor, vcc)
+	if err != nil {
+		return "", err
+	}
+	session.legacyVCCURL.Store(&resolved)
+	return resolved, nil
 }
 
 func (session *Session) legacyRevisionResources(ctx context.Context, revision svn.Revnum) (string, string, svn.Revnum, error) {
@@ -222,7 +230,7 @@ func (session *Session) legacyRevisionResources(ctx context.Context, revision sv
 	if err != nil {
 		return "", "", svn.InvalidRevnum, err
 	}
-	collection, ok := responsePropertyHref(responses, nsDAV, "baseline-collection")
+	collection, ok := responseDAVHref(responses, "baseline-collection")
 	if !ok {
 		return "", "", svn.InvalidRevnum, malformed("baseline collection is missing")
 	}
@@ -233,11 +241,11 @@ func (session *Session) legacyRevisionResources(ctx context.Context, revision sv
 	return collection, baseline, revision, nil
 }
 
-func responsePropertyHref(responses []propResponse, space, local string) (string, bool) {
+func responseDAVHref(responses []propResponse, local string) (string, bool) {
 	if len(responses) == 0 {
 		return "", false
 	}
-	prop, ok := findProperty(successfulProperties(responses[0]), space, local)
+	prop, ok := findProperty(successfulProperties(responses[0]), nsDAV, local)
 	href := strings.TrimSpace(prop.Href)
 	return href, ok && href != ""
 }

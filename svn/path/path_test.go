@@ -502,6 +502,14 @@ func TestFileURLReferenceTables(t *testing.T) {
 			t.Errorf("DirentToFileURL(%q) = (%q, %v), want %q", test.input, got, err, test.want)
 		}
 	}
+	for _, winTest := range []struct{ input, want string }{
+		{"C:/dir/100%41#x", "file:///C:/dir/100%2541%23x"},
+		{"//srv/share/100%41", "file://srv/share/100%2541"},
+	} {
+		if got := windowsDirentToFileURL(winTest.input); got != winTest.want {
+			t.Errorf("windowsDirentToFileURL(%q) = %q, want %q", winTest.input, got, winTest.want)
+		}
+	}
 	workingDirectory, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)

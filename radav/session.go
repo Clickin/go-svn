@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync/atomic"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/svnutf"
@@ -18,11 +19,12 @@ import (
 
 // Session accesses a Subversion repository over HTTP or HTTPS.
 type Session struct {
-	transport  *transport
-	url        string
-	optionsURL string // Reparent may move the editor anchor to an unreadable ancestor.
-	info       ServerInfo
-	redirect   string
+	transport    *transport
+	url          string
+	optionsURL   string // Reparent may move the editor anchor to an unreadable ancestor.
+	info         ServerInfo
+	redirect     string
+	legacyVCCURL atomic.Pointer[string]
 }
 
 func init() {
@@ -78,6 +80,13 @@ func (session *Session) completeLegacyIdentity(ctx context.Context) error {
 	}
 	if len(responses) == 0 {
 		return malformed("legacy identity PROPFIND returned no responses")
+	}
+	if vcc, hasVCC := responseDAVHref(responses, "version-controlled-configuration"); hasVCC {
+		// Cache valid same-origin VCC URLs immediately; invalid cross-origin hrefs
+		// remain uncached so subsequent operations report ErrRAIllegalURL lazily.
+		if resolved, vccErr := resolveURL(ancestor, vcc); vccErr == nil {
+			session.legacyVCCURL.Store(&resolved)
+		}
 	}
 	properties := successfulProperties(responses[0])
 	if session.info.UUID == "" {

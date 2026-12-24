@@ -39,6 +39,12 @@ func ApplyWindow(source []byte, window Window) ([]byte, error) {
 	return applyWindowInto(nil, source, window)
 }
 
+// ApplyWindowInto applies one delta window into dst (reusing dst's backing
+// array when cap(dst) >= window.TargetLength) and returns the populated slice.
+func ApplyWindowInto(dst, source []byte, window Window) ([]byte, error) {
+	return applyWindowInto(dst, source, window)
+}
+
 func applyWindowInto(dst, source []byte, window Window) ([]byte, error) {
 	if err := window.Validate(); err != nil {
 		return nil, err

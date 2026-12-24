@@ -1,6 +1,7 @@
 package rasvn
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,14 @@ import (
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+const (
+	maxEditorCommandItems = 4096
+	maxOpenEditorDirs     = 4096
+	maxOpenEditorFiles    = 1024
+)
+
+var errTextDeltaHandlerPanic = errors.New("rasvn: textdelta handler panic")
 
 // A failure in place of editor commands is the report's final response.
 type peerFailure struct{ error }
@@ -33,8 +42,6 @@ type deltaStream struct {
 func (conn *connection) driveEditor(ctx context.Context, editor delta.Editor, replay bool) error {
 	return DriveEditor(ctx, conn.reader, conn.writer, editor, replay)
 }
-
-const maxEditorCommandItems = 4096
 
 // DriveEditor reads ra_svn commands from r and drives editor through close-edit
 // or abort-edit, or finish-replay when forReplay is true. It writes status to w
@@ -164,6 +171,28 @@ func (driver *editorDriver) setTargetRevision(ctx context.Context, params []Item
 	return driver.editor.SetTargetRevision(ctx, rev)
 }
 
+func (driver *editorDriver) registerDir(ctx context.Context, token string, directory delta.DirEditor) error {
+	if _, exists := driver.dirs[token]; exists || len(driver.dirs) >= maxOpenEditorDirs {
+		if directory != nil {
+			_ = directory.Close(ctx)
+		}
+		return malformed("duplicate or excessive open directory token")
+	}
+	driver.dirs[token] = directory
+	return nil
+}
+
+func (driver *editorDriver) registerFile(ctx context.Context, token string, file delta.FileEditor) error {
+	if _, exists := driver.files[token]; exists || len(driver.files) >= maxOpenEditorFiles {
+		if file != nil {
+			_ = file.Close(ctx, nil)
+		}
+		return malformed("duplicate or excessive open file token")
+	}
+	driver.files[token] = file
+	return nil
+}
+
 func (driver *editorDriver) openRoot(ctx context.Context, params []Item) error {
 	if len(params) != 2 || params[0].Kind != ListKind || params[1].Kind != StringKind {
 		return malformed("invalid open-root")
@@ -173,10 +202,10 @@ func (driver *editorDriver) openRoot(ctx context.Context, params []Item) error {
 		return err
 	}
 	directory, err := driver.editor.OpenRoot(ctx, revision)
-	if err == nil {
-		driver.dirs[string(params[1].String)] = directory
+	if err != nil {
+		return err
 	}
-	return err
+	return driver.registerDir(ctx, string(params[1].String), directory)
 }
 
 func (driver *editorDriver) deleteEntry(ctx context.Context, params []Item) error {
@@ -236,16 +265,16 @@ func (driver *editorDriver) addNode(ctx context.Context, command string, params 
 	path, token := string(params[0].String), string(params[2].String)
 	if command == "add-dir" {
 		directory, dirErr := parent.AddDirectory(ctx, path, copySource)
-		if dirErr == nil {
-			driver.dirs[token] = directory
+		if dirErr != nil {
+			return dirErr
 		}
-		return dirErr
+		return driver.registerDir(ctx, token, directory)
 	}
 	file, err := parent.AddFile(ctx, path, copySource)
-	if err == nil {
-		driver.files[token] = file
+	if err != nil {
+		return err
 	}
-	return err
+	return driver.registerFile(ctx, token, file)
 }
 
 func (driver *editorDriver) openNode(ctx context.Context, command string, params []Item) error {
@@ -263,16 +292,16 @@ func (driver *editorDriver) openNode(ctx context.Context, command string, params
 	path, token := string(params[0].String), string(params[2].String)
 	if command == "open-dir" {
 		directory, dirErr := parent.OpenDirectory(ctx, path, revision)
-		if dirErr == nil {
-			driver.dirs[token] = directory
+		if dirErr != nil {
+			return dirErr
 		}
-		return dirErr
+		return driver.registerDir(ctx, token, directory)
 	}
 	file, err := parent.OpenFile(ctx, path, revision)
-	if err == nil {
-		driver.files[token] = file
+	if err != nil {
+		return err
 	}
-	return err
+	return driver.registerFile(ctx, token, file)
 }
 
 func (driver *editorDriver) changeProp(ctx context.Context, command string, params []Item) error {
@@ -284,7 +313,11 @@ func (driver *editorDriver) changeProp(ctx context.Context, command string, para
 		if params[2].List[0].Kind != StringKind {
 			return malformed("property value is not a string")
 		}
-		value = append([]byte{}, params[2].List[0].String...)
+		if len(params[2].List[0].String) == 0 {
+			value = []byte{}
+		} else {
+			value = bytes.Clone(params[2].List[0].String)
+		}
 	}
 	if command == "change-dir-prop" {
 		directory, err := driver.directory(params[0])
@@ -328,7 +361,8 @@ func (stream *deltaStream) apply(reader *io.PipeReader, handler delta.WindowHand
 	var err error
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("rasvn: textdelta handler panic: %v", r)
+			// Use a static sentinel so arbitrary panic payloads cannot leak into logs.
+			err = errTextDeltaHandlerPanic
 		}
 		_ = reader.CloseWithError(err)
 		stream.done <- err

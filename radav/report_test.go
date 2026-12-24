@@ -46,7 +46,7 @@ func TestReadReports(t *testing.T) {
 			_, _ = io.WriteString(writer, `<S:mergeinfo-report xmlns:S="svn:"><S:mergeinfo-item><S:mergeinfo-path>/trunk</S:mergeinfo-path><S:mergeinfo-info>/branch:1-3</S:mergeinfo-info></S:mergeinfo-item></S:mergeinfo-report>`)
 		case strings.Contains(string(body), "<S:inherited-props-report"):
 			encoded := base64.StdEncoding.EncodeToString([]byte{0, 1, 2})
-			_, _ = io.WriteString(writer, `<S:inherited-props-report xmlns:S="svn:" xmlns:V="http://subversion.tigris.org/xmlns/dav/"><S:iprop-item><S:iprop-path>trunk</S:iprop-path><S:iprop-propname>custom</S:iprop-propname><S:iprop-propval V:encoding="base64">`+encoded+`</S:iprop-propval></S:iprop-item></S:inherited-props-report>`)
+			_, _ = io.WriteString(writer, `<S:inherited-props-report xmlns:S="svn:" xmlns:V="http://subversion.tigris.org/xmlns/dav/"><S:iprop-item><S:iprop-path>trunk</S:iprop-path><S:iprop-propname>plain</S:iprop-propname><S:iprop-propval>text</S:iprop-propval><S:iprop-propname>custom</S:iprop-propname><S:iprop-propval V:encoding="base64">`+encoded+`</S:iprop-propval></S:iprop-item></S:inherited-props-report>`)
 		case strings.Contains(string(body), "<S:get-locks-report"):
 			assertReportPath(t, request, "/repo/trunk")
 			if !strings.Contains(string(body), `depth="infinity"`) {
@@ -105,7 +105,7 @@ func TestReadReports(t *testing.T) {
 		t.Fatalf("mergeinfo=%v error=%v", merge, err)
 	}
 	inherited, err := session.GetInheritedProps(ctx, "trunk/file", 7)
-	if err != nil || len(inherited) != 1 || string(inherited[0].Props["custom"]) != string([]byte{0, 1, 2}) {
+	if err != nil || len(inherited) != 1 || string(inherited[0].Props["plain"]) != "text" || string(inherited[0].Props["custom"]) != string([]byte{0, 1, 2}) {
 		t.Fatalf("inherited=%v error=%v", inherited, err)
 	}
 	locks, err := session.GetLocks(ctx, "trunk", svn.DepthInfinity)

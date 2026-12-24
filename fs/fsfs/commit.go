@@ -30,6 +30,8 @@ const (
 	p2lDirProperties      = 4
 	p2lNodeRevision       = 5
 	p2lChanges            = 6
+	revShardDirPerm       = 0o755
+	revpropShardDirPerm   = 0o750
 )
 
 type revisionItem struct {
@@ -112,7 +114,7 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 			return err
 		}
 		builder := &commitBuilder{
-			transaction: transaction, revision: youngest + 1, nextItem: 3 + int64(len(transaction.entries)),
+			transaction: transaction, revision: youngest + 1, nextItem: protoFirstDynamicItem + int64(len(transaction.entries)),
 			nodes: make(map[*txnNode]*commitNode), offset: transaction.protoSize,
 			physical: transaction.filesystem.format.Addressing == AddressingPhysical,
 		}
@@ -204,7 +206,7 @@ func (builder *commitBuilder) publish(ctx context.Context, currentPath string, s
 
 func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revnum, revisionData []byte) error {
 	revisionPath := transaction.filesystem.unpackedRevisionPath(next)
-	if err := os.MkdirAll(filepath.Dir(revisionPath), 0o755); err != nil { //nolint:gosec // Revision shards must remain traversable by read-only repository users, subject to umask.
+	if err := os.MkdirAll(filepath.Dir(revisionPath), revShardDirPerm); err != nil {
 		return fmt.Errorf("create revision shard: %w", err)
 	}
 	properties, err := transaction.Properties(ctx)
@@ -219,7 +221,7 @@ func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revn
 	}
 	delete(properties, "svn:client-date")
 	revpropPath := transaction.filesystem.unpackedRevpropPath(next)
-	if err := os.MkdirAll(filepath.Dir(revpropPath), 0o750); err != nil {
+	if err := os.MkdirAll(filepath.Dir(revpropPath), revpropShardDirPerm); err != nil {
 		return fmt.Errorf("create revision property shard: %w", err)
 	}
 	if err := writeHashAtomic(revpropPath, properties); err != nil {

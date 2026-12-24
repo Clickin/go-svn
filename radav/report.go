@@ -278,33 +278,37 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 	byPath := make(map[string]svn.Props)
 	var order []string
 	// Stream items so large inherited-props reports honor cancellation and avoid double buffering.
+	// Each <S:iprop-item> carries one <S:iprop-path> followed by one or more
+	// <S:iprop-propname> / <S:iprop-propval> pairs (mod_dav_svn/reports/inherited-props.c).
 	err = session.reportElements(ctx, rawURL, []byte(body.String()), "iprop-item", func(decoder *xml.Decoder, start xml.StartElement) error {
+		type ipropValue struct {
+			Encoding string `xml:"encoding,attr"`
+			Text     string `xml:",chardata"`
+		}
 		var item struct {
-			Path  string `xml:"iprop-path"`
-			Name  string `xml:"iprop-propname"`
-			Value struct {
-				Encoding string `xml:"encoding,attr"`
-				Text     string `xml:",chardata"`
-			} `xml:"iprop-propval"`
+			Path   string       `xml:"iprop-path"`
+			Names  []string     `xml:"iprop-propname"`
+			Values []ipropValue `xml:"iprop-propval"`
 		}
 		if decodeErr := decoder.DecodeElement(&item, &start); decodeErr != nil {
 			return fmt.Errorf("decode inherited property item: %w", decodeErr)
 		}
+		if len(item.Names) != len(item.Values) {
+			return malformed("inherited property item has %d names and %d values", len(item.Names), len(item.Values))
+		}
+		if len(item.Names) == 0 {
+			return nil
+		}
 		if byPath[item.Path] == nil {
-			byPath[item.Path] = make(svn.Props)
+			byPath[item.Path] = make(svn.Props, len(item.Names))
 			order = append(order, item.Path)
 		}
-		switch item.Value.Encoding {
-		case "":
-			byPath[item.Path][item.Name] = []byte(item.Value.Text)
-		case "base64":
-			decoded, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(item.Value.Text))
-			if decodeErr != nil {
-				return malformed("invalid inherited property encoding")
+		for i, propName := range item.Names {
+			decoded, valErr := decodeInheritedPropValue(item.Values[i].Encoding, item.Values[i].Text)
+			if valErr != nil {
+				return valErr
 			}
-			byPath[item.Path][item.Name] = decoded
-		default:
-			return malformed("unsupported inherited property encoding %q", item.Value.Encoding)
+			byPath[item.Path][propName] = decoded
 		}
 		return nil
 	})
@@ -316,6 +320,24 @@ func (session *Session) GetInheritedProps(ctx context.Context, name string, revi
 		result = append(result, ra.InheritedProps{Path: itemPath, Props: byPath[itemPath]})
 	}
 	return result, nil
+}
+
+func decodeInheritedPropValue(encoding, text string) ([]byte, error) {
+	switch encoding {
+	case "":
+		return []byte(text), nil
+	case "base64":
+		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
+		if err != nil {
+			return nil, malformed("invalid inherited property encoding")
+		}
+		if decoded == nil {
+			return []byte{}, nil
+		}
+		return decoded, nil
+	default:
+		return nil, malformed("unsupported inherited property encoding %q", encoding)
+	}
 }
 
 // GetLocks returns locks under name within the requested depth.

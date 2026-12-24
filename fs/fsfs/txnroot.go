@@ -306,6 +306,8 @@ func (root *TxnRoot) ApplyText(ctx context.Context, nodePath string, reader io.R
 	})
 }
 
+const deltaTargetFilePerm = 0o600
+
 // ApplyTextDelta checks the optional base checksum and stages windows in the transaction directory.
 // The handler owns the base descriptor until completion or a window error.
 func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checksum *svn.Checksum) (_ delta.WindowHandler, err error) {
@@ -355,7 +357,7 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	if checksum != nil && !bytes.Equal(digest.Sum(nil), checksum.Digest) {
 		return nil, svn.NewError(svn.ErrChecksumMismatch, "base checksum")
 	}
-	targetFile, err := os.OpenFile(h.target, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	targetFile, err := os.OpenFile(h.target, os.O_RDWR|os.O_CREATE|os.O_TRUNC, deltaTargetFilePerm)
 	if err != nil {
 		return nil, fmt.Errorf("create delta target: %w", err)
 	}
@@ -375,6 +377,7 @@ type txnWindowHandler struct {
 	base         *os.File
 	targetFile   *os.File
 	sourceBuf    []byte
+	targetBuf    []byte
 	target, path string
 	size         int64
 	closed       bool
@@ -447,10 +450,11 @@ func (h *txnWindowHandler) Window(w *delta.Window) (err error) {
 			return fmt.Errorf("read delta source at offset %d: %w", w.SourceOffset, err)
 		}
 	}
-	data, err := delta.ApplyWindow(source, *w)
+	data, err := delta.ApplyWindowInto(h.targetBuf, source, *w)
 	if err != nil {
 		return err
 	}
+	h.targetBuf = data
 	if _, err = h.targetFile.Write(data); err != nil {
 		return fmt.Errorf("write delta target: %w", err)
 	}

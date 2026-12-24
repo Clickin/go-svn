@@ -138,10 +138,14 @@ func groupMuccActions(root string, actions []Action) (map[string]*muccNode, erro
 }
 
 func findMuccKinds(ctx context.Context, session ra.Session, base svn.Revnum, grouped map[string]*muccNode) error {
-	for name, node := range grouped {
+	for _, name := range sortedMuccPaths(grouped) {
 		if name == "" {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		node := grouped[name]
 		kind, err := session.CheckPath(ctx, name, base)
 		if err != nil {
 			return err

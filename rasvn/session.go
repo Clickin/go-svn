@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math"
 	"net/url"
+	stdpath "path"
 	"slices"
 	"strings"
 	"time"
@@ -86,9 +87,24 @@ func (session *Session) URL() string { return session.url }
 // Reparent moves the session anchor without opening a new connection.
 func (session *Session) Reparent(ctx context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.User != nil {
+		// Never interpolate rawURL when User != nil so credentials cannot leak into errors.
+		return svn.NewError(svn.ErrRAIllegalURL, "invalid reparent URL")
+	}
 	current, currentErr := url.Parse(session.url)
-	if err != nil || currentErr != nil || parsed.Scheme != current.Scheme || parsed.Host == "" || parsed.Host != current.Host {
+	if currentErr != nil || parsed.Scheme != current.Scheme || parsed.Host == "" || parsed.Host != current.Host || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
+	}
+	if session.repositoryURL != "" {
+		root, rootErr := url.Parse(session.repositoryURL)
+		if rootErr != nil {
+			return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
+		}
+		rootPath := strings.TrimSuffix(stdpath.Clean("/"+root.Path), "/")
+		parsedPath := strings.TrimSuffix(stdpath.Clean("/"+parsed.Path), "/")
+		if parsedPath != rootPath && !strings.HasPrefix(parsedPath, rootPath+"/") {
+			return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
+		}
 	}
 	if _, err := session.conn.command(ctx, "reparent", String([]byte(rawURL))); err != nil {
 		return err

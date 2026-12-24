@@ -1134,17 +1134,26 @@ func (client *Client) Mergeinfo(ctx context.Context, targetValue string, revisio
 
 // MergeinfoRevisions returns the revisions of source that are merged into target, or eligible for it.
 func (client *Client) MergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum) ([]svn.Revnum, error) {
-	return client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, false, make(map[svn.Revnum]bool))
-}
-
-func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, recursive bool, partial map[svn.Revnum]bool) ([]svn.Revnum, error) {
-	_, sourcePeg, err := SplitPegTarget(sourceValue)
+	var revisions []svn.Revnum
+	err := client.walkMergeinfoEntries(ctx, sourceValue, targetValue, revision, showMerged, start, end, false, func(entry *svn.LogEntry, _ bool) error {
+		revisions = append(revisions, entry.Revision)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
+	slices.Sort(revisions)
+	return revisions, nil
+}
+
+func (client *Client) walkMergeinfoEntries(ctx context.Context, sourceValue, targetValue string, revision svn.Revision, showMerged bool, start, end svn.Revnum, recursive bool, onEntry func(*svn.LogEntry, bool) error) error {
+	_, sourcePeg, err := SplitPegTarget(sourceValue)
+	if err != nil {
+		return err
+	}
 	_, targetPeg, err := SplitPegTarget(targetValue)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	sourceRev, targetRev := revision, revision
 	if revision.Kind == svn.RevisionUnspecified {
@@ -1156,18 +1165,18 @@ func (client *Client) mergeinfoRevisions(ctx context.Context, sourceValue, targe
 	}
 	source, err := client.resolveTarget(ctx, sourceValue, InfoOptions{Revision: sourceRev, PegRevision: sourcePeg})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer source.close()
 	target, err := client.resolveTarget(ctx, targetValue, InfoOptions{Revision: targetRev})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer target.close()
 	if err := checkSameRepository(ctx, source, target); err != nil {
-		return nil, err
+		return err
 	}
-	return client.selectRevisions(ctx, source, target, targetPeg, showMerged, start, end, recursive, partial)
+	return client.selectMergeinfoEntries(ctx, source, target, targetPeg, showMerged, start, end, recursive, onEntry)
 }
 
 func checkSameRepository(ctx context.Context, source, target *resolvedTarget) error {
@@ -1185,9 +1194,9 @@ func checkSameRepository(ctx context.Context, source, target *resolvedTarget) er
 	return nil
 }
 
-func (client *Client) selectRevisions(ctx context.Context, source, target *resolvedTarget, targetPeg svn.Revision, showMerged bool, start, end svn.Revnum, recursive bool, partial map[svn.Revnum]bool) ([]svn.Revnum, error) {
+func (client *Client) selectMergeinfoEntries(ctx context.Context, source, target *resolvedTarget, targetPeg svn.Revision, showMerged bool, start, end svn.Revnum, recursive bool, onEntry func(*svn.LogEntry, bool) error) error {
 	if !showMerged && end.IsValid() && end > source.revision {
-		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", end))
+		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", end))
 	}
 	if !end.IsValid() {
 		end = source.revision
@@ -1197,12 +1206,12 @@ func (client *Client) selectRevisions(ctx context.Context, source, target *resol
 		var err error
 		ancestor, err = youngestCommonLocation(ctx, source, target)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	}
 	start = max(start, ancestor+1, 1)
 	if start > end {
-		return nil, nil
+		return nil
 	}
 	// A historical peg asks for repository mergeinfo, not local property edits.
 	if targetPeg.Kind != svn.RevisionUnspecified && targetPeg.Kind != svn.RevisionWorking {
@@ -1210,36 +1219,29 @@ func (client *Client) selectRevisions(ctx context.Context, source, target *resol
 	}
 	catalog, err := client.mergeinfoCatalog(ctx, target, recursive)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return catalogRevisions(ctx, source, catalog, showMerged, start, end, recursive, partial)
+	return streamCatalogEntries(ctx, source, catalog, showMerged, start, end, recursive, onEntry)
 }
 
-// catalogRevisions returns the revisions of source that the target's mergeinfo
-// covers, or those that it does not cover.
-func catalogRevisions(ctx context.Context, source *resolvedTarget, catalog mergeinfo.Catalog, showMerged bool, start, end svn.Revnum, recursive bool, partial map[svn.Revnum]bool) ([]svn.Revnum, error) {
+// streamCatalogEntries streams source log entries matching showMerged in
+// youngest-to-oldest order so MergeinfoLogDepth needs only a single Log RPC.
+func streamCatalogEntries(ctx context.Context, source *resolvedTarget, catalog mergeinfo.Catalog, showMerged bool, start, end svn.Revnum, recursive bool, onEntry func(*svn.LogEntry, bool) error) error {
 	sourcePath, ok := svnpath.URISkipAncestor(source.repositoryRoot, source.url)
 	if !ok {
-		return nil, svn.ErrRAIllegalURL
+		return svn.ErrRAIllegalURL
 	}
 	if start > source.revision {
-		return nil, nil
+		return nil
 	}
 	coverage := &mergeinfoCoverage{catalog: catalog, sourceIsRoot: sourcePath == "", recursive: recursive}
-	result := make([]svn.Revnum, 0)
-	err := coverage.walk(ctx, source, start, func(entry *svn.LogEntry, merged, eligible bool) {
-		revision := entry.Revision
+	return coverage.walk(ctx, source, start, func(entry *svn.LogEntry, merged, eligible bool) error {
 		selected := showMerged && merged || !showMerged && eligible
-		if selected && revision <= end {
-			result = append(result, revision)
-			partial[revision] = merged && eligible
+		if !selected || entry.Revision > end {
+			return nil
 		}
+		return onEntry(entry, merged && eligible)
 	})
-	if err != nil {
-		return nil, err
-	}
-	slices.Sort(result)
-	return result, nil
 }
 
 type mergeinfoCoverage struct {
@@ -1252,7 +1254,7 @@ type mergeinfoCoverage struct {
 }
 
 // walk visits the revisions of the source from its own down to start.
-func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, start svn.Revnum, visit func(entry *svn.LogEntry, merged, eligible bool)) error {
+func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, start svn.Revnum, visit func(entry *svn.LogEntry, merged, eligible bool) error) error {
 	err := source.session.GetLocationSegments(ctx, source.path, source.revision, source.revision, start, func(s ra.LocationSegment) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -1271,8 +1273,7 @@ func (c *mergeinfoCoverage) walk(ctx context.Context, source *resolvedTarget, st
 			return nil
 		}
 		merged, eligible := c.entry(entry)
-		visit(entry, merged, eligible)
-		return nil
+		return visit(entry, merged, eligible)
 	})
 }
 
@@ -1432,23 +1433,7 @@ func (client *Client) MergeinfoLogDepth(ctx context.Context, sourceValue, target
 	if callback == nil {
 		return svn.NewError(svn.ErrIncorrectParams, "nil mergeinfo log callback")
 	}
-	partial := make(map[svn.Revnum]bool)
-	revisions, err := client.mergeinfoRevisions(ctx, sourceValue, targetValue, revision, showMerged, start, end, depth == svn.DepthInfinity, partial)
-	if err != nil || len(revisions) == 0 {
-		return err
-	}
-	youngest := numericRevision(revisions[len(revisions)-1])
-	oldest := numericRevision(revisions[0])
-	return client.Log(ctx, sourceValue, LogOptions{
-		InfoOptions:          InfoOptions{Revision: youngest},
-		Ranges:               []svn.RevisionRange{{Start: youngest, End: oldest}},
-		DiscoverChangedPaths: true,
-	}, func(entry *svn.LogEntry) error {
-		isPartial, want := partial[entry.Revision]
-		if !want {
-			return nil
-		}
-		delete(partial, entry.Revision)
+	return client.walkMergeinfoEntries(ctx, sourceValue, targetValue, revision, showMerged, start, end, depth == svn.DepthInfinity, func(entry *svn.LogEntry, isPartial bool) error {
 		entry.NonInheritable = isPartial
 		return callback(entry)
 	})
