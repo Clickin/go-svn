@@ -2,15 +2,14 @@ package wc
 
 import (
 	"bufio"
-	"cmp"
 	"context"
+	"crypto/sha1"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,10 +37,26 @@ const (
 	workingDirectoryMode  os.FileMode = 0o755
 	workingExecutableMode os.FileMode = 0o755
 	workingFileMode       os.FileMode = 0o644
+	writePermissionBits   os.FileMode = 0o222
 
 	// maxSpecialFileBytes caps in-memory decoding of svn:special symlink payloads;
 	// larger unknown-special payloads are streamed directly to disk.
 	maxSpecialFileBytes = 64 << 10
+
+	// maxWorkItemDepth caps nested skel work-item lists to prevent stack overflow
+	// on malformed WORK_QUEUE rows.
+	maxWorkItemDepth = 32
+
+	workQueueBatchSize      = 256
+	workQueueBatchInitCap   = 32
+	workQueueBatchSavepoint = "SAVEPOINT workqueue_batch"
+	workQueueBatchRollback  = "ROLLBACK TO SAVEPOINT workqueue_batch"
+	workQueueBatchRelease   = "RELEASE SAVEPOINT workqueue_batch"
+
+	adminTmpDirName          = "tmp"
+	installTempPrefix        = "install-"
+	postUpgradeFormatContent = "12\n"
+	propertyRejectHeader     = "Property conflicts remain unresolved.\n"
 )
 
 // WorkItem encodes a working-copy queue operation and its arguments.
@@ -101,6 +116,9 @@ func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, 
 	if !database.writable {
 		return 0, svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
+	if item == nil {
+		return 0, errInvalidWorkItem
+	}
 	data, err := item.MarshalBinary()
 	if err != nil {
 		return 0, fmt.Errorf("encode work item: %w", err)
@@ -128,8 +146,6 @@ func (database *Database) RunWorkQueue(ctx context.Context) error {
 	return database.syncPristines(ctx)
 }
 
-const workQueueBatchSize = 256
-
 type workQueueEntry struct {
 	id   int64
 	data []byte
@@ -145,7 +161,7 @@ func (database *Database) nextWorkQueueBatch(ctx context.Context) ([]workQueueEn
 		return nil, fmt.Errorf("read next work items: %w", err)
 	}
 	defer func() { _ = rows.Close() }()
-	var batch []workQueueEntry
+	batch := make([]workQueueEntry, 0, workQueueBatchInitCap)
 	for rows.Next() {
 		var entry workQueueEntry
 		if scanErr := rows.Scan(&entry.id, &entry.data); scanErr != nil {
@@ -191,7 +207,7 @@ func (database *Database) runWorkQueue(ctx context.Context) error {
 func (database *Database) runWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, batch []workQueueEntry) error {
 	// SAVEPOINT starts a transaction when called standalone and nests safely
 	// when a caller already holds an outer transaction on the single connection.
-	if _, err := database.sql.ExecContext(ctx, "SAVEPOINT workqueue_batch"); err != nil {
+	if _, err := database.sql.ExecContext(ctx, workQueueBatchSavepoint); err != nil {
 		return fmt.Errorf("begin work queue batch: %w", err)
 	}
 	completed, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
@@ -201,13 +217,13 @@ func (database *Database) runWorkQueueBatch(ctx context.Context, deleteStmt *sql
 func (database *Database) finishWorkQueueBatch(ctx context.Context, completed int, runErr error) error {
 	noCancel := context.WithoutCancel(ctx)
 	if completed == 0 && runErr != nil {
-		_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT workqueue_batch")
-		_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch")
+		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRollback)
+		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRelease)
 		return runErr
 	}
-	if _, releaseErr := database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch"); releaseErr != nil {
-		_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT workqueue_batch")
-		_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT workqueue_batch")
+	if _, releaseErr := database.sql.ExecContext(noCancel, workQueueBatchRelease); releaseErr != nil {
+		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRollback)
+		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRelease)
 		if runErr != nil {
 			return runErr
 		}
@@ -217,12 +233,11 @@ func (database *Database) finishWorkQueueBatch(ctx context.Context, completed in
 }
 
 type workQueueBatchState struct {
-	completed       int
-	pending         []pendingFileInstall
-	pendingCommits  []pendingFileCommit
-	seenPaths       map[string]bool
-	seenCommitPaths map[string]bool
-	seenDirs        map[string]bool
+	completed      int
+	pending        []pendingFileInstall
+	pendingCommits []pendingFileCommit
+	seenPaths      map[string]bool
+	seenDirs       map[string]bool
 }
 
 func (s *workQueueBatchState) enqueue(entryID int64, item *skel.Node) bool {
@@ -234,8 +249,8 @@ func (s *workQueueBatchState) enqueue(entryID int64, item *skel.Node) bool {
 		}
 	}
 	if len(s.pending) == 0 {
-		if commit, ok := parsePendingFileCommit(entryID, item); ok && !s.seenCommitPaths[commit.relpath] {
-			s.seenCommitPaths[commit.relpath] = true
+		if commit, ok := parsePendingFileCommit(entryID, item); ok && !s.seenPaths[commit.relpath] {
+			s.seenPaths[commit.relpath] = true
 			s.pendingCommits = append(s.pendingCommits, commit)
 			return true
 		}
@@ -256,7 +271,7 @@ func (s *workQueueBatchState) flush(ctx context.Context, database *Database, del
 	if len(s.pendingCommits) != 0 {
 		n, err := database.runPendingFileCommits(ctx, deleteStmt, s.pendingCommits)
 		s.completed += n
-		clear(s.seenCommitPaths)
+		clear(s.seenPaths)
 		s.pendingCommits = s.pendingCommits[:0]
 		return err
 	}
@@ -265,9 +280,8 @@ func (s *workQueueBatchState) flush(ctx context.Context, database *Database, del
 
 func (database *Database) executeWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, batch []workQueueEntry) (int, error) {
 	state := workQueueBatchState{
-		seenPaths:       make(map[string]bool),
-		seenCommitPaths: make(map[string]bool),
-		seenDirs:        make(map[string]bool),
+		seenPaths: make(map[string]bool),
+		seenDirs:  make(map[string]bool),
 	}
 	allowParallel := database.StorePristine()
 	for _, entry := range batch {
@@ -335,19 +349,15 @@ func (database *Database) runPendingFileCommits(ctx context.Context, deleteStmt 
 		}
 		items[i] = preparedFileCommit{pending: p, name: name, info: info, err: err}
 	}
-	database.verifyPreparedCommits(ctx, items)
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	return database.finishPreparedCommits(ctx, deleteStmt, items)
-}
-
-func (database *Database) verifyPreparedCommits(ctx context.Context, items []preparedFileCommit) {
 	runParallel(ctx, len(items), func(idx int) {
 		if items[idx].err == nil {
 			database.verifyCommittedFile(&items[idx])
 		}
 	})
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return database.finishPreparedCommits(ctx, deleteStmt, items)
 }
 
 func (database *Database) verifyCommittedFile(item *preparedFileCommit) {
@@ -367,7 +377,7 @@ func (database *Database) verifyCommittedFile(item *preparedFileCommit) {
 		item.err = fmt.Errorf("open working file after commit: %w", err)
 		return
 	}
-	contents, err := canonicalWorking(item.info, file)
+	sum, err := streamingWorkingSHA1(item.info, file)
 	if closeErr := file.Close(); err == nil && closeErr != nil {
 		item.err = fmt.Errorf("close working file after commit: %w", closeErr)
 		return
@@ -376,7 +386,7 @@ func (database *Database) verifyCommittedFile(item *preparedFileCommit) {
 		item.err = err
 		return
 	}
-	if item.info.Checksum == nil || !item.info.Checksum.Equal(svn.Sum(svn.ChecksumSHA1, contents)) {
+	if item.info.Checksum == nil || !item.info.Checksum.Equal(sum) {
 		return
 	}
 	if len(item.info.WorkingProperties[props.Keywords]) != 0 || len(item.info.WorkingProperties[props.EOLStyle]) != 0 {
@@ -391,9 +401,36 @@ func (database *Database) verifyCommittedFile(item *preparedFileCommit) {
 	item.recordStat = true
 }
 
+// streamingWorkingSHA1 computes the canonical SHA-1 digest of a regular
+// working file in O(1) memory without buffering large binaries on the heap.
+func streamingWorkingSHA1(info *Info, file io.Reader) (svn.Checksum, error) {
+	h := sha1.New()
+	if len(info.WorkingProperties[props.Special]) != 0 ||
+		(len(info.WorkingProperties[props.Keywords]) == 0 && len(info.WorkingProperties[props.EOLStyle]) == 0) {
+		bufPtr := acquireCopyBuf()
+		_, err := io.CopyBuffer(h, file, *bufPtr)
+		releaseCopyBuf(bufPtr)
+		if err != nil {
+			return svn.Checksum{}, fmt.Errorf("hash working file: %w", err)
+		}
+		return svn.Checksum{Kind: svn.ChecksumSHA1, Digest: h.Sum(nil)}, nil
+	}
+	keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
+		Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate,
+		Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
+	})
+	if err := props.DetranslateFile(file, h, string(info.WorkingProperties[props.EOLStyle]), keywords, true); err != nil {
+		return svn.Checksum{}, fmt.Errorf("detranslate working file: %w", err)
+	}
+	return svn.Checksum{Kind: svn.ChecksumSHA1, Digest: h.Sum(nil)}, nil
+}
+
 func (database *Database) finishPreparedCommits(ctx context.Context, deleteStmt *sql.Stmt, items []preparedFileCommit) (int, error) {
 	completed := 0
 	for i := range items {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return completed, ctxErr
+		}
 		item := &items[i]
 		if item.err == nil && item.needsInstall {
 			item.err = database.installFile(ctx, item.pending.relpath, "", false, true)
@@ -442,11 +479,23 @@ type preparedFileInstall struct {
 	err        error
 }
 
+func workAtom(node *skel.Node) (string, bool) {
+	if node == nil || !node.IsAtom() {
+		return "", false
+	}
+	return string(node.Atom), true
+}
+
 func parsePendingFileInstall(entryID int64, item *skel.Node) (pendingFileInstall, bool) {
-	if !item.IsList() || len(item.Children) < 4 || len(item.Children) > 5 || !item.Children[0].IsAtom() {
+	if item == nil || !item.IsList() || len(item.Children) < 4 || len(item.Children) > 5 {
 		return pendingFileInstall{}, false
 	}
-	if string(item.Children[0].Atom) != workFileInstall {
+	op, ok := workAtom(item.Children[0])
+	if !ok || op != workFileInstall {
+		return pendingFileInstall{}, false
+	}
+	relpath, ok := workAtom(item.Children[1])
+	if !ok {
 		return pendingFileInstall{}, false
 	}
 	useCommitTimes, err := workBool(item.Children[2])
@@ -459,11 +508,13 @@ func parsePendingFileInstall(entryID int64, item *skel.Node) (pendingFileInstall
 	}
 	source := ""
 	if len(item.Children) == 5 {
-		source = string(item.Children[4].Atom)
+		if source, ok = workAtom(item.Children[4]); !ok {
+			return pendingFileInstall{}, false
+		}
 	}
 	return pendingFileInstall{
 		entryID:        entryID,
-		relpath:        string(item.Children[1].Atom),
+		relpath:        relpath,
 		sourceRelpath:  source,
 		useCommitTimes: useCommitTimes,
 		record:         record,
@@ -482,24 +533,23 @@ func (database *Database) runPendingFileInstalls(ctx context.Context, deleteStmt
 		info, sourcePath, err := database.prepareInstallMeta(ctx, p, seenDirs)
 		items[i] = preparedFileInstall{pending: p, info: info, sourcePath: sourcePath, err: err}
 	}
-	database.materializePreparedInstalls(ctx, items)
+	runParallel(ctx, len(items), func(idx int) {
+		if items[idx].err == nil {
+			items[idx].stat, items[idx].err = database.materializeWorkingFile(&items[idx])
+		}
+	})
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	return database.commitPreparedInstalls(ctx, deleteStmt, items)
 }
 
-func (database *Database) materializePreparedInstalls(ctx context.Context, items []preparedFileInstall) {
-	runParallel(ctx, len(items), func(idx int) {
-		if items[idx].err == nil {
-			items[idx].stat, items[idx].err = database.materializeWorkingFile(&items[idx])
-		}
-	})
-}
-
 func (database *Database) commitPreparedInstalls(ctx context.Context, deleteStmt *sql.Stmt, items []preparedFileInstall) (int, error) {
 	completed := 0
 	for i := range items {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return completed, ctxErr
+		}
 		item := &items[i]
 		if item.err != nil {
 			return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, item.err)
@@ -518,14 +568,21 @@ func (database *Database) commitPreparedInstalls(ctx context.Context, deleteStmt
 }
 
 func (database *Database) prepareInstallMeta(ctx context.Context, p pendingFileInstall, seenDirs map[string]bool) (*Info, string, error) {
-	info, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(p.relpath)))
+	targetPath, err := database.resolveWorkPath(p.relpath)
+	if err != nil {
+		return nil, "", err
+	}
+	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return nil, "", err
 	}
 	var sourcePath string
 	switch {
 	case p.sourceRelpath != "":
-		sourcePath = filepath.Join(database.wcRoot, filepath.FromSlash(p.sourceRelpath))
+		sourcePath, err = database.resolveWorkPath(p.sourceRelpath)
+		if err != nil {
+			return nil, "", err
+		}
 	case info.Checksum != nil:
 		sourcePath = database.pristinePath(*info.Checksum)
 	default:
@@ -607,7 +664,7 @@ func tryDirectCloneInstall(sourcePath string, info *Info, p pendingFileInstall) 
 }
 
 func (database *Database) materializeWorkingFileAtomic(info *Info, p pendingFileInstall, source *os.File, special bool) (os.FileInfo, error) {
-	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "install-")
+	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, adminDirName, adminTmpDirName), installTempPrefix)
 	if err != nil {
 		_ = source.Close()
 		return nil, fmt.Errorf("create temporary file for %q: %w", p.relpath, err)
@@ -637,7 +694,7 @@ func targetWorkingFileMode(info *Info) os.FileMode {
 		mode = workingExecutableMode
 	}
 	if info.Schedule == ScheduleNormal && len(info.BaseProperties[props.NeedsLock]) != 0 && len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil {
-		mode &^= 0o222
+		mode &^= writePermissionBits
 	}
 	return mode
 }
@@ -678,9 +735,9 @@ func finishDirectInstall(info *Info, p pendingFileInstall, source, dst *os.File,
 	return stat, nil
 }
 
-func writeWorkingFileContents(info *Info, source, dst *os.File) error {
+func writeWorkingFileContents(info *Info, source io.Reader, dst *os.File) error {
 	if len(info.WorkingProperties[props.Keywords]) == 0 && len(info.WorkingProperties[props.EOLStyle]) == 0 {
-		if tryCloneOpenFiles(source, dst) {
+		if srcFile, ok := source.(*os.File); ok && tryCloneOpenFiles(srcFile, dst) {
 			return nil
 		}
 		bufPtr := acquireCopyBuf()
@@ -707,70 +764,124 @@ var (
 	errInvalidFileInstall       = errors.New("invalid file-install")
 	errInvalidDirRemove         = errors.New("invalid dir-remove")
 	errInvalidFileMove          = errors.New("invalid file-move")
+	errInvalidSyncFlags         = errors.New("invalid sync-file-flags")
+	errInvalidPrejInstall       = errors.New("invalid prej-install")
 	errInvalidRecordFileInfo    = errors.New("invalid record-fileinfo")
 )
 
 func (database *Database) runWorkItem(ctx context.Context, item *skel.Node) error {
-	if !item.IsList() || len(item.Children) == 0 {
+	return database.runWorkItemDepth(ctx, item, 0)
+}
+
+func (database *Database) runWorkItemDepth(ctx context.Context, item *skel.Node, depth int) error {
+	if depth > maxWorkItemDepth || item == nil || !item.IsList() || len(item.Children) == 0 {
 		return errInvalidWorkItem
 	}
-	if item.Children[0].IsList() {
+	if item.Children[0] != nil && item.Children[0].IsList() {
 		for _, child := range item.Children {
-			if err := database.runWorkItem(ctx, child); err != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := database.runWorkItemDepth(ctx, child, depth+1); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if !item.Children[0].IsAtom() {
+	op, ok := workAtom(item.Children[0])
+	if !ok {
 		return errInvalidWorkItemOperation
 	}
-	return database.runWorkOperation(ctx, string(item.Children[0].Atom), item.Children[1:])
+	return database.runWorkOperation(ctx, op, item.Children[1:])
 }
 
 func (database *Database) runWorkOperation(ctx context.Context, operation string, arguments []*skel.Node) error {
 	switch operation {
 	case workFileCommit:
-		if len(arguments) != 1 {
+		relpath, ok := singleWorkAtom(arguments)
+		if !ok {
 			return errInvalidFileCommit
 		}
-		return database.commitFile(ctx, string(arguments[0].Atom))
+		return database.commitFile(ctx, relpath)
 	case workFileInstall:
 		return database.runFileInstall(ctx, arguments)
 	case workFileRemove:
-		return removeFile(database.workPath(arguments, 1, 0))
+		target, err := database.workPath(arguments, 1, 0)
+		if err != nil {
+			return err
+		}
+		return removeFile(target)
 	case workDirRemove:
 		return database.runDirectoryRemove(arguments)
 	case workFileMove:
-		if len(arguments) != 2 {
-			return errInvalidFileMove
-		}
-		return movePath(database.workPath(arguments, 2, 0), database.workPath(arguments, 2, 1))
+		return database.runFileMove(arguments)
 	case workDirInstall:
-		if err := os.MkdirAll(database.workPath(arguments, 1, 0), workingDirectoryMode); err != nil {
+		target, err := database.workPath(arguments, 1, 0)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(target, workingDirectoryMode); err != nil {
 			return fmt.Errorf("install working directory: %w", err)
 		}
 		return nil
 	case workSyncFlags:
-		return database.syncFileFlags(ctx, string(arguments[0].Atom))
+		relpath, ok := singleWorkAtom(arguments)
+		if !ok {
+			return errInvalidSyncFlags
+		}
+		return database.syncFileFlags(ctx, relpath)
 	case workPrejInstall:
-		return database.installPropertyReject(ctx, string(arguments[0].Atom))
+		relpath, ok := singleWorkAtom(arguments)
+		if !ok {
+			return errInvalidPrejInstall
+		}
+		return database.installPropertyReject(ctx, relpath)
 	case workRecordFileInfo:
 		return database.runRecordFileInfo(ctx, arguments)
 	case workPostUpgrade:
-		for _, name := range []string{"format", "entries"} {
-			if err := os.WriteFile(filepath.Join(database.wcRoot, ".svn", name), []byte("12\n"), workingFileMode); err != nil {
-				return fmt.Errorf("write post-upgrade .svn/%s: %w", name, err)
-			}
-		}
-		return nil
+		return database.runPostUpgrade()
 	default:
 		return fmt.Errorf("unrecognized operation %q", operation)
 	}
 }
 
+func (database *Database) runFileMove(arguments []*skel.Node) error {
+	if len(arguments) != 2 {
+		return errInvalidFileMove
+	}
+	source, err := database.workPath(arguments, 2, 0)
+	if err != nil {
+		return err
+	}
+	destination, err := database.workPath(arguments, 2, 1)
+	if err != nil {
+		return err
+	}
+	return movePath(source, destination)
+}
+
+func (database *Database) runPostUpgrade() error {
+	for _, name := range []string{"format", "entries"} {
+		if err := os.WriteFile(filepath.Join(database.wcRoot, adminDirName, name), []byte(postUpgradeFormatContent), workingFileMode); err != nil {
+			return fmt.Errorf("write post-upgrade .svn/%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+func singleWorkAtom(arguments []*skel.Node) (string, bool) {
+	if len(arguments) != 1 {
+		return "", false
+	}
+	return workAtom(arguments[0])
+}
+
 func (database *Database) runFileInstall(ctx context.Context, arguments []*skel.Node) error {
 	if len(arguments) < 3 || len(arguments) > 4 {
+		return errInvalidFileInstall
+	}
+	relpath, ok := workAtom(arguments[0])
+	if !ok {
 		return errInvalidFileInstall
 	}
 	useCommitTimes, err := workBool(arguments[1])
@@ -783,13 +894,19 @@ func (database *Database) runFileInstall(ctx context.Context, arguments []*skel.
 	}
 	source := ""
 	if len(arguments) == 4 {
-		source = string(arguments[3].Atom)
+		if source, ok = workAtom(arguments[3]); !ok {
+			return errInvalidFileInstall
+		}
 	}
-	return database.installFile(ctx, string(arguments[0].Atom), source, useCommitTimes, record)
+	return database.installFile(ctx, relpath, source, useCommitTimes, record)
 }
 
 func (database *Database) runDirectoryRemove(arguments []*skel.Node) error {
 	if len(arguments) < 1 || len(arguments) > 2 {
+		return errInvalidDirRemove
+	}
+	relpath, ok := workAtom(arguments[0])
+	if !ok {
 		return errInvalidDirRemove
 	}
 	var recursive bool
@@ -799,7 +916,7 @@ func (database *Database) runDirectoryRemove(arguments []*skel.Node) error {
 			return err
 		}
 	}
-	name, err := database.resolveWorkPath(string(arguments[0].Atom))
+	name, err := database.resolveWorkPath(relpath)
 	if err != nil {
 		return err
 	}
@@ -810,32 +927,41 @@ func (database *Database) runRecordFileInfo(ctx context.Context, arguments []*sk
 	if len(arguments) < 1 || len(arguments) > 2 {
 		return errInvalidRecordFileInfo
 	}
-	if len(arguments) == 2 {
-		microseconds, err := strconv.ParseInt(string(arguments[1].Atom), 10, 64)
-		if err != nil {
-			return fmt.Errorf("parse record-fileinfo timestamp: %w", err)
-		}
-		name, err := database.resolveWorkPath(string(arguments[0].Atom))
-		if err != nil {
-			return err
-		}
-		stamp := time.UnixMicro(microseconds)
-		if err := os.Chtimes(name, stamp, stamp); err != nil {
-			return fmt.Errorf("set working file timestamp: %w", err)
-		}
+	relpath, ok := workAtom(arguments[0])
+	if !ok {
+		return errInvalidRecordFileInfo
 	}
-	return database.recordFileInfo(ctx, string(arguments[0].Atom))
+	if len(arguments) == 1 {
+		return database.recordFileInfo(ctx, relpath)
+	}
+	rawStamp, stampOK := workAtom(arguments[1])
+	if !stampOK {
+		return errInvalidRecordFileInfo
+	}
+	microseconds, err := strconv.ParseInt(rawStamp, 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse record-fileinfo timestamp: %w", err)
+	}
+	name, err := database.resolveWorkPath(relpath)
+	if err != nil {
+		return err
+	}
+	stamp := time.UnixMicro(microseconds)
+	if err := os.Chtimes(name, stamp, stamp); err != nil {
+		return fmt.Errorf("set working file timestamp: %w", err)
+	}
+	return database.recordFileInfo(ctx, relpath)
 }
 
-func (database *Database) workPath(arguments []*skel.Node, count, index int) string {
-	if len(arguments) != count || !arguments[index].IsAtom() {
-		return filepath.Join(database.wcRoot, ".invalid-work-item")
+func (database *Database) workPath(arguments []*skel.Node, count, index int) (string, error) {
+	if len(arguments) != count || index < 0 || index >= count {
+		return "", errInvalidWorkItem
 	}
-	resolved, err := database.resolveWorkPath(string(arguments[index].Atom))
-	if err != nil {
-		return filepath.Join(database.wcRoot, ".invalid-work-item")
+	raw, ok := workAtom(arguments[index])
+	if !ok {
+		return "", errInvalidWorkItem
 	}
-	return resolved
+	return database.resolveWorkPath(raw)
 }
 
 func (database *Database) resolveWorkPath(relpath string) (string, error) {
@@ -868,7 +994,11 @@ func (database *Database) resolveWorkPath(relpath string) (string, error) {
 }
 
 func workBool(node *skel.Node) (bool, error) {
-	value, err := strconv.ParseInt(string(node.Atom), 10, 64)
+	raw, ok := workAtom(node)
+	if !ok {
+		return false, errInvalidWorkItem
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
 		return false, fmt.Errorf("parse work item boolean: %w", err)
 	}
@@ -921,48 +1051,37 @@ func (database *Database) commitFile(ctx context.Context, relpath string) error 
 	if err != nil {
 		return err
 	}
-	stat, err := os.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	item := preparedFileCommit{pending: pendingFileCommit{relpath: relpath}, name: name, info: info}
+	database.verifyCommittedFile(&item)
+	if item.err != nil {
+		return item.err
 	}
-	if err != nil {
-		return fmt.Errorf("check working file after commit: %w", err)
-	}
-	if !stat.Mode().IsRegular() {
-		return nil
-	}
-	file, err := os.OpenInRoot(database.wcRoot, filepath.FromSlash(info.RelativePath))
-	if err != nil {
-		return fmt.Errorf("open working file after commit: %w", err)
-	}
-	contents, err := canonicalWorking(info, file)
-	if closeErr := file.Close(); err == nil && closeErr != nil {
-		return fmt.Errorf("close working file after commit: %w", closeErr)
-	}
-	if err != nil {
-		return err
-	}
-	if info.Checksum == nil || !info.Checksum.Equal(svn.Sum(svn.ChecksumSHA1, contents)) {
-		return nil
-	}
-	if len(info.WorkingProperties[props.Keywords]) != 0 || len(info.WorkingProperties[props.EOLStyle]) != 0 {
+	if item.needsInstall {
 		return database.installFile(ctx, relpath, "", false, true)
 	}
-	if err := syncFileFlagsForInfo(info); err != nil {
-		return err
+	if item.recordStat {
+		return database.saveFileInfo(ctx, relpath, item.stat)
 	}
-	return database.recordFileInfo(ctx, relpath)
+	return nil
 }
 
 func (database *Database) installFile(ctx context.Context, relpath, sourceRelpath string, useCommitTimes, record bool) error {
-	info, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
+	targetPath, err := database.resolveWorkPath(relpath)
+	if err != nil {
+		return err
+	}
+	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
 	}
 	var source io.ReadCloser
 	switch {
 	case sourceRelpath != "":
-		source, err = os.Open(filepath.Join(database.wcRoot, filepath.FromSlash(sourceRelpath)))
+		sourcePath, pathErr := database.resolveWorkPath(sourceRelpath)
+		if pathErr != nil {
+			return pathErr
+		}
+		source, err = os.Open(sourcePath) //nolint:gosec // sourcePath validated inside wcRoot by resolveWorkPath
 		if err != nil {
 			return fmt.Errorf("open installation source for %q: %w", relpath, err)
 		}
@@ -981,7 +1100,7 @@ func (database *Database) installFile(ctx context.Context, relpath, sourceRelpat
 		_ = source.Close()
 		return fmt.Errorf("create parent directory for %q: %w", relpath, err)
 	}
-	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, ".svn", "tmp"), "install-")
+	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, adminDirName, adminTmpDirName), installTempPrefix)
 	if err != nil {
 		_ = source.Close()
 		return fmt.Errorf("create temporary file for %q: %w", relpath, err)
@@ -1008,23 +1127,10 @@ func prepareWorkingFile(info *Info, relpath string, source io.ReadCloser, tempor
 	var target string
 	var symlink bool
 	var err error
-	switch {
-	case special:
+	if special {
 		target, symlink, err = writeSpecialFile(source, temporary)
-	case len(info.WorkingProperties[props.Keywords]) == 0 && len(info.WorkingProperties[props.EOLStyle]) == 0:
-		bufPtr := acquireCopyBuf()
-		_, err = io.CopyBuffer(temporary, source, *bufPtr)
-		releaseCopyBuf(bufPtr)
-	default:
-		keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
-			Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate,
-			Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
-		})
-		bw := bufio.NewWriter(temporary)
-		err = props.Translate(bufio.NewReader(source), bw, string(info.WorkingProperties[props.EOLStyle]), keywords, true, true)
-		if flushErr := bw.Flush(); err == nil {
-			err = flushErr
-		}
+	} else {
+		err = writeWorkingFileContents(info, source, temporary)
 	}
 	// EOL retranslation reads the working file we are about to replace.
 	if closeErr := source.Close(); err == nil {
@@ -1071,7 +1177,11 @@ func writeSpecialFile(source io.Reader, temporary *os.File) (string, bool, error
 }
 
 func (database *Database) syncFileFlags(ctx context.Context, relpath string) error {
-	info, err := database.Info(ctx, filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
+	targetPath, err := database.resolveWorkPath(relpath)
+	if err != nil {
+		return err
+	}
+	info, err := database.Info(ctx, targetPath)
 	if err != nil {
 		return err
 	}
@@ -1097,7 +1207,11 @@ func syncFileFlagsForInfo(info *Info) error {
 }
 
 func (database *Database) recordFileInfo(ctx context.Context, relpath string) error {
-	stat, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(relpath)))
+	targetPath, err := database.resolveWorkPath(relpath)
+	if err != nil {
+		return err
+	}
+	stat, err := os.Lstat(targetPath)
 	if err != nil {
 		return fmt.Errorf("record working file info: %w", err)
 	}
@@ -1108,6 +1222,9 @@ func (database *Database) recordFileInfo(ctx context.Context, relpath string) er
 // a concurrent edit cannot supply a newer timestamp for the old contents.
 func (database *Database) repairTimestamps(ctx context.Context, target string) error {
 	return database.WalkInfo(ctx, target, svn.DepthInfinity, func(info *Info) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if info.Kind != svn.NodeFile || info.Checksum == nil || info.Presence != PresenceNormal || info.Schedule == ScheduleDelete || len(info.WorkingProperties[props.Special]) != 0 {
 			return nil
 		}
@@ -1149,191 +1266,32 @@ func (database *Database) saveFileInfo(ctx context.Context, relpath string, stat
 }
 
 func (database *Database) installPropertyReject(ctx context.Context, relpath string) error {
+	if _, err := database.resolveWorkPath(relpath); err != nil {
+		return err
+	}
 	actual, err := database.readActual(ctx, relpath)
 	if err != nil || actual == nil || actual.conflict == nil || actual.conflict.PropertyPath == "" {
 		return err
 	}
-	name := actual.conflict.PropertyPath
-	if !filepath.IsAbs(name) {
-		name = filepath.Join(filepath.Dir(filepath.Join(database.wcRoot, filepath.FromSlash(relpath))), name)
+	rejectRel := actual.conflict.PropertyPath
+	if filepath.IsAbs(rejectRel) {
+		rel, relErr := filepath.Rel(database.wcRoot, rejectRel)
+		if relErr != nil {
+			return fmt.Errorf("resolve property reject path for %q: %w", relpath, relErr)
+		}
+		rejectRel = filepath.ToSlash(rel)
+	} else {
+		parent := filepath.Dir(filepath.FromSlash(relpath))
+		if parent != "." {
+			rejectRel = filepath.ToSlash(filepath.Join(parent, rejectRel))
+		}
 	}
-	if err := os.WriteFile(name, []byte("Property conflicts remain unresolved.\n"), workingFileMode); err != nil {
+	name, err := database.resolveWorkPath(rejectRel)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(name, []byte(propertyRejectHeader), workingFileMode); err != nil {
 		return fmt.Errorf("write property reject file for %q: %w", relpath, err)
-	}
-	return nil
-}
-
-// CleanupOptions selects the cleanup target, removal policy and notifications.
-type CleanupOptions struct {
-	RemoveUnversioned bool
-	RemoveIgnored     bool
-	VacuumPristines   bool
-	IncludeExternals  bool
-	Target            string
-	Notify            func(path string, external bool)
-}
-
-// Cleanup recovers interrupted operations and removes unreferenced pristines.
-func (database *Database) Cleanup(ctx context.Context) error {
-	return database.CleanupWithOptions(ctx, CleanupOptions{VacuumPristines: true})
-}
-
-func (database *Database) cleanupTarget(ctx context.Context, target string) (string, error) {
-	if !database.writable {
-		return "", svn.NewError(svn.ErrWCNotLocked, "database is read-only")
-	}
-	if target == "" {
-		target = database.wcRoot
-	}
-	info, err := database.Info(ctx, target)
-	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && info.Kind != svn.NodeDir {
-		return "", svn.NewError(svn.ErrWCNotWorkingCopy, fmt.Sprintf("'%s' is not a working copy directory", target))
-	}
-	return target, err
-}
-
-// CleanupWithOptions recovers the working copy or removes selected paths under a write lock.
-func (database *Database) CleanupWithOptions(ctx context.Context, options CleanupOptions) (result error) {
-	target, err := database.cleanupTarget(ctx, options.Target)
-	if err != nil {
-		return err
-	}
-	removing := options.RemoveUnversioned || options.RemoveIgnored
-	if removing {
-		lock, err := database.AcquireLock(ctx, target, -1)
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if err := lock.Release(context.WithoutCancel(ctx)); err != nil {
-				result = errors.Join(result, err)
-			}
-		}()
-	} else if err := database.recoverWorkingCopy(ctx, target); err != nil {
-		return err
-	}
-	if removing || options.IncludeExternals {
-		if err := database.cleanupPaths(ctx, target, options); err != nil {
-			return err
-		}
-	}
-	if options.VacuumPristines {
-		return database.vacuumPristines(ctx)
-	}
-	return nil
-}
-
-func (database *Database) recoverWorkingCopy(ctx context.Context, target string) error {
-	if err := os.MkdirAll(filepath.Join(database.wcRoot, ".svn", "tmp"), workingDirectoryMode); err != nil {
-		return fmt.Errorf("create admin tmp dir: %w", err)
-	}
-	if err := database.RunWorkQueue(ctx); err != nil {
-		return err
-	}
-	if err := database.repairTimestamps(ctx, target); err != nil {
-		return err
-	}
-	if _, err := database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ?`, database.wcID); err != nil {
-		return fmt.Errorf("clear working copy locks: %w", err)
-	}
-	return nil
-}
-
-func (database *Database) cleanupPaths(ctx context.Context, target string, options CleanupOptions) error {
-	var removals, externals []string
-	statusOptions := StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}
-	if database.callbacks != nil {
-		statusOptions.Config = database.callbacks.Config
-	}
-	err := database.Status(ctx, target, statusOptions, func(status *Status) error {
-		switch {
-		case status.NodeStatus == StatusUnversioned && options.RemoveUnversioned,
-			status.NodeStatus == StatusIgnored && options.RemoveIgnored:
-			removals = append(removals, status.Path)
-		case status.NodeStatus == StatusExternal && options.IncludeExternals:
-			externals = append(externals, status.Path)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	slices.SortFunc(removals, func(left, right string) int { return cmp.Compare(len(right), len(left)) })
-	for _, name := range removals {
-		if err := os.RemoveAll(name); err != nil {
-			return fmt.Errorf("remove unversioned or ignored path: %w", err)
-		}
-		if options.Notify != nil {
-			options.Notify(name, false)
-		}
-	}
-	return database.cleanupExternals(ctx, externals, options)
-}
-
-func (database *Database) cleanupExternals(ctx context.Context, externals []string, options CleanupOptions) error {
-	for _, name := range externals {
-		external, err := Open(ctx, name, Options{Writable: true, Callbacks: database.callbacks})
-		if err != nil {
-			return err
-		}
-		if options.Notify != nil {
-			options.Notify(name, true)
-		}
-		options.Target = name
-		err = external.CleanupWithOptions(ctx, options)
-		if closeErr := external.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (database *Database) vacuumPristines(ctx context.Context) error {
-	rows, err := database.sql.QueryContext(ctx, `SELECT checksum FROM PRISTINE WHERE refcount <= 0`)
-	if err != nil {
-		return fmt.Errorf("query unreferenced pristines: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	var checksums []string
-	for rows.Next() {
-		var checksum string
-		if err := rows.Scan(&checksum); err != nil {
-			return fmt.Errorf("scan unreferenced pristine checksum: %w", err)
-		}
-		checksums = append(checksums, checksum)
-	}
-	if err := rows.Err(); err != nil {
-		return fmt.Errorf("iterate unreferenced pristines: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close unreferenced pristine rows: %w", err)
-	}
-	for _, serialized := range checksums {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := database.removeVacuumedPristine(ctx, serialized); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (database *Database) removeVacuumedPristine(ctx context.Context, serialized string) error {
-	// Remove the file on disk before deleting the PRISTINE row so a transient
-	// filesystem error never orphans an untracked .svn-base file.
-	if checksum, err := svn.ParseChecksum(serialized); err == nil {
-		hexValue := checksum.Hex()
-		pristineFile := filepath.Join(database.wcRoot, ".svn", "pristine", hexValue[:2], hexValue+".svn-base")
-		if removeErr := os.Remove(pristineFile); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return fmt.Errorf("remove unreferenced pristine %q: %w", pristineFile, removeErr)
-		}
-	}
-	if _, err := database.sql.ExecContext(ctx, `DELETE FROM PRISTINE WHERE checksum = ? AND refcount <= 0`, serialized); err != nil {
-		return sqlError("delete unreferenced pristine", err)
 	}
 	return nil
 }

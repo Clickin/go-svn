@@ -195,3 +195,41 @@ func TestResolveWorkPathRejectsSymlinkAncestor(t *testing.T) {
 		t.Fatalf("outside file=%q", contents)
 	}
 }
+
+func TestWorkQueueRejectsMalformedAndEscapingItems(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	database := createTestWorkingCopy(t)
+	defer testutil.Close(t, database)
+
+	if _, err := database.Enqueue(ctx, nil); err == nil {
+		t.Fatal("Enqueue(nil) succeeded")
+	}
+
+	// Malformed 0-arg sync-file-flags and prej-install must return errors, not panic.
+	for _, op := range []string{workSyncFlags, workPrejInstall} {
+		if err := database.runWorkItem(ctx, WorkItem(op)); err == nil {
+			t.Errorf("0-arg %s succeeded", op)
+		}
+	}
+
+	// Escaping file-remove and dir-install must fail and never create .invalid-work-item.
+	if err := database.runWorkItem(ctx, FileRemoveWork("../escape")); err == nil {
+		t.Error("escaping file-remove succeeded")
+	}
+	if err := database.runWorkItem(ctx, DirectoryInstallWork("../escape")); err == nil {
+		t.Error("escaping dir-install succeeded")
+	}
+	if _, err := os.Stat(filepath.Join(database.RootPath(), ".invalid-work-item")); !os.IsNotExist(err) {
+		t.Fatalf(".invalid-work-item unexpectedly created: %v", err)
+	}
+
+	// Deeply nested skel list must fail with depth guard instead of stack overflow.
+	nested := WorkItem(workPostUpgrade)
+	for range maxWorkItemDepth + 2 {
+		nested = skel.NewList(nested)
+	}
+	if err := database.runWorkItem(ctx, nested); err == nil {
+		t.Error("overly nested work item succeeded")
+	}
+}
