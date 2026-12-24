@@ -247,8 +247,9 @@ func TestApacheDAV(t *testing.T) {
 								want := p.run(t, a.HTTPURL, anonymous, label)
 								got := p.run(t, g.URL+"/svn/", anonymous, label)
 								// gosvn-httpd intentionally adds CSP sandbox + nosniff on raw
-								// GET/HEAD responses (documented in docs/conformance.md).
-								if (p.method == "GET" || p.method == "HEAD") && got.status == http.StatusOK {
+								// GET/HEAD responses (not svndiff delta responses); documented
+								// in docs/conformance.md.
+								if (p.method == "GET" || p.method == "HEAD") && got.status == http.StatusOK && got.headers.Get("Content-Type") != "application/vnd.svn-svndiff" {
 									if got.headers.Get("Content-Security-Policy") != "sandbox" {
 										t.Errorf("Label=%q missing Content-Security-Policy: sandbox on Go response", label)
 									}

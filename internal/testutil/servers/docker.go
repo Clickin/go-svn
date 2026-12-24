@@ -170,6 +170,11 @@ func startDockerServers(t testing.TB, repositoriesRoot string, options DockerOpt
 	}
 
 	closeServers := func() {
+		// Make any subdirectories created by container www-data (such as
+		// dav/activities.d) removable by the host runner's t.TempDir() cleanup.
+		fixPerms := exec.Command(docker, append(composeArgs, "exec", "-T", "httpd", "chmod", "-R", "a+rwX", "/var/svn")...) //nolint:gosec // Runs the docker client selected for the tests.
+		fixPerms.Env = environment
+		_, _ = fixPerms.CombinedOutput()
 		down := exec.Command(docker, append(composeArgs, "down", "--volumes", "--remove-orphans")...) //nolint:gosec // Runs the docker client selected for the tests.
 		down.Env = environment
 		_, _ = down.CombinedOutput()
