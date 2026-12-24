@@ -1252,9 +1252,11 @@ func textModified(info *wc.Info, mine []byte) (bool, error) {
 	if info.Checksum == nil {
 		return false, nil
 	}
-	mine = bytes.Clone(mine)
-	if err := internaldiff3.TranslateEOL(string(info.WorkingProperties[props.EOLStyle]), &mine); err != nil {
-		return false, err
+	if eolStyle := string(info.WorkingProperties[props.EOLStyle]); eolStyle != "" {
+		mine = bytes.Clone(mine)
+		if err := internaldiff3.TranslateEOL(eolStyle, &mine); err != nil {
+			return false, err
+		}
 	}
 	return !info.Checksum.Equal(svn.Sum(info.Checksum.Kind, mine)), nil
 }

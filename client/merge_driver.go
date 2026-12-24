@@ -793,10 +793,14 @@ func (m *mergeDriver) flushPendingDeletes() {
 // reports them with the text and property conflicts, which are resolved already.
 func (m *mergeDriver) resolveConflicts(ctx context.Context) error {
 	slices.SortStableFunc(m.resolved, func(a, b notify.Notify) int {
-		return slices.Compare(strings.Split(filepath.ToSlash(a.Path), "/"), strings.Split(filepath.ToSlash(b.Path), "/"))
+		return compareSlashPath(filepath.ToSlash(a.Path), filepath.ToSlash(b.Path))
 	})
 	var failed error
 	for _, n := range m.resolved {
+		if err := ctx.Err(); err != nil {
+			m.resolved = nil
+			return err
+		}
 		if n.ContentState != 'C' && n.PropertyState != 'C' {
 			if err := m.resolveTreeConflict(ctx, n.Path); err != nil {
 				if failed == nil {
@@ -809,6 +813,27 @@ func (m *mergeDriver) resolveConflicts(ctx context.Context) error {
 	}
 	m.resolved = nil
 	return failed
+}
+
+// compareSlashPath compares slash-separated paths segment by segment without
+// allocating intermediate slices via strings.Split.
+func compareSlashPath(a, b string) int {
+	for {
+		sa, ra, aMore := strings.Cut(a, "/")
+		sb, rb, bMore := strings.Cut(b, "/")
+		if c := strings.Compare(sa, sb); c != 0 {
+			return c
+		}
+		switch {
+		case !aMore && !bMore:
+			return 0
+		case !aMore:
+			return -1
+		case !bMore:
+			return 1
+		}
+		a, b = ra, rb
+	}
 }
 
 // conflicts.c:resolve_tree_conflict_on_node: only the working state can resolve one of a merge.
