@@ -181,8 +181,10 @@ def main() -> int:
             u_copy = "file://" + r_copy
             w1 = os.path.join(root, f"w1-{label}")
             w2 = os.path.join(root, f"w2-{label}")
-            subprocess.run([args.svn, "co", "-q", u_copy, w1], check=True)
-            subprocess.run([args.svn, "co", "-q", u_copy, w2], check=True)
+            # Check out with the client under test so each client commits/updates
+            # its own native WC mtime cache (matching the status/diff lanes).
+            subprocess.run([binpath, "co", "-q", u_copy, w1], check=True)
+            subprocess.run([binpath, "co", "-q", u_copy, w2], check=True)
             for i in range(num_mod):
                 d, f = i % num_dirs, ((i // num_dirs) + 1) % files_per_dir
                 with open(os.path.join(w1, f"dir{d:03d}", f"file{f:03d}.txt"), "a") as fh:
