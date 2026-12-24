@@ -260,6 +260,9 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 		fmt.Fprintln(cmd.stdout, "--- Merging")
 	}
 	for retry := true; retry; {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		err = cmd.dispatchMerge(ctx, mf, two, target, options)
 		var resolveErr error
 		if retry, resolveErr = cmd.resolveMergeConflicts(ctx, conflicts, options, args, err); resolveErr != nil {

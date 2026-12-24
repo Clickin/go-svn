@@ -793,6 +793,7 @@ func (m *mergeDriver) flushPendingDeletes() {
 // resolveConflicts applies the accept option to the tree conflicts of the last range and
 // reports them with the text and property conflicts, which are resolved already.
 func (m *mergeDriver) resolveConflicts(ctx context.Context) error {
+	defer clear(m.wholeFile)
 	slices.SortStableFunc(m.resolved, func(a, b notify.Notify) int {
 		return compareSlashPath(filepath.ToSlash(a.Path), filepath.ToSlash(b.Path))
 	})
