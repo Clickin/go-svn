@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,6 +24,17 @@ import (
 // names, but omits trailing defaults individually rather than by record.
 const entryFields = "name kind revision url repos schedule text-time checksum committed-date committed-rev last-author has-props has-prop-mods cachable-props present-props prop-reject-file conflict-old conflict-new conflict-wrk copied copyfrom-url copyfrom-rev deleted absent incomplete uuid lock-token lock-owner lock-comment lock-creation-date changelist keep-local working-size depth tree-conflict-data file-external"
 
+const (
+	legacyXMLFormat        = 4
+	minLegacyFlatFormat    = 8
+	maxLegacyFlatFormat    = 10
+	maxLegacyEntriesBytes  = 64 << 20
+	upgradeBackupDirMode   = 0o700
+	legacyUpgradeSavepoint = "SAVEPOINT legacy_upgrade"
+	legacyUpgradeRollback  = "ROLLBACK TO SAVEPOINT legacy_upgrade"
+	legacyUpgradeRelease   = "RELEASE SAVEPOINT legacy_upgrade"
+)
+
 type oldEntry map[string]string
 
 func readEntries(dir string) (map[string]oldEntry, error) {
@@ -30,16 +42,27 @@ func readEntries(dir string) (map[string]oldEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	if format != 4 && (format < 8 || format > 10) {
+	if format != legacyXMLFormat && (format < minLegacyFlatFormat || format > maxLegacyFlatFormat) {
 		return nil, formatError(dir, format)
 	}
-	path := filepath.Join(dir, ".svn", "entries")
-	data, err := os.ReadFile(filepath.Clean(path))
+	path := filepath.Join(dir, adminDirName, "entries")
+	f, err := os.Open(filepath.Clean(path))
 	if err != nil {
 		return nil, fmt.Errorf("read legacy entries: %w", err)
 	}
+	data, readErr := io.ReadAll(io.LimitReader(f, maxLegacyEntriesBytes+1))
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read legacy entries: %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close legacy entries: %w", closeErr)
+	}
+	if len(data) > maxLegacyEntriesBytes {
+		return nil, svn.ErrWCCorrupt
+	}
 	var entries []oldEntry
-	if format == 4 {
+	if format == legacyXMLFormat {
 		entries, err = parseXMLEntries(data)
 	} else {
 		entries, err = parseFlatEntries(data)
@@ -271,7 +294,7 @@ func (u *entriesUpgrade) stage(ctx context.Context, entries map[string]oldEntry,
 	// Publish only a complete WC. Preserve the original admin areas and roll
 	// back renames on failure; never remove a stage holding original metadata.
 	backup := filepath.Join(stage, "legacy")
-	if err := os.Mkdir(backup, 0o700); err != nil {
+	if err := os.Mkdir(backup, upgradeBackupDirMode); err != nil {
 		return fmt.Errorf("create legacy metadata backup: %w", err)
 	}
 	cleanup = false
@@ -304,12 +327,29 @@ func (u *entriesUpgrade) populate(ctx context.Context, stage string, entries map
 		}
 	}()
 	u.db = db
+	// Batch all legacy row inserts in one SAVEPOINT so upgrading large
+	// pre-WC-NG working copies avoids N autocommitted SQLite journal fsyncs.
+	if _, err = db.sql.ExecContext(ctx, legacyUpgradeSavepoint); err != nil {
+		return sqlError("begin legacy upgrade", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			noCancel := context.WithoutCancel(ctx)
+			_, _ = db.sql.ExecContext(noCancel, legacyUpgradeRollback)
+			_, _ = db.sql.ExecContext(noCancel, legacyUpgradeRelease)
+		}
+	}()
 	if _, err = db.sql.ExecContext(ctx, "DELETE FROM NODES"); err != nil {
 		return sqlError("clear initial working copy node", err)
 	}
 	if err = u.directory(ctx, "", entries, oldLocation{}); err != nil {
 		return err
 	}
+	if _, err = db.sql.ExecContext(context.WithoutCancel(ctx), legacyUpgradeRelease); err != nil {
+		return sqlError("commit legacy upgrade rows", err)
+	}
+	committed = true
 	if err = db.RefreshExternals(ctx, stage); err != nil {
 		return err
 	}
@@ -318,7 +358,7 @@ func (u *entriesUpgrade) populate(ctx context.Context, stage string, entries map
 }
 
 func (u *entriesUpgrade) publish(stage, backup string) error {
-	admin := filepath.Join(stage, ".svn")
+	admin := filepath.Join(stage, adminDirName)
 	var moves [][2]string
 	rollback := func(err error) error {
 		for _, move := range slices.Backward(moves) {
@@ -327,8 +367,8 @@ func (u *entriesUpgrade) publish(stage, backup string) error {
 		return err
 	}
 	for _, dir := range u.dirs {
-		src, dst := filepath.Join(dir, ".svn"), filepath.Join(backup, strings.TrimPrefix(dir, u.root), ".svn")
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		src, dst := filepath.Join(dir, adminDirName), filepath.Join(backup, strings.TrimPrefix(dir, u.root), adminDirName)
+		if err := os.MkdirAll(filepath.Dir(dst), upgradeBackupDirMode); err != nil {
 			return rollback(err)
 		}
 		if err := os.Rename(src, dst); err != nil {
@@ -336,7 +376,7 @@ func (u *entriesUpgrade) publish(stage, backup string) error {
 		}
 		moves = append(moves, [2]string{src, dst})
 	}
-	if err := os.Rename(admin, filepath.Join(u.root, ".svn")); err != nil {
+	if err := os.Rename(admin, filepath.Join(u.root, adminDirName)); err != nil {
 		return rollback(err)
 	}
 	return nil
@@ -349,8 +389,11 @@ type oldLocation struct {
 }
 
 func (u *entriesUpgrade) directory(ctx context.Context, rel string, entries map[string]oldEntry, parent oldLocation) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir := filepath.Join(u.root, filepath.FromSlash(rel))
-	adminPath := filepath.Join(dir, ".svn")
+	adminPath := filepath.Join(dir, adminDirName)
 	st, err := os.Lstat(adminPath)
 	if err != nil {
 		return fmt.Errorf("inspect legacy administrative area: %w", err)

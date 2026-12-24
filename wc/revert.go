@@ -20,8 +20,17 @@ import (
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
 
+const (
+	revertClearSavepoint = "SAVEPOINT revert_clear"
+	revertClearRollback  = "ROLLBACK TO SAVEPOINT revert_clear"
+	revertClearRelease   = "RELEASE SAVEPOINT revert_clear"
+)
+
 // Revert restores local working-copy modifications at targetPath to their base state.
 func (database *Database) Revert(ctx context.Context, targetPath string, options RevertOptions) error {
+	if !database.writable {
+		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
+	}
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
@@ -48,7 +57,7 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if err != nil {
 		return err
 	}
-	if err = database.removeRevertedAdditions(addedPaths, copiedDirs); err != nil {
+	if err = database.removeRevertedAdditions(ctx, addedPaths, copiedDirs); err != nil {
 		return err
 	}
 	if err = database.restoreRevertedNodes(ctx, selected); err != nil {
@@ -126,7 +135,7 @@ func isNestedWorkingCopy(current, p string, info *Info) bool {
 	if current == "" || (info.Kind != svn.NodeDir && info.Presence != PresenceNotPresent) {
 		return false
 	}
-	stat, err := os.Lstat(filepath.Join(p, ".svn", "wc.db"))
+	stat, err := os.Lstat(filepath.Join(p, adminDirName, wcDBFileName))
 	return err == nil && stat.Mode().IsRegular()
 }
 
@@ -197,8 +206,10 @@ func (database *Database) expandedKeywordsModified(ctx context.Context, p string
 	if err != nil {
 		return false, err
 	}
+	bufPtr := acquireCopyBuf()
+	defer releaseCopyBuf(bufPtr)
 	want := sha256.New()
-	_, err = io.Copy(want, base)
+	_, err = io.CopyBuffer(want, base, *bufPtr)
 	_ = base.Close()
 	if err != nil {
 		return false, fmt.Errorf("hash translated base: %w", err)
@@ -208,7 +219,7 @@ func (database *Database) expandedKeywordsModified(ctx context.Context, p string
 		return false, fmt.Errorf("open working file %s: %w", p, err)
 	}
 	got := sha256.New()
-	_, err = io.Copy(got, file)
+	_, err = io.CopyBuffer(got, file, *bufPtr)
 	_ = file.Close()
 	if err != nil {
 		return false, fmt.Errorf("hash working file %s: %w", p, err)
@@ -220,6 +231,9 @@ func (database *Database) expandedKeywordsModified(ctx context.Context, p string
 func (database *Database) resolveRevertConflicts(ctx context.Context, conflicts []string, depth svn.Depth) ([]notify.Notify, error) {
 	var raised []notify.Notify
 	for _, p := range conflicts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if depth == svn.DepthEmpty {
 			if err := database.collectMovedChildrenOnRevert(ctx, p, &raised); err != nil {
 				return nil, err
@@ -246,7 +260,20 @@ func (database *Database) collectMovedChildrenOnRevert(ctx context.Context, p st
 	return err
 }
 
+// clearRevertedNodes clears NODES and ACTUAL_NODE rows inside a single
+// SAVEPOINT so recursive reverts commit atomically in one SQLite fsync.
 func (database *Database) clearRevertedNodes(ctx context.Context, relpath string, paths []string, options RevertOptions) ([]string, map[string]bool, error) {
+	if _, err := database.sql.ExecContext(ctx, revertClearSavepoint); err != nil {
+		return nil, nil, sqlError("begin revert metadata clear", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			noCancel := context.WithoutCancel(ctx)
+			_, _ = database.sql.ExecContext(noCancel, revertClearRollback)
+			_, _ = database.sql.ExecContext(noCancel, revertClearRelease)
+		}
+	}()
 	var addedPaths []string
 	copiedDirs := map[string]bool{}
 	minDepth := max(1, relpathDepth(relpath))
@@ -259,13 +286,17 @@ func (database *Database) clearRevertedNodes(ctx context.Context, relpath string
 			return nil, nil, err
 		}
 		if added {
-			copiedDirs[current] = kind == "dir"
+			copiedDirs[current] = kind == svn.NodeDir.String()
 			addedPaths = append(addedPaths, current)
 		}
 		if err = database.clearRevertedRow(ctx, current, minDepth, options.Depth); err != nil {
 			return nil, nil, err
 		}
 	}
+	if _, err := database.sql.ExecContext(context.WithoutCancel(ctx), revertClearRelease); err != nil {
+		return nil, nil, sqlError("commit revert metadata clear", err)
+	}
+	committed = true
 	return addedPaths, copiedDirs, nil
 }
 
@@ -309,7 +340,7 @@ func (database *Database) clearRevertedRow(ctx context.Context, current string, 
 	return nil
 }
 
-func (database *Database) removeRevertedAdditions(addedPaths []string, copiedDirs map[string]bool) error {
+func (database *Database) removeRevertedAdditions(ctx context.Context, addedPaths []string, copiedDirs map[string]bool) error {
 	if len(addedPaths) == 0 {
 		return nil
 	}
@@ -319,7 +350,9 @@ func (database *Database) removeRevertedAdditions(addedPaths []string, copiedDir
 	}
 	defer func() { _ = root.Close() }()
 	for _, added := range slices.Backward(addedPaths) {
-
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		name := filepath.FromSlash(added)
 		stat, err := root.Lstat(name)
 		if err == nil && stat.IsDir() == copiedDirs[added] {
@@ -345,7 +378,7 @@ func (database *Database) restoreRevertedNodes(ctx context.Context, paths []stri
 		if err != nil {
 			return sqlTargetError("query restored node kind for", current, err)
 		}
-		if kind == "dir" {
+		if kind == svn.NodeDir.String() {
 			if err = os.MkdirAll(filepath.Join(database.wcRoot, filepath.FromSlash(current)), workingDirectoryMode); err != nil {
 				return fmt.Errorf("restore directory %s: %w", current, err)
 			}
@@ -724,7 +757,7 @@ func (database *Database) restoreBaseSubtree(ctx context.Context, relpath string
 	}
 	for _, node := range nodes {
 		if node.kind == svn.NodeDir.String() {
-			if err = os.MkdirAll(filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath)), 0o755); err != nil { //nolint:gosec // standard working-copy directory mode
+			if err = os.MkdirAll(filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath)), workingDirectoryMode); err != nil {
 				return fmt.Errorf("restore dir %s: %w", node.relpath, err)
 			}
 		} else if _, err = database.Enqueue(ctx, WorkItem(workFileInstall, node.relpath, "0", "1")); err != nil {

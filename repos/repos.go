@@ -68,10 +68,10 @@ func (repository Repository) WithClientCapabilities(capabilities []string) *Repo
 
 // Username returns the identity set by WithUser, or "" for anonymous or unset.
 func (repository *Repository) Username() string {
-	if repository.user != nil {
-		return *repository.user
+	if repository == nil || repository.user == nil {
+		return ""
 	}
-	return ""
+	return *repository.user
 }
 
 // CreateOptions selects the FSFS storage format, sharding and compression.
