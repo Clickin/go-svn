@@ -112,6 +112,9 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 }
 
 func readSection(reader io.Reader, encodedLength int, version byte, limit int) ([]byte, error) {
+	if encodedLength < 0 {
+		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, "negative section length")
+	}
 	encoded := make([]byte, encodedLength)
 	if _, err := io.ReadFull(reader, encoded); err != nil {
 		return nil, svn.Wrap(svn.ErrSvndiffUnexpectedEnd, "section", normalizeEOF(err))
@@ -150,7 +153,9 @@ func decodeZlibPayload(payload []byte, origLen int) ([]byte, error) {
 	var extra [1]byte
 	extraN, extraErr := zlibReader.Read(extra[:])
 	closeErr := zlibReader.Close()
-	zlibReaderPool.Put(zlibReader)
+	if readErr == nil && closeErr == nil && extraN == 0 && errors.Is(extraErr, io.EOF) {
+		zlibReaderPool.Put(zlibReader)
+	}
 
 	if readErr != nil {
 		return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", normalizeEOF(readErr))

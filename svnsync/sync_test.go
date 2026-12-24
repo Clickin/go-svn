@@ -246,7 +246,9 @@ func TestCapabilitiesAndLocks(t *testing.T) {
 	if prop(t, dst, 0, lock) != "<absent>" {
 		t.Fatal("stale lock")
 	}
-	err := m.run(ctx, func(*operation) error { return dst.ChangeRevProp(ctx, 0, lock, []byte("other"), nil, true) })
+	err := m.run(ctx, func(ctx context.Context, _ *operation) error {
+		return dst.ChangeRevProp(ctx, 0, lock, []byte("other"), nil, true)
+	})
 	if !errors.Is(err, svn.ErrFSPropBasevalueMismatch) || prop(t, dst, 0, lock) != "other" {
 		t.Fatal("released someone else's lock", err)
 	}
@@ -288,7 +290,7 @@ func TestEditor(t *testing.T) {
 	m := mirror(t)
 	ed, err := m.Destination.GetCommitEditor(ctx, svn.Props{}, nil, false, nil)
 	check(t, err)
-	e := editor{Editor: ed, operation: &operation{Mirror: m, ctx: ctx}}
+	e := editor{Editor: ed, operation: &operation{Mirror: m}}
 	src := &delta.CopySource{Path: "/a% b", Rev: 1}
 	if v := e.copyFrom(src); v.Path != "mem://dest/a%25%20b" || v.Rev != 1 || src.Path != "/a% b" {
 		t.Fatal(v)

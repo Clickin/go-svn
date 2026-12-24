@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	minZlibCompressSize = 512
-	maxPooledZlibBufCap = MaxWindowSize * 2
-	zlibLevelCount      = zlib.BestCompression - zlib.HuffmanOnly + 1
+	minZlibCompressSize     = 512
+	initialPooledZlibBufCap = 16 << 10
+	maxPooledZlibBufCap     = MaxWindowSize * 2
+	zlibLevelCount          = zlib.BestCompression - zlib.HuffmanOnly + 1
 )
 
 var errSvndiffEncoderClosed = errors.New("svndiff encoder is closed")
@@ -26,7 +27,7 @@ var zlibWriterPools [zlibLevelCount]sync.Pool
 //nolint:gochecknoglobals // process-wide sync.Pool for temporary svndiff1 compression buffers
 var zlibBufferPool = sync.Pool{
 	New: func() any {
-		return bytes.NewBuffer(make([]byte, 0, 16<<10))
+		return bytes.NewBuffer(make([]byte, 0, initialPooledZlibBufCap))
 	},
 }
 

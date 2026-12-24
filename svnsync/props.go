@@ -2,6 +2,7 @@ package svnsync
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -112,14 +113,14 @@ func (o *operation) normalizeRevProps(p svn.Props) error {
 
 // svnsync.c: write_revprops, remove_props_not_in_source. A nil source means
 // initialize: don't remove pre-existing properties on the destination.
-func (o *operation) writeProps(r svn.Revnum, write, source svn.Props, skip bool) error {
+func (o *operation) writeProps(ctx context.Context, r svn.Revnum, write, source svn.Props, skip bool) error {
 	if err := o.normalizeRevProps(write); err != nil {
 		return err
 	}
 	var existing svn.Props
 	if source != nil {
 		var err error
-		existing, err = o.Destination.RevProps(o.ctx, r)
+		existing, err = o.Destination.RevProps(ctx, r)
 		if err != nil {
 			return err
 		}
@@ -131,27 +132,27 @@ func (o *operation) writeProps(r svn.Revnum, write, source svn.Props, skip bool)
 		if old, ok := existing[k]; skip && ok && bytes.Equal(old, v) {
 			continue
 		}
-		if err := o.Destination.ChangeRevProp(o.ctx, r, k, v, nil, true); err != nil {
+		if err := o.Destination.ChangeRevProp(ctx, r, k, v, nil, true); err != nil {
 			return err
 		}
 	}
-	return o.deleteExtraProps(r, existing, source)
+	return o.deleteExtraProps(ctx, r, existing, source)
 }
 
-func (o *operation) deleteExtraProps(r svn.Revnum, existing, source svn.Props) error {
+func (o *operation) deleteExtraProps(ctx context.Context, r svn.Revnum, existing, source svn.Props) error {
 	for k := range existing {
 		if _, ok := source[k]; ok || r == 0 && strings.HasPrefix(k, prefix) {
 			continue
 		}
-		if err := o.Destination.ChangeRevProp(o.ctx, r, k, nil, nil, true); err != nil {
+		if err := o.Destination.ChangeRevProp(ctx, r, k, nil, nil, true); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (o *operation) copyProps(r svn.Revnum, sync bool) error {
-	props, err := o.Source.RevProps(o.ctx, r)
+func (o *operation) copyProps(ctx context.Context, r svn.Revnum, sync bool) error {
+	props, err := o.Source.RevProps(ctx, r)
 	if err != nil {
 		return err
 	}
@@ -162,7 +163,7 @@ func (o *operation) copyProps(r svn.Revnum, sync bool) error {
 			source = svn.Props{}
 		}
 	}
-	if err = o.writeProps(r, props.Clone(), source, o.SkipUnchanged); err != nil {
+	if err = o.writeProps(ctx, r, props.Clone(), source, o.SkipUnchanged); err != nil {
 		return err
 	}
 	o.copied(r, props)

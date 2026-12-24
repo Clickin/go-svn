@@ -29,6 +29,11 @@ const (
 	maxLockAcquireAttempts          = 10
 	lockReleaseTimeout              = 30 * time.Second
 	lockRetryDelay                  = time.Second
+
+	uuidVersionMask    = 0x0f
+	uuidVersion4       = 0x40
+	uuidVariantMask    = 0x3f
+	uuidVariantRFC4122 = 0x80
 )
 
 // Mirror binds two distinct sessions. Only svnsync should write to Destination,
@@ -90,8 +95,8 @@ func newLockToken() ([]byte, error) {
 	if _, err = rand.Read(id[:]); err != nil {
 		return nil, fmt.Errorf("generate lock token: %w", err)
 	}
-	id[6] = id[6]&15 | 64
-	id[8] = id[8]&63 | 128
+	id[6] = id[6]&uuidVersionMask | uuidVersion4
+	id[8] = id[8]&uuidVariantMask | uuidVariantRFC4122
 	return fmt.Appendf(nil, "%s:%x-%x-%x-%x-%x", host, id[:4], id[4:6], id[6:8], id[8:10], id[10:]), nil
 }
 
@@ -196,11 +201,10 @@ func (m Mirror) withLock(ctx context.Context, fn func() error) (err error) {
 
 type operation struct {
 	Mirror
-	ctx                           context.Context
 	normalizedRev, normalizedNode int
 }
 
-func (m Mirror) run(ctx context.Context, fn func(*operation) error) error {
+func (m Mirror) run(ctx context.Context, fn func(context.Context, *operation) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -210,7 +214,7 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) error {
 	if m.DisableLocking && m.StealLock {
 		return svn.NewError(svn.ErrCLArgParsingError, "--disable-locking and --steal-lock are mutually exclusive")
 	}
-	op := &operation{Mirror: m, ctx: ctx}
+	op := &operation{Mirror: m}
 	if _, err := op.normalize([]byte{}, &op.normalizedRev); err != nil {
 		return err
 	}
@@ -218,9 +222,9 @@ func (m Mirror) run(ctx context.Context, fn func(*operation) error) error {
 		return err
 	}
 	if m.DisableLocking {
-		return op.perform(fn)
+		return op.perform(ctx, fn)
 	}
-	return m.withLock(ctx, func() error { return op.perform(fn) })
+	return m.withLock(ctx, func() error { return op.perform(ctx, fn) })
 }
 
 // open_target_session.
@@ -242,8 +246,8 @@ func checkTarget(ctx context.Context, dst ra.Session) error {
 	return nil
 }
 
-func (o *operation) perform(fn func(*operation) error) error {
-	if err := fn(o); err != nil {
+func (o *operation) perform(ctx context.Context, fn func(context.Context, *operation) error) error {
+	if err := fn(ctx, o); err != nil {
 		return err
 	}
 	if o.normalizedRev+o.normalizedNode > 0 {
@@ -252,49 +256,49 @@ func (o *operation) perform(fn func(*operation) error) error {
 	return nil
 }
 
-func (o *operation) set(name string, v any) error {
-	return o.Destination.ChangeRevProp(o.ctx, 0, name, fmt.Append(nil, v), nil, true)
+func (o *operation) set(ctx context.Context, name string, v any) error {
+	return o.Destination.ChangeRevProp(ctx, 0, name, fmt.Append(nil, v), nil, true)
 }
 
 // Init records the source (do_initialize). Set allowNonEmpty only for a known
 // matching prefix of the source history; existing revisions aren't compared.
 func (m Mirror) Init(ctx context.Context, allowNonEmpty bool) error {
-	return m.run(ctx, func(o *operation) error {
-		head, err := o.uninitializedHead(allowNonEmpty)
+	return m.run(ctx, func(ctx context.Context, o *operation) error {
+		head, err := o.uninitializedHead(ctx, allowNonEmpty)
 		if err != nil {
 			return err
 		}
-		if err = o.checkSource(head); err != nil {
+		if err = o.checkSource(ctx, head); err != nil {
 			return err
 		}
 		uuid, err := m.Source.UUID(ctx)
 		if err != nil {
 			return err
 		}
-		if err = o.set(fromURL, m.Source.URL()); err != nil {
+		if err = o.set(ctx, fromURL, m.Source.URL()); err != nil {
 			return err
 		}
-		if err = o.set(fromUUID, uuid); err != nil {
+		if err = o.set(ctx, fromUUID, uuid); err != nil {
 			return err
 		}
-		if err = o.set(last, head); err != nil {
+		if err = o.set(ctx, last, head); err != nil {
 			return err
 		}
-		return o.copyProps(head, false)
+		return o.copyProps(ctx, head, false)
 	})
 }
 
 // uninitializedHead returns the destination HEAD unless existing history or metadata forbids
 // initializing it.
-func (o *operation) uninitializedHead(allowNonEmpty bool) (svn.Revnum, error) {
-	head, err := o.Destination.LatestRevision(o.ctx)
+func (o *operation) uninitializedHead(ctx context.Context, allowNonEmpty bool) (svn.Revnum, error) {
+	head, err := o.Destination.LatestRevision(ctx)
 	if err != nil {
 		return 0, err
 	}
 	if head != 0 && !allowNonEmpty {
 		return 0, svn.NewError(aprEINVAL, "Destination repository already contains revision history; consider using --allow-non-empty if the repository's revisions are known to mirror their respective revisions in the source repository")
 	}
-	old, found, err := o.Destination.RevProp(o.ctx, 0, fromURL)
+	old, found, err := o.Destination.RevProp(ctx, 0, fromURL)
 	if err != nil {
 		return 0, err
 	}
@@ -304,13 +308,13 @@ func (o *operation) uninitializedHead(allowNonEmpty bool) (svn.Revnum, error) {
 	return head, nil
 }
 
-func (o *operation) checkSource(head svn.Revnum) error {
-	root, err := o.Source.RepositoryRoot(o.ctx)
+func (o *operation) checkSource(ctx context.Context, head svn.Revnum) error {
+	root, err := o.Source.RepositoryRoot(ctx)
 	if err != nil {
 		return err
 	}
 	if root != o.Source.URL() {
-		partial, capErr := o.Source.HasCapability(o.ctx, ra.CapabilityPartialReplay)
+		partial, capErr := o.Source.HasCapability(ctx, ra.CapabilityPartialReplay)
 		if capErr != nil {
 			return capErr
 		}
@@ -321,7 +325,7 @@ func (o *operation) checkSource(head svn.Revnum) error {
 	if head == 0 {
 		return nil
 	}
-	latest, err := o.Source.LatestRevision(o.ctx)
+	latest, err := o.Source.LatestRevision(ctx)
 	if err != nil {
 		return err
 	}
@@ -332,12 +336,12 @@ func (o *operation) checkSource(head svn.Revnum) error {
 }
 
 // open_source_session: an explicit alternate source URL must have the recorded UUID.
-func (o *operation) checkpoint() (svn.Revnum, error) {
-	info, err := Info(o.ctx, o.Destination)
+func (o *operation) checkpoint(ctx context.Context) (svn.Revnum, error) {
+	info, err := Info(ctx, o.Destination)
 	if err != nil {
 		return 0, err
 	}
-	uuid, err := o.Source.UUID(o.ctx)
+	uuid, err := o.Source.UUID(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -350,8 +354,8 @@ func (o *operation) checkpoint() (svn.Revnum, error) {
 // CopyRevProps refreshes an inclusive range in either direction (do_copy_revprops).
 // Pass the same revision twice for one revision; svn.InvalidRevnum means last merged.
 func (m Mirror) CopyRevProps(ctx context.Context, start, end svn.Revnum) error {
-	return m.run(ctx, func(o *operation) error {
-		merged, err := o.checkpoint()
+	return m.run(ctx, func(ctx context.Context, o *operation) error {
+		merged, err := o.checkpoint(ctx)
 		if err != nil {
 			return err
 		}
@@ -363,7 +367,7 @@ func (m Mirror) CopyRevProps(ctx context.Context, start, end svn.Revnum) error {
 		if err != nil {
 			return err
 		}
-		return o.copyRange(first, final)
+		return o.copyRange(ctx, first, final)
 	})
 }
 
@@ -380,16 +384,16 @@ func syncedRevision(r, merged svn.Revnum) (svn.Revnum, error) {
 	return r, nil
 }
 
-func (o *operation) copyRange(start, end svn.Revnum) error {
+func (o *operation) copyRange(ctx context.Context, start, end svn.Revnum) error {
 	step := svn.Revnum(1)
 	if start > end {
 		step = -1
 	}
 	for r := start; ; r += step {
-		if err := o.ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := o.copyProps(r, true); err != nil {
+		if err := o.copyProps(ctx, r, true); err != nil {
 			return err
 		}
 		if r == end {
@@ -398,52 +402,57 @@ func (o *operation) copyRange(start, end svn.Revnum) error {
 	}
 }
 
-func (o *operation) complete(r svn.Revnum) error {
-	if err := o.set(last, r); err != nil {
+func (o *operation) complete(ctx context.Context, r svn.Revnum) error {
+	if err := o.set(ctx, last, r); err != nil {
 		return err
 	}
-	return o.Destination.ChangeRevProp(o.ctx, 0, copying, nil, fmt.Append(nil, r), false)
+	return o.Destination.ChangeRevProp(ctx, 0, copying, nil, fmt.Append(nil, r), false)
 }
 
 // Sync replays through source HEAD, resuming interrupted revisions (do_synchronize).
-func (m Mirror) Sync(ctx context.Context) error { return m.run(ctx, (*operation).sync) }
+func (m Mirror) Sync(ctx context.Context) error {
+	return m.run(ctx, func(ctx context.Context, o *operation) error { return o.sync(ctx) })
+}
 
-func (o *operation) sync() error {
-	merged, err := o.checkpoint()
+func (o *operation) sync(ctx context.Context) error {
+	merged, err := o.checkpoint(ctx)
 	if err != nil {
 		return err
 	}
-	merged, err = o.resume(merged)
+	merged, err = o.resume(ctx, merged)
 	if err != nil {
 		return err
 	}
-	latest, err := o.Source.LatestRevision(o.ctx)
+	latest, err := o.Source.LatestRevision(ctx)
 	if err != nil || latest <= merged {
 		return err
 	}
-	commitProps, err := o.Destination.HasCapability(o.ctx, ra.CapabilityCommitRevprops)
+	commitProps, err := o.Destination.HasCapability(ctx, ra.CapabilityCommitRevprops)
 	if err != nil {
 		return err
 	}
 	p := replay{operation: o, next: merged + 1, commitProps: commitProps}
-	err = o.Source.ReplayRange(o.ctx, p.next, latest, 0, true, p.begin, p.finish)
+	err = o.Source.ReplayRange(ctx, p.next, latest, 0, true,
+		func(r svn.Revnum, props svn.Props) (delta.Editor, error) { return p.begin(ctx, r, props) },
+		func(r svn.Revnum, props svn.Props, ed delta.Editor) error { return p.finish(ctx, r, props, ed) },
+	)
 	if p.active != nil {
-		err = errors.Join(err, editcleanup.Abort(o.ctx, p.active))
+		err = errors.Join(err, editcleanup.Abort(ctx, p.active))
 	}
 	if err == nil && p.next != latest+1 {
-		return fmt.Errorf("incomplete replay at r%d", p.next)
+		return svn.NewError(svn.ErrIncompleteData, fmt.Sprintf("incomplete replay at r%d", p.next))
 	}
 	return err
 }
 
 // resume finishes a revision whose commit succeeded before an interruption and returns the
 // resulting last merged revision.
-func (o *operation) resume(merged svn.Revnum) (svn.Revnum, error) {
-	v, found, err := o.Destination.RevProp(o.ctx, 0, copying)
+func (o *operation) resume(ctx context.Context, merged svn.Revnum) (svn.Revnum, error) {
+	v, found, err := o.Destination.RevProp(ctx, 0, copying)
 	if err != nil {
 		return 0, err
 	}
-	head, err := o.Destination.LatestRevision(o.ctx)
+	head, err := o.Destination.LatestRevision(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -464,11 +473,11 @@ func (o *operation) resume(merged svn.Revnum) (svn.Revnum, error) {
 		return merged, nil
 	}
 	if r > merged {
-		if err = o.copyProps(r, true); err != nil {
+		if err = o.copyProps(ctx, r, true); err != nil {
 			return 0, err
 		}
 	}
-	return r, o.complete(r)
+	return r, o.complete(ctx, r)
 }
 
 type replay struct {
@@ -479,14 +488,14 @@ type replay struct {
 }
 
 // replay_rev_started and commit_callback.
-func (p *replay) begin(r svn.Revnum, props svn.Props) (delta.Editor, error) {
-	if err := p.ctx.Err(); err != nil {
+func (p *replay) begin(ctx context.Context, r svn.Revnum, props svn.Props) (delta.Editor, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if p.active != nil || r != p.next {
 		return nil, fmt.Errorf("unexpected replay revision %d, expected %d", r, p.next)
 	}
-	if err := p.set(copying, r); err != nil {
+	if err := p.set(ctx, copying, r); err != nil {
 		return nil, err
 	}
 	filtered := filter(props, p.commitProps, true)
@@ -497,7 +506,7 @@ func (p *replay) begin(r svn.Revnum, props svn.Props) (delta.Editor, error) {
 		return nil, err
 	}
 	p.committed = svn.InvalidRevnum
-	ed, err := p.Destination.GetCommitEditor(p.ctx, filtered, nil, false, func(i *ra.CommitInfo) error {
+	ed, err := p.Destination.GetCommitEditor(ctx, filtered, nil, false, func(i *ra.CommitInfo) error {
 		p.committed = i.Revision
 		p.notify("Committed revision %d.\n", i.Revision)
 		return nil
@@ -505,32 +514,32 @@ func (p *replay) begin(r svn.Revnum, props svn.Props) (delta.Editor, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.active = delta.Cancel(p.ctx, &editor{Editor: ed, operation: p.operation, base: r - 1})
+	p.active = delta.Cancel(ctx, &editor{Editor: ed, operation: p.operation, base: r - 1})
 	return p.active, nil
 }
 
 // replay_rev_finished. Never advance the checkpoint before revprops are durable.
-func (p *replay) finish(r svn.Revnum, props svn.Props, ed delta.Editor) error {
+func (p *replay) finish(ctx context.Context, r svn.Revnum, props svn.Props, ed delta.Editor) error {
 	if r != p.next || p.active == nil {
 		return fmt.Errorf("unexpected end of replay revision %d", r)
 	}
-	if err := ed.CloseEdit(p.ctx); err != nil {
+	if err := ed.CloseEdit(ctx); err != nil {
 		return err
 	}
 	p.active = nil
 	if p.committed != r {
 		return svn.NewError(aprEINVAL, fmt.Sprintf("Commit created r%d but should have created r%d", p.committed, r))
 	}
-	if err := p.ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if props == nil {
 		props = svn.Props{}
 	}
-	if err := p.writeProps(r, filter(props, p.commitProps, false), props, false); err != nil {
+	if err := p.writeProps(ctx, r, filter(props, p.commitProps, false), props, false); err != nil {
 		return err
 	}
-	if err := p.complete(r); err != nil {
+	if err := p.complete(ctx, r); err != nil {
 		return err
 	}
 	p.next++
