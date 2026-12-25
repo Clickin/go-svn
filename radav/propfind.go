@@ -314,14 +314,14 @@ func direntFromProperties(name string, properties []property) (*svn.Dirent, erro
 	}
 	if value, ok := findProperty(properties, nsDAV, "getcontentlength"); ok && strings.TrimSpace(value.Text) != "" {
 		size, err := strconv.ParseInt(strings.TrimSpace(value.Text), 10, 64)
-		if err != nil {
+		if err != nil || size < 0 {
 			return nil, malformed("invalid content length for %s", name)
 		}
 		entry.Size = size
 	}
 	if value, ok := findProperty(properties, nsDAV, "version-name"); ok {
 		revision, err := strconv.ParseInt(strings.TrimSpace(value.Text), 10, 64)
-		if err != nil {
+		if err != nil || revision < 0 {
 			return nil, malformed("invalid version for %s", name)
 		}
 		entry.CreatedRev = svn.Revnum(revision)

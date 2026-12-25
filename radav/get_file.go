@@ -38,11 +38,18 @@ func (session *Session) GetFile(ctx context.Context, name string, revision svn.R
 	if output == nil {
 		output = io.Discard
 	}
+	expected := response.Header.Get("Content-MD5")
+	if expected == "" {
+		if _, err := io.Copy(output, response.Body); err != nil {
+			return svn.InvalidRevnum, nil, err
+		}
+		return resolved, props, nil
+	}
 	digest := md5.New()
 	if _, err := io.Copy(io.MultiWriter(output, digest), response.Body); err != nil {
 		return svn.InvalidRevnum, nil, err
 	}
-	if expected := response.Header.Get("Content-MD5"); expected != "" && !matchesContentMD5(expected, digest.Sum(nil)) {
+	if !matchesContentMD5(expected, digest.Sum(nil)) {
 		return svn.InvalidRevnum, nil, svn.NewError(svn.ErrChecksumMismatch, "GET "+name)
 	}
 	return resolved, props, nil

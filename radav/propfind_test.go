@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/md5"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -120,4 +121,21 @@ func multistatusXML(responses string) string {
 
 func propResponseXML(href, properties string) string {
 	return fmt.Sprintf(`<D:response><D:href>%s</D:href><D:propstat><D:prop>%s</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`, href, properties)
+}
+
+func TestDirentFromPropertiesRejectsNegativeValues(t *testing.T) {
+	t.Parallel()
+	fileType := property{XMLName: xml.Name{Space: nsDAV, Local: "resourcetype"}}
+	if _, err := direntFromProperties("f", []property{
+		fileType,
+		{XMLName: xml.Name{Space: nsDAV, Local: "getcontentlength"}, Text: "-5"},
+	}); !errors.Is(err, svn.ErrRADAVMalformedData) {
+		t.Fatalf("negative getcontentlength err = %v, want ErrRADAVMalformedData", err)
+	}
+	if _, err := direntFromProperties("f", []property{
+		fileType,
+		{XMLName: xml.Name{Space: nsDAV, Local: "version-name"}, Text: "-1"},
+	}); !errors.Is(err, svn.ErrRADAVMalformedData) {
+		t.Fatalf("negative version-name err = %v, want ErrRADAVMalformedData", err)
+	}
 }

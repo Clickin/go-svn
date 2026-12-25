@@ -37,7 +37,10 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 		return ServerInfo{}, rawURL, err
 	}
 	defer drainAndClose(response)
-	corrected := response.Request.URL.String()
+	corrected := rawURL
+	if response.Request != nil && response.Request.URL != nil {
+		corrected = response.Request.URL.String()
+	}
 	if !isHTTPSuccess(response.StatusCode) {
 		return ServerInfo{}, corrected, responseError(response)
 	}
@@ -75,7 +78,7 @@ func discover(ctx context.Context, transport *transport, rawURL string) (ServerI
 }
 
 func (info *ServerInfo) validateStubs(corrected string) error {
-	for _, stub := range []string{
+	for _, stub := range [...]string{
 		info.MeResource, info.RevRootStub, info.RevStub,
 		info.TxnRootStub, info.TxnStub, info.VTxnRootStub, info.VTxnStub,
 	} {

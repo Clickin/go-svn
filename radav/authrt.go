@@ -66,6 +66,9 @@ func newAuthRoundTripper(transport http.RoundTripper, baton *auth.Baton) http.Ro
 }
 
 func (roundTripper *authRoundTripper) RoundTrip(original *http.Request) (*http.Response, error) {
+	if original == nil || original.URL == nil {
+		return nil, svn.NewError(svn.ErrRADAVCreatingRequest, "nil HTTP request")
+	}
 	if original.Body != nil {
 		defer func() { _ = original.Body.Close() }()
 	}
@@ -278,6 +281,9 @@ func (roundTripper *authRoundTripper) credentials(ctx context.Context, request *
 }
 
 func (roundTripper *authRoundTripper) authorize(request *http.Request, state *authState, proxy bool) error {
+	if state == nil || state.credentials == nil {
+		return svn.ErrRANotAuthorized
+	}
 	header := "Authorization"
 	if proxy {
 		header = "Proxy-Authorization"
@@ -459,11 +465,28 @@ func parseAuthParameters(value string) map[string]string {
 		name = strings.ToLower(strings.TrimSpace(name))
 		raw = strings.TrimSpace(raw)
 		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-			raw = strings.ReplaceAll(strings.ReplaceAll(raw[1:len(raw)-1], `\"`, `"`), `\\`, `\`)
+			raw = unescapeAuthQuoted(raw[1 : len(raw)-1])
 		}
 		parameters[name] = raw
 	}
 	return parameters
+}
+
+// unescapeAuthQuoted decodes RFC 7230 §3.2.6 quoted-pair escapes in a single pass
+// so sequences like `\\"` become `\"` rather than `"`.
+func unescapeAuthQuoted(value string) string {
+	if strings.IndexByte(value, '\\') < 0 {
+		return value
+	}
+	var out strings.Builder
+	out.Grow(len(value))
+	for i := 0; i < len(value); i++ {
+		if value[i] == '\\' && i+1 < len(value) {
+			i++
+		}
+		out.WriteByte(value[i])
+	}
+	return out.String()
 }
 
 func splitAuthParameters(value string) []string {
@@ -588,6 +611,9 @@ func digestAuthorization(challenge authChallenge, credentials *auth.Credentials,
 	return "Digest " + strings.Join(fields, ", "), nil
 }
 
+//nolint:gochecknoglobals // immutable replacer shared across Digest authorization header formatting
+var authQuoter = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
 func quoteAuth(value string) string {
-	return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value)
+	return authQuoter.Replace(value)
 }

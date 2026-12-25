@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -262,5 +263,61 @@ func TestAppendURLPathEscapesReservedCharacters(t *testing.T) {
 	got := appendURLPath("https://example.test/repo", "dir/file #1?.txt")
 	if got != "https://example.test/repo/dir/file%20%231%3F.txt" {
 		t.Fatalf("URL=%q", got)
+	}
+}
+
+func TestTransportAuthorityFilesTimeoutAndNilGuards(t *testing.T) {
+	t.Parallel()
+
+	// Windows drive letters must not be split on ':'.
+	winGot := splitAuthorityFilesForOS(`C:\certs\ca1.pem;D:\certs\ca2.pem`, "windows")
+	winWant := []string{`C:\certs\ca1.pem`, `D:\certs\ca2.pem`}
+	if !slices.Equal(winGot, winWant) {
+		t.Fatalf("windows splitAuthorityFiles = %#v, want %#v", winGot, winWant)
+	}
+	unixGot := splitAuthorityFilesForOS("/etc/ca1.pem:/etc/ca2.pem;/etc/ca3.pem", "linux")
+	unixWant := []string{"/etc/ca1.pem", "/etc/ca2.pem", "/etc/ca3.pem"}
+	if !slices.Equal(unixGot, unixWant) {
+		t.Fatalf("unix splitAuthorityFiles = %#v, want %#v", unixGot, unixWant)
+	}
+
+	// Non-regular ssl-authority-files path (directory) is rejected cleanly.
+	if _, err := readBoundedCertFile(t.TempDir()); !errors.Is(err, svn.ErrRADAVInvalidConfigValue) {
+		t.Fatalf("directory cert file err = %v, want ErrRADAVInvalidConfigValue", err)
+	}
+
+	// Overflowing http-timeout is rejected rather than wrapping negative.
+	settings := config.New()
+	if err := settings.ApplyOverride("servers:global:http-timeout=9999999999999"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseTransportConfig(settings, "example.test"); !errors.Is(err, svn.ErrRADAVInvalidConfigValue) {
+		t.Fatalf("overflow http-timeout err = %v, want ErrRADAVInvalidConfigValue", err)
+	}
+
+	// drainAndClose(nil) and CheckRedirect with empty via / nil Response never panic.
+	drainAndClose(nil)
+	client := &http.Client{}
+	(&transport{}).installRedirectPolicy(client)
+	if err := client.CheckRedirect(&http.Request{}, nil); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect(empty via) = %v, want ErrUseLastResponse", err)
+	}
+
+	// authRoundTripper nil request and nil credentials guards.
+	rt := newAuthRoundTripper(http.DefaultTransport, nil).(*authRoundTripper)
+	resp, err := rt.RoundTrip(nil)
+	drainAndClose(resp)
+	if !errors.Is(err, svn.ErrRADAVCreatingRequest) {
+		t.Fatalf("RoundTrip(nil) = %v, want ErrRADAVCreatingRequest", err)
+	}
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://example.test/", nil)
+	if err := rt.authorize(req, &authState{challenge: authChallenge{scheme: "basic"}}, false); !errors.Is(err, svn.ErrRANotAuthorized) {
+		t.Fatalf("authorize(nil creds) = %v, want ErrRANotAuthorized", err)
+	}
+
+	// RFC 7230 §3.2.6 single-pass quoted-pair unescaping: `\\"` -> `\"`, `\\\\` -> `\\`.
+	params := parseAuthParameters(`realm="a\\\"b", opaque="c\\\\d"`)
+	if params["realm"] != `a\"b` || params["opaque"] != `c\\d` {
+		t.Fatalf("parseAuthParameters = %#v, want realm=`a\\\"b` opaque=`c\\\\d`", params)
 	}
 }

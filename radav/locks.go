@@ -60,10 +60,10 @@ func (session *Session) lockPath(ctx context.Context, name string, revision svn.
 	body.WriteString(`</lockinfo>`)
 	headers := http.Header{"Content-Type": []string{contentXML}, "Timeout": []string{"Infinite"}}
 	if revision.IsValid() {
-		headers.Set("X-SVN-Version-Name", strconv.FormatInt(int64(revision), 10))
+		headers.Set(headerSVNVersionName, strconv.FormatInt(int64(revision), 10))
 	}
 	if steal {
-		headers.Set("X-SVN-Options", "lock-steal")
+		headers.Set(headerSVNOptions, "lock-steal")
 	}
 	response, err := session.transport.request(ctx, "LOCK", appendURLPath(session.url, name), []byte(body.String()), headers)
 	if err != nil {

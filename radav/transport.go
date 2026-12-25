@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,7 +99,7 @@ func parseTransportConfig(servers *config.Config, host string) (parsedTransportC
 	parsed := parsedTransportConfig{proxyURL: parseProxyURL(servers, host)}
 	if raw := servers.ServerOption(host, "http-timeout", ""); raw != "" {
 		seconds, err := strconv.Atoi(raw)
-		if err != nil || seconds < 0 {
+		if err != nil || seconds < 0 || int64(seconds) > int64(math.MaxInt64/time.Second) {
 			return parsed, svn.NewError(svn.ErrRADAVInvalidConfigValue, fmt.Sprintf("invalid http-timeout %q", raw))
 		}
 		parsed.timeout = time.Duration(seconds) * time.Second
@@ -132,6 +134,13 @@ func readBoundedCertFile(filename string) ([]byte, error) {
 		return nil, fmt.Errorf("read ssl authority file %s: %w", filename, err)
 	}
 	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat ssl authority file %s: %w", filename, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrRADAVInvalidConfigValue, fmt.Sprintf("ssl authority path %s is not a regular file", filename))
+	}
 	data, err := io.ReadAll(io.LimitReader(file, maxCertAuthorityBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read ssl authority file %s: %w", filename, err)
@@ -346,6 +355,9 @@ func (roundTripper *trustRoundTripper) RoundTrip(request *http.Request) (*http.R
 		credentials.Certificate = certificate
 		_ = roundTripper.verifier.auth.SaveCredentials(request.Context(), credentials)
 	}
+	if request.Body != nil && request.GetBody == nil {
+		return nil, svn.NewError(svn.ErrRADAVCreatingRequest, "TLS retry request body is not replayable")
+	}
 	retry := request.Clone(request.Context())
 	if err := replayRequestBody(retry, request.GetBody); err != nil {
 		return nil, err
@@ -411,6 +423,9 @@ func canFollowDiscoveryRedirect(request, previous *http.Request, viaCount int) b
 func (transport *transport) installRedirectPolicy(client *http.Client) {
 	policy := client.CheckRedirect
 	client.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+		if len(via) == 0 || request == nil || request.Response == nil {
+			return http.ErrUseLastResponse
+		}
 		// Once session discovery finishes, C ra_serf pins all traffic to the
 		// session's serf_connection_t and treats any 30x as SVN_ERR_RA_DAV_RELOCATED.
 		previous := via[len(via)-1]
@@ -448,8 +463,18 @@ func replayRequestBody(request *http.Request, getBody func() (io.ReadCloser, err
 	return nil
 }
 
+// splitAuthorityFiles splits Subversion's ssl-authority-files option.
+// Subversion documents ';' as the cross-platform separator; ':' is also
+// accepted on non-Windows systems without breaking Windows drive letters
+// such as C:\certs\ca.pem.
 func splitAuthorityFiles(value string) []string {
-	return strings.FieldsFunc(value, func(r rune) bool { return r == ':' || r == ';' })
+	return splitAuthorityFilesForOS(value, runtime.GOOS)
+}
+
+func splitAuthorityFilesForOS(value, goos string) []string {
+	return strings.FieldsFunc(value, func(r rune) bool {
+		return r == ';' || (goos != "windows" && r == ':')
+	})
 }
 
 func (transport *transport) request(ctx context.Context, method, rawURL string, body []byte, headers http.Header) (*http.Response, error) {
@@ -509,10 +534,9 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 const maxDrainBytes = 64 << 10
 
 func drainAndClose(response *http.Response) {
-	body := response.Body
-	if body == nil {
+	if response == nil || response.Body == nil {
 		return
 	}
-	_, _ = io.CopyN(io.Discard, body, maxDrainBytes)
-	_ = body.Close()
+	_, _ = io.CopyN(io.Discard, response.Body, maxDrainBytes)
+	_ = response.Body.Close()
 }
