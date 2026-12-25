@@ -7,12 +7,22 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	logSearchNoAuthor   = "(no author)"
+	logSearchNoDate     = "(no date)"
+	logSearchDateLayout = "2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"
+	logSearchBaseFields = 3 // author, date, message
+)
+
 // LogSearch is an OR of --search groups, each containing ANDed globs.
 // svn/svn.c:2051-2087,2713-2725; svn/log-cmd.c:135-225.
 type LogSearch [][]string
 
 // Add starts a new group with pattern, or extends the last group when and is set.
 func (s *LogSearch) Add(pattern string, and bool) error {
+	if s == nil {
+		return svn.ErrIncorrectParams
+	}
 	key, ok := SearchKey(pattern)
 	if !ok {
 		return svn.ErrUtf8procError
@@ -53,25 +63,25 @@ func matchesAll(group, fields []string) bool {
 }
 
 func searchFields(entry *svn.LogEntry, human, quiet bool) []string {
-	var fields []string
+	fields := make([]string, 0, logSearchBaseFields+len(entry.ChangedPaths))
 	add := func(value string) {
 		if key, ok := SearchKey(value); ok {
 			fields = append(fields, key)
 		}
 	}
 	if human && entry.Author == "" {
-		add("(no author)")
+		add(logSearchNoAuthor)
 	} else if entry.Author != "" {
 		add(entry.Author)
 	}
 	if !entry.Date.IsZero() {
 		if human {
-			add(entry.Date.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"))
+			add(entry.Date.Local().Format(logSearchDateLayout))
 		} else {
 			add(svn.FormatDate(entry.Date))
 		}
 	} else if human {
-		add("(no date)")
+		add(logSearchNoDate)
 	}
 	if !quiet {
 		add(entry.Message)

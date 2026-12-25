@@ -2,9 +2,12 @@ package svnutf
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestSearchKeyScalars(t *testing.T) {
@@ -29,6 +32,10 @@ func TestSearchKeyScalars(t *testing.T) {
 }
 
 func TestLogSearchNilEntry(t *testing.T) {
+	var nilSearch *LogSearch
+	if err := nilSearch.Add("needle", false); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil LogSearch.Add = %v, want ErrIncorrectParams", err)
+	}
 	var search LogSearch
 	if err := search.Add("needle", false); err != nil {
 		t.Fatal(err)

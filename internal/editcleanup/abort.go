@@ -15,6 +15,9 @@ func Abort(ctx context.Context, editor delta.Editor) error {
 	if editor == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
 	defer cancel()
 	return editor.AbortEdit(cleanup)
@@ -29,6 +32,9 @@ type ReportAborter interface {
 func AbortReport(ctx context.Context, reporter ReportAborter) error {
 	if reporter == nil {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
 	defer cancel()

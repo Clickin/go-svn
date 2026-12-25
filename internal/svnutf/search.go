@@ -79,6 +79,18 @@ func asciiSearchKey(s string) (string, bool, bool) {
 	return string(buf), true, true
 }
 
+const (
+	// Unicode Hangul syllable composition bounds (Unicode Standard §3.12 / utf8proc.c).
+	hangulLBase  = 0x1100
+	hangulLCount = 19
+	hangulVBase  = 0x1161
+	hangulVCount = 21
+	hangulTBase  = 0x11a7
+	hangulTCount = 28
+	hangulSBase  = 0xac00
+	hangulSCount = hangulLCount * hangulVCount * hangulTCount
+)
+
 // After STRIPMARK only Hangul can compose (checked by the generator).
 // utf8proc/utf8proc.c:407-419,603-629. A precomposed syllable's L,V[,T]
 // always recombine unchanged; only a following T can extend an LV.
@@ -87,11 +99,11 @@ func compose(out []rune, r rune) []rune {
 		i := len(out) - 1
 		prev := out[i]
 		switch {
-		case prev >= 0x1100 && prev < 0x1100+19 && r >= 0x1161 && r < 0x1161+21:
-			out[i] = 0xac00 + ((prev-0x1100)*21+r-0x1161)*28
+		case prev >= hangulLBase && prev < hangulLBase+hangulLCount && r >= hangulVBase && r < hangulVBase+hangulVCount:
+			out[i] = hangulSBase + ((prev-hangulLBase)*hangulVCount+r-hangulVBase)*hangulTCount
 			return out
-		case prev >= 0xac00 && prev < 0xac00+11172 && (prev-0xac00)%28 == 0 && r >= 0x11a7 && r < 0x11a7+28:
-			out[i] += r - 0x11a7
+		case prev >= hangulSBase && prev < hangulSBase+hangulSCount && (prev-hangulSBase)%hangulTCount == 0 && r >= hangulTBase && r < hangulTBase+hangulTCount:
+			out[i] += r - hangulTBase
 			return out
 		}
 	}

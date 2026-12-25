@@ -29,11 +29,21 @@ func GetLockTarget(ctx context.Context) (LockTarget, bool) {
 	return t, ok
 }
 
+const (
+	uuidByteLen        = 16
+	uuidVersionByte    = 6
+	uuidVariantByte    = 8
+	uuidVersionMask    = 0x0f
+	uuidVersion4       = 0x40
+	uuidVariantMask    = 0x3f
+	uuidVariantRFC4122 = 0x80
+)
+
 func NewLockToken() string {
-	var value [16]byte
-	rand.Read(value[:])
-	value[6] = value[6]&0x0f | 0x40
-	value[8] = value[8]&0x3f | 0x80
+	var value [uuidByteLen]byte
+	_, _ = rand.Read(value[:])
+	value[uuidVersionByte] = value[uuidVersionByte]&uuidVersionMask | uuidVersion4
+	value[uuidVariantByte] = value[uuidVariantByte]&uuidVariantMask | uuidVariantRFC4122
 	return fmt.Sprintf("opaquelocktoken:%x-%x-%x-%x-%x", value[0:4], value[4:6], value[6:8], value[8:10], value[10:16])
 }
 
@@ -46,6 +56,9 @@ func CheckOwner(ctx context.Context, lock *svn.Lock) error {
 }
 
 func CheckUnlockOwner(ctx context.Context, lock *svn.Lock, unlockUUID string) error {
+	if ctx == nil || lock == nil {
+		return svn.ErrIncorrectParams
+	}
 	user, set := ctx.Value(userKey{}).(string)
 	if !set { // Legacy callers only supply a token.
 		return nil
