@@ -23,6 +23,14 @@ import (
 // separatorLine is the standard 72-hyphen Subversion CLI record divider.
 const separatorLine = "------------------------------------------------------------------------"
 
+// logXMLFrame accumulates nested merge-history XML entries by value so growing
+// a sibling slice never invalidates an interior pointer to a parent's Children.
+type logXMLFrame struct {
+	parent    logXMLEntry
+	hasParent bool
+	entries   []logXMLEntry
+}
+
 // logRun holds the log options and the output state that entries share.
 type logRun struct {
 	cmd     *command
@@ -32,10 +40,10 @@ type logRun struct {
 
 	xml, incremental, quiet, showDiff, allProps, noProps bool
 
-	printed bool
-	parents []svn.Revnum     // the merges that contain the next entry
-	groups  []*[]logXMLEntry // the entry lists of the parents, after the top one
-	result  logXML
+	printed   bool
+	parents   []svn.Revnum // the merges that contain the next entry
+	xmlFrames []logXMLFrame
+	result    logXML
 }
 
 func (cmd *command) log(ctx context.Context, args []string) error {
@@ -44,14 +52,22 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, target := range targets {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		err = cmd.client.Log(ctx, target, l.options, func(entry *svn.LogEntry) error {
 			return l.entry(ctx, target, entry)
 		})
 		if err != nil {
 			return err
 		}
+		l.parents = l.parents[:0]
+		for len(l.xmlFrames) > 1 {
+			l.popXMLFrame()
+		}
 	}
 	if l.xml {
+		l.result.Entries = l.xmlFrames[0].entries
 		if l.incremental {
 			return writeXMLElements(l.cmd.stdout, l.result.Entries)
 		}
@@ -64,8 +80,7 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 }
 
 func (cmd *command) parseLog(args []string) (*logRun, []string, error) {
-	l := &logRun{cmd: cmd}
-	l.groups = []*[]logXMLEntry{&l.result.Entries}
+	l := &logRun{cmd: cmd, xmlFrames: []logXMLFrame{{}}}
 	flags := newFlagSet("log", cmd.stderr)
 	depth := depthFlag(flags, svn.DepthUnknown)
 	flags.BoolVar(&l.showDiff, "diff", false, "include differences")
@@ -199,7 +214,7 @@ func (l *logRun) entry(ctx context.Context, target string, entry *svn.LogEntry) 
 	if !entry.Revision.IsValid() {
 		if len(l.parents) > 0 {
 			l.parents = l.parents[:len(l.parents)-1]
-			l.groups = l.groups[:len(l.groups)-1]
+			l.popXMLFrame()
 		}
 		return nil
 	}
@@ -207,17 +222,17 @@ func (l *logRun) entry(ctx context.Context, target string, entry *svn.LogEntry) 
 		return nil
 	}
 	slices.SortFunc(entry.ChangedPaths, func(i, j svn.ChangedPath) int { return cmp.Compare(i.Path, j.Path) })
-	group := l.groups[len(l.groups)-1]
-	if l.search.Match(entry, !l.xml, l.quiet) {
-		if l.xml {
-			group = l.appendXML(group, entry)
-		} else if err := l.print(ctx, target, entry); err != nil {
+	matched := l.search.Match(entry, !l.xml, l.quiet)
+	if matched && !l.xml {
+		if err := l.print(ctx, target, entry); err != nil {
 			return err
 		}
 	}
+	if l.xml {
+		l.recordXMLEntry(entry, matched)
+	}
 	if entry.HasChildren {
 		l.parents = append(l.parents, entry.Revision)
-		l.groups = append(l.groups, group)
 	}
 	return nil
 }
@@ -240,15 +255,42 @@ func (l *logRun) print(ctx context.Context, target string, entry *svn.LogEntry) 
 	return nil
 }
 
-// appendXML adds the entry to group and returns the list for its children.
-func (l *logRun) appendXML(group *[]logXMLEntry, entry *svn.LogEntry) *[]logXMLEntry {
+func (l *logRun) recordXMLEntry(entry *svn.LogEntry, matched bool) {
+	if len(l.xmlFrames) == 0 {
+		l.xmlFrames = []logXMLFrame{{}}
+	}
+	if !matched {
+		if entry.HasChildren {
+			l.xmlFrames = append(l.xmlFrames, logXMLFrame{})
+		}
+		return
+	}
 	item := makeLogXMLEntry(entry, l.options.DiscoverChangedPaths, l.quiet)
 	l.selectRevprops(&item, entry)
 	if len(l.parents) > 0 {
 		item.ReverseMerge = &entry.SubtractiveMerge
 	}
-	*group = append(*group, item)
-	return &(*group)[len(*group)-1].Children
+	if entry.HasChildren {
+		l.xmlFrames = append(l.xmlFrames, logXMLFrame{parent: item, hasParent: true})
+		return
+	}
+	top := &l.xmlFrames[len(l.xmlFrames)-1]
+	top.entries = append(top.entries, item)
+}
+
+func (l *logRun) popXMLFrame() {
+	if len(l.xmlFrames) <= 1 {
+		return
+	}
+	top := l.xmlFrames[len(l.xmlFrames)-1]
+	l.xmlFrames = l.xmlFrames[:len(l.xmlFrames)-1]
+	dst := &l.xmlFrames[len(l.xmlFrames)-1].entries
+	if top.hasParent {
+		top.parent.Children = top.entries
+		*dst = append(*dst, top.parent)
+		return
+	}
+	*dst = append(*dst, top.entries...)
 }
 
 func (l *logRun) selectRevprops(item *logXMLEntry, entry *svn.LogEntry) {
@@ -318,6 +360,9 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 	}
 	missing := false
 	for _, target := range flags.Args() {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		found, err := b.target(ctx, target, opts)
 		if err != nil {
 			return err
@@ -352,7 +397,7 @@ func (b blameOutput) target(ctx context.Context, target string, opts client.Blam
 			return false, err
 		}
 		result.WriteString("<target\n   path=\"")
-		escapeXML(&result, raw)
+		_, _ = xmlAttribute.WriteString(&result, raw)
 		result.WriteString("\">\n")
 		receive = func(line client.BlameLine) error {
 			b.writeXML(&result, line)
@@ -376,16 +421,12 @@ func (b blameOutput) target(ctx context.Context, target string, opts client.Blam
 	return true, err
 }
 
-func escapeXML(result *strings.Builder, s string) {
-	_ = xml.EscapeText(result, []byte(s)) // a strings.Builder does not fail
-}
-
 func (b blameOutput) writeXML(result *strings.Builder, line client.BlameLine) {
 	fmt.Fprintf(result, "<entry\n   line-number=\"%d\">\n", line.LineNumber)
 	writeBlameCommit(result, line.Revision, line.Author, formatXMLTime(line.Date))
 	if b.merged && line.MergedRevision.IsValid() {
 		result.WriteString("<merged\n   path=\"")
-		escapeXML(result, line.MergedPath)
+		_, _ = xmlAttribute.WriteString(result, line.MergedPath)
 		result.WriteString("\">\n")
 		writeBlameCommit(result, line.MergedRevision, line.MergedAuthor, formatXMLTime(line.MergedDate))
 		result.WriteString("</merged>\n")
@@ -400,7 +441,7 @@ func writeBlameCommit(result *strings.Builder, r svn.Revnum, author, date string
 	fmt.Fprintf(result, "<commit\n   revision=\"%d\">\n", r)
 	if author != "" {
 		result.WriteString("<author>")
-		escapeXML(result, author)
+		_, _ = xmlText.WriteString(result, author)
 		result.WriteString("</author>\n")
 	}
 	if date != "" {
@@ -430,7 +471,7 @@ func (b blameOutput) print(line client.BlameLine) error {
 	if b.verbose {
 		date := "-"
 		if !line.Date.IsZero() {
-			date = line.Date.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)")
+			date = line.Date.Local().Format(cliLongDateLayout)
 		}
 		fmt.Fprint(out, date, " ")
 		if b.merged {
@@ -820,7 +861,7 @@ func printLog(output interface{ Write([]byte) (int, error) }, entry *svn.LogEntr
 		author = "(no author)"
 	}
 	if !entry.Date.IsZero() {
-		date = entry.Date.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)")
+		date = entry.Date.Local().Format(cliLongDateLayout)
 	}
 	fmt.Fprintf(output, "r%d | %s | %s", entry.Revision, author, date)
 	if !quiet {

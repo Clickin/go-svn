@@ -9,27 +9,36 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const maxStdinInputBytes = 64 << 20
+const (
+	maxCLIInputBytes = 64 << 20
+	maxASCIIRune     = rune(127)
+	maxLatin1Rune    = rune(255)
+)
 
 func readInput(stdin io.Reader, name string) ([]byte, error) {
 	if name == "-" {
 		if stdin == nil {
 			return nil, nil
 		}
-		data, err := io.ReadAll(io.LimitReader(stdin, maxStdinInputBytes+1))
+		data, err := io.ReadAll(io.LimitReader(stdin, maxCLIInputBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("read stdin: %w", err)
 		}
-		if len(data) > maxStdinInputBytes {
-			return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("standard input exceeds %d bytes", maxStdinInputBytes))
+		if len(data) > maxCLIInputBytes {
+			return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("standard input exceeds %d bytes", maxCLIInputBytes))
 		}
 		return data, nil
 	}
-	return os.ReadFile(name) //nolint:gosec,wrapcheck // the user names the file, and the error repeats its name
+	data, err := svnio.ReadFileLimit(name, maxCLIInputBytes)
+	if errors.Is(err, svnio.ErrFileTooLarge) {
+		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("input file '%s' exceeds %d bytes", name, maxCLIInputBytes))
+	}
+	return data, err
 }
 
 func (cmd *command) checkLogSource(ctx context.Context, lock bool) error {
@@ -55,7 +64,7 @@ func (cmd *command) checkLogSource(ctx context.Context, lock bool) error {
 // The dependency-free converters support UTF-8, ASCII and ISO-8859-1.
 func (cmd *command) convertText(value string, toEditor bool) (string, error) {
 	encoding := cmd.global.encoding
-	limit := rune(127)
+	limit := maxASCIIRune
 	switch strings.ToUpper(strings.ReplaceAll(encoding, "-", "")) {
 	case "", "UTF8":
 		if utf8.ValidString(value) {
@@ -71,7 +80,7 @@ func (cmd *command) convertText(value string, toEditor bool) (string, error) {
 			}
 			return b.String(), nil
 		}
-		limit = 255
+		limit = maxLatin1Rune
 	default:
 		return "", svn.NewError(svn.ErrUnsupportedFeature, fmt.Sprintf("Can't convert string from '%s' to 'UTF-8'", encoding))
 	}

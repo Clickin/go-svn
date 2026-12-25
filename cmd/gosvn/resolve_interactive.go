@@ -15,6 +15,7 @@ import (
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/internal/cmdsplit"
 	"github.com/otuschhoff/go-svn/internal/diff"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/wc"
 )
@@ -99,7 +100,7 @@ func (r *interactiveResolver) resolve(ctx context.Context, d client.ConflictDesc
 
 func (r *interactiveResolver) printHeader(d client.ConflictDescription) {
 	out := r.cmd.stdout
-	path := displayPath(d.Path)
+	path := r.cmd.displayPath(d.Path)
 	switch {
 	case d.Tree:
 		fmt.Fprintf(out, "Tree conflict on '%s':\n   %s upon %s\n", path, d.LocalChange, d.IncomingChange)
@@ -204,7 +205,7 @@ func (r *interactiveResolver) showDiff(ctx context.Context, d client.ConflictDes
 		fmt.Fprintf(r.cmd.stderr, "Unable to read working file: %v\n", err)
 		return wc.ConflictPostpone, false, nil
 	}
-	if err := diff.WriteUnified(ctx, r.cmd.stdout, oldData, newData, displayPath(d.BasePath), displayPath(d.Path), diff.Options{}, nil); err != nil {
+	if err := diff.WriteUnified(ctx, r.cmd.stdout, oldData, newData, r.cmd.displayPath(d.BasePath), r.cmd.displayPath(d.Path), diff.Options{}, nil); err != nil {
 		return wc.ConflictPostpone, false, err
 	}
 	return wc.ConflictPostpone, false, nil
@@ -275,19 +276,11 @@ func (r *interactiveResolver) printHelp(d client.ConflictDescription) {
 }
 
 func readBoundedConflictFile(path string) ([]byte, error) {
-	f, err := os.Open(path) //nolint:gosec // conflict marker path from working copy database
-	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", path, err)
-	}
-	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, maxInteractiveDiffBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	if len(data) > maxInteractiveDiffBytes {
+	data, err := svnio.ReadFileLimit(path, maxInteractiveDiffBytes)
+	if errors.Is(err, svnio.ErrFileTooLarge) {
 		return nil, fmt.Errorf("file %s exceeds %d byte interactive diff limit", path, maxInteractiveDiffBytes)
 	}
-	return data, nil
+	return data, err
 }
 
 // flushStdout keeps the order of the output when a prompt or a warning follows.

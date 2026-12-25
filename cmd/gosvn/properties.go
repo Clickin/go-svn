@@ -139,6 +139,9 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		read = o.readRevision
 	}
 	for _, target := range targets {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if err = read(ctx, target); err != nil {
 			return err
 		}
@@ -199,7 +202,7 @@ func (o *propReader) readTarget(ctx context.Context, target string) error {
 			label = plain
 		}
 		if !filepath.IsAbs(plain) {
-			label = displayPath(label)
+			label = o.cmd.displayPath(label)
 		}
 		return o.readPath(ctx, path, label, operative, inheritHere)
 	})
@@ -414,6 +417,9 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 		return svn.NewError(svn.ErrCLInsufficientArgs, fmt.Sprintf("Explicit target required ('%s' interpreted as prop value)", value))
 	}
 	for _, target := range defaultTargets(targets) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := cmd.setProperties(ctx, target, *depth, filters, name, value, *force); err != nil {
 			return err
 		}

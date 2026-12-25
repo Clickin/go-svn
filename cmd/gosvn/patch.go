@@ -45,7 +45,7 @@ func (cmd *command) patch(ctx context.Context, args []string) error {
 }
 
 func (cmd *command) patchNotify(n notify.Notify) {
-	path := displayPath(n.Path)
+	path := cmd.displayPath(n.Path)
 	switch n.Action { //nolint:exhaustive // other actions report a node state
 	case notify.ActionSkip:
 		switch n.SkipReason {

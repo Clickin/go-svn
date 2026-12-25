@@ -18,8 +18,6 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const authCertDateLayout = "2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"
-
 func matchesCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Certificate, certHex string, pattern string) bool {
 	pattern = "*" + pattern + "*"
 	if apr.Match(pattern, string(kind)) || apr.Match(pattern, realm) {
@@ -162,7 +160,7 @@ func (cmd *command) printCertificate(cert *x509.Certificate, certHex string) {
 	if cert == nil {
 		return
 	}
-	fmt.Fprintf(cmd.stdout, "Subject: %s\nValid from: %s\nValid until: %s\nIssuer: %s\nFingerprint: %s\n", cert.Subject, cert.NotBefore.Local().Format(authCertDateLayout), cert.NotAfter.Local().Format(authCertDateLayout), cert.Issuer, certHex)
+	fmt.Fprintf(cmd.stdout, "Subject: %s\nValid from: %s\nValid until: %s\nIssuer: %s\nFingerprint: %s\n", cert.Subject, cert.NotBefore.Local().Format(cliLongDateLayout), cert.NotAfter.Local().Format(cliLongDateLayout), cert.Issuer, certHex)
 	if len(cert.DNSNames) > 0 {
 		fmt.Fprintln(cmd.stdout, "Hostnames:", strings.Join(cert.DNSNames, ", "))
 	}

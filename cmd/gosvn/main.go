@@ -25,12 +25,15 @@ import (
 	"github.com/otuschhoff/go-svn/wc"
 )
 
+const cliLongDateLayout = "2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"
+
 type command struct {
 	stdin            io.Reader
 	stdout           io.Writer
 	stderr           io.Writer
 	client           *client.Client
 	global           globalOptions
+	cwd              string
 	commitDeltas     int
 	commitBase       string
 	updateChanged    bool
@@ -80,7 +83,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		bufferedStdout = bufio.NewWriterSize(stdout, stdoutBufBytes)
 		cmdStdout = bufferedStdout
 	}
-	cmd := &command{stdin: stdin, stdout: cmdStdout, stderr: stderr, global: options}
+	cwd, _ := os.Getwd()
+	cmd := &command{stdin: stdin, stdout: cmdStdout, stderr: stderr, global: options, cwd: cwd}
 	if !options.quiet || remaining[0] == "version" {
 		callbacks.Notify = cmd.notify
 	}
@@ -318,6 +322,9 @@ func (cmd *command) status(ctx context.Context, args []string) error {
 	count, summarize := cmd.conflictSummary()
 	s.count = count
 	for _, target := range defaultTargets(flags.Args()) {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if err = s.target(ctx, target, rev); err != nil {
 			return err
 		}
@@ -346,7 +353,7 @@ func (s *statusRun) target(ctx context.Context, target string, rev svn.Revision)
 	options := s.options
 	options.ExternalStatus = func(p string, r svn.Revnum) {
 		if !s.xml {
-			t.splitExternal(displayPath(p), r)
+			t.splitExternal(s.cmd.displayPath(p), r)
 		}
 	}
 	against, err := s.cmd.client.Status(ctx, target, rev, options, func(status *wc.Status) error {

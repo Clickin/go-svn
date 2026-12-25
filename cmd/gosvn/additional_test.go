@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 func TestAdditionalOptions(t *testing.T) {
@@ -171,5 +173,60 @@ func TestInputOptions(t *testing.T) {
 		if run(t.Context(), args, strings.NewReader("pw\n"), &bytes.Buffer{}, &err) == 0 || strings.Contains(err.String(), "doesn't accept") || strings.Contains(err.String(), "flag provided") {
 			t.Errorf("%v: %s", args, err.String())
 		}
+	}
+}
+
+func TestLogXMLNestedFramesAndSearch(t *testing.T) {
+	t.Parallel()
+	l := &logRun{xml: true}
+	if err := l.search.Add("keep", false); err != nil {
+		t.Fatal(err)
+	}
+	entries := []*svn.LogEntry{
+		{Revision: 10, Message: "skip parent", HasChildren: true},
+		{Revision: 9, Message: "keep merged child", HasChildren: true},
+		{Revision: 8, Message: "keep nested grandchild"},
+		{Revision: svn.InvalidRevnum},
+		{Revision: svn.InvalidRevnum},
+		{Revision: 7, Message: "keep unclosed parent", HasChildren: true},
+		{Revision: 6, Message: "keep unclosed child"},
+	}
+	for _, entry := range entries {
+		if err := l.entry(t.Context(), ".", entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for len(l.xmlFrames) > 1 {
+		l.popXMLFrame()
+	}
+	got := l.xmlFrames[0].entries
+	if len(got) != 2 {
+		t.Fatalf("expected 2 top-level XML entries, got %d: %+v", len(got), got)
+	}
+	if got[0].Revision != 9 || len(got[0].Children) != 1 || got[0].Children[0].Revision != 8 {
+		t.Fatalf("unexpected filtered merge hierarchy: %+v", got[0])
+	}
+	if got[1].Revision != 7 || len(got[1].Children) != 1 || got[1].Children[0].Revision != 6 {
+		t.Fatalf("unexpected unclosed merge hierarchy: %+v", got[1])
+	}
+}
+
+func TestReadInputFileSizeLimit(t *testing.T) {
+	t.Parallel()
+	f, err := os.CreateTemp(t.TempDir(), "oversized-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := f.Name()
+	if err = f.Truncate(maxCLIInputBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err = f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = readInput(nil, name)
+	if !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("expected ErrIncorrectParams for oversized file, got %v", err)
 	}
 }

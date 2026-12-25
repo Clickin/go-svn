@@ -185,7 +185,13 @@ func runSameRepoDiff(ctx context.Context, a, b *resolvedTarget, left, right Diff
 }
 
 func walkWorkingDiff(ctx context.Context, a, b *resolvedTarget, aw, bw bool, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
-	l, r := diffTree{a, aw}, diffTree{b, bw}
+	l, r := diffTree{resolvedTarget: a, working: aw}, diffTree{resolvedTarget: b, working: bw}
+	if err := l.preloadWorking(ctx, o.Depth); err != nil {
+		return err
+	}
+	if err := r.preloadWorking(ctx, o.Depth); err != nil {
+		return err
+	}
 	o.workingCopy = r.working
 	var labels diffEditor
 	if aw && bw {

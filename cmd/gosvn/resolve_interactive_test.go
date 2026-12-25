@@ -101,7 +101,10 @@ func TestResolveInteractivePostponeAllAndEOF(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(wc1, name), []byte("theirs\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(wc2, name), []byte("mine\n"), 0o600); err != nil {
+		// Write a distinct byte length from "base\n" so immediate overwrites within a
+		// coarse OS clock tick (e.g. ~15.6ms on Windows) never match both cached
+		// translated_size and last_mod_time in NODES.
+		if err := os.WriteFile(filepath.Join(wc2, name), []byte("mine-local\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

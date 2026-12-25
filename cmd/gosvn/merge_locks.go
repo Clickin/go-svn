@@ -58,6 +58,9 @@ func (cmd *command) lockTargets(ctx context.Context, targets []string, verb stri
 	}
 	failed := false
 	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := operation(target); err != nil {
 			code := errorCode(err)
 			if !isLockWarningCode(code) {
@@ -106,11 +109,20 @@ func (cmd *command) prepareLocalLockTargets(ctx context.Context, targets []strin
 	return abs, nil
 }
 
+const (
+	// svn_error_codes.h: SVN_ERR_CATEGORY_SIZE is 5000; FS (160000) and REPOS
+	// (165000) errors other than post-hook failures are non-fatal per-target
+	// warnings in svn/lock-cmd.c and svn/unlock-cmd.c.
+	svnErrorCategorySize        = 5000
+	svnLockWarningCategoryStart = int(svn.ErrFSGeneral)
+	svnLockWarningCategoryEnd   = int(svn.ErrReposLocked) + svnErrorCategorySize
+)
+
 func isLockWarningCode(code int) bool {
 	if code == int(svn.ErrReposPostLockHookFailed) || code == int(svn.ErrReposPostUnlockHookFailed) {
 		return false
 	}
-	return (code >= 160000 && code < 170000) || code == int(svn.ErrRANotAuthorized)
+	return (code >= svnLockWarningCategoryStart && code < svnLockWarningCategoryEnd) || code == int(svn.ErrRANotAuthorized)
 }
 
 func (cmd *command) unlock(ctx context.Context, args []string) error {
@@ -629,6 +641,9 @@ func (cmd *command) changelist(ctx context.Context, args []string) error {
 	}
 	missing := false
 	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		notFound, err := cmd.applyChangelistTarget(ctx, target, name, *depth, filters)
 		if err != nil {
 			return err

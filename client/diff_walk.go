@@ -3,7 +3,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +18,35 @@ import (
 type diffTree struct {
 	*resolvedTarget
 	working bool
+	infos   map[string]*wc.Info
+}
+
+// preloadWorking loads the working-copy metadata for the diff subtree in a
+// single SQLite scan instead of issuing per-entry Info queries during walkDiff.
+func (t *diffTree) preloadWorking(ctx context.Context, depth svn.Depth) error {
+	if !t.working || t.infos != nil || t.resolvedTarget == nil || t.workingInfo == nil {
+		return nil
+	}
+	if t.workingInfo.Kind != svn.NodeDir || depth == svn.DepthEmpty {
+		t.infos = map[string]*wc.Info{t.workingInfo.Path: t.workingInfo}
+		return nil
+	}
+	walkDepth := depth
+	if walkDepth == svn.DepthFiles {
+		walkDepth = svn.DepthImmediates
+	}
+	infos := make(map[string]*wc.Info)
+	err := t.workingCopy.WalkInfo(ctx, t.workingInfo.Path, walkDepth, func(info *wc.Info) error {
+		if info.Kind != svn.NodeNone {
+			infos[info.Path] = info
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	t.infos = infos
+	return nil
 }
 
 func (t diffTree) rev() svn.Revnum {
@@ -81,13 +109,18 @@ func (t diffTree) read(ctx context.Context, name string, kind svn.NodeKind, text
 }
 
 func (t diffTree) readWorking(ctx context.Context, n diffNode, text bool, depth svn.Depth) (diffNode, []svn.Dirent, error) {
-	info, err := t.workingCopy.Info(ctx, n.displayPath)
-	if err != nil {
-		return n, nil, err
+	info, ok := t.infos[n.displayPath]
+	if !ok {
+		var err error
+		info, err = t.workingCopy.Info(ctx, n.displayPath)
+		if err != nil {
+			return n, nil, err
+		}
 	}
 	n.properties, n.repositoryPath = info.WorkingProperties, info.RepositoryPath
 	n.copied, n.copyFromPath = info.Copied, info.CopyFromPath
 	if n.kind == svn.NodeFile {
+		var err error
 		if text {
 			n.content, err = canonicalDiffWorking(info)
 		}
@@ -113,14 +146,8 @@ func (t diffTree) workingEntries(ctx context.Context, dir string) ([]svn.Dirent,
 		if child.Name() == ".svn" {
 			continue
 		}
-		item, err := t.workingCopy.Info(ctx, filepath.Join(dir, child.Name()))
-		if errors.Is(err, svn.ErrWCPathNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if item.Presence == wc.PresenceNormal && (item.Kind == svn.NodeDir) == child.IsDir() {
+		item, ok := t.infos[filepath.Join(dir, child.Name())]
+		if ok && item.Presence == wc.PresenceNormal && (item.Kind == svn.NodeDir) == child.IsDir() {
 			entries = append(entries, svn.Dirent{Path: child.Name(), Kind: item.Kind})
 		}
 	}
@@ -138,6 +165,12 @@ type diffWalker struct {
 func walkDiff(ctx context.Context, left, right diffTree, depth svn.Depth, text bool, visit func(string, diffNode, diffNode) error) error {
 	if depth == svn.DepthUnknown {
 		depth = svn.DepthInfinity
+	}
+	if err := left.preloadWorking(ctx, depth); err != nil {
+		return err
+	}
+	if err := right.preloadWorking(ctx, depth); err != nil {
+		return err
 	}
 	a, err := left.rootKind(ctx)
 	if err != nil {

@@ -287,7 +287,7 @@ func (cmd *command) updateTargets(ctx context.Context, targets []string, rev svn
 		if !found {
 			conflicts.add(notify.Notify{Action: notify.ActionSkip})
 		} else if updated.IsValid() {
-			fmt.Fprintf(&summary, "  Updated '%s' to r%d.\n", displayPath(target), updated)
+			fmt.Fprintf(&summary, "  Updated '%s' to r%d.\n", cmd.displayPath(target), updated)
 		}
 	}
 	if err := cmd.acceptConflicts(ctx, conflicts, accept); err != nil {
@@ -330,14 +330,14 @@ func (cmd *command) updateTarget(ctx context.Context, target string, rev svn.Rev
 			conflicts = append(conflicts, n.Path)
 		}
 		if !started && n.Action != notify.ActionSkip {
-			fmt.Fprintf(cmd.stdout, "Updating '%s':\n", displayPath(target))
+			fmt.Fprintf(cmd.stdout, "Updating '%s':\n", cmd.displayPath(target))
 			started = true
 		}
 		count(n)
 	}
 	updated, err := cmd.client.UpdateAt(ctx, target, rev, options)
 	if errors.Is(err, svn.ErrWCNotWorkingCopy) && (excluded || !started) {
-		fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", displayPath(target))
+		fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", cmd.displayPath(target))
 		return svn.InvalidRevnum, false, nil
 	}
 	if err != nil || !updated.IsValid() {
@@ -702,9 +702,12 @@ func (cmd *command) revert(ctx context.Context, args []string) error {
 		return err
 	}
 	for _, target := range flags.Args() {
-		err := cmd.client.Revert(ctx, target, wc.RevertOptions{Depth: depth, RemoveAdded: *removeAdded, Changelists: changelists, Skip: func(p string) { cmd.notify(notify.Notify{Action: notify.ActionSkip, Path: p, ContentState: 'W'}) }, Notify: func(p string) { fmt.Fprintf(cmd.stdout, "Reverted '%s'\n", displayPath(p)) }})
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := cmd.client.Revert(ctx, target, wc.RevertOptions{Depth: depth, RemoveAdded: *removeAdded, Changelists: changelists, Skip: func(p string) { cmd.notify(notify.Notify{Action: notify.ActionSkip, Path: p, ContentState: 'W'}) }, Notify: func(p string) { fmt.Fprintf(cmd.stdout, "Reverted '%s'\n", cmd.displayPath(p)) }})
 		if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrWCNotWorkingCopy) {
-			fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", displayPath(target))
+			fmt.Fprintf(cmd.stdout, "Skipped '%s'\n", cmd.displayPath(target))
 			continue
 		}
 		if err != nil {
@@ -854,9 +857,9 @@ func (cmd *command) cleanup(ctx context.Context, args []string) error {
 
 func (cmd *command) notifyCleanup(name string, external bool) {
 	if external {
-		fmt.Fprintf(cmd.stdout, "Performing cleanup on external item at '%s'.\n", displayPath(name))
+		fmt.Fprintf(cmd.stdout, "Performing cleanup on external item at '%s'.\n", cmd.displayPath(name))
 	} else {
-		fmt.Fprintf(cmd.stdout, "D         %s\n", displayPath(name))
+		fmt.Fprintf(cmd.stdout, "D         %s\n", cmd.displayPath(name))
 	}
 }
 
@@ -867,13 +870,16 @@ func (cmd *command) upgrade(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse upgrade flags: %w", err)
 	}
 	for _, target := range defaultTargets(flags.Args()) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := cmd.client.UpgradeTo(ctx, target, *version, func(name string, skipped bool) {
 			if !cmd.global.quiet {
 				verb := "Upgraded"
 				if skipped {
 					verb = "Skipped"
 				}
-				fmt.Fprintf(cmd.stdout, "%s '%s'\n", verb, displayPath(name))
+				fmt.Fprintf(cmd.stdout, "%s '%s'\n", verb, cmd.displayPath(name))
 			}
 		}); err != nil {
 			return err

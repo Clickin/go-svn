@@ -114,9 +114,11 @@ func (database *Database) writeMergeMarkers(info *Info, names []string, contents
 	return markers, nil
 }
 
+const maxMergeMarkerCollisions = 10_000
+
 func createMergeMarker(candidate string) (*os.File, error) {
 	name := candidate
-	for n := 1; ; n++ {
+	for n := 1; n <= maxMergeMarkerCollisions; n++ {
 		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, workingFileMode) //nolint:gosec // Working-copy conflict markers respect the user umask.
 		if err == nil {
 			return f, nil
@@ -126,6 +128,7 @@ func createMergeMarker(candidate string) (*os.File, error) {
 		}
 		name = candidate + "." + strconv.Itoa(n)
 	}
+	return nil, svn.NewError(svn.ErrIOUniqueNamesExhausted, fmt.Sprintf("unable to create unique merge marker for '%s'", candidate))
 }
 
 // ConflictVersion identifies one repository endpoint of a merge conflict.

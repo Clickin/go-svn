@@ -11,8 +11,20 @@ import (
 	"github.com/otuschhoff/go-svn/svn/notify"
 )
 
-// Like svn_cl__local_style_skip_ancestor, never synthesize ../ paths.
+// displayPath formats path relative to the working directory without
+// synthesizing "../" segments (matching svn_cl__local_style_skip_ancestor).
 func displayPath(path string) string {
+	return displayPathFrom("", path)
+}
+
+func (cmd *command) displayPath(path string) string {
+	if cmd == nil {
+		return displayPathFrom("", path)
+	}
+	return displayPathFrom(cmd.cwd, path)
+}
+
+func displayPathFrom(cwd, path string) string {
 	if path == "" {
 		return "."
 	}
@@ -22,9 +34,12 @@ func displayPath(path string) string {
 		}
 		return filepath.Clean(path)
 	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return path
+	if cwd == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			return path
+		}
 	}
 	rel, err := filepath.Rel(cwd, path)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -139,7 +154,7 @@ func (cmd *command) notifyPath(path string) string {
 			path = rel
 		}
 	}
-	return displayPath(path)
+	return cmd.displayPath(path)
 }
 
 func (cmd *command) warnExternal(event notify.Notify) {

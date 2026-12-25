@@ -54,6 +54,9 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 	missing := false
 	entries := make([]infoXMLEntry, 0, len(opts.targets))
 	for _, target := range opts.targets {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		notFound, targetErr := cmd.runInfoTarget(ctx, target, parsedRevision, opts, multiple, &entries)
 		if targetErr != nil {
 			return targetErr
@@ -141,9 +144,9 @@ func (cmd *command) emitInfoEntry(info *client.Info, opts infoFlags, multiple bo
 	case opts.item != "":
 		return cmd.printInfoItem(info, opts, multiple)
 	case opts.xmlOutput:
-		*entries = append(*entries, makeInfoXMLEntry(info))
+		*entries = append(*entries, makeInfoXMLEntry(cmd.cwd, info))
 	default:
-		printInfo(cmd.stdout, info, opts.human)
+		printInfo(cmd.stdout, cmd.cwd, info, opts.human)
 	}
 	return nil
 }
@@ -157,7 +160,7 @@ func (cmd *command) printInfoItem(info *client.Info, opts infoFlags, multiple bo
 		return err
 	}
 	if multiple {
-		fmt.Fprintf(cmd.stdout, "%-10s %s\n", value, displayPath(info.Path))
+		fmt.Fprintf(cmd.stdout, "%-10s %s\n", value, cmd.displayPath(info.Path))
 		return nil
 	}
 	fmt.Fprint(cmd.stdout, value)
@@ -246,7 +249,10 @@ func infoWCItem(i *client.Info, item string) string {
 	}
 	switch item {
 	case "store-pristine":
-		return makeInfoXMLEntry(i).WC.Store
+		if i.OptionalPristines {
+			return "no"
+		}
+		return "yes"
 	case "schedule":
 		return string(w.Schedule)
 	case "depth":
@@ -256,7 +262,10 @@ func infoWCItem(i *client.Info, item string) string {
 	case "wc-root":
 		return i.WorkingCopyRoot
 	case "wc-compatible-version":
-		return makeInfoXMLEntry(i).WC.Compatible
+		if i.WorkingCopyFormat == wc.MaxFormat {
+			return "1.15"
+		}
+		return "1.8"
 	default:
 		return fmt.Sprint(i.WorkingCopyFormat)
 	}
@@ -561,8 +570,8 @@ type commitXML struct {
 	Date     string     `xml:"date,omitempty"`
 }
 
-func makeInfoXMLEntry(info *client.Info) infoXMLEntry {
-	entryPath := displayPath(info.Path)
+func makeInfoXMLEntry(cwd string, info *client.Info) infoXMLEntry {
+	entryPath := displayPathFrom(cwd, info.Path)
 	if isURL(info.Path) {
 		if u, err := url.Parse(info.URL); err == nil {
 			entryPath = path.Base(path.Clean(u.Path))
@@ -586,7 +595,7 @@ func makeInfoXMLEntry(info *client.Info) infoXMLEntry {
 		entry.Commit = &commitXML{Revision: info.ChangedRevision, Author: info.ChangedAuthor, Date: formatXMLTime(info.ChangedDate)}
 	}
 	if info.WorkingCopy != nil {
-		entry.WC = makeInfoWCXML(info)
+		entry.WC = makeInfoWCXML(cwd, info)
 		populateInfoConflicts(&entry, info)
 	}
 	if info.Kind == svn.NodeFile && info.Size >= 0 {
@@ -595,7 +604,7 @@ func makeInfoXMLEntry(info *client.Info) infoXMLEntry {
 	return entry
 }
 
-func makeInfoWCXML(info *client.Info) *infoWCXML {
+func makeInfoWCXML(cwd string, info *client.Info) *infoWCXML {
 	w := info.WorkingCopy
 	x := &infoWCXML{
 		Root:       info.WorkingCopyRoot,
@@ -621,10 +630,10 @@ func makeInfoWCXML(info *client.Info) *infoWCXML {
 		x.Checksum = w.Checksum.Hex()
 	}
 	if w.MovedFrom != "" {
-		x.MovedFrom = displayPath(w.MovedFrom)
+		x.MovedFrom = displayPathFrom(cwd, w.MovedFrom)
 	}
 	if w.MovedTo != "" {
-		x.MovedTo = displayPath(w.MovedTo)
+		x.MovedTo = displayPathFrom(cwd, w.MovedTo)
 	}
 	return x
 }
@@ -723,10 +732,10 @@ func treeDescription(c *wc.Conflict, kind svn.NodeKind) string {
 	return fmt.Sprintf("local %s, incoming %s upon %s", local, incoming, c.Operation)
 }
 
-func printInfo(output io.Writer, info *client.Info, human bool) {
-	e := makeInfoXMLEntry(info)
+func printInfo(output io.Writer, cwd string, info *client.Info, human bool) {
+	e := makeInfoXMLEntry(cwd, info)
 	printInfoHeader(output, info, &e, human)
-	printInfoWorkingCopy(output, info, e.WC)
+	printInfoWorkingCopy(output, cwd, info, e.WC)
 	printInfoLock(output, info.Lock)
 	if e.WC != nil {
 		printInfoField(output, "Changelist", e.WC.Changelist)
@@ -742,7 +751,7 @@ func printInfoField(output io.Writer, label, value string) {
 
 func printInfoDate(output io.Writer, label string, t time.Time) {
 	if !t.IsZero() {
-		printInfoField(output, label, t.Local().Format("2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"))
+		printInfoField(output, label, t.Local().Format(cliLongDateLayout))
 	}
 }
 
@@ -772,7 +781,7 @@ func printInfoHeader(output io.Writer, info *client.Info, e *infoXMLEntry, human
 	}
 }
 
-func printInfoWorkingCopy(output io.Writer, info *client.Info, w *infoWCXML) {
+func printInfoWorkingCopy(output io.Writer, cwd string, info *client.Info, w *infoWCXML) {
 	if w != nil {
 		printInfoField(output, "Schedule", string(w.Schedule))
 		if w.Depth != "infinity" && w.Depth != "unknown" {
@@ -793,22 +802,22 @@ func printInfoWorkingCopy(output io.Writer, info *client.Info, w *infoWCXML) {
 	}
 	printInfoDate(output, "Text Last Updated", info.WorkingCopy.LastModified)
 	printInfoField(output, "Checksum", w.Checksum)
-	printInfoConflict(output, info, info.WorkingCopy.Conflict)
+	printInfoConflict(output, cwd, info, info.WorkingCopy.Conflict)
 }
 
-func printInfoConflict(output io.Writer, info *client.Info, c *wc.Conflict) {
+func printInfoConflict(output io.Writer, cwd string, info *client.Info, c *wc.Conflict) {
 	if c == nil {
 		return
 	}
 	if c.Text {
 		if c.OldPath != "" {
-			printInfoField(output, "Conflict Previous Base File", displayPath(c.OldPath))
+			printInfoField(output, "Conflict Previous Base File", displayPathFrom(cwd, c.OldPath))
 		}
 		if c.WorkingPath != "" {
-			printInfoField(output, "Conflict Previous Working File", displayPath(c.WorkingPath))
+			printInfoField(output, "Conflict Previous Working File", displayPathFrom(cwd, c.WorkingPath))
 		}
 		if c.NewPath != "" {
-			printInfoField(output, "Conflict Current Base File", displayPath(c.NewPath))
+			printInfoField(output, "Conflict Current Base File", displayPathFrom(cwd, c.NewPath))
 		}
 	}
 	if c.Tree {
