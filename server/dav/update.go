@@ -17,26 +17,39 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	updateReportHeader = declaration + `<S:update-report xmlns:S="` + davxml.SVN + `" xmlns:D="` + davxml.DAV + `" xmlns:V="` + davxml.DAVSVN + `"`
+	updateReportFooter = "</S:update-report>\n"
+	updateTxDeltaEnd   = "</S:txdelta>"
+	specialStubBC      = "bc"
+	specialStubVer     = "ver"
+	specialStubRvr     = "rvr"
+	resourceKindMe     = "me"
+)
+
 // reports/update.c drives a repository reporter with an XML delta editor.
 func (q *request) update(b *bufio.Writer, x *report) error {
-	src, e := q.relative(x.get("src-path"))
-	if e != nil || !x.has("src-path") {
+	if !x.has(reportElemSrcPath) || !x.has(reportElemEntry) {
 		return svn.ErrIncorrectParams
+	}
+	src, e := q.relative(x.get(reportElemSrcPath))
+	if e != nil {
+		return svn.ErrIncorrectParams
+	}
+	d, e := depth(x.get(reportElemDepth))
+	if e != nil {
+		return e
+	}
+	if !x.has(reportElemDepth) && x.get(reportElemRecursive) == reportValNo {
+		d = svn.DepthFiles
 	}
 	base := q.URL()
 	ctx := q.ctx
 	if e = q.Reparent(ctx, base+"/"+uri(src)); e != nil {
 		return e
 	}
-	d, e := depth(x.get("depth"))
-	if e != nil {
-		return e
-	}
-	if !x.has("depth") && x.get("recursive") == "no" {
-		d = svn.DepthFiles
-	}
-	target := x.get("update-target")
-	rev := x.rev("target-revision")
+	target := x.get(reportElemUpdateTarget)
+	rev := x.rev(reportElemTargetRevision)
 	if !rev.IsValid() {
 		rev = q.youngest
 	}
@@ -45,11 +58,8 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 		return e
 	}
 	ed := &updateEditor{
-		q: q, b: b, meta: meta, rev: rev, src: src, target: target,
-		bulk: x.SendAll == "true", inline: x.SendAll == "true" || x.get("include-props") == "yes",
-	}
-	if e = ed.writeHeader(); e != nil {
-		return e
+		q: q, b: b, meta: meta, rev: rev, src: src, target: target, escapedRoot: escape(q.root),
+		bulk: x.SendAll == reportValTrue, inline: x.SendAll == reportValTrue || x.get("include-props") == reportValYes,
 	}
 	rp, e := ed.beginReport(ctx, x, base, d)
 	if e != nil {
@@ -63,28 +73,34 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 	if e = ed.readReport(ctx, rp, base, x.Items); e != nil {
 		return e
 	}
-	if !x.has("entry") {
-		return svn.ErrIncorrectParams
+	// Write the XML header only after all request inputs have been validated.
+	if e = ed.writeHeader(); e != nil {
+		return e
 	}
 	if e = rp.FinishReport(ctx); e != nil {
 		return e
 	}
-	if _, err := b.WriteString("</S:update-report>\n"); err != nil {
+	if _, err := b.WriteString(updateReportFooter); err != nil {
 		return fmt.Errorf("write update report footer: %w", err)
 	}
 	return nil
 }
 
 func (ed *updateEditor) writeHeader() error {
-	const header = declaration + `<S:update-report xmlns:S="` + davxml.SVN + `" xmlns:D="` + davxml.DAV + `" xmlns:V="` + davxml.DAVSVN + `"`
-	var attrs string
+	if _, err := ed.b.WriteString(updateReportHeader); err != nil {
+		return fmt.Errorf("write update report header: %w", err)
+	}
 	if ed.bulk {
-		attrs += ` send-all="true"`
+		if _, err := ed.b.WriteString(` send-all="true"`); err != nil {
+			return fmt.Errorf("write update report header: %w", err)
+		}
 	}
 	if ed.inline {
-		attrs += ` inline-props="true"`
+		if _, err := ed.b.WriteString(` inline-props="true"`); err != nil {
+			return fmt.Errorf("write update report header: %w", err)
+		}
 	}
-	if _, err := ed.b.WriteString(header + attrs + ">"); err != nil {
+	if err := ed.b.WriteByte('>'); err != nil {
 		return fmt.Errorf("write update report header: %w", err)
 	}
 	return nil
@@ -93,15 +109,15 @@ func (ed *updateEditor) writeHeader() error {
 // beginReport selects the operation that the request arguments describe.
 func (ed *updateEditor) beginReport(ctx context.Context, x *report, base string, d svn.Depth) (ra.Reporter, error) {
 	q := ed.q
-	copyfrom, ignore := x.get("send-copyfrom-args") == "yes", x.get("ignore-ancestry") == "yes"
-	if !x.has("dst-path") {
+	copyfrom, ignore := x.get("send-copyfrom-args") == reportValYes, x.get("ignore-ancestry") == reportValYes
+	if !x.has(reportElemDstPath) {
 		if !ed.bulk && !copyfrom && !ignore {
 			return q.DoStatus(ctx, ed.target, ed.rev, d, ed)
 		}
 		return q.DoUpdate(ctx, ed.rev, ed.target, d, copyfrom, ignore, ed)
 	}
 	var e error
-	ed.dst, e = q.relative(x.get("dst-path"))
+	ed.dst, e = q.relative(x.get(reportElemDstPath))
 	if e != nil {
 		return nil, e
 	}
@@ -110,21 +126,25 @@ func (ed *updateEditor) beginReport(ctx context.Context, x *report, base string,
 	if copyfrom {
 		return q.DoSwitch(ctx, ed.rev, ed.target, d, dst, true, ignore, ed)
 	}
-	return q.DoDiff(ctx, ed.rev, ed.target, d, ignore, ed.bulk && x.get("text-deltas") != "no", dst, ed)
+	return q.DoDiff(ctx, ed.rev, ed.target, d, ignore, ed.bulk && x.get("text-deltas") != reportValNo, dst, ed)
 }
 
 // readReport passes the working copy state described by the request to rp.
 func (ed *updateEditor) readReport(ctx context.Context, rp ra.Reporter, base string, items []element) error {
-	for _, i := range items {
-		if i.XMLName.Space != davxml.SVN {
+	for i := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		el := &items[i]
+		if el.XMLName.Space != davxml.SVN {
 			continue
 		}
 		var e error
-		switch i.XMLName.Local {
-		case "missing":
-			e = rp.DeletePath(ctx, i.Text)
-		case "entry":
-			e = ed.reportEntry(ctx, rp, base, i)
+		switch el.XMLName.Local {
+		case reportElemMissing:
+			e = rp.DeletePath(ctx, el.Text)
+		case reportElemEntry:
+			e = ed.reportEntry(ctx, rp, base, el)
 		}
 		if e != nil {
 			return e
@@ -133,16 +153,16 @@ func (ed *updateEditor) readReport(ctx context.Context, rp ra.Reporter, base str
 	return nil
 }
 
-func (ed *updateEditor) reportEntry(ctx context.Context, rp ra.Reporter, base string, i element) error {
+func (ed *updateEditor) reportEntry(ctx context.Context, rp ra.Reporter, base string, i *element) error {
 	n, err := revision(i.attr("rev"))
 	if err != nil {
 		return err
 	}
-	dep, err := depth(i.attr("depth"))
+	dep, err := depth(i.attr(reportElemDepth))
 	if err != nil {
 		return err
 	}
-	empty, token := i.attr("start-empty") == "true", i.attr("lock-token")
+	empty, token := i.attr("start-empty") == reportValTrue, i.attr("lock-token")
 	link := i.attr("linkpath")
 	if link == "" {
 		return rp.SetPath(ctx, i.Text, n, dep, empty, token)
@@ -171,6 +191,7 @@ type updateEditor struct {
 	b                      *bufio.Writer
 	meta                   *ralocal.UpdateMetaReader
 	src, dst, target       string
+	escapedRoot            string
 	rev                    svn.Revnum
 	bulk, inline, switched bool
 	links                  map[string]string
@@ -178,8 +199,8 @@ type updateEditor struct {
 }
 type item struct {
 	*updateEditor
-	tag, sha, base string
-	added, changed bool
+	tag, shaHex, baseHex string
+	added, changed       bool
 }
 type (
 	directory struct{ *item }
@@ -199,7 +220,7 @@ func (*updateEditor) CloseEdit(context.Context) error { return nil }
 func (*updateEditor) AbortEdit(context.Context) error { return nil }
 
 func (ed *updateEditor) writeInt(n int64) error {
-	_, err := ed.b.Write(strconv.AppendInt(ed.numBuf[:0], n, 10))
+	_, err := ed.b.Write(strconv.AppendInt(ed.numBuf[:0], n, revnumBase))
 	return err
 }
 
@@ -281,15 +302,6 @@ func (ed *updateEditor) repositoryPath(p string) string {
 	return full
 }
 
-func (ed *updateEditor) writeStrings(parts ...string) error {
-	for _, s := range parts {
-		if _, err := ed.b.WriteString(s); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopySource) (*item, error) {
 	q := ed.q
 	full := ed.repositoryPath(p)
@@ -309,44 +321,51 @@ func (ed *updateEditor) open(p, kind string, n svn.Revnum, copyfrom *delta.CopyS
 	} else if e != nil {
 		return nil, e
 	}
-	encodedFull := uri(full)
-	if err := i.writeOpenTail(meta.SHA1, wantSHA1, q.root, created, encodedFull); err != nil {
+	escapedFull := escape(uri(full))
+	if err := i.writeOpenTail(meta.SHA1, wantSHA1, created, escapedFull); err != nil {
 		return nil, err
 	}
-	stub := "ver"
-	if q.kind == "me" && q.v2 {
-		stub = "rvr"
+	stub := specialStubVer
+	if q.kind == resourceKindMe && q.v2 {
+		stub = specialStubRvr
 	}
-	if err := ed.writeCheckedIn(q.root, stub, created, encodedFull); err != nil {
+	if err := ed.writeCheckedIn(stub, created, escapedFull); err != nil {
 		return nil, err
 	}
 	return i, nil
 }
 
-func (i *item) writeOpenTail(sha1 *svn.Checksum, wantSHA1 bool, root string, created svn.Revnum, encodedFull string) error {
+func (i *item) writeOpenTail(sha1 *svn.Checksum, wantSHA1 bool, created svn.Revnum, escapedFull string) error {
 	if !wantSHA1 {
 		if i.added {
-			return i.writeBCURL(root, created, encodedFull)
+			return i.writeBCURL(created, escapedFull)
 		}
 		return nil
 	}
 	if sha1 != nil {
-		i.sha = ` sha1-checksum="` + sha1.Hex() + `"`
+		i.shaHex = sha1.Hex()
 	}
-	if !i.added || i.sha == "" {
+	if !i.added || i.shaHex == "" {
 		return nil
 	}
-	if _, err := i.b.WriteString(i.sha); err != nil {
+	if err := i.writeAttr(" sha1-checksum", i.shaHex); err != nil {
 		return fmt.Errorf("write update file checksum: %w", err)
 	}
 	return nil
 }
 
-func (ed *updateEditor) writeBCURL(root string, created svn.Revnum, encodedFull string) error {
-	for _, s := range []string{` bc-url="`, escape(root), "/!svn/bc/"} {
-		if _, err := ed.b.WriteString(s); err != nil {
-			return err
-		}
+func (ed *updateEditor) writeSpecialURL(stub string, created svn.Revnum, escapedFull string) error {
+	if _, err := ed.b.WriteString(ed.escapedRoot); err != nil {
+		return err
+	}
+	if _, err := ed.b.WriteString("/!svn/"); err != nil {
+		return err
+	}
+	if _, err := ed.b.WriteString(stub); err != nil {
+		return err
+	}
+	if err := ed.b.WriteByte('/'); err != nil {
+		return err
 	}
 	if err := ed.writeInt(int64(created)); err != nil {
 		return err
@@ -354,25 +373,25 @@ func (ed *updateEditor) writeBCURL(root string, created svn.Revnum, encodedFull 
 	if err := ed.b.WriteByte('/'); err != nil {
 		return err
 	}
-	if _, err := ed.b.WriteString(escape(encodedFull)); err != nil {
+	_, err := ed.b.WriteString(escapedFull)
+	return err
+}
+
+func (ed *updateEditor) writeBCURL(created svn.Revnum, escapedFull string) error {
+	if _, err := ed.b.WriteString(` bc-url="`); err != nil {
+		return err
+	}
+	if err := ed.writeSpecialURL(specialStubBC, created, escapedFull); err != nil {
 		return err
 	}
 	return ed.b.WriteByte('"')
 }
 
-func (ed *updateEditor) writeCheckedIn(root, stub string, created svn.Revnum, encodedFull string) error {
-	for _, s := range []string{"><D:checked-in><D:href>", escape(root), "/!svn/", stub, "/"} {
-		if _, err := ed.b.WriteString(s); err != nil {
-			return err
-		}
-	}
-	if err := ed.writeInt(int64(created)); err != nil {
+func (ed *updateEditor) writeCheckedIn(stub string, created svn.Revnum, escapedFull string) error {
+	if _, err := ed.b.WriteString("><D:checked-in><D:href>"); err != nil {
 		return err
 	}
-	if err := ed.b.WriteByte('/'); err != nil {
-		return err
-	}
-	if _, err := ed.b.WriteString(escape(encodedFull)); err != nil {
+	if err := ed.writeSpecialURL(stub, created, escapedFull); err != nil {
 		return err
 	}
 	_, err := ed.b.WriteString("</D:href></D:checked-in>")
@@ -434,7 +453,7 @@ func (d directory) Close(context.Context) error {
 func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.WindowHandler, error) {
 	f.changed = true
 	if base != nil {
-		f.base = ` base-checksum="` + base.Hex() + `"`
+		f.baseHex = base.Hex()
 	}
 	if !f.bulk {
 		return nil, nil
@@ -442,18 +461,21 @@ func (f file) ApplyTextDelta(_ context.Context, base *svn.Checksum) (delta.Windo
 	if _, err := f.b.WriteString("<S:txdelta"); err != nil {
 		return nil, fmt.Errorf("write update txdelta: %w", err)
 	}
-	if f.base != "" {
-		if _, err := f.b.WriteString(f.base); err != nil {
+	if f.baseHex != "" {
+		if err := f.writeAttr(" base-checksum", f.baseHex); err != nil {
 			return nil, fmt.Errorf("write update txdelta: %w", err)
 		}
 	}
 	if err := f.b.WriteByte('>'); err != nil {
 		return nil, fmt.Errorf("write update txdelta: %w", err)
 	}
-	return textDelta(f.b, f.q.diffVersion(), "</S:txdelta>"), nil
+	return textDelta(f.b, f.q.diffVersion(), updateTxDeltaEnd), nil
 }
 
 func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
+	if b == nil {
+		return nil
+	}
 	enc := base64.NewEncoder(base64.StdEncoding, b)
 	w := delta.NewSvndiffWriter(enc, version, -1)
 	return delta.WindowHandlerFunc(func(win *delta.Window) error {
@@ -473,14 +495,49 @@ func textDelta(b *bufio.Writer, version int, end string) delta.WindowHandler {
 
 func (f file) Close(_ context.Context, sum *svn.Checksum) error {
 	if !f.bulk && !f.added && f.changed {
-		if err := f.writeStrings("<S:fetch-file", f.base, f.sha, "/>"); err != nil {
+		if err := f.writeFetchFile(); err != nil {
 			return err
 		}
 	}
 	if sum != nil {
-		if err := f.writeStrings("<S:prop><V:md5-checksum>", sum.Hex(), "</V:md5-checksum></S:prop>"); err != nil {
+		if err := f.writeFileMD5Prop(sum.Hex()); err != nil {
 			return err
 		}
 	}
-	return f.writeStrings("</S:", f.tag, ">")
+	if _, err := f.b.WriteString("</S:"); err != nil {
+		return err
+	}
+	if _, err := f.b.WriteString(f.tag); err != nil {
+		return err
+	}
+	return f.b.WriteByte('>')
+}
+
+func (f file) writeFetchFile() error {
+	if _, err := f.b.WriteString("<S:fetch-file"); err != nil {
+		return err
+	}
+	if f.baseHex != "" {
+		if err := f.writeAttr(" base-checksum", f.baseHex); err != nil {
+			return err
+		}
+	}
+	if f.shaHex != "" {
+		if err := f.writeAttr(" sha1-checksum", f.shaHex); err != nil {
+			return err
+		}
+	}
+	_, err := f.b.WriteString(davEmptyTagClose)
+	return err
+}
+
+func (f file) writeFileMD5Prop(md5Hex string) error {
+	if _, err := f.b.WriteString("<S:prop><V:md5-checksum>"); err != nil {
+		return err
+	}
+	if _, err := f.b.WriteString(md5Hex); err != nil {
+		return err
+	}
+	_, err := f.b.WriteString("</V:md5-checksum></S:prop>")
+	return err
 }

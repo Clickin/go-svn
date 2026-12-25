@@ -2,6 +2,8 @@ package dav
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 type failedReportWriter struct{}
@@ -125,4 +128,101 @@ func TestActivitySweepGateCoalescesConcurrentCallers(t *testing.T) {
 	if got := winners.Load(); got != 1 {
 		t.Fatalf("expected exactly 1 sweep winner, got %d", got)
 	}
+}
+
+func TestReportEdgeCases(t *testing.T) {
+	t.Run("update-report without entry returns 400 with no partial header", func(t *testing.T) {
+		h := Handler{ParentPath: fixture(t)}
+		body := `<S:update-report xmlns:S="svn:"><S:src-path>/basic/trunk</S:src-path></S:update-report>`
+		req := httptest.NewRequest("REPORT", "/basic/!svn/me", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("update-report without entry status = %d, want 400\nbody: %s", w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "<S:update-report") {
+			t.Fatalf("unexpected partial update-report header in error response:\n%s", w.Body.String())
+		}
+	})
+
+	t.Run("list-report with creator-displayname caches authors and emits valid XML", func(t *testing.T) {
+		h := Handler{ParentPath: fixture(t)}
+		body := `<S:list-report xmlns:S="svn:" xmlns:D="DAV:">` +
+			`<S:path></S:path><S:depth>infinity</S:depth>` +
+			`<S:prop>DAV:creator-displayname</S:prop><S:prop>DAV:version-name</S:prop>` +
+			`</S:list-report>`
+		req := httptest.NewRequest("REPORT", "/basic/!svn/bc/4/trunk", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("list-report status = %d, want 200\nbody: %s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "<D:creator-displayname>") {
+			t.Fatalf("expected creator-displayname in list-report:\n%s", w.Body.String())
+		}
+		dec := xml.NewDecoder(strings.NewReader(w.Body.String()))
+		for {
+			if _, err := dec.Token(); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				t.Fatalf("list-report response is invalid XML: %v\nbody: %s", err, w.Body.String())
+			}
+		}
+	})
+
+	t.Run("streaming report writers handle nil pointers safely", func(t *testing.T) {
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		q := &request{ctx: t.Context()}
+		if err := writeReportLock(bw, nil); err != nil {
+			t.Fatalf("writeReportLock(nil): %v", err)
+		}
+		if err := writeLogEntry(t.Context(), bw, nil); err != nil {
+			t.Fatalf("writeLogEntry(nil): %v", err)
+		}
+		if err := q.writeListItem(bw, svn.DirentAll, nil, "a", nil); err != nil {
+			t.Fatalf("writeListItem(nil): %v", err)
+		}
+		if err := writeListItemOpenTag(bw, svn.DirentAll, nil); err != nil {
+			t.Fatalf("writeListItemOpenTag(nil): %v", err)
+		}
+		if h := textDelta(nil, 0, "</S:txdelta>"); h != nil {
+			t.Fatalf("textDelta(nil) = %v, want nil", h)
+		}
+		if err := bw.Flush(); err != nil || buf.Len() != 0 {
+			t.Fatalf("expected empty buffer after nil writes, got %q (err=%v)", buf.String(), err)
+		}
+	})
+
+	t.Run("replay ChangeProp and update readReport honor canceled context", func(t *testing.T) {
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		var buf bytes.Buffer
+		ed := replayEditor{b: bufio.NewWriter(&buf)}
+		if err := ed.ChangeProp(canceled, "svn:mergeinfo", bytes.Repeat([]byte("a"), 256)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("replay ChangeProp canceled = %v, want context.Canceled", err)
+		}
+		upd := &updateEditor{}
+		items := []element{{XMLName: xml.Name{Space: "svn:", Local: reportElemMissing}, Text: "a"}}
+		if err := upd.readReport(canceled, nil, "", items); !errors.Is(err, context.Canceled) {
+			t.Fatalf("update readReport canceled = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("historyReportHandler matches exactly the supported history reports", func(t *testing.T) {
+		for _, name := range []string{
+			reportDatedRev, reportDeletedRev, reportLocations, reportLocationSegments,
+			reportMergeinfo, reportInheritedProps, reportLocks, reportLog, reportList, reportFileRevs,
+		} {
+			if historyReportHandler(name) == nil {
+				t.Errorf("historyReportHandler(%q) = nil, want handler", name)
+			}
+		}
+		for _, name := range []string{"", reportUpdate, reportReplay, "unknown-report"} {
+			if historyReportHandler(name) != nil {
+				t.Errorf("historyReportHandler(%q) != nil, want nil", name)
+			}
+		}
+	})
 }

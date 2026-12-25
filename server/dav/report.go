@@ -24,6 +24,46 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	reportUpdate           = "update-report"
+	reportReplay           = "replay-report"
+	reportDatedRev         = "dated-rev-report"
+	reportDeletedRev       = "get-deleted-rev-report"
+	reportLocations        = "get-locations"
+	reportLocationSegments = "get-location-segments"
+	reportMergeinfo        = "mergeinfo-report"
+	reportInheritedProps   = "inherited-props-report"
+	reportLocks            = "get-locks-report"
+	reportLog              = "log-report"
+	reportList             = "list-report"
+	reportFileRevs         = "file-revs-report"
+
+	reportElemPath           = "path"
+	reportElemEntry          = "entry"
+	reportElemMissing        = "missing"
+	reportElemUpdateTarget   = "update-target"
+	reportElemSrcPath        = "src-path"
+	reportElemDstPath        = "dst-path"
+	reportElemRecursive      = "recursive"
+	reportElemDepth          = "depth"
+	reportElemRevision       = "revision"
+	reportElemPegRevision    = "peg-revision"
+	reportElemStartRevision  = "start-revision"
+	reportElemEndRevision    = "end-revision"
+	reportElemTargetRevision = "target-revision"
+	reportElemLowWaterMark   = "low-water-mark"
+	reportElemSendDeltas     = "send-deltas"
+	reportElemIncludePath    = "include-path"
+
+	reportValYes  = "yes"
+	reportValNo   = "no"
+	reportValTrue = "true"
+	reportValZero = "0"
+	reportValOne  = "1"
+
+	resourceKindVCC = "vcc"
+)
+
 type report struct {
 	XMLName xml.Name
 	SendAll string    `xml:"send-all,attr"`
@@ -51,18 +91,18 @@ func (x *report) rev(k string) svn.Revnum {
 // an update; depth does not. Replay checks the request URI instead.
 func (q *request) blocked(x *report) bool {
 	switch x.XMLName.Local {
-	case "replay-report":
+	case reportReplay:
 		return q.name == ""
-	case "update-report":
+	case reportUpdate:
 		denied := false
 		for _, item := range x.Items {
 			value := strings.TrimSpace(item.Text)
 			switch item.XMLName.Local {
-			case "recursive":
-				if value == "no" {
+			case reportElemRecursive:
+				if value == reportValNo {
 					return false
 				}
-			case "src-path", "dst-path":
+			case reportElemSrcPath, reportElemDstPath:
 				p, err := q.relative(value)
 				a, e := parseResource(p, "", q.youngest)
 				if err != nil || e != nil || a.name == "" {
@@ -90,11 +130,11 @@ func (q *request) report() error {
 	b := acquireReportWriter(q)
 	defer releaseReportWriter(b)
 	switch name {
-	case "replay-report":
+	case reportReplay:
 		if e := q.replay(b, x); e != nil {
 			return e
 		}
-	case "update-report":
+	case reportUpdate:
 		if e := q.update(b, x); e != nil {
 			return e
 		}
@@ -110,7 +150,7 @@ func (q *request) report() error {
 }
 
 func (q *request) ensureReportTargetExists() error {
-	if q.kind != "" && q.kind != "rvr" && q.kind != "bc" && q.kind != "ver" {
+	if q.kind != "" && q.kind != specialStubRvr && q.kind != specialStubBC && q.kind != specialStubVer {
 		return nil
 	}
 	k, err := q.resourceKind()
@@ -140,29 +180,32 @@ func (q *request) parseReportBody() (*report, error) {
 	if x.XMLName.Space != davxml.SVN {
 		return nil, svn.ErrIncorrectParams
 	}
-	for _, item := range x.Items {
-		if err := parseReportItem(x, item); err != nil {
+	for i := range x.Items {
+		if err := q.ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := parseReportItem(x, &x.Items[i]); err != nil {
 			return nil, err
 		}
 	}
 	return x, nil
 }
 
-func parseReportItem(x *report, item element) error {
+func parseReportItem(x *report, item *element) error {
 	k := item.XMLName.Local
 	if item.XMLName.Space != davxml.SVN && item.XMLName != (xml.Name{Space: davxml.DAV, Local: "creationdate"}) {
 		return nil
 	}
 	v := item.Text
 	switch k {
-	case "path", "entry", "missing", "update-target":
+	case reportElemPath, reportElemEntry, reportElemMissing, reportElemUpdateTarget:
 		if !valid(v) {
 			return svn.ErrIncorrectParams
 		}
-	case "low-water-mark", "revision", "peg-revision", "start-revision", "end-revision", "target-revision":
+	case reportElemLowWaterMark, reportElemRevision, reportElemPegRevision, reportElemStartRevision, reportElemEndRevision, reportElemTargetRevision:
 		trimmed := strings.TrimSpace(v)
 		// reports/{get-location-segments,mergeinfo}.c accept SVN_INVALID_REVNUM.
-		if trimmed == "-1" && (x.XMLName.Local == "get-location-segments" || x.XMLName.Local == "mergeinfo-report" && k == "revision") {
+		if trimmed == "-1" && (x.XMLName.Local == reportLocationSegments || x.XMLName.Local == reportMergeinfo && k == reportElemRevision) {
 			break
 		}
 		n, err := revision(trimmed)
@@ -177,57 +220,77 @@ func parseReportItem(x *report, item element) error {
 
 func (q *request) validateReportArgs(name string, x *report) error {
 	switch name {
-	case "update-report":
-		if q.kind != "me" && q.kind != "vcc" {
+	case reportUpdate:
+		if q.kind != resourceKindMe && q.kind != resourceKindVCC {
 			return davError{http.StatusConflict, "This report can only be run against a VCC or root-stub URI"}
 		}
-		if !x.has("src-path") {
+		if !x.has(reportElemSrcPath) {
 			return davError{http.StatusBadRequest, "The request did not contain the '<src-path>' element.\nThis may indicate that your client is too old"}
 		}
-	case "get-locations", "get-deleted-rev-report", "get-location-segments", "file-revs-report":
-		missingPeg := (name == "get-locations" || name == "get-deleted-rev-report") && !x.has("peg-revision")
-		missingEnd := name == "get-deleted-rev-report" && !x.has("end-revision")
-		if !x.has("path") || missingPeg || missingEnd {
+	case reportLocations, reportDeletedRev, reportLocationSegments, reportFileRevs:
+		missingPeg := (name == reportLocations || name == reportDeletedRev) && !x.has(reportElemPegRevision)
+		missingEnd := name == reportDeletedRev && !x.has(reportElemEndRevision)
+		if !x.has(reportElemPath) || missingPeg || missingEnd {
 			return davError{http.StatusBadRequest, "Not all parameters passed"}
 		}
-	case "list-report":
-		if !x.has("path") {
+	case reportList:
+		if !x.has(reportElemPath) {
 			return davError{http.StatusBadRequest, "Request was missing the path argument"}
 		}
 	}
 	return nil
 }
 
-func isSupportedHistoryReport(name string) bool {
+// historyReportHandler maps each supported history REPORT name to its handler
+// in a single source of truth so writeHistoryReport validates before Reparent
+// or writing the XML envelope.
+func historyReportHandler(name string) func(*request, *bufio.Writer, *report) error {
 	switch name {
-	case "dated-rev-report", "get-deleted-rev-report", "get-locations", "get-location-segments",
-		"mergeinfo-report", "inherited-props-report", "get-locks-report", "log-report",
-		"list-report", "file-revs-report":
-		return true
+	case reportDatedRev:
+		return (*request).datedRevReport
+	case reportDeletedRev:
+		return (*request).deletedRevReport
+	case reportLocations:
+		return (*request).locationsReport
+	case reportLocationSegments:
+		return (*request).locationSegmentsReport
+	case reportMergeinfo:
+		return (*request).mergeinfoReport
+	case reportInheritedProps:
+		return (*request).inheritedPropsReport
+	case reportLocks:
+		return (*request).locksReport
+	case reportLog:
+		return (*request).logReport
+	case reportList:
+		return (*request).list
+	case reportFileRevs:
+		return (*request).fileRevsReport
 	default:
-		return false
+		return nil
 	}
 }
 
 func (q *request) writeHistoryReport(b *bufio.Writer, name string, x *report) error {
 	// Validate the report tag before Reparent or writing the XML envelope: an
 	// unknown element name larger than b's 32 KiB buffer would otherwise flush
-	// 200 OK + arbitrary tag bytes before q.history returns ErrUnsupportedFeature.
-	if !isSupportedHistoryReport(name) {
+	// 200 OK + arbitrary tag bytes before returning ErrUnsupportedFeature.
+	handler := historyReportHandler(name)
+	if handler == nil {
 		return svn.ErrUnsupportedFeature
 	}
 	if q.name != "" {
 		if err := q.Reparent(q.ctx, q.URL()+"/"+uri(q.name)); err != nil {
-			return fmt.Errorf("reparent report session: %w", err)
+			return err
 		}
 	}
-	if name == "get-locations" || name == "get-location-segments" {
+	if name == reportLocations || name == reportLocationSegments {
 		name += "-report"
 	}
 	if _, err := fmt.Fprintf(b, `%s<S:%s xmlns:S="`+davxml.SVN+`" xmlns:D="`+davxml.DAV+`">`+"\n", declaration, name); err != nil {
 		return fmt.Errorf("write report header: %w", err)
 	}
-	if err := q.history(b, x); err != nil {
+	if err := handler(q, b, x); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintf(b, "</S:%s>\n", name); err != nil {
@@ -247,34 +310,6 @@ func depth(s string) (svn.Depth, error) {
 	return d, nil
 }
 
-// reports/*.c: translate request fields to the equivalent RA operation.
-func (q *request) history(b *bufio.Writer, x *report) error {
-	switch x.XMLName.Local {
-	case "dated-rev-report":
-		return q.datedRevReport(b, x)
-	case "get-deleted-rev-report":
-		return q.deletedRevReport(b, x)
-	case "get-locations":
-		return q.locationsReport(b, x)
-	case "get-location-segments":
-		return q.locationSegmentsReport(b, x)
-	case "mergeinfo-report":
-		return q.mergeinfoReport(b, x)
-	case "inherited-props-report":
-		return q.inheritedPropsReport(b, x)
-	case "get-locks-report":
-		return q.locksReport(b, x)
-	case "log-report":
-		return q.logReport(b, x)
-	case "list-report":
-		return q.list(b, x)
-	case "file-revs-report":
-		return q.fileRevsReport(b, x)
-	default:
-		return svn.ErrUnsupportedFeature
-	}
-}
-
 func (q *request) datedRevReport(b *bufio.Writer, x *report) error {
 	t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(x.get("creationdate")))
 	if err != nil {
@@ -282,7 +317,7 @@ func (q *request) datedRevReport(b *bufio.Writer, x *report) error {
 	}
 	n, err := q.DatedRevision(q.ctx, t)
 	if err != nil {
-		return fmt.Errorf("dated revision: %w", err)
+		return err
 	}
 	if _, err := fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", n); err != nil {
 		return fmt.Errorf("write dated-rev-report: %w", err)
@@ -291,9 +326,9 @@ func (q *request) datedRevReport(b *bufio.Writer, x *report) error {
 }
 
 func (q *request) deletedRevReport(b *bufio.Writer, x *report) error {
-	n, err := q.GetDeletedRev(q.ctx, x.get("path"), x.rev("peg-revision"), x.rev("end-revision"))
+	n, err := q.GetDeletedRev(q.ctx, x.get(reportElemPath), x.rev(reportElemPegRevision), x.rev(reportElemEndRevision))
 	if err != nil {
-		return fmt.Errorf("get deleted rev: %w", err)
+		return err
 	}
 	if _, err := fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", n); err != nil {
 		return fmt.Errorf("write get-deleted-rev-report: %w", err)
@@ -302,8 +337,8 @@ func (q *request) deletedRevReport(b *bufio.Writer, x *report) error {
 }
 
 func (q *request) locationsReport(b *bufio.Writer, x *report) error {
-	p := x.get("path")
-	peg := x.rev("peg-revision")
+	p := x.get(reportElemPath)
+	peg := x.rev(reportElemPegRevision)
 	revs := make([]svn.Revnum, 0, len(x.values["location-revision"]))
 	for _, s := range x.values["location-revision"] {
 		n, err := revision(s)
@@ -317,7 +352,7 @@ func (q *request) locationsReport(b *bufio.Writer, x *report) error {
 		if code, _ := svn.ErrorCode(err); code == svn.ErrFSNotFound && len(revs) > 0 {
 			return svn.NewError(code, fmt.Sprintf("File not found: revision %d, path '%s'", max(peg, slices.Max(revs)), path.Join("/", q.name, p)))
 		}
-		return fmt.Errorf("get locations: %w", err)
+		return err
 	}
 	for _, r := range slices.Sorted(maps.Keys(m)) {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
@@ -331,8 +366,8 @@ func (q *request) locationsReport(b *bufio.Writer, x *report) error {
 }
 
 func (q *request) locationSegmentsReport(b *bufio.Writer, x *report) error {
-	p := x.get("path")
-	err := q.GetLocationSegments(q.ctx, p, x.rev("peg-revision"), x.rev("start-revision"), x.rev("end-revision"), func(s ra.LocationSegment) error {
+	p := x.get(reportElemPath)
+	return q.GetLocationSegments(q.ctx, p, x.rev(reportElemPegRevision), x.rev(reportElemStartRevision), x.rev(reportElemEndRevision), func(s ra.LocationSegment) error {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -349,10 +384,6 @@ func (q *request) locationSegmentsReport(b *bufio.Writer, x *report) error {
 		}
 		return nil
 	})
-	if err != nil {
-		return fmt.Errorf("get location segments: %w", err)
-	}
-	return nil
 }
 
 func parseMergeinfoInheritance(raw string) mergeinfo.Inheritance {
@@ -368,9 +399,9 @@ func parseMergeinfoInheritance(raw string) mergeinfo.Inheritance {
 
 func (q *request) mergeinfoReport(b *bufio.Writer, x *report) error {
 	inherit := parseMergeinfoInheritance(x.get("inherit"))
-	m, err := q.GetMergeinfo(q.ctx, x.values["path"], x.rev("revision"), inherit, x.get("include-descendants") == "yes")
+	m, err := q.GetMergeinfo(q.ctx, x.values[reportElemPath], x.rev(reportElemRevision), inherit, x.get("include-descendants") == reportValYes)
 	if err != nil {
-		return fmt.Errorf("get mergeinfo: %w", err)
+		return err
 	}
 	for _, k := range slices.Sorted(maps.Keys(m)) {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
@@ -384,9 +415,9 @@ func (q *request) mergeinfoReport(b *bufio.Writer, x *report) error {
 }
 
 func (q *request) inheritedPropsReport(b *bufio.Writer, x *report) error {
-	items, err := q.GetInheritedProps(q.ctx, x.get("path"), x.rev("revision"))
+	items, err := q.GetInheritedProps(q.ctx, x.get(reportElemPath), x.rev(reportElemRevision))
 	if err != nil {
-		return fmt.Errorf("get inherited props: %w", err)
+		return err
 	}
 	for _, item := range items {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
@@ -415,7 +446,7 @@ func (q *request) locksReport(b *bufio.Writer, x *report) error {
 	}
 	locks, err := q.GetLocks(q.ctx, "", d)
 	if err != nil {
-		return fmt.Errorf("get locks: %w", err)
+		return err
 	}
 	for _, k := range slices.Sorted(maps.Keys(locks)) {
 		if ctxErr := q.ctx.Err(); ctxErr != nil {
@@ -429,6 +460,9 @@ func (q *request) locksReport(b *bufio.Writer, x *report) error {
 }
 
 func writeReportLock(b *bufio.Writer, l *svn.Lock) error {
+	if l == nil {
+		return nil
+	}
 	if _, err := fmt.Fprintf(b, "<S:lock><S:path>%s</S:path><S:token>%s</S:token><S:creationdate>%s</S:creationdate>", escape(l.Path), escape(l.Token), svn.FormatDate(l.CreationDate)); err != nil {
 		return fmt.Errorf("write lock header: %w", err)
 	}
@@ -452,8 +486,8 @@ func writeReportLock(b *bufio.Writer, l *svn.Lock) error {
 }
 
 func (q *request) fileRevsReport(b *bufio.Writer, x *report) error {
-	p := x.get("path")
-	start, end := x.rev("start-revision"), x.rev("end-revision")
+	p := x.get(reportElemPath)
+	start, end := x.rev(reportElemStartRevision), x.rev(reportElemEndRevision)
 	err := q.GetFileRevs(q.ctx, p, start, end, x.has("include-merged-revisions"), func(_ context.Context, f ra.FileRevision) error {
 		return q.writeFileRevision(b, f)
 	})
@@ -464,10 +498,7 @@ func (q *request) fileRevsReport(b *bufio.Writer, x *report) error {
 		}
 		return svn.NewError(code, fmt.Sprintf("'%s' is not a file in revision %d", path.Join("/", q.name, p), max(start, end)))
 	}
-	if err != nil {
-		return fmt.Errorf("get file revs: %w", err)
-	}
-	return nil
+	return err
 }
 
 func (q *request) writeFileRevision(b *bufio.Writer, f ra.FileRevision) error {
@@ -603,15 +634,15 @@ func (q *request) logReport(b *bufio.Writer, x *report) error {
 	} else if !x.has("all-revprops") && opts.RevProps == nil {
 		opts.RevProps = []string{props.Date, props.Author, props.Log}
 	}
-	if err := q.Log(q.ctx, opts, func(l *svn.LogEntry) error {
+	return q.Log(q.ctx, opts, func(l *svn.LogEntry) error {
 		return writeLogEntry(q.ctx, b, l)
-	}); err != nil {
-		return fmt.Errorf("log report: %w", err)
-	}
-	return nil
+	})
 }
 
 func writeLogEntry(ctx context.Context, b *bufio.Writer, l *svn.LogEntry) error {
+	if l == nil {
+		return nil
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -705,7 +736,7 @@ func listDirentField(propName string) svn.DirentFields {
 }
 
 func (q *request) list(b *bufio.Writer, x *report) error {
-	d, err := depth(x.get("depth"))
+	d, err := depth(x.get(reportElemDepth))
 	if err != nil {
 		return err
 	}
@@ -717,30 +748,40 @@ func (q *request) list(b *bufio.Writer, x *report) error {
 	if x.has("no-patterns") {
 		patterns = []string{}
 	}
-	if err := q.List(q.ctx, x.get("path"), x.rev("revision"), patterns, d, fields, func(p string, i *svn.Dirent) error {
-		return q.writeListItem(b, fields, p, i)
-	}); err != nil {
-		return fmt.Errorf("list report: %w", err)
+	// Cache raw svn:author per CreatedRev: direntRevProps trims LastAuthor, so
+	// we still read RevProp to preserve exact wire bytes, but at most once per
+	// distinct revision instead of once per listed entry.
+	var authors map[svn.Revnum]string
+	if fields&svn.DirentLastAuthor != 0 {
+		authors = make(map[svn.Revnum]string)
 	}
-	return nil
+	return q.List(q.ctx, x.get(reportElemPath), x.rev(reportElemRevision), patterns, d, fields, func(p string, i *svn.Dirent) error {
+		return q.writeListItem(b, fields, authors, p, i)
+	})
 }
 
-func (q *request) writeListItem(b *bufio.Writer, fields svn.DirentFields, p string, i *svn.Dirent) error {
+func (q *request) writeListItem(b *bufio.Writer, fields svn.DirentFields, authors map[svn.Revnum]string, p string, i *svn.Dirent) error {
+	if i == nil {
+		return nil
+	}
 	if err := q.ctx.Err(); err != nil {
-		return fmt.Errorf("list report canceled: %w", err)
+		return err
 	}
 	if err := writeListItemOpenTag(b, fields, i); err != nil {
 		return err
 	}
-	if _, err := b.WriteString(">" + escape(p)); err != nil {
+	if err := b.WriteByte('>'); err != nil {
+		return fmt.Errorf("write list item path: %w", err)
+	}
+	if _, err := b.WriteString(escape(p)); err != nil {
 		return fmt.Errorf("write list item path: %w", err)
 	}
 	if fields&svn.DirentLastAuthor != 0 && i.LastAuthor != "" {
-		author, _, err := q.RevProp(q.ctx, i.CreatedRev, props.Author)
+		escapedAuthor, err := q.cachedListAuthor(authors, i.CreatedRev)
 		if err != nil {
-			return fmt.Errorf("read list item author: %w", err)
+			return err
 		}
-		if _, err := fmt.Fprintf(b, "<D:creator-displayname>%s</D:creator-displayname>", q.author(string(author))); err != nil {
+		if _, err := fmt.Fprintf(b, "<D:creator-displayname>%s</D:creator-displayname>", escapedAuthor); err != nil {
 			return fmt.Errorf("write list item author: %w", err)
 		}
 	}
@@ -750,7 +791,25 @@ func (q *request) writeListItem(b *bufio.Writer, fields svn.DirentFields, p stri
 	return nil
 }
 
+func (q *request) cachedListAuthor(authors map[svn.Revnum]string, rev svn.Revnum) (string, error) {
+	if escapedAuthor, ok := authors[rev]; ok {
+		return escapedAuthor, nil
+	}
+	rawAuthor, _, err := q.RevProp(q.ctx, rev, props.Author)
+	if err != nil {
+		return "", err
+	}
+	escapedAuthor := q.author(string(rawAuthor))
+	if authors != nil {
+		authors[rev] = escapedAuthor
+	}
+	return escapedAuthor, nil
+}
+
 func writeListItemOpenTag(b *bufio.Writer, fields svn.DirentFields, i *svn.Dirent) error {
+	if i == nil {
+		return nil
+	}
 	kind := "unknown"
 	if fields&svn.DirentKind != 0 {
 		kind = i.Kind.String()

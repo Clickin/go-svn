@@ -13,23 +13,35 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	resourceKindBln = "bln"
+
+	replayHeader            = declaration + `<S:editor-report xmlns:S="` + davxml.SVN + `">`
+	replayFooter            = "</S:editor-report>"
+	replayApplyTextDeltaEnd = "</S:apply-textdelta>"
+	replayChecksumAttrOpen  = ` checksum="`
+
+	replayBase64RawLineBytes     = 57 // libsvn_subr/base64.c:39-47: 76 encoded columns.
+	replayBase64EncodedLineBytes = 76
+)
+
 // mod_dav_svn/reports/replay.c:435-555. ReplayRange sends one REPORT per revision.
 func (q *request) replay(b *bufio.Writer, x *report) error {
 	rev, e := q.replayRevision(x)
 	if e != nil {
 		return e
 	}
-	low := x.rev("low-water-mark")
+	low := x.rev(reportElemLowWaterMark)
 	if !low.IsValid() {
 		return davError{http.StatusBadRequest, "Request was missing the low-water-mark argument"}
 	}
-	send := strings.TrimSpace(x.get("send-deltas"))
-	if x.has("send-deltas") && send != "0" && send != "1" {
-		return malformedElement("send-deltas")
+	send := strings.TrimSpace(x.get(reportElemSendDeltas))
+	if x.has(reportElemSendDeltas) && send != reportValZero && send != reportValOne {
+		return malformedElement(reportElemSendDeltas)
 	}
 	base := q.name
-	if x.has("include-path") {
-		base = strings.TrimPrefix(x.get("include-path"), "/")
+	if x.has(reportElemIncludePath) {
+		base = strings.TrimPrefix(x.get(reportElemIncludePath), "/")
 		if !valid(base) || strings.HasPrefix(base, "/") {
 			return svn.ErrIncorrectParams
 		}
@@ -40,25 +52,25 @@ func (q *request) replay(b *bufio.Writer, x *report) error {
 		}
 	}
 	q.rev = rev
-	if _, err := b.WriteString(declaration + `<S:editor-report xmlns:S="` + davxml.SVN + `">`); err != nil {
+	if _, err := b.WriteString(replayHeader); err != nil {
 		return fmt.Errorf("write replay report header: %w", err)
 	}
-	if err := q.Replay(q.ctx, rev, low, send != "0", replayEditor{b, q.diffVersion()}); err != nil {
+	if err := q.Replay(q.ctx, rev, low, send != reportValZero, replayEditor{b, q.diffVersion()}); err != nil {
 		return err
 	}
-	_, err := b.WriteString("</S:editor-report>")
+	_, err := b.WriteString(replayFooter)
 	return err
 }
 
 func (q *request) replayRevision(x *report) (svn.Revnum, error) {
-	rev := x.rev("revision")
-	if q.kind == "rev" || q.kind == "bln" {
-		if x.has("revision") {
-			return rev, malformedElement("revision")
+	rev := x.rev(reportElemRevision)
+	if q.kind == resourceKindRev || q.kind == resourceKindBln {
+		if x.has(reportElemRevision) {
+			return rev, malformedElement(reportElemRevision)
 		}
 		rev = q.rev
-	} else if len(x.values["revision"]) > 1 {
-		return rev, malformedElement("revision")
+	} else if len(x.values[reportElemRevision]) > 1 {
+		return rev, malformedElement(reportElemRevision)
 	}
 	if !rev.IsValid() {
 		return rev, davError{http.StatusBadRequest, "Request was missing the revision argument"}
@@ -102,7 +114,7 @@ func (e replayEditor) add(kind, p string, c *delta.CopySource) error {
 			return err
 		}
 	}
-	_, err := e.b.WriteString("/>")
+	_, err := e.b.WriteString(davEmptyTagClose)
 	return err
 }
 
@@ -127,7 +139,7 @@ func (e replayEditor) AddFile(_ context.Context, p string, c *delta.CopySource) 
 }
 func (replayEditor) AbsentDirectory(context.Context, string) error { return nil }
 func (replayEditor) AbsentFile(context.Context, string) error      { return nil }
-func (e replayEditor) prop(kind, k string, v []byte) error {
+func (e replayEditor) prop(ctx context.Context, kind, k string, v []byte) error {
 	if v == nil {
 		if _, err := fmt.Fprintf(e.b, `<S:change-%s-prop name="%s" del="true"/>`, kind, escape(k)); err != nil {
 			return fmt.Errorf("write replay property deletion: %w", err)
@@ -137,13 +149,12 @@ func (e replayEditor) prop(kind, k string, v []byte) error {
 	if _, err := fmt.Fprintf(e.b, `<S:change-%s-prop name="%s">`, kind, escape(k)); err != nil {
 		return fmt.Errorf("write replay property header: %w", err)
 	}
-	const (
-		rawLineBytes     = 57 // libsvn_subr/base64.c:39-47: 76 encoded columns.
-		encodedLineBytes = 76
-	)
-	var line [encodedLineBytes]byte
+	var line [replayBase64EncodedLineBytes]byte
 	for len(v) > 0 {
-		n := min(len(v), rawLineBytes)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n := min(len(v), replayBase64RawLineBytes)
 		encLen := base64.StdEncoding.EncodedLen(n)
 		base64.StdEncoding.Encode(line[:encLen], v[:n])
 		if _, err := e.b.Write(line[:encLen]); err != nil {
@@ -158,30 +169,48 @@ func (e replayEditor) prop(kind, k string, v []byte) error {
 	return err
 }
 
-func (e replayEditor) ChangeProp(_ context.Context, k string, v []byte) error {
-	return e.prop("dir", k, v)
+func (e replayEditor) ChangeProp(ctx context.Context, k string, v []byte) error {
+	return e.prop(ctx, "dir", k, v)
 }
 
-func (e replayFile) ChangeProp(_ context.Context, k string, v []byte) error {
-	return e.prop("file", k, v)
+func (e replayFile) ChangeProp(ctx context.Context, k string, v []byte) error {
+	return e.prop(ctx, "file", k, v)
 }
 
-func replayChecksumAttr(sum *svn.Checksum) string {
+func writeReplayChecksumAttr(b *bufio.Writer, sum *svn.Checksum) error {
 	if sum == nil {
-		return ""
+		return nil
 	}
-	return ` checksum="` + sum.Hex() + `"`
+	if _, err := b.WriteString(replayChecksumAttrOpen); err != nil {
+		return err
+	}
+	if _, err := b.WriteString(sum.Hex()); err != nil {
+		return err
+	}
+	return b.WriteByte('"')
 }
 
 func (e replayFile) ApplyTextDelta(_ context.Context, sum *svn.Checksum) (delta.WindowHandler, error) {
-	if _, err := e.b.WriteString("<S:apply-textdelta" + replayChecksumAttr(sum) + ">"); err != nil {
+	if _, err := e.b.WriteString("<S:apply-textdelta"); err != nil {
 		return nil, fmt.Errorf("write replay apply-textdelta: %w", err)
 	}
-	return textDelta(e.b, e.version, "</S:apply-textdelta>"), nil
+	if err := writeReplayChecksumAttr(e.b, sum); err != nil {
+		return nil, fmt.Errorf("write replay apply-textdelta: %w", err)
+	}
+	if err := e.b.WriteByte('>'); err != nil {
+		return nil, fmt.Errorf("write replay apply-textdelta: %w", err)
+	}
+	return textDelta(e.b, e.version, replayApplyTextDeltaEnd), nil
 }
 
 func (e replayFile) Close(_ context.Context, sum *svn.Checksum) error {
-	if _, err := e.b.WriteString("<S:close-file" + replayChecksumAttr(sum) + "/>"); err != nil {
+	if _, err := e.b.WriteString("<S:close-file"); err != nil {
+		return fmt.Errorf("write replay close-file: %w", err)
+	}
+	if err := writeReplayChecksumAttr(e.b, sum); err != nil {
+		return fmt.Errorf("write replay close-file: %w", err)
+	}
+	if _, err := e.b.WriteString(davEmptyTagClose); err != nil {
 		return fmt.Errorf("write replay close-file: %w", err)
 	}
 	return nil
