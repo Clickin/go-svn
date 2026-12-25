@@ -390,3 +390,59 @@ func TestFSFSSlice1HardeningAndConformity(t *testing.T) {
 		t.Fatalf("lockWithinDepth allocs/op = %v, want 0", allocs)
 	}
 }
+
+func TestOpenGoNilGuardsZeroAllocNumberAndRegularStamp(t *testing.T) {
+	// Nil *FS receiver never panics across all exported methods.
+	var nilFS *FS
+	var nilCtx context.Context
+	if nilFS.Path() != "" || nilFS.InstanceID() != "" || nilFS.MinUnpackedRevision() != svn.InvalidRevnum {
+		t.Fatal("unexpected non-zero value from nil *FS accessors")
+	}
+	_ = nilFS.Format()
+	_ = nilFS.Config()
+	if _, err := nilFS.UUID(nilCtx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil UUID = %v, want ErrIncorrectParams", err)
+	}
+	if _, err := nilFS.YoungestRevision(nilCtx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil YoungestRevision = %v, want ErrIncorrectParams", err)
+	}
+
+	// UUID, SetUUID, and YoungestRevision tolerate nil ctx on a valid *FS.
+	dir := filepath.Join(t.TempDir(), "repo")
+	f, err := Create(t.Context(), dir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, f)
+	if _, err = f.UUID(nilCtx); err != nil {
+		t.Fatalf("UUID(nil ctx) = %v", err)
+	}
+	if rev, revErr := f.YoungestRevision(nilCtx); revErr != nil || rev != 0 {
+		t.Fatalf("YoungestRevision(nil ctx) = (%d, %v), want (0, nil)", rev, revErr)
+	}
+	if err = f.SetUUID(nilCtx, "22222222-3333-4444-5555-666666666666"); err != nil {
+		t.Fatalf("SetUUID(nil ctx) = %v", err)
+	}
+
+	// statFileStamp rejects non-regular paths (directories).
+	if _, stampErr := statFileStamp(t.TempDir()); stampErr == nil {
+		t.Fatal("statFileStamp accepted a directory")
+	}
+
+	// parseLeadingInt64 handles trailing legacy counters and whitespace with 0 allocs.
+	raw := []byte("  42 1a 2b\n")
+	if got, parseErr := parseLeadingInt64(raw); parseErr != nil || got != 42 {
+		t.Fatalf("parseLeadingInt64 = (%d, %v), want (42, nil)", got, parseErr)
+	}
+	if _, parseErr := parseLeadingInt64([]byte("  \t\n")); !errors.Is(parseErr, errEmptyFile) {
+		t.Fatalf("parseLeadingInt64(empty) = %v, want errEmptyFile", parseErr)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if got, parseErr := parseLeadingInt64(raw); parseErr != nil || got != 42 {
+			t.Fatalf("got (%d, %v)", got, parseErr)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("parseLeadingInt64 allocs/op = %v, want 0", allocs)
+	}
+}

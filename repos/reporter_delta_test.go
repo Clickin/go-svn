@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
@@ -173,18 +174,20 @@ func TestReportGuardsRevInfoCapAndSpillClose(t *testing.T) {
 	}
 
 	// reportStream.close ignores os.ErrNotExist if the temp file was already removed.
-	f, err := os.CreateTemp(t.TempDir(), reportSpillPattern)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name := f.Name()
-	if err = os.Remove(name); err != nil {
-		_ = f.Close()
-		t.Fatal(err)
-	}
-	s := &reportStream{file: f}
-	if err = s.close(); err != nil {
-		t.Fatalf("reportStream.close on already-removed file = %v, want nil", err)
+	// Windows forbids unlinking an open handle, so only exercise this on non-Windows.
+	if runtime.GOOS != "windows" {
+		f, tmpErr := os.CreateTemp(t.TempDir(), reportSpillPattern)
+		if tmpErr != nil {
+			t.Fatal(tmpErr)
+		}
+		if rmErr := os.Remove(f.Name()); rmErr != nil {
+			_ = f.Close()
+			t.Fatal(rmErr)
+		}
+		s := &reportStream{file: f}
+		if closeErr := s.close(); closeErr != nil {
+			t.Fatalf("reportStream.close on already-removed file = %v, want nil", closeErr)
+		}
 	}
 }
 
