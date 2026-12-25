@@ -35,11 +35,20 @@ type pendingACE struct {
 	loc location
 }
 
+const (
+	tokenAnonymous     = "$anonymous"
+	tokenAuthenticated = "$authenticated"
+	reservedNameStarts = "@$&*~"
+)
+
 // Parse reads authorization rules and an optional separate global groups file.
 // On any error it returns a nil model. The caller controls input size.
 //
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): svn_authz__parse, create_ctor_baton, insert_default_acl
 func Parse(rules io.Reader, groups io.Reader) (*Authz, error) {
+	if rules == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	deny := grant{set: true}
 	p := parser{
 		model:   &Authz{users: make(map[string]*globalRights)},
@@ -83,21 +92,21 @@ func Parse(rules io.Reader, groups io.Reader) (*Authz, error) {
 
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): rules_add_value, groups_add_value, add_alias_definition
 func (p *parser) add(section, name, value string, loc location, global bool) error {
-	if section != "groups" && section != "aliases" {
+	if section != sectionGroups && section != sectionAliases {
 		return loc.wrap(p.addAccess(section, name, value, loc))
 	}
 	kind := "Group"
 	if global {
 		kind = "Global group"
-	} else if section == "aliases" {
+	} else if section == sectionAliases {
 		kind = "Alias"
 	}
-	if name == "" || strings.IndexByte("@$&*~", name[0]) >= 0 {
+	if name == "" || strings.IndexByte(reservedNameStarts, name[0]) >= 0 {
 		first := name[:min(1, len(name))]
 		return loc.wrap(invalid("%s name '%s' may not begin with '%s'", kind, name, first))
 	}
 	value, _, _ = strings.Cut(value, "\x00")
-	if section == "aliases" {
+	if section == sectionAliases {
 		key := "&" + name
 		if _, ok := p.aliases[key]; ok {
 			return loc.wrap(invalid("Can't override definition of alias '%s'", key))
@@ -127,6 +136,10 @@ func (p *parser) addAccess(section, option, value string, loc location) error {
 	name, inverted := strings.CutPrefix(option, "~")
 	var anon, authn bool
 	switch {
+	case name == "":
+		// Reject empty option names ("= r") and bare inversions ("~ = rw");
+		// an inverted empty username would otherwise match every authenticated user.
+		return invalid("Access entry '%s' in rule [%s] is not valid", option, section)
 	case strings.HasPrefix(name, "~"):
 		return invalid("Access entry '%s' has more than one inversion; double negatives are not permitted", option)
 	case strings.HasPrefix(name, "*"):
@@ -137,9 +150,9 @@ func (p *parser) addAccess(section, option, value string, loc location) error {
 			return invalid("Access entry '~*' will never match")
 		}
 		anon, authn = true, true
-	case name == "$anonymous":
+	case name == tokenAnonymous:
 		anon, authn = !inverted, inverted
-	case name == "$authenticated":
+	case name == tokenAuthenticated:
 		anon, authn = inverted, !inverted
 	case strings.HasPrefix(name, "$"):
 		return invalid("Access entry token '%s' is not valid; should be '$anonymous' or '$authenticated'", option)
@@ -267,12 +280,13 @@ func (p *parser) mergeAlias(merged map[string]pendingACE, e pendingACE) error {
 
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): expand_acl_callback, array_insert_ace
 func (p *parser) expandACL(c *parsedACL) error {
-	merged := make(map[string]pendingACE)
+	merged := make(map[string]pendingACE, len(c.pending))
 	for _, e := range c.pending {
 		if err := p.mergeAlias(merged, e); err != nil {
 			return err
 		}
 	}
+	c.entries = make([]ace, 0, len(merged))
 	for _, key := range slices.Sorted(maps.Keys(merged)) {
 		e := merged[key]
 		if strings.HasPrefix(e.name, "@") {

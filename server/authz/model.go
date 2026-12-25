@@ -30,6 +30,7 @@ type ace struct {
 
 type access byte
 
+// Bit values match Apache Subversion's authz_access_t (authz.h).
 const (
 	read      access = 0x20
 	writeFlag access = 0x40

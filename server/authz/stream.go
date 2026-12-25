@@ -2,6 +2,7 @@ package authz
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -9,7 +10,14 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const space = " \t\v\f\r\n"
+const (
+	space             = " \t\v\f\r\n"
+	sectionGroups     = "groups"
+	sectionAliases    = "aliases"
+	authzFileName     = "authz"
+	globalGroupsLabel = "global groups"
+	utf8BOM           = "\ufeff"
+)
 
 type location struct {
 	file string
@@ -47,16 +55,16 @@ type pendingOption struct {
 // parse_section_name, parse_option, parse_value_continuation_lines.
 // Unlike config.Document we need every occurrence, in order, with original case.
 func (p *parser) parseFile(src io.Reader, global bool) error {
-	file := "authz"
+	file := authzFileName
 	if global {
-		file = "global groups"
+		file = globalGroupsLabel
 	}
 	f := fileParser{parser: p, global: global, seen: make(map[string]bool), pendingOption: &pendingOption{}}
 	r := bufio.NewReader(src)
 	for n := 1; ; n++ {
 		loc := location{file, n}
 		line, err := r.ReadString('\n')
-		if err != nil && err != io.EOF {
+		if err != nil && !errors.Is(err, io.EOF) {
 			return loc.wrap(err)
 		}
 		if len(line) == 0 {
@@ -71,7 +79,7 @@ func (p *parser) parseFile(src io.Reader, global bool) error {
 func (f *fileParser) parseLine(line string, loc location) error {
 	line = strings.TrimLeft(line, "\r")
 	if loc.line == 1 {
-		line = strings.TrimPrefix(line, "\ufeff")
+		line = strings.TrimPrefix(line, utf8BOM)
 	}
 	trimmed := strings.TrimLeft(line, space)
 	indented := len(trimmed) != len(line)
@@ -140,13 +148,13 @@ func (f *fileParser) open(section, file string) error {
 		return invalid("Section appears more than once in the %s file: [%s]", file, section)
 	}
 	f.seen[section] = true
-	if section == "groups" {
+	if section == sectionGroups {
 		return nil
 	}
 	if f.global {
 		return invalid("Section is not valid in the global group file: [%s]", section)
 	}
-	if section == "aliases" {
+	if section == sectionAliases {
 		return nil
 	}
 	return f.openRule(section)

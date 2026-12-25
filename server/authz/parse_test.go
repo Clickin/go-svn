@@ -130,6 +130,25 @@ func TestPaths(t *testing.T) {
 	}
 }
 
+func TestParseHardeningEdgeCases(t *testing.T) {
+	if a, err := Parse(nil, nil); a != nil || !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Parse(nil, nil) = (%v, %v), want (nil, ErrIncorrectParams)", a, err)
+	}
+	for _, rules := range []string{"[/]\n= r\n", "[/]\n: r\n", "[/]\n~ = rw\n"} {
+		if a, err := Parse(strings.NewReader(rules), nil); a != nil || !errors.Is(err, svn.ErrAuthzInvalidConfig) {
+			t.Fatalf("Parse(%q) = (%v, %v), want (nil, ErrAuthzInvalidConfig)", rules, a, err)
+		}
+	}
+	atLimit := "[" + strings.Repeat("/a", maxRulePathSegments) + "]\n* = r\n"
+	if a, err := Parse(strings.NewReader(atLimit), nil); err != nil || a == nil {
+		t.Fatalf("Parse at maxRulePathSegments failed: %v", err)
+	}
+	overLimit := "[" + strings.Repeat("/a", maxRulePathSegments+1) + "]\n* = r\n"
+	if a, err := Parse(strings.NewReader(overLimit), nil); a != nil || !errors.Is(err, svn.ErrAuthzInvalidConfig) {
+		t.Fatalf("Parse over maxRulePathSegments = (%v, %v), want (nil, ErrAuthzInvalidConfig)", a, err)
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add(fixture(f, "authz.rules"), fixture(f, "authz.groups"))
 	f.Add("[groups]\ng=@g", "")

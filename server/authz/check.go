@@ -64,7 +64,8 @@ func canonical(p string) bool {
 
 func (r *rights) combine(other rights) { r.min &= other.min; r.max |= other.max }
 
-// Ported from subversion/libsvn_repos/authz_info.c (1.15.0): resolve_global_rights, svn_authz__get_global_rights
+// Ported from subversion/libsvn_repos/authz_info.c (1.15.0): resolve_global_rights, svn_authz__get_global_rights.
+// Returns the effective global min/max rights and whether repo-specific rules were found.
 func (a *Authz) global(repo, user string) (rights, bool) {
 	g := a.users[user]
 	if user == "" {

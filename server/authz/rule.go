@@ -15,6 +15,10 @@ const (
 	anySegment
 	recursive
 	fnmatch
+
+	globTypeToken       = "glob"
+	ruleKeyKindOffset   = byte('@')
+	maxRulePathSegments = 1024 // bounds filtered-tree depth and recursive finish() stack
 )
 
 type segment struct {
@@ -48,6 +52,7 @@ func unescape(s string) string {
 		return s
 	}
 	var b strings.Builder
+	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		if s[i] == '\\' && i+1 < len(s) {
 			i++
@@ -96,6 +101,9 @@ func (c *acl) parsePath(path, section string, glob bool) error {
 		} else {
 			c.path = append(c.path, segment{literal, part})
 		}
+		if len(c.path) > maxRulePathSegments {
+			return invalid("Authz rule path '%s' in [%s] exceeds maximum depth of %d segments", path, section, maxRulePathSegments)
+		}
 	}
 	return nil
 }
@@ -120,7 +128,7 @@ func (p *parser) unique(c *acl, section string) error {
 	b.WriteString(c.repo)
 	b.WriteByte('\n')
 	for _, s := range c.path {
-		b.WriteByte('@' + byte(s.kind))
+		b.WriteByte(ruleKeyKindOffset + byte(s.kind))
 		b.WriteString(s.pattern)
 		b.WriteByte('\n')
 	}
@@ -140,7 +148,7 @@ func (p *parser) openRule(section string) error {
 		if !ok {
 			return invalid("Empty repository name in authz rule [%s]", section)
 		}
-		if token != "glob" {
+		if token != globTypeToken {
 			return invalid("Invalid type token '%s' in authz rule [%s]", token, section)
 		}
 		path = rest
