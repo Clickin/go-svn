@@ -97,14 +97,12 @@ func decodeLock(response *http.Response, name string) (*svn.Lock, error) {
 		lock.CreationDate = date
 	}
 	if timeout := strings.TrimSpace(value.Timeout); timeout != "" && !strings.EqualFold(timeout, "Infinite") {
-		if !strings.HasPrefix(strings.ToLower(timeout), "second-") {
+		rawSeconds, ok := strings.CutPrefix(strings.ToLower(timeout), "second-")
+		seconds, parseErr := strconv.ParseUint(rawSeconds, 10, 32)
+		if !ok || parseErr != nil {
 			return nil, malformed("invalid lock timeout %q", timeout)
 		}
-		seconds, parseErr := time.ParseDuration(strings.TrimPrefix(strings.ToLower(timeout), "second-") + "s")
-		if parseErr != nil {
-			return nil, malformed("invalid lock timeout %q", timeout)
-		}
-		lock.ExpirationDate = time.Now().Add(seconds)
+		lock.ExpirationDate = time.Now().Add(time.Duration(seconds) * time.Second)
 	}
 	return lock, nil
 }
@@ -229,7 +227,9 @@ func revisionPropertyUpdateXML(name string, value, oldValue []byte, dontCare boo
 	if !dontCare {
 		oldValues = map[string]*[]byte{name: nil}
 		if oldValue != nil {
-			previous := append([]byte(nil), oldValue...)
+			// Use bytes.Clone so a present 0-byte oldValue ([]byte{}) stays non-nil
+			// and encodes <S:old-value/> rather than V:absent="true".
+			previous := bytes.Clone(oldValue)
 			oldValues[name] = &previous
 		}
 	}

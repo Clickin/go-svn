@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -71,5 +72,28 @@ func TestReparentRejectsQueryAndFragment(t *testing.T) {
 	}
 	if err := session.Unlock(t.Context(), map[string]string{"file.txt": "tok>en"}, false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("Unlock with invalid token = %v, want ErrIncorrectParams", err)
+	}
+}
+
+func TestEmptyOldRevpropCASAndStrictLockTimeout(t *testing.T) {
+	t.Parallel()
+	// Empty []byte{} oldValue must not turn into V:absent="true" in atomic PROPPATCH.
+	xmlBody, err := revisionPropertyUpdateXML("custom:empty", []byte("next"), []byte{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(xmlBody), "absent") || !strings.Contains(string(xmlBody), "old-value") {
+		t.Fatalf("empty oldValue XML = %s", xmlBody)
+	}
+
+	// RFC 4918 Second-<uint32> rejects negative and Go duration suffixes.
+	for _, badTimeout := range []string{"Second--5", "Second-1h30m"} {
+		resp := &http.Response{
+			Header: make(http.Header),
+			Body:   io.NopCloser(strings.NewReader(`<?xml version="1.0"?><D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock><D:timeout>` + badTimeout + `</D:timeout><D:locktoken><D:href>opaquelocktoken:1</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>`)),
+		}
+		if _, decodeErr := decodeLock(resp, "f"); !errors.Is(decodeErr, svn.ErrRADAVMalformedData) {
+			t.Fatalf("decodeLock(%q) = %v, want ErrRADAVMalformedData", badTimeout, decodeErr)
+		}
 	}
 }

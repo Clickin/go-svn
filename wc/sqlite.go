@@ -137,19 +137,21 @@ const (
 
 // Database holds a working copy database and its cached statements.
 type Database struct {
-	sql           *sql.DB
-	path          string
-	format        int
-	optional      bool
-	callbacks     *ra.Callbacks
-	wcRoot        string
-	wcID          int64
-	repository    Repository
-	repositoryURL *url.URL
-	statements    map[statement]*sql.Stmt
-	inherited     map[string][]InheritedProperties
-	writable      bool
-	mu            sync.Mutex
+	sql             *sql.DB
+	path            string
+	format          int
+	optional        bool
+	callbacks       *ra.Callbacks
+	wcRoot          string
+	wcID            int64
+	repository      Repository
+	repositoryURL   *url.URL
+	statements      map[statement]*sql.Stmt
+	inherited       map[string][]InheritedProperties
+	writable        bool
+	mu              sync.Mutex
+	hydrateMu       sync.Mutex
+	hydrateSessions map[string][]ra.Session
 }
 
 // OpenDatabase opens an existing WC-NG database file, read-only unless Writable is set.
@@ -296,6 +298,16 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 // Close releases cached statements and closes the database.
 // Callers must ensure no operations on database are still running concurrently.
 func (database *Database) Close() error {
+	database.hydrateMu.Lock()
+	var hydrateErr error
+	for root, sessions := range database.hydrateSessions {
+		for _, sess := range sessions {
+			hydrateErr = errors.Join(hydrateErr, sess.Close())
+		}
+		delete(database.hydrateSessions, root)
+	}
+	database.hydrateMu.Unlock()
+
 	database.mu.Lock()
 	defer database.mu.Unlock()
 	var result error
@@ -303,5 +315,5 @@ func (database *Database) Close() error {
 		result = errors.Join(result, prepared.Close())
 		delete(database.statements, query)
 	}
-	return errors.Join(result, database.sql.Close())
+	return errors.Join(hydrateErr, result, database.sql.Close())
 }

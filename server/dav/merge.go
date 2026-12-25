@@ -43,7 +43,10 @@ func (q *request) tokens(p string, list lockList) (map[string]string, error) {
 		return nil, e
 	}
 	for name, t := range tokens {
-		if strings.ContainsAny(t, "\r\n\x00|<>") || !q.allowed(name, authz.Write) {
+		if strings.ContainsAny(t, "\r\n\x00|<>") {
+			return nil, svn.ErrIncorrectParams
+		}
+		if !q.allowed(name, authz.Write) {
 			return nil, svn.ErrAuthzUnwritable
 		}
 	}

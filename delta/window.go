@@ -72,8 +72,10 @@ func applyWindowInto(dst, source []byte, window Window) ([]byte, error) {
 	return target, nil
 }
 
-// Validate checks all bounds and verifies that the operations produce exactly
-// TargetLength bytes.
+// Validate checks structural bounds and verifies that the operations produce
+// exactly TargetLength bytes. Wire decoders and appliers (SvndiffReader, Apply,
+// diffFile, txnWindowHandler) additionally enforce MaxWindowSize on untrusted
+// windows, whereas in-process Encoder callers may write larger synthetic windows.
 func (window Window) Validate() error {
 	if window.SourceOffset < 0 || window.SourceLength < 0 || window.TargetLength < 0 {
 		return invalidOps("negative window offset or length")

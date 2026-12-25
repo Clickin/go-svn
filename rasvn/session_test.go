@@ -106,4 +106,26 @@ func TestParseTuplePreservesEmptyByteStringAndReparentValidation(t *testing.T) {
 	if driveErr := DriveEditor(ctx, NewReader(inBuf), NewWriter(outBuf), delta.Noop(), false); !errors.Is(driveErr, svn.ErrRASvnMalformedData) {
 		t.Fatalf("duplicate dir token DriveEditor err = %v, want ErrRASvnMalformedData", driveErr)
 	}
+
+	// wireDelta.Window(nil) must close the delta and emit textdelta-end.
+	encOut := &bufferStream{new(bytes.Buffer)}
+	ed := NewEditor(NewWriter(encOut), 0, nil)
+	rootDir, err := ed.OpenRoot(ctx, svn.InvalidRevnum)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fe, err := rootDir.AddFile(ctx, "f.txt", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := fe.ApplyTextDelta(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = wh.Window(nil); err != nil {
+		t.Fatalf("wireDelta.Window(nil): %v", err)
+	}
+	if !strings.Contains(encOut.String(), "textdelta-end") {
+		t.Fatalf("wireDelta.Window(nil) omitted textdelta-end: %q", encOut.String())
+	}
 }

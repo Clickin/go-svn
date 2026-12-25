@@ -11,11 +11,14 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
+
+const pristineSpillPattern = "gosvn-pristine-*"
 
 // PristineInfo describes a text base and whether its contents are stored locally.
 type PristineInfo struct {
@@ -60,6 +63,23 @@ type memoryBase struct{ *bytes.Reader }
 
 func (memoryBase) Close() error { return nil }
 
+type randomAccessReader interface {
+	io.ReadSeeker
+	io.ReaderAt
+}
+
+type spillPristineReader struct {
+	randomAccessReader
+	buf *spillbuf.Buffer
+}
+
+func (s spillPristineReader) Close() error {
+	if err := s.buf.Close(); err != nil {
+		return fmt.Errorf("close spilled pristine base: %w", err)
+	}
+	return nil
+}
+
 // OpenPristine opens a text base, reconstructing an optional base if necessary.
 // The caller must close the returned reader.
 func (db *Database) OpenPristine(ctx context.Context, checksum svn.Checksum) (io.ReadCloser, error) {
@@ -75,11 +95,7 @@ func (db *Database) openPristine(ctx context.Context, checksum svn.Checksum) (pr
 		return nil, err
 	}
 	if db.optional && !info.Hydrated {
-		data, baseErr := db.optionalBase(ctx, checksum)
-		if baseErr != nil {
-			return nil, baseErr
-		}
-		return memoryBase{bytes.NewReader(data)}, nil
+		return db.optionalBase(ctx, checksum)
 	}
 	file, err := os.Open(db.pristinePath(checksum))
 	if err != nil {
@@ -93,8 +109,51 @@ func (db *Database) pristinePath(sum svn.Checksum) string {
 	return filepath.Join(db.wcRoot, ".svn", "pristine", hexValue[:2], hexValue+".svn-base")
 }
 
+func (db *Database) acquireHydrateSession(ctx context.Context, root, uuid string) (ra.Session, error) {
+	db.hydrateMu.Lock()
+	if idle := db.hydrateSessions[root]; len(idle) > 0 {
+		last := len(idle) - 1
+		sess := idle[last]
+		idle[last] = nil
+		db.hydrateSessions[root] = idle[:last]
+		db.hydrateMu.Unlock()
+		return sess, nil
+	}
+	db.hydrateMu.Unlock()
+
+	session, _, err := ra.Open(ctx, root, db.callbacks)
+	if err != nil {
+		return nil, err
+	}
+	id, err := session.UUID(ctx)
+	if err != nil {
+		_ = session.Close()
+		return nil, err
+	}
+	if id != uuid {
+		_ = session.Close()
+		return nil, svn.ErrRAUUIDMismatch
+	}
+	return session, nil
+}
+
+func (db *Database) releaseHydrateSession(root string, session ra.Session, ok bool) {
+	if !ok {
+		_ = session.Close()
+		return
+	}
+	db.hydrateMu.Lock()
+	if db.hydrateSessions == nil {
+		db.hydrateSessions = make(map[string][]ra.Session)
+	}
+	db.hydrateSessions[root] = append(db.hydrateSessions[root], session)
+	db.hydrateMu.Unlock()
+}
+
 // libsvn_wc/textbase.c: an unmodified working file is itself a text base.
-func (db *Database) optionalBase(ctx context.Context, sum svn.Checksum) ([]byte, error) {
+// Missing remote bases stream through spillbuf (<=256 KiB in pooled RAM, larger
+// files spilled to disk) and reuse idle RA sessions across multiple hydrations.
+func (db *Database) optionalBase(ctx context.Context, sum svn.Checksum) (pristineReader, error) { //nolint:ireturn // returns file, memoryBase, or spillPristineReader depending on hydration mode
 	var rel, root, uuid, name string
 	var rev svn.Revnum
 	err := db.sql.QueryRowContext(ctx, `SELECT n.local_relpath,r.root,r.uuid,n.repos_path,n.revision FROM NODES n JOIN REPOSITORY r ON r.id=n.repos_id WHERE n.wc_id=? AND n.checksum=? AND n.revision IS NOT NULL ORDER BY n.op_depth LIMIT 1`, db.wcID, sum.Serialize()).Scan(&rel, &root, &uuid, &name, &rev)
@@ -109,33 +168,49 @@ func (db *Database) optionalBase(ctx context.Context, sum svn.Checksum) ([]byte,
 		return nil, err
 	}
 	if data, ok := db.workingBase(ctx, local, sum); ok {
-		return data, nil
+		return memoryBase{bytes.NewReader(data)}, nil
 	}
-	session, _, err := ra.Open(ctx, root, db.callbacks)
+	session, err := db.acquireHydrateSession(ctx, root, uuid)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = session.Close() }()
-	id, err := session.UUID(ctx)
+	spill := spillbuf.New(pristineSpillPattern)
+	hasher := sha1.New()
+	_, _, err = session.GetFile(ctx, name, rev, io.MultiWriter(spill, hasher), false)
+	db.releaseHydrateSession(root, session, err == nil)
 	if err != nil {
+		_ = spill.Close()
 		return nil, err
 	}
-	if id != uuid {
-		return nil, svn.ErrRAUUIDMismatch
-	}
-	var b bytes.Buffer
-	if _, _, err = session.GetFile(ctx, name, rev, &b, false); err != nil {
-		return nil, err
-	}
-	if !sum.Equal(svn.Sum(svn.ChecksumSHA1, b.Bytes())) {
+	var actual [sha1.Size]byte
+	hasher.Sum(actual[:0])
+	if !bytes.Equal(sum.Digest, actual[:]) {
+		_ = spill.Close()
 		return nil, svn.ErrChecksumMismatch
 	}
-	if db.writable {
-		if _, err = db.installPristineBytes(ctx, b.Bytes()); err != nil {
-			return nil, err
-		}
+	reader, err := spill.Reader()
+	if err != nil {
+		_ = spill.Close()
+		return nil, fmt.Errorf("open hydrated pristine reader: %w", err)
 	}
-	return b.Bytes(), nil
+	if db.writable {
+		_, installErr := db.installPristineReader(ctx, reader)
+		_ = spill.Close()
+		if installErr != nil {
+			return nil, installErr
+		}
+		file, openErr := os.Open(db.pristinePath(sum))
+		if openErr != nil {
+			return nil, svn.Wrap(svn.ErrWCCorruptTextBase, fmt.Sprintf("pristine %s: %v", sum.Hex(), openErr), openErr)
+		}
+		return file, nil
+	}
+	raReader, ok := reader.(randomAccessReader)
+	if !ok {
+		_ = spill.Close()
+		return nil, svn.ErrWCCorruptTextBase
+	}
+	return spillPristineReader{randomAccessReader: raReader, buf: spill}, nil
 }
 
 // Fall back to the repository if the working file is unreadable or modified.

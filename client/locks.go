@@ -33,7 +33,7 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 	if target.workingInfo != nil && target.workingInfo.Kind != svn.NodeFile {
 		return nil, svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("The node '%s' is not a file", target.workingInfo.Path))
 	}
-	if err = target.reopenWritable(ctx); err != nil {
+	if err = target.reopenWritable(ctx, client.Callbacks); err != nil {
 		return nil, err
 	}
 	var result *svn.Lock
@@ -59,13 +59,13 @@ func (client *Client) Lock(ctx context.Context, targetValue string, options Lock
 	return result, err
 }
 
-func (target *resolvedTarget) reopenWritable(ctx context.Context) error {
+func (target *resolvedTarget) reopenWritable(ctx context.Context, callbacks *ra.Callbacks) error {
 	if target.workingCopy == nil {
 		return nil
 	}
 	_ = target.workingCopy.Close()
 	var err error
-	target.workingCopy, err = wc.Open(ctx, target.workingInfo.Path, wc.Options{Writable: true})
+	target.workingCopy, err = wc.Open(ctx, target.workingInfo.Path, wc.Options{Callbacks: callbacks, Writable: true})
 	return err
 }
 
@@ -76,7 +76,7 @@ func (client *Client) Unlock(ctx context.Context, targetValue string, force bool
 		return err
 	}
 	defer target.close()
-	if err = target.reopenWritable(ctx); err != nil {
+	if err = target.reopenWritable(ctx, client.Callbacks); err != nil {
 		return err
 	}
 	token, err := unlockToken(ctx, target, targetValue, force)
@@ -149,8 +149,27 @@ func setNeedsLockWritable(info *wc.Info, writable bool) error {
 	return nil
 }
 
+const maxRelocateExternalDepth = 32
+
 // RelocatePrefix rewrites repository URLs, never the path within a repository.
 func (client *Client) RelocatePrefix(ctx context.Context, target, from, to string, ignoreExternals bool) error {
+	return client.relocatePrefixWithVisited(ctx, target, from, to, ignoreExternals, make(map[string]bool), make(map[string]string))
+}
+
+func (client *Client) relocatePrefixWithVisited(ctx context.Context, target, from, to string, ignoreExternals bool, visited map[string]bool, verifiedRoots map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return fmt.Errorf("resolve relocate target %q: %w", target, err)
+	}
+	if visited[absTarget] || len(visited) >= maxRelocateExternalDepth {
+		return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("recursive external relocation %s", absTarget))
+	}
+	visited[absTarget] = true
+	defer delete(visited, absTarget)
+
 	db, err := wc.Open(ctx, target, wc.Options{})
 	if err != nil {
 		return err
@@ -175,21 +194,28 @@ func (client *Client) RelocatePrefix(ctx context.Context, target, from, to strin
 		return svn.NewError(svn.ErrWCInvalidRelocation, fmt.Sprintf("Invalid relocation destination: '%s' (does not point to target)", next))
 	}
 	root := strings.TrimSuffix(next, suffix)
-	if err := client.Relocate(ctx, target, root); err != nil {
+	if err := client.relocateCached(ctx, target, root, verifiedRoots); err != nil {
 		return err
 	}
 	if ignoreExternals {
 		return nil
 	}
-	return client.relocateExternals(ctx, db, info.RepositoryRoot, root)
+	return client.relocateExternalsWithVisited(ctx, db, info.RepositoryRoot, root, visited, verifiedRoots)
 }
 
 func (client *Client) relocateExternals(ctx context.Context, db *wc.Database, oldRoot, root string) error {
+	return client.relocateExternalsWithVisited(ctx, db, oldRoot, root, make(map[string]bool), make(map[string]string))
+}
+
+func (client *Client) relocateExternalsWithVisited(ctx context.Context, db *wc.Database, oldRoot, root string, visited map[string]bool, verifiedRoots map[string]string) error {
 	externals, err := db.Externals(ctx)
 	if err != nil {
 		return err
 	}
 	for _, ext := range externals {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if ext.Kind != svn.NodeDir || !filepath.IsLocal(ext.LocalPath) {
 			continue
 		}
@@ -205,7 +231,7 @@ func (client *Client) relocateExternals(ctx context.Context, db *wc.Database, ol
 		match := p != db.RootPath() && child.RootPath() == p && child.RepositoryUUID() == db.RepositoryUUID() && childRoot == oldRoot
 		_ = child.Close()
 		if match {
-			if err := client.RelocatePrefix(ctx, p, childRoot, root, false); err != nil {
+			if err := client.relocatePrefixWithVisited(ctx, p, childRoot, root, false, visited, verifiedRoots); err != nil {
 				return err
 			}
 		}
@@ -215,33 +241,51 @@ func (client *Client) relocateExternals(ctx context.Context, db *wc.Database, ol
 
 // Relocate changes the repository root URL that the working copy records.
 func (client *Client) Relocate(ctx context.Context, targetPath, repositoryRoot string) error {
+	return client.relocateCached(ctx, targetPath, repositoryRoot, nil)
+}
+
+func (client *Client) relocateCached(ctx context.Context, targetPath, repositoryRoot string, verifiedRoots map[string]string) error {
 	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true})
 	if err != nil {
 		return err
 	}
 	defer func() { _ = database.Close() }()
+	uuid, cached := verifiedRoots[repositoryRoot]
+	if !cached {
+		uuid, err = client.verifyRelocationRoot(ctx, repositoryRoot)
+		if err != nil {
+			return err
+		}
+		if verifiedRoots != nil {
+			verifiedRoots[repositoryRoot] = uuid
+		}
+	}
+	if uuid != database.RepositoryUUID() {
+		return svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("repository UUID %s does not match working copy UUID %s", uuid, database.RepositoryUUID()))
+	}
+	return database.Relocate(ctx, repositoryRoot)
+}
+
+func (client *Client) verifyRelocationRoot(ctx context.Context, repositoryRoot string) (string, error) {
 	session, _, err := ra.Open(ctx, repositoryRoot, client.Callbacks)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = session.Close() }()
 	uuid, err := session.UUID(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	root, err := session.RepositoryRoot(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	expected := repositoryRoot
 	if u := redirectedURL(session); u != "" {
 		expected = u
 	}
 	if strings.TrimSuffix(expected, "/") != root && (!strings.HasPrefix(repositoryRoot, "file://localhost/") || strings.Replace(repositoryRoot, "file://localhost/", "file:///", 1) != root) {
-		return svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("'%s' is not the root of the repository", repositoryRoot))
+		return "", svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("'%s' is not the root of the repository", repositoryRoot))
 	}
-	if uuid != database.RepositoryUUID() {
-		return svn.NewError(svn.ErrClientInvalidRelocation, fmt.Sprintf("repository UUID %s does not match working copy UUID %s", uuid, database.RepositoryUUID()))
-	}
-	return database.Relocate(ctx, repositoryRoot)
+	return uuid, nil
 }

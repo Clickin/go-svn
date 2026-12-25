@@ -75,7 +75,7 @@ func Directory(children ...map[string]*Node) *Node {
 
 // File builds a file with a private copy of content.
 func File(content []byte) *Node {
-	return &Node{Kind: svn.NodeFile, Props: make(svn.Props), Content: append([]byte(nil), content...), CreatedRev: svn.InvalidRevnum}
+	return &Node{Kind: svn.NodeFile, Props: make(svn.Props), Content: bytes.Clone(content), CreatedRev: svn.InvalidRevnum}
 }
 
 // AddRevision appends a copy of revision, filling in missing node metadata.

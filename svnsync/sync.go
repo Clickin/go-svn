@@ -437,7 +437,9 @@ func (o *operation) sync(ctx context.Context) error {
 		func(r svn.Revnum, props svn.Props, ed delta.Editor) error { return p.finish(ctx, r, props, ed) },
 	)
 	if p.active != nil {
-		err = errors.Join(err, editcleanup.Abort(ctx, p.active))
+		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockReleaseTimeout)
+		err = errors.Join(err, editcleanup.Abort(abortCtx, p.active))
+		cancel()
 	}
 	if err == nil && p.next != latest+1 {
 		return svn.NewError(svn.ErrIncompleteData, fmt.Sprintf("incomplete replay at r%d", p.next))
@@ -507,8 +509,10 @@ func (p *replay) begin(ctx context.Context, r svn.Revnum, props svn.Props) (delt
 	}
 	p.committed = svn.InvalidRevnum
 	ed, err := p.Destination.GetCommitEditor(ctx, filtered, nil, false, func(i *ra.CommitInfo) error {
-		p.committed = i.Revision
-		p.notify("Committed revision %d.\n", i.Revision)
+		if i != nil {
+			p.committed = i.Revision
+			p.notify("Committed revision %d.\n", i.Revision)
+		}
 		return nil
 	})
 	if err != nil {

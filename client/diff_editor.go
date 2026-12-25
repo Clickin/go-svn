@@ -22,6 +22,8 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+const maxDiffFileBytes = 256 << 20
+
 type diffWriter struct {
 	ctx context.Context
 	w   io.Writer
@@ -471,30 +473,31 @@ func (f *diffFile) ApplyTextDelta(ctx context.Context, base *svn.Checksum) (delt
 	if err != nil {
 		return nil, err
 	}
-	var view []byte
+	var view, targetBuf []byte
 	return delta.WindowHandlerFunc(func(w *delta.Window) error {
 		if w == nil || ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if w.SourceOffset < 0 || w.SourceLength < 0 || w.SourceLength > delta.MaxWindowSize || w.SourceOffset > size-int64(w.SourceLength) {
+		if w.SourceOffset < 0 || w.SourceLength < 0 || w.SourceLength > delta.MaxWindowSize || w.TargetLength < 0 || w.TargetLength > delta.MaxWindowSize || w.SourceOffset > size-int64(w.SourceLength) {
 			return svn.ErrSvndiffCorruptWindow
 		}
 		if cap(view) < w.SourceLength {
 			view = make([]byte, w.SourceLength)
 		}
 		view = view[:w.SourceLength]
-		return f.applyWindow(w, view)
+		return f.applyWindow(w, view, &targetBuf)
 	}), nil
 }
 
-func (f *diffFile) applyWindow(w *delta.Window, view []byte) error {
+func (f *diffFile) applyWindow(w *delta.Window, view []byte, targetBuf *[]byte) error {
 	if _, err := f.source.ReadAt(view, w.SourceOffset); err != nil {
 		return fmt.Errorf("read diff temp file: %w", err)
 	}
-	data, err := delta.ApplyWindow(view, *w)
+	data, err := delta.ApplyWindowInto(*targetBuf, view, *w)
 	if err != nil {
 		return err
 	}
+	*targetBuf = data
 	if _, err := f.result.Write(data); err != nil {
 		return fmt.Errorf("write diff temp file: %w", err)
 	}
@@ -505,9 +508,12 @@ func readDiffFile(file *os.File, sum *svn.Checksum) ([]byte, error) {
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("rewind diff temp file: %w", err)
 	}
-	data, err := io.ReadAll(file)
+	data, err := io.ReadAll(io.LimitReader(file, maxDiffFileBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxDiffFileBytes {
+		return nil, svn.NewError(svn.ErrMalformedFile, "diff temporary file exceeds maximum size")
 	}
 	if sum != nil && !svn.Sum(sum.Kind, data).Equal(*sum) {
 		return nil, svn.ErrChecksumMismatch

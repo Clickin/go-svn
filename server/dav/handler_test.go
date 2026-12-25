@@ -297,4 +297,17 @@ func TestDAVSecurityEscapingAndHeaders(t *testing.T) {
 	if got := fileResp.Header().Get("Content-Security-Policy"); got != "sandbox" {
 		t.Fatalf("Content-Security-Policy = %q, want sandbox", got)
 	}
+
+	// Malformed lock-token characters in MERGE return 400 Bad Request, not 403 Forbidden.
+	postReq := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))
+	postReq.Header.Set("Content-Type", "application/vnd.svn-skel")
+	postResp := httptest.NewRecorder()
+	h.ServeHTTP(postResp, postReq)
+	txnName := postResp.Header().Get("SVN-Txn-Name")
+	mergeBody := `<?xml version="1.0" encoding="utf-8"?><D:merge xmlns:D="DAV:" xmlns:S="svn:"><D:source><D:href>/basic/!svn/txn/` + txnName + `</D:href></D:source><S:lock-token-list><S:lock><S:lock-path>trunk/README.txt</S:lock-path><S:lock-token>bad|token</S:lock-token></S:lock></S:lock-token-list></D:merge>`
+	mergeResp := httptest.NewRecorder()
+	h.ServeHTTP(mergeResp, httptest.NewRequest("MERGE", "/basic", strings.NewReader(mergeBody)))
+	if mergeResp.Code != http.StatusBadRequest {
+		t.Fatalf("MERGE malformed lock token status = %d, want 400", mergeResp.Code)
+	}
 }

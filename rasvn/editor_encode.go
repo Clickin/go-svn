@@ -222,6 +222,9 @@ var (
 )
 
 func (deltaStream *wireDelta) Window(window *delta.Window) error {
+	if window == nil {
+		return deltaStream.Close()
+	}
 	if deltaStream.closed {
 		return errTextDeltaClosed
 	}
