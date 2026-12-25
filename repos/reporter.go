@@ -49,7 +49,7 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	editor delta.Editor, textDeltas bool, depth svn.Depth, ignoreAncestry, sendCopyfrom bool,
 	authzRead func(ctx context.Context, path string) (bool, error),
 ) (*Report, error) {
-	if editor == nil {
+	if r == nil || editor == nil {
 		return nil, svn.ErrIncorrectParams
 	}
 	if depth == svn.DepthExclude || depth < svn.DepthUnknown || depth > svn.DepthInfinity {

@@ -9,6 +9,12 @@ import (
 // Cancel checks ctx and each operation's context before forwarding the edit.
 // Window callbacks check ctx alone, and AbortEdit always reaches editor.
 func Cancel(ctx context.Context, editor Editor) Editor {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if editor == nil {
+		editor = Noop()
+	}
 	return &cancelEditor{ctx: ctx, editor: editor}
 }
 
@@ -30,10 +36,15 @@ type cancelWindows struct {
 }
 
 func checkContexts(fixed, current context.Context) error {
-	if err := fixed.Err(); err != nil {
-		return err
+	if fixed != nil {
+		if err := fixed.Err(); err != nil {
+			return err
+		}
 	}
-	return current.Err()
+	if current != nil {
+		return current.Err()
+	}
+	return nil
 }
 
 func (wrapper *cancelEditor) SetTargetRevision(ctx context.Context, rev svn.Revnum) error {
@@ -48,7 +59,7 @@ func (wrapper *cancelEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirE
 		return nil, err
 	}
 	child, err := wrapper.editor.OpenRoot(ctx, rev)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &cancelDir{ctx: wrapper.ctx, editor: child}, nil
@@ -77,7 +88,7 @@ func (wrapper *cancelDir) AddDirectory(ctx context.Context, path string, source 
 		return nil, err
 	}
 	child, err := wrapper.editor.AddDirectory(ctx, path, source)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &cancelDir{ctx: wrapper.ctx, editor: child}, nil
@@ -88,7 +99,7 @@ func (wrapper *cancelDir) OpenDirectory(ctx context.Context, path string, rev sv
 		return nil, err
 	}
 	child, err := wrapper.editor.OpenDirectory(ctx, path, rev)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &cancelDir{ctx: wrapper.ctx, editor: child}, nil
@@ -113,7 +124,7 @@ func (wrapper *cancelDir) AddFile(ctx context.Context, path string, source *Copy
 		return nil, err
 	}
 	child, err := wrapper.editor.AddFile(ctx, path, source)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &cancelFile{ctx: wrapper.ctx, editor: child}, nil
@@ -124,7 +135,7 @@ func (wrapper *cancelDir) OpenFile(ctx context.Context, path string, rev svn.Rev
 		return nil, err
 	}
 	child, err := wrapper.editor.OpenFile(ctx, path, rev)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &cancelFile{ctx: wrapper.ctx, editor: child}, nil
@@ -149,7 +160,9 @@ func (wrapper *cancelFile) ApplyTextDelta(ctx context.Context, checksum *svn.Che
 		return nil, err
 	}
 	handler, err := wrapper.editor.ApplyTextDelta(ctx, checksum)
-	if err != nil {
+	// Preserve (nil, nil): a FileEditor may return a nil WindowHandler when it
+	// ignores text-delta windows (svn_delta_editor_t.apply_textdelta).
+	if err != nil || handler == nil {
 		return nil, err
 	}
 	return &cancelWindows{ctx: wrapper.ctx, handler: handler}, nil

@@ -2,12 +2,14 @@ package svnproto
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
@@ -130,5 +132,43 @@ func TestChangeRevPropWire(t *testing.T) {
 	c.reader = rasvn.NewReader(strings.NewReader("( change-rev-prop2 ( 0 1:p ( ) ( true 0: ) ) ) "))
 	if err := c.commands(ctx); err != nil || !strings.HasPrefix(out.String(), "( failure ") || !strings.Contains(out.String(), "cannot both be set") {
 		t.Fatalf("%v %s", err, out.String())
+	}
+}
+
+type errOpenCommitEditor struct{ delta.Editor }
+
+func (errOpenCommitEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, error) {
+	return nil, svn.ErrFSOutOfDate
+}
+
+type errChildCommitDir struct{ delta.DirEditor }
+
+func (errChildCommitDir) AddDirectory(context.Context, string, *delta.CopySource) (delta.DirEditor, error) {
+	return nil, svn.ErrFSOutOfDate
+}
+
+func (errChildCommitDir) AddFile(context.Context, string, *delta.CopySource) (delta.FileEditor, error) {
+	return nil, svn.ErrFSOutOfDate
+}
+
+func TestCommitEditorUntypedNilAndSortedPropItems(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	ce := &commitEditor{Editor: errOpenCommitEditor{}}
+	if root, err := ce.OpenRoot(ctx, 0); !errors.Is(err, svn.ErrFSOutOfDate) || root != nil {
+		t.Fatalf("OpenRoot = (%#v, %v), want (nil, ErrFSOutOfDate)", root, err)
+	}
+	dir := commitDir{DirEditor: errChildCommitDir{}}
+	if sub, err := dir.AddDirectory(ctx, "d", nil); !errors.Is(err, svn.ErrFSTxnOutOfDate) || sub != nil {
+		t.Fatalf("AddDirectory = (%#v, %v), want (nil, ErrFSTxnOutOfDate)", sub, err)
+	}
+	if file, err := dir.AddFile(ctx, "f", nil); !errors.Is(err, svn.ErrFSTxnOutOfDate) || file != nil {
+		t.Fatalf("AddFile = (%#v, %v), want (nil, ErrFSTxnOutOfDate)", file, err)
+	}
+
+	items := propItems(svn.Props{"z": []byte("3"), "a": []byte("1"), "m": []byte("2")})
+	got := []string{string(items[0].List[0].String), string(items[1].List[0].String), string(items[2].List[0].String)}
+	if !reflect.DeepEqual(got, []string{"a", "m", "z"}) {
+		t.Fatalf("propItems order = %v, want [a m z]", got)
 	}
 }

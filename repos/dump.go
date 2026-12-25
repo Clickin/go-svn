@@ -13,6 +13,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/fs/fsfs"
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -23,6 +24,7 @@ const (
 	dumpPropsEnd       = "PROPS-END\n"
 	dumpSpillPattern   = "gosvn-dump-*"
 	dumpDeltaSvndiffV1 = 1
+	maxReposTreeDepth  = 1024
 )
 
 // DumpOptions configures repository dump stream generation.
@@ -35,12 +37,18 @@ type DumpOptions struct {
 
 // Dump writes a Subversion dumpfile stream for repository to writer.
 func Dump(ctx context.Context, repository *Repository, writer io.Writer, options DumpOptions) error {
+	if repository == nil {
+		return svn.ErrIncorrectParams
+	}
 	return repository.Dump(ctx, writer, options)
 }
 
 // Dump writes the requested revision range, starting with a complete snapshot
 // for a non-incremental range that starts after revision zero.
 func (repository *Repository) Dump(ctx context.Context, writer io.Writer, options DumpOptions) error {
+	if repository == nil || writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	youngest, err := repository.Youngest(ctx)
 	if err != nil {
 		return err
@@ -96,7 +104,7 @@ func (repository *Repository) dumpRevision(ctx context.Context, writer io.Writer
 	var changes map[string]fs.PathChange
 	if snapshot {
 		changes = make(map[string]fs.PathChange)
-		if snapshotErr := collectDumpSnapshot(ctx, root, "/", changes); snapshotErr != nil {
+		if snapshotErr := collectDumpSnapshot(ctx, root, "/", changes, 0); snapshotErr != nil {
 			return snapshotErr
 		}
 	} else {
@@ -127,9 +135,12 @@ func writeDumpRevisionHeader(writer io.Writer, revision svn.Revnum, propertyData
 	return err
 }
 
-func collectDumpSnapshot(ctx context.Context, root fs.Root, directoryPath string, changes map[string]fs.PathChange) error {
+func collectDumpSnapshot(ctx context.Context, root fs.Root, directoryPath string, changes map[string]fs.PathChange, depth int) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if depth > maxReposTreeDepth {
+		return svn.NewError(svn.ErrFSCorrupt, "dump snapshot directory nesting exceeds maximum depth")
 	}
 	entries, err := root.DirEntries(ctx, directoryPath)
 	if err != nil {
@@ -139,7 +150,7 @@ func collectDumpSnapshot(ctx context.Context, root fs.Root, directoryPath string
 		nodePath := path.Join(directoryPath, entry.Name)
 		changes[nodePath] = fs.PathChange{Path: nodePath, Kind: fs.ChangeAdd, NodeKind: entry.Kind, TextModified: entry.Kind == svn.NodeFile, PropsModified: true, CopyFromRev: svn.InvalidRevnum}
 		if entry.Kind == svn.NodeDir {
-			if err := collectDumpSnapshot(ctx, root, nodePath, changes); err != nil {
+			if err := collectDumpSnapshot(ctx, root, nodePath, changes, depth+1); err != nil {
 				return err
 			}
 		}
@@ -232,7 +243,7 @@ func (repository *Repository) dumpFilePayload(ctx context.Context, writer io.Wri
 }
 
 func (repository *Repository) prepareDumpFileText(ctx context.Context, writer io.Writer, revision svn.Revnum, root fs.Root, nodePath string, change fs.PathChange, useDeltas bool, deltaBuf *spillbuf.Buffer) (int64, func(io.Writer) error, *svn.Checksum, *svn.Checksum, error) {
-	md5Sum, sha1Sum, err := fileChecksums(ctx, root, nodePath)
+	md5Sum, sha1Sum, knownLen, err := dumpFileMetadata(ctx, root, nodePath)
 	if err != nil {
 		return 0, nil, nil, nil, err
 	}
@@ -252,9 +263,12 @@ func (repository *Repository) prepareDumpFileText(ctx context.Context, writer io
 			return nil
 		}, md5Sum, sha1Sum, nil
 	}
-	textLen, err := root.FileLength(ctx, nodePath)
-	if err != nil {
-		return 0, nil, nil, nil, fmt.Errorf("stat dump file %s: %w", nodePath, err)
+	textLen := knownLen
+	if textLen < 0 {
+		textLen, err = root.FileLength(ctx, nodePath)
+		if err != nil {
+			return 0, nil, nil, nil, fmt.Errorf("stat dump file %s: %w", nodePath, err)
+		}
 	}
 	return textLen, func(out io.Writer) error {
 		if streamErr := root.FileContents(ctx, nodePath, out); streamErr != nil {
@@ -262,6 +276,40 @@ func (repository *Repository) prepareDumpFileText(ctx context.Context, writer io
 		}
 		return nil
 	}, md5Sum, sha1Sum, nil
+}
+
+// dumpFileMetadata resolves MD5, SHA-1, and (when stored on an FSFS node-rev)
+// expanded size in a single tree lookup instead of three separate nodeAt walks.
+func dumpFileMetadata(ctx context.Context, root fs.Root, nodePath string) (*svn.Checksum, *svn.Checksum, int64, error) {
+	fsRoot, ok := root.(*fsfs.Root)
+	if !ok {
+		md5Sum, sha1Sum, err := fileChecksums(ctx, root, nodePath)
+		return md5Sum, sha1Sum, -1, err
+	}
+	node, err := fsRoot.NodeRevisionAt(ctx, nodePath)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if node.Kind != svn.NodeFile {
+		return nil, nil, 0, svn.NewError(svn.ErrFSNotFile, fmt.Sprintf("%s is not a file", nodePath))
+	}
+	if node.Text == nil {
+		md5Empty, sha1Empty := svn.EmptyMD5, svn.EmptySHA1
+		return &md5Empty, &sha1Empty, 0, nil
+	}
+	if node.Text.MD5 == "" || node.Text.SHA1 == "" {
+		md5Sum, sha1Sum, sumErr := fileChecksums(ctx, root, nodePath)
+		return md5Sum, sha1Sum, -1, sumErr
+	}
+	md5Sum, err := svn.ParseChecksumHex(svn.ChecksumMD5, node.Text.MD5)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	sha1Sum, err := svn.ParseChecksumHex(svn.ChecksumSHA1, node.Text.SHA1)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return &md5Sum, &sha1Sum, node.Text.ExpandedSize, nil
 }
 
 func fileChecksums(ctx context.Context, root fs.Root, nodePath string) (*svn.Checksum, *svn.Checksum, error) {
@@ -272,6 +320,9 @@ func fileChecksums(ctx context.Context, root fs.Root, nodePath string) (*svn.Che
 	sha1Sum, err := root.FileChecksum(ctx, nodePath, svn.ChecksumSHA1)
 	if err != nil {
 		return nil, nil, fmt.Errorf("sha1 checksum %s: %w", nodePath, err)
+	}
+	if md5Sum == nil || sha1Sum == nil {
+		return nil, nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("missing file checksum for %s", nodePath))
 	}
 	return md5Sum, sha1Sum, nil
 }

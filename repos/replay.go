@@ -37,7 +37,7 @@ type replay struct {
 //
 // Ported from subversion/libsvn_repos/replay.c (1.15.0): svn_repos_replay2.
 func (r *Repository) Replay(ctx context.Context, root fs.Root, basePath string, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor, authzRead func(context.Context, string) (bool, error)) error {
-	if root == nil || editor == nil || !root.Revision().IsValid() {
+	if r == nil || root == nil || editor == nil || !root.Revision().IsValid() {
 		return svn.ErrIncorrectParams
 	}
 	rev := root.Revision()
@@ -239,7 +239,7 @@ func (b *replay) editDirectory(ctx context.Context, parent delta.DirEditor, name
 	var dir delta.DirEditor
 	switch {
 	case expanded.root != nil:
-		dir, err = b.addSubdir(ctx, parent, name, expanded)
+		dir, err = b.addSubdir(ctx, parent, name, expanded, 0)
 	case add:
 		dir, err = parent.AddDirectory(ctx, name, copyFrom)
 	default:
@@ -290,7 +290,13 @@ func (b *replay) finishFile(ctx context.Context, file delta.FileEditor, src repl
 // Ported from subversion/libsvn_repos/replay.c (1.15.0): add_subdir.
 // Enumerate the source so new nested copies remain for the path driver.
 // This expansion sends full properties and texts even in notification mode.
-func (b *replay) addSubdir(ctx context.Context, parent delta.DirEditor, name string, src replaySource) (delta.DirEditor, error) {
+func (b *replay) addSubdir(ctx context.Context, parent delta.DirEditor, name string, src replaySource, depth int) (delta.DirEditor, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if depth > maxReposTreeDepth {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "replay directory nesting exceeds maximum depth")
+	}
 	dir, err := parent.AddDirectory(ctx, name, nil)
 	if err != nil {
 		return nil, err
@@ -303,14 +309,14 @@ func (b *replay) addSubdir(ctx context.Context, parent delta.DirEditor, name str
 		return nil, err
 	}
 	for _, key := range reportKeys(kinds) {
-		if err = b.addChild(ctx, dir, name+"/"+key, kinds[key].Kind, src, key); err != nil {
+		if err = b.addChild(ctx, dir, name+"/"+key, kinds[key].Kind, src, key, depth+1); err != nil {
 			return nil, err
 		}
 	}
 	return dir, nil
 }
 
-func (b *replay) addChild(ctx context.Context, dir delta.DirEditor, child string, kind svn.NodeKind, src replaySource, key string) error {
+func (b *replay) addChild(ctx context.Context, dir delta.DirEditor, child string, kind svn.NodeKind, src replaySource, key string, depth int) error {
 	c := b.changes[child]
 	delete(b.changes, child)
 	if c.Kind == fs.ChangeDelete {
@@ -330,10 +336,10 @@ func (b *replay) addChild(ctx context.Context, dir delta.DirEditor, child string
 		}
 		return b.finishFile(ctx, file, replaySource{}, to, true, true)
 	}
-	return b.addChildDir(ctx, dir, child, c, src, key)
+	return b.addChildDir(ctx, dir, child, c, src, key, depth)
 }
 
-func (b *replay) addChildDir(ctx context.Context, dir delta.DirEditor, child string, c fs.PathChange, src replaySource, key string) error {
+func (b *replay) addChildDir(ctx context.Context, dir delta.DirEditor, child string, c fs.PathChange, src replaySource, key string, depth int) error {
 	var sub delta.DirEditor
 	var err error
 	switch {
@@ -344,9 +350,9 @@ func (b *replay) addChildDir(ctx context.Context, dir delta.DirEditor, child str
 		if rootErr != nil {
 			return rootErr
 		}
-		sub, err = b.addSubdir(ctx, dir, child, replaySource{root, c.CopyFromPath})
+		sub, err = b.addSubdir(ctx, dir, child, replaySource{root, c.CopyFromPath}, depth)
 	default:
-		sub, err = b.addSubdir(ctx, dir, child, replaySource{src.root, path.Join(src.name, key)})
+		sub, err = b.addSubdir(ctx, dir, child, replaySource{src.root, path.Join(src.name, key)}, depth)
 	}
 	if err != nil {
 		return err

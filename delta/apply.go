@@ -77,7 +77,7 @@ func reconstructWindow(source io.ReadSeeker, sourceBuf, target []byte, window *W
 	if err != nil {
 		return nil, err
 	}
-	return applyWindowInto(target, sourceView, *window)
+	return ApplyWindowInto(target, sourceView, *window)
 }
 
 func readSourceView(source io.ReadSeeker, buffer []byte, window *Window) ([]byte, error) {

@@ -87,3 +87,67 @@ func TestEditorWrappersPreserveSVNError(t *testing.T) {
 		t.Fatalf("unexpected base checksum error: %+v", err)
 	}
 }
+
+type nilDeltaEditor struct{ noopEditor }
+
+func (nilDeltaEditor) OpenRoot(context.Context, svn.Revnum) (DirEditor, error) {
+	return nilDeltaDir{}, nil
+}
+
+type nilDeltaDir struct{ noopDir }
+
+func (nilDeltaDir) AddFile(context.Context, string, *CopySource) (FileEditor, error) {
+	return nilDeltaFile{}, nil
+}
+
+type nilDeltaFile struct{ noopFile }
+
+func (nilDeltaFile) ApplyTextDelta(context.Context, *svn.Checksum) (WindowHandler, error) {
+	return nil, nil
+}
+
+type failingRootEditor struct{ noopEditor }
+
+func (failingRootEditor) OpenRoot(context.Context, svn.Revnum) (DirEditor, error) {
+	return nil, svn.ErrFSNotFound
+}
+
+func TestEditorWrappersNilHandlerAndPartialOpenCleanup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	// Nil constructors fall back cleanly without panicking.
+	var nilCtx context.Context
+	for _, ed := range []Editor{Cancel(nilCtx, nil), Trace(nil, nil), DepthFilter(nil, svn.DepthInfinity, "")} {
+		root, err := ed.OpenRoot(ctx, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = root.Close(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A FileEditor returning (nil, nil) from ApplyTextDelta must stay untyped nil.
+	wrapped := Cancel(ctx, Trace(io.Discard, Compose(nilDeltaEditor{}, nilDeltaEditor{})))
+	root, err := wrapped.OpenRoot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := root.AddFile(ctx, "f", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := file.ApplyTextDelta(ctx, nil)
+	if err != nil || handler != nil {
+		t.Fatalf("handler = %#v, err = %v; want (nil, nil)", handler, err)
+	}
+	// Partial OpenRoot failure in Compose aborts already-opened siblings.
+	first := &countingEditor{}
+	composed := Compose(first, failingRootEditor{})
+	if _, openErr := composed.OpenRoot(ctx, 0); !errors.Is(openErr, svn.ErrFSNotFound) {
+		t.Fatalf("expected ErrFSNotFound, got %v", openErr)
+	}
+	// OpenRoot + Close(root) + AbortEdit == 3 calls on first.
+	if first.calls != 3 {
+		t.Fatalf("first.calls = %d, want 3 (OpenRoot + Close + AbortEdit)", first.calls)
+	}
+}

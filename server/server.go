@@ -35,9 +35,33 @@ type Location struct {
 	AuthzReposName string // Name for [name:/path]; "" means only rules without a repository name apply.
 }
 
+// RedactURLPassword masks any ":password@" userinfo component in raw so
+// credentials are never echoed in server diagnostics, logs, or ReposURL,
+// while preserving passwordless "svn+ssh://user@host" authorities.
+func RedactURLPassword(raw string) string {
+	scheme, rest, hasScheme := strings.Cut(raw, "://")
+	if !hasScheme {
+		return raw
+	}
+	authority, tail, hasSlash := strings.Cut(rest, "/")
+	userinfo, host, hasUser := strings.Cut(authority, "@")
+	if !hasUser {
+		return raw
+	}
+	user, _, hasPass := strings.Cut(userinfo, ":")
+	if !hasPass {
+		return raw
+	}
+	redacted := scheme + "://" + user + ":xxxxx@" + host
+	if hasSlash {
+		redacted += "/" + tail
+	}
+	return redacted
+}
+
 // Locate opens the nearest repository enclosing the requested svn:// path.
 func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
-	url := svnpath.URICanonicalize(rawURL)
+	url := RedactURLPassword(svnpath.URICanonicalize(rawURL))
 	path, mappable, err := l.requestPath(url)
 	if err != nil {
 		return nil, err
@@ -94,9 +118,21 @@ func (l Locator) requestPath(url string) (string, bool, error) {
 	if !svnpath.IsURL(url) || (scheme != "svn" && !strings.HasPrefix(scheme, "svn+")) {
 		return "", false, svn.NewError(svn.ErrBadURL, fmt.Sprintf("Non-svn URL passed to svn server: '%s'", url))
 	}
-	host, rest, _ := strings.Cut(path, "/")
+	authority, rest, _ := strings.Cut(path, "/")
+	// Match apr_uri_parse in serve.c:find_repos by using only the hostname
+	// (never userinfo@) when VirtualHost maps the authority to a subdirectory.
+	_, host, hasUser := strings.Cut(authority, "@")
+	if !hasUser {
+		host = authority
+	}
 	if !l.VirtualHost {
 		path = rest
+	} else if hasUser {
+		if rest != "" {
+			path = host + "/" + rest
+		} else {
+			path = host
+		}
 	}
 	path, err := svnpath.URIDecode(svnpath.RelpathCanonicalize(path))
 	// A vhost authority with a port cannot name a Windows directory.

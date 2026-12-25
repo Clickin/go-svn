@@ -17,10 +17,28 @@ import (
 const (
 	// MaxWindowSize limits each uncompressed source or target view in bytes.
 	MaxWindowSize             = 100 * 1024
-	maxInstructionSectionSize = MaxWindowSize * 21
+	maxBytesPerInstruction    = 21
+	maxInstructionSectionSize = MaxWindowSize * maxBytesPerInstruction
 	// Apache svndiff.c allows SVN__MAX_ENCODED_UINT_LEN bytes for the original length.
-	maxEncodedVarintLen = 10
+	maxEncodedVarintLen    = 10
+	svndiffHeaderLen       = 4
+	svndiffMaxVersion      = 2
+	svndiffReaderBufSize   = 512
+	maxInitialDecodedOps   = 1024
+	svndiffOpKindShift     = 6
+	svndiffInlineLengthMax = 0x3f
 )
+
+// emptyZlibStream is an 8-byte valid empty zlib stream used to detach pooled
+// readers from window byte slices before returning them to zlibReaderPool.
+//
+//nolint:gochecknoglobals // immutable zero-payload zlib stream for sync.Pool reset
+var emptyZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
+
+type pooledZlibReader struct {
+	zr io.ReadCloser
+	br bytes.Reader
+}
 
 //nolint:gochecknoglobals // process-wide sync.Pool reusing zlib decompressors across svndiff1 windows
 var zlibReaderPool = sync.Pool{}
@@ -42,13 +60,16 @@ func normalizeEOF(err error) error {
 
 // NewDecoder reads the stream header and accepts svndiff versions 0, 1 and 2.
 func NewDecoder(input io.Reader) (*Decoder, error) {
-	reader := bufio.NewReaderSize(input, 512)
-	header := make([]byte, 4)
-	if _, err := io.ReadFull(reader, header); err != nil {
+	if input == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil svndiff input reader")
+	}
+	reader := bufio.NewReaderSize(input, svndiffReaderBufSize)
+	var header [svndiffHeaderLen]byte
+	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return nil, svn.Wrap(svn.ErrSvndiffInvalidHeader, "", normalizeEOF(err))
 	}
-	if !bytes.Equal(header[:3], []byte("SVN")) || header[3] > 2 {
-		return nil, svn.NewError(svn.ErrSvndiffInvalidHeader, fmt.Sprintf("%q", header))
+	if header[0] != 'S' || header[1] != 'V' || header[2] != 'N' || header[3] > svndiffMaxVersion {
+		return nil, svn.NewError(svn.ErrSvndiffInvalidHeader, fmt.Sprintf("%q", header[:]))
 	}
 	return &Decoder{reader: reader, version: header[3]}, nil
 }
@@ -143,18 +164,21 @@ func readSection(reader io.Reader, encodedLength int, version byte, limit int) (
 }
 
 func decodeZlibPayload(payload []byte, origLen int) ([]byte, error) {
-	payloadReader := bytes.NewReader(payload)
-	zlibReader, err := acquireZlibReader(payloadReader)
+	entry, err := acquireZlibReader(payload)
 	if err != nil {
 		return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", normalizeEOF(err))
 	}
 	decoded := make([]byte, origLen)
-	_, readErr := io.ReadFull(zlibReader, decoded)
+	_, readErr := io.ReadFull(entry.zr, decoded)
 	var extra [1]byte
-	extraN, extraErr := zlibReader.Read(extra[:])
-	closeErr := zlibReader.Close()
-	if readErr == nil && closeErr == nil && extraN == 0 && errors.Is(extraErr, io.EOF) {
-		zlibReaderPool.Put(zlibReader)
+	extraN, extraErr := entry.zr.Read(extra[:])
+	closeErr := entry.zr.Close()
+	trailing := entry.br.Len() != 0
+	// Detach entry.br from payload before returning entry to sync.Pool so idle
+	// pool entries never pin up to 100 KiB compressed window slices.
+	entry.br.Reset(emptyZlibStream)
+	if readErr == nil && closeErr == nil && !trailing && extraN == 0 && errors.Is(extraErr, io.EOF) {
+		zlibReaderPool.Put(entry)
 	}
 
 	if readErr != nil {
@@ -169,31 +193,36 @@ func decodeZlibPayload(payload []byte, origLen int) ([]byte, error) {
 	if closeErr != nil {
 		return nil, svn.Wrap(svn.ErrSvndiffInvalidCompressedData, "", normalizeEOF(closeErr))
 	}
-	if payloadReader.Len() != 0 {
+	if trailing {
 		return nil, svn.NewError(svn.ErrSvndiffInvalidCompressedData, "trailing compressed data")
 	}
 	return decoded, nil
 }
 
-func acquireZlibReader(r io.Reader) (io.ReadCloser, error) {
-	if pooled, ok := zlibReaderPool.Get().(io.ReadCloser); ok && pooled != nil {
-		if resetter, ok := pooled.(zlib.Resetter); ok {
-			if err := resetter.Reset(r, nil); err != nil {
-				zlibReaderPool.Put(pooled)
+func acquireZlibReader(payload []byte) (*pooledZlibReader, error) {
+	if pooled, ok := zlibReaderPool.Get().(*pooledZlibReader); ok && pooled != nil {
+		if resetter, ok := pooled.zr.(zlib.Resetter); ok {
+			pooled.br.Reset(payload)
+			if err := resetter.Reset(&pooled.br, nil); err != nil {
+				pooled.br.Reset(emptyZlibStream)
 				return nil, fmt.Errorf("reset zlib reader: %w", err)
 			}
 			return pooled, nil
 		}
 	}
-	zr, err := zlib.NewReader(r)
+	entry := &pooledZlibReader{}
+	entry.br.Reset(payload)
+	zr, err := zlib.NewReader(&entry.br)
 	if err != nil {
+		entry.br.Reset(emptyZlibStream)
 		return nil, fmt.Errorf("open zlib reader: %w", err)
 	}
-	return zr, nil
+	entry.zr = zr
+	return entry, nil
 }
 
 func decodeInstructions(data []byte, newLength int) ([]Op, error) {
-	operations := make([]Op, 0, min(len(data)/2+1, 1024))
+	operations := make([]Op, 0, min(len(data)/2+1, maxInitialDecodedOps))
 	position := 0
 	newPosition := 0
 	for position < len(data) {
@@ -215,11 +244,11 @@ func decodeInstructions(data []byte, newLength int) ([]Op, error) {
 func decodeInstruction(data []byte, position *int, newPosition int) (Op, error) {
 	instruction := data[*position]
 	*position++
-	kind := OpKind(instruction >> 6)
+	kind := OpKind(instruction >> svndiffOpKindShift)
 	if kind > OpNew {
 		return Op{}, invalidOps("invalid instruction selector")
 	}
-	length := uint64(instruction & 0x3f)
+	length := uint64(instruction & svndiffInlineLengthMax)
 	if length == 0 {
 		var err error
 		length, err = consumeVarint(data, position)

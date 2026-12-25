@@ -11,6 +11,9 @@ import (
 // DepthFilter limits edits to the requested depth relative to target,
 // keeping ancestor directories open so the editor can reach target.
 func DepthFilter(editor Editor, depth svn.Depth, target string) Editor {
+	if editor == nil {
+		editor = Noop()
+	}
 	return &depthEditor{Editor: editor, depth: depth, target: svnpath.RelpathCanonicalize(target)}
 }
 
@@ -27,14 +30,14 @@ type depthDir struct {
 
 func (wrapper *depthEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirEditor, error) {
 	child, err := wrapper.Editor.OpenRoot(ctx, rev)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &depthDir{DirEditor: child, depth: wrapper.depth, target: wrapper.target}, nil
 }
 
 func (wrapper *depthDir) DeleteEntry(ctx context.Context, path string, rev svn.Revnum) error {
-	if !allowsUnknown(wrapper.depth, relativeLevel(wrapper.target, path)) {
+	if !allowsFile(wrapper.depth, relativeLevel(wrapper.target, path)) {
 		return nil
 	}
 	return wrapper.DirEditor.DeleteEntry(ctx, path, rev)
@@ -53,7 +56,7 @@ func (wrapper *depthDir) directory(_ context.Context, path string, open func() (
 		return noopDir{}, nil
 	}
 	child, err := open()
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &depthDir{DirEditor: child, depth: wrapper.depth, target: wrapper.target}, nil
@@ -126,8 +129,4 @@ func allowsFile(depth svn.Depth, level int) bool {
 	default:
 		return false
 	}
-}
-
-func allowsUnknown(depth svn.Depth, level int) bool {
-	return allowsFile(depth, level)
 }

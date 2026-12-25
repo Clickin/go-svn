@@ -12,6 +12,12 @@ import (
 // Trace logs each operation to writer before forwarding it to editor.
 // Logging failures do not affect the edit.
 func Trace(writer io.Writer, editor Editor) Editor {
+	if writer == nil {
+		writer = io.Discard
+	}
+	if editor == nil {
+		editor = Noop()
+	}
 	return &traceEditor{trace: &traceWriter{writer: writer}, editor: editor}
 }
 
@@ -51,7 +57,7 @@ func (wrapper *traceEditor) SetTargetRevision(ctx context.Context, rev svn.Revnu
 func (wrapper *traceEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (DirEditor, error) {
 	wrapper.trace.log("open-root %d", rev)
 	child, err := wrapper.editor.OpenRoot(ctx, rev)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &traceDir{wrapper.trace, child}, nil
@@ -75,7 +81,7 @@ func (wrapper *traceDir) DeleteEntry(ctx context.Context, path string, rev svn.R
 func (wrapper *traceDir) AddDirectory(ctx context.Context, path string, source *CopySource) (DirEditor, error) {
 	wrapper.trace.log("add-directory %s", path)
 	child, err := wrapper.editor.AddDirectory(ctx, path, source)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &traceDir{wrapper.trace, child}, nil
@@ -84,7 +90,7 @@ func (wrapper *traceDir) AddDirectory(ctx context.Context, path string, source *
 func (wrapper *traceDir) OpenDirectory(ctx context.Context, path string, rev svn.Revnum) (DirEditor, error) {
 	wrapper.trace.log("open-directory %s %d", path, rev)
 	child, err := wrapper.editor.OpenDirectory(ctx, path, rev)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &traceDir{wrapper.trace, child}, nil
@@ -103,7 +109,7 @@ func (wrapper *traceDir) AbsentDirectory(ctx context.Context, path string) error
 func (wrapper *traceDir) AddFile(ctx context.Context, path string, source *CopySource) (FileEditor, error) {
 	wrapper.trace.log("add-file %s", path)
 	child, err := wrapper.editor.AddFile(ctx, path, source)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &traceFile{wrapper.trace, child}, nil
@@ -112,7 +118,7 @@ func (wrapper *traceDir) AddFile(ctx context.Context, path string, source *CopyS
 func (wrapper *traceDir) OpenFile(ctx context.Context, path string, rev svn.Revnum) (FileEditor, error) {
 	wrapper.trace.log("open-file %s %d", path, rev)
 	child, err := wrapper.editor.OpenFile(ctx, path, rev)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &traceFile{wrapper.trace, child}, nil
@@ -131,7 +137,7 @@ func (wrapper *traceDir) Close(ctx context.Context) error {
 func (wrapper *traceFile) ApplyTextDelta(ctx context.Context, checksum *svn.Checksum) (WindowHandler, error) {
 	wrapper.trace.log("apply-text-delta")
 	handler, err := wrapper.editor.ApplyTextDelta(ctx, checksum)
-	if err != nil {
+	if err != nil || handler == nil {
 		return nil, err
 	}
 	return &traceWindows{wrapper.trace, handler}, nil

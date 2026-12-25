@@ -218,12 +218,15 @@ type commitEditor struct {
 	closeFailed bool
 }
 
-func (e commitEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (delta.DirEditor, error) {
+func (e *commitEditor) OpenRoot(ctx context.Context, rev svn.Revnum) (delta.DirEditor, error) {
 	d, err := e.Editor.OpenRoot(ctx, rev)
-	return commitDir{d}, err
+	if err != nil || d == nil {
+		return nil, err
+	}
+	return commitDir{d}, nil
 }
 
-func (e commitEditor) AbortEdit(ctx context.Context) error {
+func (e *commitEditor) AbortEdit(ctx context.Context) error {
 	return editcleanup.Abort(ctx, e.Editor)
 }
 
@@ -276,7 +279,10 @@ func (d commitDir) AddDirectory(ctx context.Context, name string, src *delta.Cop
 		return nil, err
 	}
 	child, err := d.DirEditor.AddDirectory(ctx, name, src)
-	return commitDir{child}, editError(err, "Directory ")
+	if err != nil || child == nil {
+		return nil, editError(err, "Directory ")
+	}
+	return commitDir{child}, nil
 }
 
 func (d commitDir) OpenDirectory(ctx context.Context, name string, rev svn.Revnum) (delta.DirEditor, error) {
@@ -285,7 +291,10 @@ func (d commitDir) OpenDirectory(ctx context.Context, name string, rev svn.Revnu
 		return nil, err
 	}
 	child, err := d.DirEditor.OpenDirectory(ctx, name, rev)
-	return commitDir{child}, editError(err, "Directory ")
+	if err != nil || child == nil {
+		return nil, editError(err, "Directory ")
+	}
+	return commitDir{child}, nil
 }
 
 func (d commitDir) AddFile(ctx context.Context, name string, src *delta.CopySource) (delta.FileEditor, error) {
@@ -294,7 +303,10 @@ func (d commitDir) AddFile(ctx context.Context, name string, src *delta.CopySour
 		return nil, err
 	}
 	file, err := d.DirEditor.AddFile(ctx, name, src)
-	return commitFileEditor{file}, editError(err, "File ")
+	if err != nil || file == nil {
+		return nil, editError(err, "File ")
+	}
+	return commitFileEditor{file}, nil
 }
 
 func (d commitDir) OpenFile(ctx context.Context, name string, rev svn.Revnum) (delta.FileEditor, error) {
@@ -303,7 +315,10 @@ func (d commitDir) OpenFile(ctx context.Context, name string, rev svn.Revnum) (d
 		return nil, err
 	}
 	file, err := d.DirEditor.OpenFile(ctx, name, rev)
-	return commitFileEditor{file}, editError(err, "File ")
+	if err != nil || file == nil {
+		return nil, editError(err, "File ")
+	}
+	return commitFileEditor{file}, nil
 }
 
 func (d commitDir) DeleteEntry(ctx context.Context, name string, rev svn.Revnum) error {

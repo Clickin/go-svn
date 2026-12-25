@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -72,9 +73,14 @@ func (c *connection) revProp(ctx context.Context, params []rasvn.Item) error {
 func str(value string) rasvn.Item { return rasvn.String([]byte(value)) }
 
 func propItems(props svn.Props) []rasvn.Item {
-	items := make([]rasvn.Item, 0, len(props))
-	for name, value := range props {
-		items = append(items, rasvn.List(str(name), rasvn.String(value)))
+	names := make([]string, 0, len(props))
+	for name := range props {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	items := make([]rasvn.Item, 0, len(names))
+	for _, name := range names {
+		items = append(items, rasvn.List(str(name), rasvn.String(props[name])))
 	}
 	return items
 }

@@ -178,6 +178,9 @@ func missingItemError(revision svn.Revnum, item int64) error {
 func (file *revisionFile) itemOffset(ctx context.Context, revision svn.Revnum, item int64) (int64, error) {
 	h := file.index
 	if h == nil {
+		if item < 0 || file.start < 0 || item > math.MaxInt64-file.start {
+			return 0, missingItemError(revision, item)
+		}
 		return file.start + item, nil
 	}
 	rev := revision - h.first

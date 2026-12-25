@@ -1,6 +1,7 @@
 package delta
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,10 +21,10 @@ func comparePaths(a, b string) int {
 		x, restA, moreA := strings.Cut(a, "/")
 		y, restB, moreB := strings.Cut(b, "/")
 		if x != y {
-			return strings.Compare(x, y)
+			return cmp.Compare(x, y)
 		}
 		if !moreA || !moreB {
-			return strings.Compare(a, b)
+			return cmp.Compare(a, b)
 		}
 		a, b = restA, restB
 	}
@@ -42,6 +43,15 @@ func PathDriver(ctx context.Context, root DirEditor, paths []string, baseRevisio
 // PathDriverRevisions is like PathDriver but looks up the base revision
 // for each intermediate directory as it opens it.
 func PathDriverRevisions(ctx context.Context, root DirEditor, paths []string, revision func(string) svn.Revnum, callback PathDriverFunc) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	if root == nil || revision == nil || callback == nil {
+		return svn.ErrIncorrectParams
+	}
 	canonical := make([]string, len(paths))
 	for index, path := range paths {
 		canonical[index] = svnpath.RelpathCanonicalize(path)
@@ -53,8 +63,11 @@ func PathDriverRevisions(ctx context.Context, root DirEditor, paths []string, re
 	driver := pathDriver{stack: []pathFrame{{editor: root}}, revision: revision}
 	previous := ""
 	for _, path := range canonical {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if path == previous {
-			return fmt.Errorf("duplicate path %q", path)
+			return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("duplicate path %q", path))
 		}
 		previous = path
 		if err := driver.moveTo(ctx, svnpath.RelpathDirname(path)); err != nil {
@@ -101,16 +114,22 @@ func (driver *pathDriver) moveTo(ctx context.Context, parent string) error {
 	current := driver.current().path
 	remaining, ok := svnpath.RelpathSkipAncestor(current, parent)
 	if !ok {
-		return fmt.Errorf("cannot drive from %q to %q", current, parent)
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("cannot drive from %q to %q", current, parent))
 	}
 	for component := range strings.SplitSeq(remaining, "/") {
 		if component == "" {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		current = svnpath.RelpathJoin(current, component)
 		opened, err := driver.current().editor.OpenDirectory(ctx, current, driver.revision(current))
 		if err != nil {
 			return err
+		}
+		if opened == nil {
+			return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("nil directory editor for %q", current))
 		}
 		driver.stack = append(driver.stack, pathFrame{path: current, editor: opened})
 	}

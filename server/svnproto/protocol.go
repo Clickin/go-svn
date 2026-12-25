@@ -216,10 +216,11 @@ func (c *connection) negotiate(caps []rasvn.Item) ([]string, error) {
 // open starts a session on the repository containing url. It has reported any error it returns
 // to the client.
 func (c *connection) open(ctx context.Context, s *Server, url string, hooks []string) error {
+	redactedURL := server.RedactURLPassword(url)
 	loc, err := s.Locator.Locate(ctx, url)
 	if err != nil {
 		if errors.Is(err, svn.ErrRASvnReposNotFound) {
-			err = svn.NewError(svn.ErrRASvnReposNotFound, fmt.Sprintf("No repository found in '%s'", url))
+			err = svn.NewError(svn.ErrRASvnReposNotFound, fmt.Sprintf("No repository found in '%s'", redactedURL))
 		}
 		return c.reject(err)
 	}
@@ -243,7 +244,7 @@ func (c *connection) open(ctx context.Context, s *Server, url string, hooks []st
 		c.logRepo = filepath.Base(loc.ReposRoot)
 	}
 	c.root = loc.ReposURL
-	session, err := ralocal.NewSession(loc.Repository.WithClientCapabilities(hooks).WithHooksEnv(cfg.HooksEnv), c.root, url)
+	session, err := ralocal.NewSession(loc.Repository.WithClientCapabilities(hooks).WithHooksEnv(cfg.HooksEnv), c.root, redactedURL)
 	if err != nil {
 		return c.reject(err)
 	}

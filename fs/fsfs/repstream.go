@@ -19,16 +19,16 @@ import (
 // Like libsvn_fs_fs/cached_data.c: get_contents, pull one window per
 // delta level. Do not materialize each predecessor as a full temporary file.
 type baseStream struct {
-	ctx           context.Context
-	header        representationHeader
-	windows       delta.WindowReader
-	parent        *baseStream
-	view, pending []byte
-	offset        int64
-	done          bool
-	rep           *Representation
-	md, sha       hash.Hash
-	count         int64
+	ctx                   context.Context
+	header                representationHeader
+	windows               delta.WindowReader
+	parent                *baseStream
+	view, target, pending []byte
+	offset                int64
+	done                  bool
+	rep                   *Representation
+	md, sha               hash.Hash
+	count                 int64
 }
 
 func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, error) {
@@ -219,14 +219,20 @@ func (r *baseStream) readSource(w *delta.Window) error {
 }
 
 func (r *baseStream) next(w *delta.Window) error {
+	if w.SourceLength < 0 || w.SourceLength > delta.MaxWindowSize || w.TargetLength < 0 || w.TargetLength > delta.MaxWindowSize {
+		return svn.NewError(svn.ErrSvndiffCorruptWindow, "window sizes exceed limits")
+	}
 	if w.SourceLength != 0 {
 		if err := r.readSource(w); err != nil {
 			return err
 		}
 	}
-	// The decoder already validated the window. A literal needs no second copy.
+	// The decoder already validated the window. Single-op literal or source
+	// views can be referenced directly until the next NextWindow call, and
+	// multi-op windows reuse r.target across windows of the same stream.
 	if len(w.Ops) == 1 && w.Ops[0].Kind == delta.OpNew {
-		r.pending = w.NewData
+		op := w.Ops[0]
+		r.pending = w.NewData[op.Offset : op.Offset+op.Length]
 		return nil
 	}
 	if len(w.Ops) == 1 && w.Ops[0].Kind == delta.OpSource {
@@ -235,7 +241,8 @@ func (r *baseStream) next(w *delta.Window) error {
 		return nil
 	}
 	var err error
-	r.pending, err = delta.ApplyWindow(r.view[:w.SourceLength], *w)
+	r.target, err = delta.ApplyWindowInto(r.target[:0], r.view[:w.SourceLength], *w)
+	r.pending = r.target
 	return err
 }
 

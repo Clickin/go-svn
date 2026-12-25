@@ -5,16 +5,23 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"slices"
+	"strconv"
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/fs/fsfs"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
+)
+
+const (
+	// aprHashInitialMax and aprHashMultiplier match APR's INITIAL_MAX (15) and
+	// DJBX33A hash multiplier (33) in apr_hash.c / libsvn_subr/hash.c.
+	aprHashInitialMax = 15
+	aprHashMultiplier = 33
 )
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): get_revision_info
@@ -35,14 +42,14 @@ func (b *Report) revisionInfo(ctx context.Context, rev svn.Revnum) (svn.Props, e
 // APR enumerates hash buckets in ascending order (libsvn_subr/hash.c:
 // hashfunc_compatible). Use name order to break ties, as for FSFS dirents.
 func reportKeys[V any](entries map[string]V) []string {
-	mask := 15
+	mask := aprHashInitialMax
 	for len(entries) > mask {
 		mask = mask*2 + 1
 	}
 	bucket := func(key string) int {
 		h := 0
 		for i := 0; i < len(key); i++ {
-			h = h*33 + int(key[i])
+			h = h*aprHashMultiplier + int(key[i])
 		}
 		return h & mask
 	}
@@ -72,7 +79,7 @@ func (b *Report) revisionProps(ctx context.Context, from, to string, change func
 	if !rev.IsValid() {
 		return nil
 	}
-	if err = change(ctx, "svn:entry:committed-rev", fmt.Appendf(nil, "%d", rev)); err != nil {
+	if err = change(ctx, "svn:entry:committed-rev", strconv.AppendInt(nil, int64(rev), 10)); err != nil {
 		return err
 	}
 	info, err := b.revisionInfo(ctx, rev)

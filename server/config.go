@@ -252,6 +252,9 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if loc == nil || loc.Repository == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	conf := filepath.Join(loc.ReposRoot, "conf")
 	local := configFile == ""
 	if local {

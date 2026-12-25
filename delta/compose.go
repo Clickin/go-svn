@@ -36,12 +36,21 @@ func (editor *composedEditor) SetTargetRevision(ctx context.Context, revision sv
 
 func (editor *composedEditor) OpenRoot(ctx context.Context, revision svn.Revnum) (DirEditor, error) {
 	children := make([]DirEditor, 0, len(editor.editors))
-	for _, child := range editor.editors {
+	for i, child := range editor.editors {
 		opened, err := child.OpenRoot(ctx, revision)
 		if err != nil {
+			abortCtx := context.WithoutCancel(ctx)
+			for _, prev := range children {
+				_ = prev.Close(abortCtx)
+			}
+			for _, prev := range editor.editors[:i] {
+				_ = prev.AbortEdit(abortCtx)
+			}
 			return nil, err
 		}
-		children = append(children, opened)
+		if opened != nil {
+			children = append(children, opened)
+		}
 	}
 	return &composedDir{editors: children}, nil
 }
@@ -71,21 +80,27 @@ func (directory *composedDir) DeleteEntry(ctx context.Context, path string, revi
 }
 
 func (directory *composedDir) AddDirectory(ctx context.Context, path string, source *CopySource) (DirEditor, error) {
-	return directory.openDirs(func(child DirEditor) (DirEditor, error) { return child.AddDirectory(ctx, path, source) })
+	return directory.openDirs(ctx, func(child DirEditor) (DirEditor, error) { return child.AddDirectory(ctx, path, source) })
 }
 
 func (directory *composedDir) OpenDirectory(ctx context.Context, path string, revision svn.Revnum) (DirEditor, error) {
-	return directory.openDirs(func(child DirEditor) (DirEditor, error) { return child.OpenDirectory(ctx, path, revision) })
+	return directory.openDirs(ctx, func(child DirEditor) (DirEditor, error) { return child.OpenDirectory(ctx, path, revision) })
 }
 
-func (directory *composedDir) openDirs(open func(DirEditor) (DirEditor, error)) (DirEditor, error) {
+func (directory *composedDir) openDirs(ctx context.Context, open func(DirEditor) (DirEditor, error)) (DirEditor, error) {
 	children := make([]DirEditor, 0, len(directory.editors))
 	for _, child := range directory.editors {
 		opened, err := open(child)
 		if err != nil {
+			closeCtx := context.WithoutCancel(ctx)
+			for _, prev := range children {
+				_ = prev.Close(closeCtx)
+			}
 			return nil, err
 		}
-		children = append(children, opened)
+		if opened != nil {
+			children = append(children, opened)
+		}
 	}
 	return &composedDir{editors: children}, nil
 }
@@ -107,21 +122,27 @@ func (directory *composedDir) AbsentDirectory(ctx context.Context, path string) 
 }
 
 func (directory *composedDir) AddFile(ctx context.Context, path string, source *CopySource) (FileEditor, error) {
-	return directory.openFiles(func(child DirEditor) (FileEditor, error) { return child.AddFile(ctx, path, source) })
+	return directory.openFiles(ctx, func(child DirEditor) (FileEditor, error) { return child.AddFile(ctx, path, source) })
 }
 
 func (directory *composedDir) OpenFile(ctx context.Context, path string, revision svn.Revnum) (FileEditor, error) {
-	return directory.openFiles(func(child DirEditor) (FileEditor, error) { return child.OpenFile(ctx, path, revision) })
+	return directory.openFiles(ctx, func(child DirEditor) (FileEditor, error) { return child.OpenFile(ctx, path, revision) })
 }
 
-func (directory *composedDir) openFiles(open func(DirEditor) (FileEditor, error)) (FileEditor, error) {
+func (directory *composedDir) openFiles(ctx context.Context, open func(DirEditor) (FileEditor, error)) (FileEditor, error) {
 	children := make([]FileEditor, 0, len(directory.editors))
 	for _, child := range directory.editors {
 		opened, err := open(child)
 		if err != nil {
+			closeCtx := context.WithoutCancel(ctx)
+			for _, prev := range children {
+				_ = prev.Close(closeCtx, nil)
+			}
 			return nil, err
 		}
-		children = append(children, opened)
+		if opened != nil {
+			children = append(children, opened)
+		}
 	}
 	return &composedFile{editors: children}, nil
 }
@@ -147,9 +168,17 @@ func (file *composedFile) ApplyTextDelta(ctx context.Context, checksum *svn.Chec
 	for _, child := range file.editors {
 		handler, err := child.ApplyTextDelta(ctx, checksum)
 		if err != nil {
+			for _, prev := range handlers {
+				_ = prev.Close()
+			}
 			return nil, err
 		}
-		handlers = append(handlers, handler)
+		if handler != nil {
+			handlers = append(handlers, handler)
+		}
+	}
+	if len(handlers) == 0 {
+		return nil, nil
 	}
 	return &composedWindows{handlers: handlers}, nil
 }

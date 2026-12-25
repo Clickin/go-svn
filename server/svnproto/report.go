@@ -11,6 +11,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/editcleanup"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
+	"github.com/otuschhoff/go-svn/server"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
@@ -74,8 +75,8 @@ func parseReport(command string, params []rasvn.Item) (reportRequest, error) {
 
 // get_fs_path: ralocal validates the decoded repository-relative path.
 func (c *connection) illegalURL(url string) error {
-	target, _ := svnpath.URIDecode(url)
-	root, _ := svnpath.URIDecode(c.root)
+	target, _ := svnpath.URIDecode(server.RedactURLPassword(url))
+	root, _ := svnpath.URIDecode(server.RedactURLPassword(c.root))
 	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("'%s' is not the same repository as '%s'", target, root))
 }
 

@@ -88,7 +88,7 @@ func storedSvndiffWindow(version byte, targetLength int, data []byte) []byte {
 	if targetLength < 0 {
 		panic("negative svndiff fixture length")
 	}
-	instructions := encodeInstructions([]Op{{Kind: OpNew, Length: targetLength}})
+	instructions := appendInstructions(nil, []Op{{Kind: OpNew, Length: targetLength}})
 	if version != 0 {
 		instructions = append(appendVarint(nil, uint64(len(instructions))), instructions...)
 		data = append(appendVarint(nil, uint64(len(data))), data...)

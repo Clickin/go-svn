@@ -160,3 +160,32 @@ func TestLocateDoesNotEscapeRoot(t *testing.T) {
 		t.Fatalf("Locate escaped Locator.Root: got %v, want %v", err, svn.ErrRASvnReposNotFound)
 	}
 }
+
+func TestLocateRedactsPasswordAndVhostUserinfo(t *testing.T) {
+	t.Parallel()
+	root := repositories(t)
+	ctx := t.Context()
+
+	// Missing repo error must never echo embedded passwords.
+	secret := "test-pw-9"
+	_, err := (server.Locator{Root: root}).Locate(ctx, "svn://alice:"+secret+"@host/missing")
+	if !errors.Is(err, svn.ErrRASvnReposNotFound) || strings.Contains(err.Error(), secret) {
+		t.Fatalf("password leaked or unexpected error: %v", err)
+	}
+
+	// VirtualHost strips userinfo@ before mapping the hostname directory and redacts passwords.
+	loc, err := (server.Locator{Root: root, VirtualHost: true}).Locate(ctx, "svn+ssh://alice:"+secret+"@A/b/nested/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = loc.Repository.Close() }()
+	wantRedacted := "svn+ssh://alice:" + "xxxxx@a/b/nested"
+	if strings.Contains(loc.ReposURL, secret) || loc.ReposURL != wantRedacted || loc.FSPath != "/x" {
+		t.Fatalf("unexpected vhost location: %+v", loc)
+	}
+
+	// Nil location is rejected cleanly by LoadRepoConfig.
+	if _, cfgErr := server.LoadRepoConfig(ctx, nil, ""); !errors.Is(cfgErr, svn.ErrIncorrectParams) {
+		t.Fatalf("LoadRepoConfig(nil) = %v, want ErrIncorrectParams", cfgErr)
+	}
+}

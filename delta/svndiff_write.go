@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/internal/lz4"
@@ -17,6 +18,7 @@ const (
 	initialPooledZlibBufCap = 16 << 10
 	maxPooledZlibBufCap     = MaxWindowSize * 2
 	zlibLevelCount          = zlib.BestCompression - zlib.HuffmanOnly + 1
+	svndiffWindowHeaderCap  = 5 * maxEncodedVarintLen
 )
 
 var errSvndiffEncoderClosed = errors.New("svndiff encoder is closed")
@@ -31,12 +33,16 @@ var zlibBufferPool = sync.Pool{
 	},
 }
 
-// Encoder writes delta windows to an svndiff stream.
+// Encoder writes delta windows to an svndiff stream, reusing per-stream
+// scratch buffers across windows to avoid per-window heap allocations.
 type Encoder struct {
-	writer      io.Writer
-	version     byte
-	compression int
-	closed      bool
+	writer       io.Writer
+	version      byte
+	compression  int
+	closed       bool
+	instructions []byte
+	encodedInstr []byte
+	encodedNew   []byte
 }
 
 // NewEncoder writes the svndiff header for version 0, 1 or 2 and uses
@@ -45,7 +51,7 @@ func NewEncoder(output io.Writer, version int) (*Encoder, error) {
 	if output == nil {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "nil svndiff output writer")
 	}
-	if version < 0 || version > 2 {
+	if version < 0 || version > svndiffMaxVersion {
 		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unsupported svndiff version %d", version))
 	}
 	if _, err := output.Write([]byte{'S', 'V', 'N', byte(version)}); err != nil {
@@ -89,24 +95,27 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 	if err := window.Validate(); err != nil {
 		return err
 	}
-	instructions := encodeInstructions(window.Ops)
+	encoder.instructions = appendInstructions(encoder.instructions[:0], window.Ops)
+	instructions := encoder.instructions
 	newData := window.NewData
 	switch encoder.version {
 	case 1:
 		var err error
-		instructions, err = encodeZlibSection(instructions, encoder.compression)
+		encoder.encodedInstr, err = appendZlibSection(encoder.encodedInstr[:0], instructions, encoder.compression)
 		if err != nil {
 			return err
 		}
-		newData, err = encodeZlibSection(newData, encoder.compression)
+		encoder.encodedNew, err = appendZlibSection(encoder.encodedNew[:0], newData, encoder.compression)
 		if err != nil {
 			return err
 		}
+		instructions, newData = encoder.encodedInstr, encoder.encodedNew
 	case 2:
-		instructions = encodeLZ4Section(instructions)
-		newData = encodeLZ4Section(newData)
+		encoder.encodedInstr = appendLZ4Section(encoder.encodedInstr[:0], instructions)
+		encoder.encodedNew = appendLZ4Section(encoder.encodedNew[:0], newData)
+		instructions, newData = encoder.encodedInstr, encoder.encodedNew
 	}
-	var headerBuf [50]byte
+	var headerBuf [svndiffWindowHeaderCap]byte
 	header := headerBuf[:0]
 	header = appendVarint(header, uint64(window.SourceOffset)) //nolint:gosec // validated non-negative by window.Validate()
 	header = appendVarint(header, uint64(window.SourceLength)) //nolint:gosec // validated non-negative by window.Validate()
@@ -133,20 +142,22 @@ func (encoder *Encoder) Window(window *Window) error {
 	return encoder.WriteWindow(*window)
 }
 
-func encodeLZ4Section(data []byte) []byte {
+func appendLZ4Section(dst, data []byte) []byte {
 	compressed := lz4.EncodeBlock(data)
 	payload := data
 	if len(compressed) < len(data) {
 		payload = compressed
 	}
-	result := appendVarint(make([]byte, 0, maxEncodedVarintLen+len(payload)), uint64(len(data)))
-	return append(result, payload...)
+	dst = slices.Grow(dst[:0], maxEncodedVarintLen+len(payload))
+	dst = appendVarint(dst, uint64(len(data)))
+	return append(dst, payload...)
 }
 
 // Close stops further writes and flushes output if it supports Flush.
 // It does not close the underlying writer.
 func (encoder *Encoder) Close() error {
 	encoder.closed = true
+	encoder.instructions, encoder.encodedInstr, encoder.encodedNew = nil, nil, nil
 	if closer, ok := encoder.writer.(interface{ Flush() error }); ok {
 		if err := closer.Flush(); err != nil {
 			return fmt.Errorf("flush svndiff output: %w", err)
@@ -155,11 +166,11 @@ func (encoder *Encoder) Close() error {
 	return nil
 }
 
-func encodeInstructions(operations []Op) []byte {
-	encoded := make([]byte, 0, len(operations)*2)
+func appendInstructions(dst []byte, operations []Op) []byte {
+	encoded := slices.Grow(dst[:0], len(operations)*2)
 	for _, operation := range operations {
-		first := byte(operation.Kind) << 6
-		if operation.Length >= 0 && operation.Length < 64 {
+		first := byte(operation.Kind) << svndiffOpKindShift
+		if operation.Length >= 0 && operation.Length <= svndiffInlineLengthMax {
 			encoded = append(encoded, first|byte(operation.Length))
 		} else {
 			encoded = append(encoded, first)
@@ -172,10 +183,11 @@ func encodeInstructions(operations []Op) []byte {
 	return encoded
 }
 
-func encodeZlibSection(data []byte, compression int) ([]byte, error) {
-	result := appendVarint(make([]byte, 0, maxEncodedVarintLen+len(data)), uint64(len(data)))
+func appendZlibSection(dst, data []byte, compression int) ([]byte, error) {
 	if len(data) < minZlibCompressSize {
-		return append(result, data...), nil
+		dst = slices.Grow(dst[:0], maxEncodedVarintLen+len(data))
+		dst = appendVarint(dst, uint64(len(data)))
+		return append(dst, data...), nil
 	}
 	compressed, ok := zlibBufferPool.Get().(*bytes.Buffer)
 	if !ok || compressed == nil {
@@ -212,8 +224,11 @@ func encodeZlibSection(data []byte, compression int) ([]byte, error) {
 	if err := writer.Close(); err != nil {
 		return nil, fmt.Errorf("finish compressed svndiff section: %w", err)
 	}
-	if compressed.Len() >= len(data) {
-		return append(result, data...), nil
+	payload := data
+	if compressed.Len() < len(data) {
+		payload = compressed.Bytes()
 	}
-	return append(result, compressed.Bytes()...), nil
+	dst = slices.Grow(dst[:0], maxEncodedVarintLen+len(payload))
+	dst = appendVarint(dst, uint64(len(data)))
+	return append(dst, payload...), nil
 }

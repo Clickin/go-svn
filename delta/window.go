@@ -36,16 +36,12 @@ type Window struct {
 
 // ApplyWindow applies one delta window to its already-selected source view.
 func ApplyWindow(source []byte, window Window) ([]byte, error) {
-	return applyWindowInto(nil, source, window)
+	return ApplyWindowInto(nil, source, window)
 }
 
 // ApplyWindowInto applies one delta window into dst (reusing dst's backing
 // array when cap(dst) >= window.TargetLength) and returns the populated slice.
 func ApplyWindowInto(dst, source []byte, window Window) ([]byte, error) {
-	return applyWindowInto(dst, source, window)
-}
-
-func applyWindowInto(dst, source []byte, window Window) ([]byte, error) {
 	if err := window.Validate(); err != nil {
 		return nil, err
 	}
@@ -62,8 +58,12 @@ func applyWindowInto(dst, source []byte, window Window) ([]byte, error) {
 		case OpSource:
 			target = append(target, source[operation.Offset:operation.Offset+operation.Length]...)
 		case OpTarget:
-			for index := 0; index < operation.Length; index++ {
-				target = append(target, target[operation.Offset+index])
+			if operation.Offset+operation.Length <= len(target) {
+				target = append(target, target[operation.Offset:operation.Offset+operation.Length]...)
+			} else {
+				for index := range operation.Length {
+					target = append(target, target[operation.Offset+index])
+				}
 			}
 		case OpNew:
 			target = append(target, window.NewData[operation.Offset:operation.Offset+operation.Length]...)
