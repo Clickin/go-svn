@@ -110,3 +110,28 @@ func FuzzDecodeBlock(f *testing.F) {
 		_, _ = DecodeBlock(data, size)
 	})
 }
+
+func TestOverlappingMatchDoublingPatterns(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"single-byte RLE 100KiB", bytes.Repeat([]byte{'Z'}, 100*1024)},
+		{"period-3 overlap", bytes.Repeat([]byte("abc"), 2000)},
+		{"period-7 prime overlap", bytes.Repeat([]byte("1234567"), 1500)},
+		{"mixed prefix and RLE", append([]byte("header:"), bytes.Repeat([]byte("xy"), 4096)...)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			encoded := EncodeBlock(tc.data)
+			decoded, err := DecodeBlock(encoded, len(tc.data))
+			if err != nil {
+				t.Fatalf("DecodeBlock failed: %v", err)
+			}
+			if !bytes.Equal(decoded, tc.data) {
+				t.Fatalf("decoded len=%d != want len=%d", len(decoded), len(tc.data))
+			}
+		})
+	}
+}

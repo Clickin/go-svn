@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 )
 
@@ -24,14 +25,21 @@ const (
 	maxBlockSize        = 64 << 20
 	maxOffset           = 65535
 	hashBits            = 16
+	lz4HashShift        = 32 - hashBits
 	lz4HashMultiplier   = 2654435761
 	lz4MinMatch         = 4
+	lz4NibbleBits       = 4
+	lz4NibbleMask       = 0x0f
 	lz4NibbleMax        = 15
 	lz4ExtLenMax        = 255
+	lz4OffsetBytes      = 2
 	lz4InitialOutputCap = 512
 )
 
-var matchTables = sync.Pool{New: func() any { return new([1 << hashBits]int) }} //nolint:gochecknoglobals // reuse the large per-block hash table across concurrent encoders
+// matchTables stores 1-based byte positions (0 = empty) in uint32 slots so
+// each pooled table is 256 KiB (half of [1<<16]int on 64-bit) and resets via
+// SIMD clear(table[:]).
+var matchTables = sync.Pool{New: func() any { return new([1 << hashBits]uint32) }} //nolint:gochecknoglobals // reuse the per-block hash table across concurrent encoders
 
 const (
 	lastLiterals   = 5
@@ -51,7 +59,7 @@ func DecodeBlock(source []byte, size int) ([]byte, error) {
 	for position < len(source) {
 		token := source[position]
 		position++
-		literalLength, err := readLength(source, &position, int(token>>4))
+		literalLength, err := readLength(source, &position, int(token>>lz4NibbleBits))
 		if err != nil {
 			return nil, err
 		}
@@ -75,17 +83,17 @@ func DecodeBlock(source []byte, size int) ([]byte, error) {
 }
 
 // appendMatch copies an LZ4 back-reference into output. Non-overlapping matches
-// use a single slice append; overlapping matches expand byte-by-byte.
+// use a single slice append; overlapping matches double-copy in O(log L) steps.
 func appendMatch(output, source []byte, position *int, token byte, size int) ([]byte, error) {
-	if len(source)-*position < 2 {
+	if len(source)-*position < lz4OffsetBytes {
 		return nil, errTruncatedMatchOffset
 	}
 	offset := int(binary.LittleEndian.Uint16(source[*position:]))
-	*position += 2
+	*position += lz4OffsetBytes
 	if offset == 0 || offset > len(output) {
 		return nil, fmt.Errorf("invalid match offset %d", offset)
 	}
-	matchLength, err := readLength(source, position, int(token&0x0f))
+	matchLength, err := readLength(source, position, int(token&lz4NibbleMask))
 	if err != nil {
 		return nil, err
 	}
@@ -97,8 +105,13 @@ func appendMatch(output, source []byte, position *int, token byte, size int) ([]
 	if offset >= matchLength {
 		return append(output, output[start:start+matchLength]...), nil
 	}
-	for index := range matchLength {
-		output = append(output, output[start+index])
+	// cap(output) >= size is guaranteed by DecodeBlock and matchLength <= size-len(output)
+	// was validated above, so extending output and doubling via copy is in-bounds.
+	outStart := len(output)
+	output = output[:outStart+matchLength]
+	period := copy(output[outStart:], output[start:outStart])
+	for copied := period; copied < matchLength; copied *= 2 {
+		copy(output[outStart+copied:], output[outStart:outStart+copied])
 	}
 	return output, nil
 }
@@ -111,23 +124,26 @@ func EncodeBlock(source []byte) []byte {
 	if len(source) < matchFindLimit {
 		return appendLastLiterals(nil, source)
 	}
-	table, ok := matchTables.Get().(*[1 << hashBits]int)
-	if !ok {
-		table = new([1 << hashBits]int)
+	table, ok := matchTables.Get().(*[1 << hashBits]uint32)
+	if !ok || table == nil {
+		table = new([1 << hashBits]uint32)
 	}
 	defer matchTables.Put(table)
-	for index := range table {
-		table[index] = -1
-	}
+	clear(table[:])
 	output := make([]byte, 0, min(len(source), lz4InitialOutputCap))
 	anchor := 0
 	position := 0
-	for position+matchFindLimit <= len(source) {
+	for position+matchFindLimit <= len(source) && position < math.MaxUint32 {
 		sequence := binary.LittleEndian.Uint32(source[position:])
-		hash := int((sequence * lz4HashMultiplier) >> (32 - hashBits))
-		candidate := table[hash]
-		table[hash] = position
-		if candidate < 0 || position-candidate > maxOffset || binary.LittleEndian.Uint32(source[candidate:]) != sequence {
+		hash := int((sequence * lz4HashMultiplier) >> lz4HashShift)
+		entry := table[hash]
+		table[hash] = uint32(position + 1)
+		if entry == 0 {
+			position++
+			continue
+		}
+		candidate := int(entry - 1)
+		if position-candidate > maxOffset || binary.LittleEndian.Uint32(source[candidate:]) != sequence {
 			position++
 			continue
 		}
@@ -138,10 +154,10 @@ func EncodeBlock(source []byte) []byte {
 		output = appendSequence(output, source[anchor:position], position-candidate, matchLength)
 		position += matchLength
 		anchor = position
-		if position+matchFindLimit <= len(source) {
-			previous := position - 2
+		if position+matchFindLimit <= len(source) && position < math.MaxUint32 {
+			previous := position - lz4OffsetBytes
 			sequence = binary.LittleEndian.Uint32(source[previous:])
-			table[int((sequence*lz4HashMultiplier)>>(32-hashBits))] = previous
+			table[int((sequence*lz4HashMultiplier)>>lz4HashShift)] = uint32(previous + 1)
 		}
 	}
 	return appendLastLiterals(output, source[anchor:])
@@ -170,7 +186,7 @@ func readLength(source []byte, position *int, length int) (int, error) {
 func appendSequence(output, literals []byte, offset, matchLength int) []byte {
 	literalNibble := min(len(literals), lz4NibbleMax)
 	matchNibble := min(matchLength-lz4MinMatch, lz4NibbleMax)
-	output = append(output, byte(literalNibble)<<4|byte(matchNibble&0x0f))
+	output = append(output, byte(literalNibble)<<lz4NibbleBits|byte(matchNibble&lz4NibbleMask))
 	output = appendExtendedLength(output, len(literals)-lz4NibbleMax)
 	output = append(output, literals...)
 	output = binary.LittleEndian.AppendUint16(output, uint16(offset&maxOffset))
@@ -179,7 +195,7 @@ func appendSequence(output, literals []byte, offset, matchLength int) []byte {
 
 func appendLastLiterals(output, literals []byte) []byte {
 	token := min(len(literals), lz4NibbleMax)
-	output = append(output, byte(token<<4))
+	output = append(output, byte(token<<lz4NibbleBits))
 	output = appendExtendedLength(output, len(literals)-lz4NibbleMax)
 	return append(output, literals...)
 }

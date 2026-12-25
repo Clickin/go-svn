@@ -26,12 +26,14 @@ type splitState struct {
 	current   strings.Builder
 	quote     rune
 	escaped   bool
+	inToken   bool
 }
 
 func (s *splitState) flush() {
-	if s.current.Len() > 0 {
+	if s.inToken {
 		s.arguments = append(s.arguments, s.current.String())
 		s.current.Reset()
+		s.inToken = false
 	}
 }
 
@@ -39,6 +41,7 @@ func (s *splitState) step(r rune) {
 	if s.escaped {
 		s.current.WriteRune(r)
 		s.escaped = false
+		s.inToken = true
 		return
 	}
 	if r == '\\' && s.quote != '\'' {
@@ -56,9 +59,11 @@ func (s *splitState) step(r rune) {
 	switch r {
 	case '\'', '"':
 		s.quote = r
-	case ' ', '\t', '\n':
+		s.inToken = true
+	case ' ', '\t', '\n', '\r':
 		s.flush()
 	default:
 		s.current.WriteRune(r)
+		s.inToken = true
 	}
 }

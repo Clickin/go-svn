@@ -36,6 +36,10 @@ type Shard[K comparable, V any] struct {
 
 // Get looks up key and promotes it to most-recently-used on a hit.
 func (s *Shard[K, V]) Get(key K) (V, bool) {
+	if s == nil {
+		var zero V
+		return zero, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.entries[key]; e != nil {
@@ -51,7 +55,7 @@ func (s *Shard[K, V]) Get(key K) (V, bool) {
 
 // Put inserts or updates key when 0 < cost <= budget and evicts tail entries to stay within budget.
 func (s *Shard[K, V]) Put(key K, val V, cost, budget int) {
-	if cost <= 0 || cost > budget {
+	if s == nil || cost <= 0 || cost > budget {
 		return
 	}
 	s.mu.Lock()
@@ -61,6 +65,9 @@ func (s *Shard[K, V]) Put(key K, val V, cost, budget int) {
 
 // Remove deletes key if present.
 func (s *Shard[K, V]) Remove(key K) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e := s.entries[key]; e != nil {
@@ -72,6 +79,9 @@ func (s *Shard[K, V]) Remove(key K) {
 
 // Used returns total retained cost in this shard.
 func (s *Shard[K, V]) Used() int {
+	if s == nil {
+		return 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.used
@@ -79,6 +89,9 @@ func (s *Shard[K, V]) Used() int {
 
 // Len returns the number of cached entries in this shard.
 func (s *Shard[K, V]) Len() int {
+	if s == nil {
+		return 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.entries)
@@ -91,9 +104,20 @@ func (s *Shard[K, V]) Do(key K, budget int, load func() (V, int, error)) (V, err
 
 // DoContext returns a cached value or coalesces concurrent misses while allowing waiters to respect ctx cancellation.
 func (s *Shard[K, V]) DoContext(ctx context.Context, key K, budget int, load func() (V, int, error)) (V, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		var zero V
 		return zero, err
+	}
+	if s == nil {
+		if load == nil {
+			var zero V
+			return zero, ErrAborted
+		}
+		val, _, err := load()
+		return val, err
 	}
 	s.mu.Lock()
 	if e := s.entries[key]; e != nil {
@@ -160,7 +184,8 @@ func (s *Shard[K, V]) storeLocked(key K, val V, cost, budget int) {
 	if s.entries == nil {
 		s.entries = make(map[K]*entry[K, V])
 	}
-	if existing := s.entries[key]; existing != nil {
+	existing := s.entries[key]
+	if existing != nil {
 		s.used -= existing.cost
 		s.unlink(existing)
 	}
@@ -170,6 +195,13 @@ func (s *Shard[K, V]) storeLocked(key K, val V, cost, budget int) {
 		s.unlink(old)
 		delete(s.entries, old.key)
 		s.used -= old.cost
+	}
+	if existing != nil {
+		existing.value = val
+		existing.cost = cost
+		s.pushFront(existing)
+		s.used += cost
+		return
 	}
 	e := &entry[K, V]{key: key, value: val, cost: cost}
 	s.pushFront(e)

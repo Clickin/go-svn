@@ -14,8 +14,12 @@ import (
 // configured *fsfs.Cache to call after parsing the flags.
 func Register(f *flag.FlagSet) func() *fsfs.Cache {
 	c := fsfs.DefaultCacheConfig()
-	for _, name := range []string{"M", "memory-cache-size"} {
+	if f == nil {
+		return func() *fsfs.Cache { return fsfs.NewCache(c) }
+	}
+	for _, name := range [...]string{"M", "memory-cache-size"} {
 		f.Func(name, "FSFS cache size in MiB (default 16)", func(s string) error {
+			// 31-bit unsigned ensures the MiB value fits in positive int on 32-bit platforms.
 			n, err := strconv.ParseUint(s, 10, 31)
 			if err != nil {
 				return fmt.Errorf("parse cache size: %w", err)
@@ -25,8 +29,19 @@ func Register(f *flag.FlagSet) func() *fsfs.Cache {
 		})
 	}
 	// svnserve.c:939-956: only an affirmative word enables a feature.
-	for name, dst := range map[string]*bool{"cache-txdeltas": &c.TxDeltas, "cache-fulltexts": &c.Fulltexts, "cache-revprops": &c.RevProps, "cache-nodeprops": &c.NodeProps, "block-read": &c.BlockRead} {
-		f.Func(name, "FSFS "+name+" (yes/no)", func(s string) error {
+	boolFlags := [...]struct {
+		name string
+		dst  *bool
+	}{
+		{"cache-txdeltas", &c.TxDeltas},
+		{"cache-fulltexts", &c.Fulltexts},
+		{"cache-revprops", &c.RevProps},
+		{"cache-nodeprops", &c.NodeProps},
+		{"block-read", &c.BlockRead},
+	}
+	for _, bf := range boolFlags {
+		dst := bf.dst
+		f.Func(bf.name, "FSFS "+bf.name+" (yes/no)", func(s string) error {
 			*dst, _ = config.ParseBool(s, false)
 			return nil
 		})

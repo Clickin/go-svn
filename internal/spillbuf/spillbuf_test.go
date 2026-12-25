@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 )
@@ -102,5 +103,59 @@ func TestReadFromLimitAfterWrite(t *testing.T) {
 	}
 	if err := sb.ReadFromLimit(strings.NewReader(strings.Repeat("x", 64)), -1, 32); !errors.Is(err, ErrMaxBytesExceeded) {
 		t.Fatalf("expected ErrMaxBytesExceeded, got %v", err)
+	}
+}
+
+type zeroProgressReader struct{}
+
+func (zeroProgressReader) Read([]byte) (int, error) { return 0, nil }
+
+func TestSpillbufNilGuardsMaxInt64AndNoProgress(t *testing.T) {
+	t.Parallel()
+
+	// Nil *Buffer methods must not panic.
+	var nilBuf *Buffer
+	if _, err := nilBuf.Write([]byte("x")); !errors.Is(err, errNilBuffer) {
+		t.Fatalf("nil Write = %v, want errNilBuffer", err)
+	}
+	if err := nilBuf.ReadFromLimit(strings.NewReader("x"), -1, 10); !errors.Is(err, errNilBuffer) {
+		t.Fatalf("nil ReadFromLimit = %v, want errNilBuffer", err)
+	}
+	if nilBuf.Size() != 0 || nilBuf.Spilled() || nilBuf.TempName() != "" || nilBuf.Cap() != 0 || nilBuf.Bytes() != nil {
+		t.Fatal("nil accessors returned non-zero values")
+	}
+	if r, err := nilBuf.Reader(); err != nil || r == nil {
+		t.Fatalf("nil Reader = (%v, %v)", r, err)
+	}
+	if rc, err := nilBuf.OpenReader(); err != nil || rc == nil {
+		t.Fatalf("nil OpenReader = (%v, %v)", rc, err)
+	}
+	if err := nilBuf.Close(); err != nil {
+		t.Fatalf("nil Close = %v", err)
+	}
+
+	// Nil io.Reader is treated as empty without panicking.
+	var empty Buffer
+	defer func() { _ = empty.Close() }()
+	if err := empty.ReadFromLimit(nil, 10, 100); err != nil || empty.Size() != 0 {
+		t.Fatalf("ReadFromLimit(nil) = (%v, size=%d)", err, empty.Size())
+	}
+
+	// maxBytes == math.MaxInt64 and contentLength == math.MaxInt64 must not overflow.
+	var maxBuf Buffer
+	defer func() { _ = maxBuf.Close() }()
+	payload := strings.Repeat("a", MaxInMemoryBytes+1024)
+	if err := maxBuf.ReadFromLimit(strings.NewReader(payload), math.MaxInt64, math.MaxInt64); err != nil {
+		t.Fatalf("ReadFromLimit(MaxInt64) = %v", err)
+	}
+	if maxBuf.Size() != int64(len(payload)) || !maxBuf.Spilled() {
+		t.Fatalf("got size=%d spilled=%v, want %d true", maxBuf.Size(), maxBuf.Spilled(), len(payload))
+	}
+
+	// Broken reader returning (0, nil) forever returns io.ErrNoProgress instead of hanging.
+	var stalled Buffer
+	defer func() { _ = stalled.Close() }()
+	if err := stalled.ReadFromLimit(zeroProgressReader{}, -1, 1024); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("zero-progress reader err = %v, want io.ErrNoProgress", err)
 	}
 }

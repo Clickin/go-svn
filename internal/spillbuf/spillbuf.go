@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sync"
 )
@@ -17,10 +18,15 @@ const (
 	minPooledBytes   = 16 << 10
 	maxPooledCap     = MaxInMemoryBytes + 1
 	defaultPattern   = "gosvn-spill-*"
+	// maxConsecutiveEmptyReads matches bufio's no-progress threshold so a broken
+	// io.Reader returning (0, nil) cannot spin forever.
+	maxConsecutiveEmptyReads = 100
 )
 
 // ErrMaxBytesExceeded indicates ReadFromLimit observed more than maxBytes.
 var ErrMaxBytesExceeded = errors.New("spillbuf: payload exceeds maximum size")
+
+var errNilBuffer = errors.New("spillbuf: nil buffer")
 
 //nolint:gochecknoglobals // process-wide sync.Pool for <=256 KiB+1 staging slices
 var slicePool = sync.Pool{
@@ -64,6 +70,9 @@ func New(pattern string) *Buffer {
 // Write appends p to the in-memory slice or spills to disk if MaxInMemoryBytes
 // would be exceeded.
 func (b *Buffer) Write(p []byte) (int, error) {
+	if b == nil {
+		return 0, errNilBuffer
+	}
 	if len(p) == 0 {
 		return 0, nil
 	}
@@ -125,6 +134,12 @@ func (b *Buffer) spillAndWrite(p []byte) (int, error) {
 // pooled memory with zero intermediate copy buffers, and spilling larger
 // payloads to disk up to maxBytes (unlimited when maxBytes <= 0).
 func (b *Buffer) ReadFromLimit(r io.Reader, contentLength, maxBytes int64) error {
+	if b == nil {
+		return errNilBuffer
+	}
+	if r == nil {
+		return nil
+	}
 	if b.file != nil || b.size != 0 {
 		return b.copyRemaining(r, maxBytes)
 	}
@@ -174,6 +189,13 @@ func (b *Buffer) copyRemaining(r io.Reader, maxBytes int64) error {
 	if remaining < 0 {
 		return fmt.Errorf("%w: %d bytes", ErrMaxBytesExceeded, maxBytes)
 	}
+	// Avoid remaining+1 signed overflow when maxBytes == math.MaxInt64 and b.size == 0.
+	if remaining == math.MaxInt64 {
+		if _, err := io.Copy(b, r); err != nil {
+			return fmt.Errorf("copy spilled payload: %w", err)
+		}
+		return nil
+	}
 	written, err := io.Copy(b, io.LimitReader(r, remaining+1))
 	if err != nil {
 		return fmt.Errorf("copy spilled payload: %w", err)
@@ -187,10 +209,12 @@ func (b *Buffer) copyRemaining(r io.Reader, maxBytes int64) error {
 func readHead(r io.Reader, contentLength int64, bufPtr *[]byte) error {
 	slice := (*bufPtr)[:0]
 	if contentLength > 0 {
-		if want := int(min(contentLength+1, int64(maxPooledCap))); cap(slice) < want {
+		// Clamp before adding 1 so contentLength == math.MaxInt64 cannot overflow.
+		if want := int(min(contentLength, int64(maxPooledCap)-1) + 1); cap(slice) < want {
 			slice = make([]byte, 0, want)
 		}
 	}
+	emptyReads := 0
 	for len(slice) < maxPooledCap {
 		if len(slice) == cap(slice) {
 			nextCap := min(max(2*cap(slice), minPooledBytes), maxPooledCap)
@@ -207,6 +231,15 @@ func readHead(r io.Reader, contentLength int64, bufPtr *[]byte) error {
 			*bufPtr = slice
 			return fmt.Errorf("read payload head: %w", err)
 		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				*bufPtr = slice
+				return fmt.Errorf("read payload head: %w", io.ErrNoProgress)
+			}
+			continue
+		}
+		emptyReads = 0
 	}
 	*bufPtr = slice
 	return nil
@@ -225,15 +258,20 @@ func (b *Buffer) openTemp() (*os.File, error) {
 }
 
 // Size returns the number of bytes written to the buffer.
-func (b *Buffer) Size() int64 { return b.size }
+func (b *Buffer) Size() int64 {
+	if b == nil {
+		return 0
+	}
+	return b.size
+}
 
 // Spilled reports whether the payload has spilled to a temporary file.
-func (b *Buffer) Spilled() bool { return b.file != nil }
+func (b *Buffer) Spilled() bool { return b != nil && b.file != nil }
 
 // TempName returns the path of the backing temporary file when Spilled(), or
 // the empty string when buffered in memory.
 func (b *Buffer) TempName() string {
-	if b.file == nil {
+	if b == nil || b.file == nil {
 		return ""
 	}
 	return b.file.Name()
@@ -242,7 +280,7 @@ func (b *Buffer) TempName() string {
 // Cap returns the current capacity of the in-memory slice, or 0 when spilled
 // or empty.
 func (b *Buffer) Cap() int {
-	if b.buf == nil {
+	if b == nil || b.buf == nil {
 		return 0
 	}
 	return cap(*b.buf)
@@ -250,7 +288,7 @@ func (b *Buffer) Cap() int {
 
 // Bytes returns the in-memory payload when !Spilled(), or nil otherwise.
 func (b *Buffer) Bytes() []byte {
-	if b.file != nil || b.buf == nil {
+	if b == nil || b.file != nil || b.buf == nil {
 		return nil
 	}
 	return *b.buf
@@ -259,7 +297,7 @@ func (b *Buffer) Bytes() []byte {
 // Reader returns an independent io.ReadSeeker positioned at byte 0. Multiple
 // callers may read concurrently without mutating a shared file offset.
 func (b *Buffer) Reader() (io.ReadSeeker, error) {
-	if b.file == nil {
+	if b == nil || b.file == nil {
 		return bytes.NewReader(b.Bytes()), nil
 	}
 	return io.NewSectionReader(b.file, 0, b.size), nil
@@ -278,6 +316,9 @@ func (b *Buffer) OpenReader() (io.ReadCloser, error) {
 // Close returns any in-memory buffer to the pool and closes/removes any
 // spilled temporary file.
 func (b *Buffer) Close() error {
+	if b == nil {
+		return nil
+	}
 	if b.buf != nil {
 		releaseSlice(b.buf)
 		b.buf = nil
