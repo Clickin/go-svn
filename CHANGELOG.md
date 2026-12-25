@@ -8,6 +8,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-25
+
+### Added
+- `ralocal.Session.WithPassthroughTxnProps()` for `gosvnserve` `pre-commit` hook transaction-property passthrough, and `fsfs.TxnRoot.FileChecksum` for `O(1)` commit MD5/SHA-1 verification without re-reading `protorev`.
+- `wc.Database.CommitTargetsWith` for lazy RA session opening on commit (`#261`) and `wc.Database.SkipsUpdate` for local pre-connect update target skipping (`#268`).
+
+### Changed
+- **Performance & allocation reductions across core layers:**
+  - `delta.Encoder` coalesces `svndiff` window writes (and `NewSvndiffWriter`'s 4-byte header) into a single `Write` call per window, cutting `svn://` `textdelta-chunk` frames and TCP writes by 3–4×; reused per-`Encoder` scratch buffers and target buffers via `delta.ApplyWindowInto` in `fs/fsfs/repstream.go`.
+  - `fs/fsfs`: skipped `os.Stat` on `revFileCache` misses, rewrote logical footer reads to a single stack-backed `pread`, parsed P2L pages directly without an intermediate map, eliminated `strings.Fields` allocations in `PLAIN`/`DELTA` header parsing, deduplicated zero-alloc 4-lane FNV-1a-32x4, and resolved dump MD5/SHA-1/size in a single `NodeRevisionAt` lookup.
+  - `repos` & `client`: pooled 4 KiB `reportStream` bufio buffers, hashed APR DJBX33A buckets once per key, skipped empty `source-*` temp files on added files in `ApplyTextDelta`, sliced `GetInheritedProps` ancestors with zero allocations, replaced `N+1` `Database.Info` queries in `diffTree` with a single `WalkInfo` scan, and skipped unused `GetFile` RPCs in `CopyToURL --pin-externals` and `diff --summarize`.
+  - `mergeinfo`, `props`, `config`, `server/dav`, `svn`: added one-sided empty fast paths and dropped temporary key-union maps in `mergeinfo`; switched `props.Translate` keyword scanning to SIMD `bytes.IndexByte` with stack keyword buffers and zero-alloc non-matching `$...$` rejection; added zero-alloc `ServerOption` group lookup in `config`; streamed `PROPPATCH`/`LOCK`/`MERGE` XML directly into pooled buffers and cached per-revision authors in `list-report`; computed FNV-1a-32 inline in `svn.Sum`.
+
+### Fixed
+- **Subversion 1.15.0 CLI, WC, RA & FSFS parity (`#250`–`#272`):**
+  - Lock breaking without a recorded token (`#250`), `radav` merged-log end markers (`#251`) and HTTP error diagnostics (`#253`), `update`/`switch` revision resolution (`#252`), locked/forbidden commit path reporting (`#254`), `svn_io_sleep_for_timestamps` on `wc.Database.Close` (`#255`), update replacement/obstruction tree-conflict reasons (`#256`), breaking hidden moves on `resolve --accept working` and recursive `-R --accept mine-conflict` (`#257`), APR-compatible `ra.Open` / `ra.DialError` diagnostics (`#258`), reverse-proxy `Destination` handling in `server/dav` (`#259`), preserving tree conflicts on double deletes (`#260`), lazy commit connection (`#261`), and interactive `moved-away` conflict resolution (`#262`).
+  - FSFS `minfo-cnt`/`minfo-here` maintenance on commit (`#263`), unified diff hunk separation when changes share no context (`#264`), `blame -g` merged-only path display and `-r N:M` parity (`#265`), announcing mergeinfo on merge-added directories (`#266`), absolute WC error paths (`#267`), pre-connect `update` skipping (`#268`), all-target dry-run validation before `delete` (`#269`), unversioned property-command diagnostics (`#270`), rejecting working-copy `merge` sources without `-r`/`-c` (`#271`), and deduplicating changed paths in `log -gv` (`#272`).
+  - Fixed atomic multi-property `PROPPATCH` rollback per RFC 4918 §9.2, empty `PROPPATCH`/`MERGE` bodies returning `400` instead of `500`, chunked empty `DELETE` bodies, `PUT` result MD5 verification before mutating transactions, `svnsync` `0-0` mergeinfo trimming and lock retry backoff, `props.Translate` adjacent-`$` keyword expansion (`$$Rev$`, `$foo$Rev$`), case-insensitive `svn:keywords` aliases, `props.Canonicalize(props.Author, ...)`, and legacy date hour/minute/second rollover validation in `svn.ParseDate`.
+- **Security, bounds & panic safety:**
+  - Closed Windows `DirentIsUnderRoot` path-traversal bypasses (`\evil`, `C:\evil`, `c:/evil`, `C:evil`, UNC `.` segments) in `svn/path`, rejected empty/bare-`~` access entries and capped rule path depth in `server/authz`, rejected unconfigured empty-`Directory` `auth.DiskProvider` writes and bounded auth/config file reads to regular files (`<= 1 MiB` / `16 MiB`), enforced single-component `target` and path validation in `repos/reporter`, redacted URL credentials in `server` and `ra`, enforced proactive byte budgets in `svn/skel` and `svn/hashfile`, bounded `radav` `<S:txdelta>` spooling (`256 MiB`), `diff` buffering (`256 MiB`), `lz4.DecodeBlock` (`64 MiB`), and CLI `-F` reads (`64 MiB`), and added nil-receiver/typed-nil guards across `delta`, `wc`, `server/dav`, `svnsync`, `auth`, `config`, `props`, and `svn`.
+
 ## [0.2.3] - 2026-12-24
 
 ### Added
@@ -108,7 +129,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking for library embedders**: `ra.Open` sessions no longer load user configuration or register a disk auth provider automatically. Call `cfg, err := config.Load("")` and pass `&ra.Callbacks{Config: cfg, Auth: auth.NewCommandLineBaton(cfg, false)}` to opt into CLI defaults. `DisableDiskCache` is deprecated and ignored.
 - For `svn://`, auth providers now receive Apache's scoped `<svn://host:port> server realm` (including port 3690 when omitted).
 
-[Unreleased]: https://github.com/otuschhoff/go-svn/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/otuschhoff/go-svn/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/otuschhoff/go-svn/compare/v0.2.3...v0.2.4
+[0.2.3]: https://github.com/otuschhoff/go-svn/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/otuschhoff/go-svn/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/otuschhoff/go-svn/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/otuschhoff/go-svn/releases/tag/v0.2.0
