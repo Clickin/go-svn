@@ -23,12 +23,19 @@ import (
 )
 
 const (
-	maxPackedRevpropBytes                 = 64 << 20
-	maxLooseRevpropBytes      int64       = 64 << 20
-	maxPackedRevpropFileBytes int64       = maxPackedRevpropBytes + 16
-	looseRevpropReadRetries               = 1
-	packedRevpropReadRetries              = 9
-	revpropFileMode           os.FileMode = 0o444
+	maxPackedRevpropBytes                       = 64 << 20
+	maxLooseRevpropBytes            int64       = 64 << 20
+	maxPackedRevpropFileBytes       int64       = maxPackedRevpropBytes + 16
+	maxPackedRevpropExpansionFactor             = 1024
+	looseRevpropReadRetries                     = 1
+	packedRevpropReadRetries                    = 9
+	revpropFileMode                 os.FileMode = 0o444
+	revpropPackBaseCost                         = 256
+	revpropSliceHeaderCost                      = 24
+	packedUintMaxBytes                          = 10
+	packedUintBits                              = 7
+	packedUintMask                              = 0x7f
+	packedUintContBit                           = 0x80
 )
 
 // emptyZlibStream is a valid 8-byte zlib stream (empty deflate block + Adler-32)
@@ -43,6 +50,12 @@ var revpropZlibReaderPool = sync.Pool{}
 // ChangeRevisionProp sets or deletes a revision property under the write lock.
 // Unless dontCare is set, oldValue must match; nil means the property must be absent.
 func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
+	if filesystem == nil {
+		return svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if name == "" {
 		return svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": empty revision property name")
 	}
@@ -161,7 +174,7 @@ func (filesystem *FS) decodeRevpropPack(packed []byte, revision svn.Revnum) (int
 	}
 	start, values, err := parseRevpropPack(data, revision)
 	if err == nil && cache.budget > 0 {
-		cache.put(digest, propPack{start, values}, 256+sha256.Size+cap(data)+24*len(values))
+		cache.put(digest, propPack{start, values}, revpropPackBaseCost+sha256.Size+cap(data)+revpropSliceHeaderCost*len(values))
 	}
 	return start, values, err
 }
@@ -262,19 +275,25 @@ func encodeRevpropPack(start int64, values [][]byte) []byte {
 }
 
 func encodePackedUint(value uint64) []byte {
-	var encoded [10]byte
+	var encoded [packedUintMaxBytes]byte
 	index := len(encoded)
 	index--
-	encoded[index] = byte(value & 0x7f)
-	for value >>= 7; value != 0; value >>= 7 {
+	encoded[index] = byte(value & packedUintMask)
+	for value >>= packedUintBits; value != 0; value >>= packedUintBits {
 		index--
-		encoded[index] = byte(value&0x7f) | 0x80
+		encoded[index] = byte(value&packedUintMask) | packedUintContBit
 	}
 	return encoded[index:]
 }
 
 // RevisionProps reads a revision's properties from its loose file or current pack.
 func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
+	if filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -285,7 +304,7 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 	if revision < 0 || revision > youngest {
 		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: revision %d", svn.ErrFSNoSuchRevision, revision))
 	}
-	data, err := filesystem.revisionPropData(revision)
+	data, err := filesystem.revisionPropData(ctx, revision)
 	if err != nil {
 		return nil, err
 	}
@@ -296,9 +315,12 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 	return properties, nil
 }
 
-func (filesystem *FS) revisionPropData(revision svn.Revnum) ([]byte, error) {
+func (filesystem *FS) revisionPropData(ctx context.Context, revision svn.Revnum) ([]byte, error) {
 	// A concurrent split may unlink the file selected by the previous manifest.
 	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		name, manifest, err := filesystem.revpropPath(revision)
 		if err != nil {
 			return nil, err
@@ -335,7 +357,7 @@ func packedRevpropError(detail string) error {
 func decodePackedString(data []byte) ([]byte, error) {
 	reader := bytes.NewReader(data)
 	length, err := readPackedUint(reader)
-	if err != nil || length > maxPackedRevpropBytes || length > uint64(len(data))*1024 {
+	if err != nil || length > maxPackedRevpropBytes || length > uint64(len(data))*maxPackedRevpropExpansionFactor {
 		return nil, packedRevpropError("invalid packed revprop length")
 	}
 	origLen := int(length)
@@ -350,12 +372,10 @@ func inflatePackedRevprops(payload []byte, origLen int) ([]byte, error) {
 	payloadReader := bytes.NewReader(payload)
 	var compressed io.ReadCloser
 	if pooled, ok := revpropZlibReaderPool.Get().(io.ReadCloser); ok && pooled != nil {
-		resetter, isResetter := pooled.(zlib.Resetter)
-		if isResetter && resetter.Reset(payloadReader, nil) == nil {
+		if resetter, isResetter := pooled.(zlib.Resetter); isResetter && resetter.Reset(payloadReader, nil) == nil {
 			compressed = pooled
-		} else {
-			revpropZlibReaderPool.Put(pooled)
 		}
+		// Never put back a reader whose Reset failed: it may still reference payloadReader.
 	}
 	if compressed == nil {
 		var err error
@@ -369,10 +389,11 @@ func inflatePackedRevprops(payload []byte, origLen int) ([]byte, error) {
 	var extra [1]byte
 	extraN, extraErr := compressed.Read(extra[:])
 	closeErr := compressed.Close()
+	trailing := payloadReader.Len() != 0
 	if resetter, ok := compressed.(zlib.Resetter); ok && resetter.Reset(bytes.NewReader(emptyZlibStream), nil) == nil {
 		revpropZlibReaderPool.Put(compressed)
 	}
-	if readErr != nil || closeErr != nil || extraN > 0 || (extraErr != nil && !errors.Is(extraErr, io.EOF)) {
+	if readErr != nil || closeErr != nil || trailing || extraN > 0 || (extraErr != nil && !errors.Is(extraErr, io.EOF)) {
 		return nil, packedRevpropError("packed revprop size mismatch")
 	}
 	return result, nil
@@ -385,13 +406,13 @@ var (
 
 func readPackedUint(reader *bytes.Reader) (uint64, error) {
 	var value uint64
-	for range 10 {
+	for range packedUintMaxBytes {
 		current, err := reader.ReadByte()
-		if err != nil || value > ^uint64(0)>>7 {
+		if err != nil || value > ^uint64(0)>>packedUintBits {
 			return 0, errInvalidPackedInteger
 		}
-		value = value<<7 | uint64(current&0x7f)
-		if current&0x80 == 0 {
+		value = value<<packedUintBits | uint64(current&packedUintMask)
+		if current&packedUintContBit == 0 {
 			return value, nil
 		}
 	}

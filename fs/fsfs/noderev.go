@@ -3,6 +3,8 @@ package fsfs
 import (
 	"bufio"
 	"bytes"
+	"crypto/md5"
+	"crypto/sha1"
 	"fmt"
 	"path"
 	"strconv"
@@ -115,7 +117,7 @@ func (f *nodeRevFields) parse(data []byte) error {
 		rawLine, after, _ := bytes.Cut(rest, []byte{'\n'})
 		rest = after
 		if len(rawLine) >= maxNodeRevisionLineBytes {
-			return bufio.ErrTooLong
+			return svn.Wrap(svn.ErrFSCorrupt, "node-revision line exceeds limit", bufio.ErrTooLong)
 		}
 		rawLine = bytes.TrimSuffix(rawLine, []byte{'\r'})
 		if len(rawLine) == 0 {
@@ -241,12 +243,12 @@ func readRepresentationField(value string, mutable bool) (*Representation, error
 		numbers[index] = parsed
 	}
 	representation := &Representation{Revision: svn.Revnum(numbers[0]), Item: numbers[1], Length: numbers[2], ExpandedSize: numbers[3], MD5: fields[4]}
-	if !validHexDigest(representation.MD5, 16) {
+	if !validHexDigest(representation.MD5, md5.Size) {
 		return nil, invalidField(svn.ErrFSCorrupt, "representation MD5", representation.MD5)
 	}
 	if fieldCount > 5 && fields[5] != "-" {
 		representation.SHA1 = fields[5]
-		if !validHexDigest(representation.SHA1, 20) {
+		if !validHexDigest(representation.SHA1, sha1.Size) {
 			return nil, invalidField(svn.ErrFSCorrupt, "representation SHA1", representation.SHA1)
 		}
 	}
@@ -305,5 +307,5 @@ func validHexDigest(value string, size int) bool {
 }
 
 func canonicalAbsolutePath(value string) bool {
-	return strings.HasPrefix(value, "/") && !strings.Contains(value, "//") && value == path.Clean(value)
+	return strings.HasPrefix(value, "/") && strings.IndexByte(value, 0) < 0 && !strings.Contains(value, "//") && value == path.Clean(value)
 }

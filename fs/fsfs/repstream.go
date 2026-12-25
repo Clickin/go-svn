@@ -72,6 +72,10 @@ func (fs *FS) openStream(ctx context.Context, h representationHeader) (*baseStre
 		if h.base == nil {
 			break
 		}
+		if err = ctx.Err(); err != nil {
+			top.close()
+			return nil, err
+		}
 		h, err = fs.readRepresentation(ctx, h.base)
 		if err != nil {
 			top.close()

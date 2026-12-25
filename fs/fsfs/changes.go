@@ -48,10 +48,18 @@ func readChanges(data []byte, root *TxnRoot) (map[string]fs.PathChange, error) {
 	return scanChanges(bytes.NewReader(data), root)
 }
 
+const (
+	changesScannerInitBuf = 4 << 10
+	maxChangesLineBytes   = 16 << 20
+)
+
 func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, error) {
-	result := make(map[string]fs.PathChange)
+	var result map[string]fs.PathChange
+	if root == nil {
+		result = make(map[string]fs.PathChange)
+	}
 	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 4096), 16*1024*1024)
+	scanner.Buffer(make([]byte, changesScannerInitBuf), maxChangesLineBytes)
 	for scanner.Scan() {
 		line := scanner.Text()
 		// low_level.c:313: a blank first line terminates the changes item.
@@ -77,7 +85,7 @@ func scanChanges(reader io.Reader, root *TxnRoot) (map[string]fs.PathChange, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, svn.Wrap(svn.ErrFSCorrupt, "scan changed paths: "+err.Error(), err)
 	}
 	return result, nil
 }

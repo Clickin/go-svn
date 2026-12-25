@@ -21,6 +21,7 @@ const (
 	maxRepHeaderLineBytes     = 64 << 10
 	cachedDeltaHeaderSlack    = 128
 	repBaseCacheEntryOverhead = 128
+	repTrailer                = "ENDREP\n"
 )
 
 //nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled bufio.Readers
@@ -180,7 +181,7 @@ func loadCachedDeltaBytes(ctx context.Context, file *revisionFile, cache *readCa
 // Fall back to the streaming parser for unusual headers and diagnostics.
 func cachedDelta(raw []byte, n int) (representationHeader, bool) {
 	line, rest, ok := bytes.Cut(raw, []byte("\n"))
-	if !ok || len(rest) < n || !bytes.HasPrefix(rest[n:], []byte("ENDREP\n")) {
+	if !ok || len(rest) < n+len(repTrailer) || string(rest[n:n+len(repTrailer)]) != repTrailer {
 		return representationHeader{}, false
 	}
 	h, err := parseRepresentationHeader(line)
@@ -241,8 +242,8 @@ func headerAt(reader *os.File, closeFn func() error, offset, size int64, represe
 		if payload.N != 0 {
 			return corruptIndex("representation payload was not fully consumed")
 		}
-		var trailer [len("ENDREP\n")]byte
-		if _, err := io.ReadFull(buffered, trailer[:]); err != nil || !bytes.Equal(trailer[:], []byte("ENDREP\n")) {
+		var trailer [len(repTrailer)]byte
+		if _, err := io.ReadFull(buffered, trailer[:]); err != nil || string(trailer[:]) != repTrailer {
 			return corruptIndex("representation trailer is missing")
 		}
 		return nil
