@@ -475,12 +475,12 @@ func (e *diffEditor) workingNode(ctx context.Context, name string, s *wc.Status,
 		if err != nil {
 			return diffNode{}, err
 		}
-		return e.diskNode(info, copyBase)
+		return e.diskNode(ctx, info, copyBase)
 	}
 	return diffNode{}, nil
 }
 
-func (e *diffEditor) diskNode(info *wc.Info, copyBase bool) (diffNode, error) {
+func (e *diffEditor) diskNode(ctx context.Context, info *wc.Info, copyBase bool) (diffNode, error) {
 	disk := diffNode{kind: info.Kind, properties: info.WorkingProperties, copied: copyBase, moved: copyBase && info.MovedFrom != "", copyFromPath: info.CopyFromPath}
 	if copyBase {
 		disk.copyFromPath = strings.TrimPrefix(info.CopyFromPath, "/")
@@ -493,7 +493,7 @@ func (e *diffEditor) diskNode(info *wc.Info, copyBase bool) (diffNode, error) {
 		disk.workingPath = info.Path
 	}
 	var err error
-	disk.content, err = canonicalDiffWorking(info)
+	disk.content, err = canonicalDiffWorking(ctx, info)
 	return disk, err
 }
 

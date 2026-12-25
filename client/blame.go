@@ -234,7 +234,7 @@ func (b *blameRun) finish(ctx context.Context, working *wc.Info, callback func(B
 }
 
 func (b *blameRun) addWorking(ctx context.Context, working *wc.Info) error {
-	next, err := canonicalDiffWorking(working)
+	next, err := canonicalDiffWorking(ctx, working)
 	if err != nil {
 		return err
 	}

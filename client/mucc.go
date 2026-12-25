@@ -560,7 +560,7 @@ func (client *Client) pinnedExternalActions(ctx context.Context, source, destina
 	}
 	defer target.close()
 	var actions []Action
-	err = walkDiff(ctx, diffTree{}, diffTree{resolvedTarget: target}, svn.DepthInfinity, false, func(name string, _, node diffNode) error {
+	err = walkDiff(ctx, diffTree{}, diffTree{resolvedTarget: target}, walkOptions{depth: svn.DepthInfinity, dirsOnly: true}, func(name string, _, node diffNode) error {
 		value := node.properties[props.Externals]
 		if node.kind != svn.NodeDir || len(value) == 0 {
 			return nil

@@ -212,3 +212,42 @@ func TestEmitPropertyDiffRespectsCanceledContext(t *testing.T) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 }
+
+func TestDiffTreeNilGuardsAndBounds(t *testing.T) {
+	t.Parallel()
+	if got := (diffTree{}).rev(); got != svn.InvalidRevnum {
+		t.Fatalf("empty diffTree.rev() = %d, want InvalidRevnum", got)
+	}
+	if _, err := (diffTree{resolvedTarget: &resolvedTarget{}, working: true}).rootKind(t.Context()); !errors.Is(err, svn.ErrWCPathNotFound) {
+		t.Fatalf("missing workingInfo rootKind err = %v, want ErrWCPathNotFound", err)
+	}
+	if _, err := (diffTree{resolvedTarget: &resolvedTarget{}}).rootKind(t.Context()); !errors.Is(err, svn.ErrRAIllegalURL) {
+		t.Fatalf("missing session rootKind err = %v, want ErrRAIllegalURL", err)
+	}
+	// skipFileRead populates decoded URL basenames without requiring a session RPC.
+	node, _, err := (diffTree{resolvedTarget: &resolvedTarget{url: "http://example.com/svn/repo/my%20file.txt"}}).read(t.Context(), ".", svn.NodeFile, true, true, svn.DepthEmpty)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.displayPath != "my file.txt" {
+		t.Fatalf("displayPath = %q, want %q", node.displayPath, "my file.txt")
+	}
+	// Duplicate child names from untrusted servers must be rejected.
+	dups := []svn.Dirent{{Path: "dup.txt", Kind: svn.NodeFile}, {Path: "dup.txt", Kind: svn.NodeFile}}
+	if _, dupErr := prepareDiffEntries(dups, svn.DepthInfinity, false); !errors.Is(dupErr, svn.ErrBadFilename) {
+		t.Fatalf("duplicate Dirent err = %v, want ErrBadFilename", dupErr)
+	}
+	// dirsOnly strips file entries before any per-file RPCs.
+	mixed := []svn.Dirent{{Path: "b.txt", Kind: svn.NodeFile}, {Path: "a-dir", Kind: svn.NodeDir}}
+	dirs, err := prepareDiffEntries(mixed, svn.DepthInfinity, true)
+	if err != nil || len(dirs) != 1 || dirs[0].Path != "a-dir" {
+		t.Fatalf("dirsOnly prepareDiffEntries = (%v, %v), want [a-dir]", dirs, err)
+	}
+	bounded := boundedDiffBuffer{ctx: t.Context(), limit: 8}
+	if _, writeErr := bounded.Write([]byte("12345")); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if _, writeErr := bounded.Write([]byte("6789")); !errors.Is(writeErr, svn.ErrMalformedFile) {
+		t.Fatalf("oversized boundedDiffBuffer err = %v, want ErrMalformedFile", writeErr)
+	}
+}

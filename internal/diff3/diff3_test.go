@@ -41,3 +41,14 @@ func TestMergeWithFavorContextCanceled(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestBoundedExternalDiff3Output(t *testing.T) {
+	t.Parallel()
+	out := boundedOutput{limit: 8}
+	if _, err := out.Write([]byte("12345")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.Write([]byte("6789")); !errors.Is(err, errExternalDiff3TooLarge) {
+		t.Fatalf("expected errExternalDiff3TooLarge, got %v", err)
+	}
+}

@@ -10,6 +10,7 @@ import (
 
 var (
 	errNegativeOutputSize   = errors.New("negative output size")
+	errBlockTooLarge        = errors.New("block size exceeds maximum")
 	errLiteralExceedsBounds = errors.New("literal exceeds block bounds")
 	errTruncatedMatchOffset = errors.New("truncated match offset")
 	errMatchExceedsBounds   = errors.New("match exceeds output bounds")
@@ -18,6 +19,9 @@ var (
 )
 
 const (
+	// maxBlockSize caps the declared uncompressed block size accepted by
+	// DecodeBlock (64 MiB; svndiff2 windows are at most delta.MaxWindowSize = 100 KiB).
+	maxBlockSize        = 64 << 20
 	maxOffset           = 65535
 	hashBits            = 16
 	lz4HashMultiplier   = 2654435761
@@ -39,6 +43,9 @@ func DecodeBlock(source []byte, size int) ([]byte, error) {
 	if size < 0 {
 		return nil, errNegativeOutputSize
 	}
+	if size > maxBlockSize {
+		return nil, errBlockTooLarge
+	}
 	output := make([]byte, 0, size)
 	position := 0
 	for position < len(source) {
@@ -56,7 +63,7 @@ func DecodeBlock(source []byte, size int) ([]byte, error) {
 		if position == len(source) {
 			break
 		}
-		output, err = appendMatch(output, source, &position, token)
+		output, err = appendMatch(output, source, &position, token, size)
 		if err != nil {
 			return nil, err
 		}
@@ -67,8 +74,9 @@ func DecodeBlock(source []byte, size int) ([]byte, error) {
 	return output, nil
 }
 
-// The capacity is the declared block size. Matches may overlap their own output.
-func appendMatch(output, source []byte, position *int, token byte) ([]byte, error) {
+// appendMatch copies an LZ4 back-reference into output. Non-overlapping matches
+// use a single slice append; overlapping matches expand byte-by-byte.
+func appendMatch(output, source []byte, position *int, token byte, size int) ([]byte, error) {
 	if len(source)-*position < 2 {
 		return nil, errTruncatedMatchOffset
 	}
@@ -82,11 +90,14 @@ func appendMatch(output, source []byte, position *int, token byte) ([]byte, erro
 		return nil, err
 	}
 	matchLength += lz4MinMatch
-	if matchLength > cap(output)-len(output) {
+	if matchLength > size-len(output) {
 		return nil, errMatchExceedsBounds
 	}
 	start := len(output) - offset
-	for index := 0; index < matchLength; index++ {
+	if offset >= matchLength {
+		return append(output, output[start:start+matchLength]...), nil
+	}
+	for index := range matchLength {
 		output = append(output, output[start+index])
 	}
 	return output, nil
@@ -116,7 +127,7 @@ func EncodeBlock(source []byte) []byte {
 		hash := int((sequence * lz4HashMultiplier) >> (32 - hashBits))
 		candidate := table[hash]
 		table[hash] = position
-		if candidate < 0 || position-candidate > maxOffset || !equal4(source[candidate:], source[position:]) {
+		if candidate < 0 || position-candidate > maxOffset || binary.LittleEndian.Uint32(source[candidate:]) != sequence {
 			position++
 			continue
 		}
@@ -174,15 +185,11 @@ func appendLastLiterals(output, literals []byte) []byte {
 }
 
 func appendExtendedLength(output []byte, extra int) []byte {
-	for ; extra >= 0; extra -= 255 {
-		if extra < 255 {
+	for ; extra >= 0; extra -= lz4ExtLenMax {
+		if extra < lz4ExtLenMax {
 			return append(output, byte(extra))
 		}
-		output = append(output, 255)
+		output = append(output, lz4ExtLenMax)
 	}
 	return output
-}
-
-func equal4(first, second []byte) bool {
-	return binary.LittleEndian.Uint32(first) == binary.LittleEndian.Uint32(second)
 }

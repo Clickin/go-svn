@@ -88,6 +88,8 @@ func TestDecodeRejectsMalformedBlocks(t *testing.T) {
 		{"truncated match length", []byte{0x1f, 'a', 1, 0}, 20},
 		{"output overflow", []byte{0x10, 'a', 1, 0}, 4},
 		{"wrong output size", []byte{0x10, 'a'}, 2},
+		{"negative output size", []byte{0x00}, -1},
+		{"excessive output size", []byte{0x00}, maxBlockSize + 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

@@ -274,7 +274,7 @@ func (h *workingHarvest) visit(ctx context.Context, st *wc.Status) error {
 	if separate {
 		h.addNode(info, name)
 	}
-	if err = h.addContent(st, info, name); err != nil {
+	if err = h.addContent(ctx, st, info, name); err != nil {
 		return err
 	}
 	h.addProperties(info, name)
@@ -315,11 +315,11 @@ func (h *workingHarvest) addNode(info *wc.Info, name string) {
 	}
 }
 
-func (h *workingHarvest) addContent(st *wc.Status, info *wc.Info, name string) error {
+func (h *workingHarvest) addContent(ctx context.Context, st *wc.Status, info *wc.Info, name string) error {
 	if info.Kind != svn.NodeFile || info.Revision.IsValid() && st.TextStatus != wc.StatusModified {
 		return nil
 	}
-	data, err := canonicalDiffWorking(info)
+	data, err := canonicalDiffWorking(ctx, info)
 	if err != nil {
 		return err
 	}

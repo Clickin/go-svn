@@ -1,6 +1,7 @@
 package diff3
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,27 @@ import (
 
 	"github.com/otuschhoff/go-svn/svn"
 )
+
+const (
+	// maxExternalDiff3Bytes caps merged output from an external --diff3-cmd
+	// subprocess, matching the 256 MiB working-copy 3-way merge file bound.
+	maxExternalDiff3Bytes = 256 << 20
+)
+
+var errExternalDiff3TooLarge = errors.New("external diff3 output exceeds maximum size")
+
+type boundedOutput struct {
+	limit int
+	buf   bytes.Buffer
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if len(p) > b.limit-b.buf.Len() {
+		return 0, errExternalDiff3TooLarge
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
 
 // External follows svn_io_run_diff3_3: exit 1 is a merge with conflicts.
 func External(ctx context.Context, tool string, mine, base, theirs []byte, mineLabel, baseLabel, theirsLabel string) (Result, error) {
@@ -26,9 +48,15 @@ func External(ctx context.Context, tool string, mine, base, theirs []byte, mineL
 		}
 		args = append(args, path)
 	}
-	out, err := exec.CommandContext(ctx, tool, args...).Output() //nolint:gosec // the caller selects the diff3 executable; labels and filenames are separate arguments
+	stdout := boundedOutput{limit: maxExternalDiff3Bytes}
+	cmd := exec.CommandContext(ctx, tool, args...) //nolint:gosec // the caller selects the diff3 executable; labels and filenames are separate arguments
+	cmd.Stdout = &stdout
+	err = cmd.Run()
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
+	}
+	if errors.Is(err, errExternalDiff3TooLarge) {
+		return Result{}, svn.Wrap(svn.ErrExternalProgram, fmt.Sprintf("%s: output exceeds %d bytes", tool, maxExternalDiff3Bytes), err)
 	}
 	if err != nil {
 		var exit *exec.ExitError
@@ -36,5 +64,5 @@ func External(ctx context.Context, tool string, mine, base, theirs []byte, mineL
 			return Result{}, svn.Wrap(svn.ErrExternalProgram, tool+": "+err.Error(), err)
 		}
 	}
-	return Result{Contents: out, Conflicted: err != nil}, nil
+	return Result{Contents: stdout.buf.Bytes(), Conflicted: err != nil}, nil
 }

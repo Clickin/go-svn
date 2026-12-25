@@ -197,7 +197,11 @@ func walkWorkingDiff(ctx context.Context, a, b *resolvedTarget, aw, bw bool, out
 	if aw && bw {
 		labels.labels("file://"+filepath.ToSlash(a.workingInfo.Path), "file://"+filepath.ToSlash(b.workingInfo.Path))
 	}
-	return walkDiff(ctx, l, r, o.Depth, !o.PropertiesOnly || summary != nil, func(name string, old, next diffNode) error {
+	return walkDiff(ctx, l, r, walkOptions{
+		depth:     o.Depth,
+		text:      !o.PropertiesOnly || summary != nil,
+		summarize: summary != nil,
+	}, func(name string, old, next diffNode) error {
 		if aw && bw {
 			display := name
 			if a.workingInfo.Kind == svn.NodeFile {
@@ -222,7 +226,7 @@ func resolveWorkingCopySource(ctx context.Context, l diffTree, a, b *resolvedTar
 	if !inside || !filepath.IsLocal(filepath.FromSlash(rel)) {
 		return old, nil
 	}
-	source, _, err := l.read(ctx, rel, next.kind, !o.PropertiesOnly, svn.DepthEmpty)
+	source, _, err := l.read(ctx, rel, next.kind, !o.PropertiesOnly, false, svn.DepthEmpty)
 	if err == nil {
 		source.displayPath, source.repositoryPath = next.displayPath, next.repositoryPath
 		return source, nil
@@ -237,7 +241,10 @@ func isWorkingDiff(t *resolvedTarget, v DiffTarget) bool {
 	return t.workingInfo != nil && (v.Revision.Kind == svn.RevisionUnspecified || v.Revision.Kind == svn.RevisionWorking)
 }
 
-func canonicalDiffWorking(info *wc.Info) ([]byte, error) {
+func canonicalDiffWorking(ctx context.Context, info *wc.Info) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(info.WorkingProperties[props.Special]) != 0 {
 		target, err := os.Readlink(info.Path)
 		if err != nil {
@@ -245,23 +252,45 @@ func canonicalDiffWorking(info *wc.Info) ([]byte, error) {
 		}
 		return props.EncodeSpecial(target), nil
 	}
+	// Reject FIFOs, sockets, and device nodes via Lstat before os.Open can block
+	// in the kernel ignoring context cancellation.
+	lstat, err := os.Lstat(info.Path)
+	if err != nil {
+		return nil, fmt.Errorf("lstat working file %s: %w", info.Path, err)
+	}
+	if lstat.Mode()&os.ModeSymlink == 0 && !lstat.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("'%s' is not a regular file", info.Path))
+	}
 	contents, err := os.Open(info.Path)
 	if err != nil {
 		return nil, fmt.Errorf("open working file %s: %w", info.Path, err)
 	}
 	defer func() { _ = contents.Close() }()
+	st, err := contents.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat working file %s: %w", info.Path, err)
+	}
+	if !st.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("'%s' is not a regular file", info.Path))
+	}
+	if st.Size() > maxDiffFileBytes {
+		return nil, svn.NewError(svn.ErrMalformedFile, "diff working file exceeds maximum size")
+	}
 	keywords := props.ParseKeywords(string(info.WorkingProperties[props.Keywords]), props.KeywordContext{
 		Author: info.ChangedAuthor, Basename: filepath.Base(info.Path), Date: info.ChangedDate, Path: info.RepositoryPath,
 		Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL,
 	})
-	var canonical bytes.Buffer
-	if st, statErr := contents.Stat(); statErr == nil && st.Size() > 0 {
-		canonical.Grow(int(min(st.Size(), maxDiffPrealloc)))
+	canonical := boundedDiffBuffer{ctx: ctx, limit: maxDiffFileBytes}
+	if st.Size() > 0 {
+		canonical.buf.Grow(int(min(st.Size(), maxDiffPrealloc)))
 	}
-	if err := props.DetranslateFile(contents, &canonical, string(info.WorkingProperties[props.EOLStyle]), keywords, true); err != nil {
+	if err := props.DetranslateFile(io.LimitReader(contents, maxDiffFileBytes+1), &canonical, string(info.WorkingProperties[props.EOLStyle]), keywords, true); err != nil {
+		if _, ok := errors.AsType[*svn.Error](err); ok || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("detranslate %s: %w", info.Path, err)
 	}
-	return canonical.Bytes(), nil
+	return canonical.buf.Bytes(), nil
 }
 
 type nodeDiff struct {

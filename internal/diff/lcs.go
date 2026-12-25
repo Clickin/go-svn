@@ -74,7 +74,13 @@ func midpoint(ctx context.Context, a, b []token, scratch *[]snake) (point, error
 
 // diffCancelCheckMask amortizes ctx.Err() checks during token normalization
 // (checked once every 4096 lines).
-const diffCancelCheckMask = 4095
+const (
+	diffCancelCheckMask        = 4095
+	seenInOld             byte = 1 << 0
+	seenInNew             byte = 1 << 1
+	seenInBoth                 = seenInOld | seenInNew
+	suffixAlignmentWindow      = 50
+)
 
 func alignedTokens(ctx context.Context, old, next []string, o Options) (int, int, []token, []token, error) {
 	// libsvn_diff/diff_file.c:367-457,578-622 compares raw bytes, leaving
@@ -87,14 +93,13 @@ func alignedTokens(ctx context.Context, old, next []string, o Options) (int, int
 	for suffix < size-prefix && old[len(old)-1-suffix] == next[len(next)-1-suffix] {
 		suffix++
 	}
-	const suffixAlignmentWindow = 50
 	suffix = max(0, suffix-suffixAlignmentWindow)
 	seen := make(map[string]byte, max(len(old), len(next))-suffix-prefix)
-	a, err := collectTokens(ctx, old, prefix, suffix, o, seen, 1)
+	a, err := collectTokens(ctx, old, prefix, suffix, o, seen, seenInOld)
 	if err != nil {
 		return 0, 0, nil, nil, err
 	}
-	b, err := collectTokens(ctx, next, prefix, suffix, o, seen, 2)
+	b, err := collectTokens(ctx, next, prefix, suffix, o, seen, seenInNew)
 	if err != nil {
 		return 0, 0, nil, nil, err
 	}
@@ -120,7 +125,7 @@ func collectTokens(ctx context.Context, lines []string, prefix, suffix int, o Op
 func filterCommonTokens(tokens []token, seen map[string]byte) []token {
 	out := tokens[:0]
 	for _, v := range tokens {
-		if seen[v.key] == 3 {
+		if seen[v.key] == seenInBoth {
 			out = append(out, v)
 		}
 	}
@@ -134,6 +139,9 @@ func traceMatches(ctx context.Context, a, b []token, gap func(int, int), match f
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// Only trim matching heads, never tails: lcs.c's forward tie rule
+		// prefers earlier matches in b (e.g. a=[X,Y], b=[Z,Y,W,Y] pairs Y
+		// with b[1], whereas trimming tails would pair it with b[3]).
 		for len(a) > 0 && len(b) > 0 && a[0].key == b[0].key {
 			gap(a[0].line, b[0].line)
 			match()
