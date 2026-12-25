@@ -10,6 +10,14 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	svnTunnelSchemePrefix   = "svn+"
+	svnTunnelWildcardScheme = "svn+*"
+	fileScheme              = "file"
+	urlSchemeSep            = "://"
+	redactedPasswordMask    = ":xxxxx@"
+)
+
 // Factory opens a session for a parsed URL and may return a corrected URL.
 type Factory func(context.Context, *url.URL, *Callbacks) (Session, string, error)
 
@@ -36,15 +44,42 @@ func Register(scheme string, factory Factory) {
 	registry.factories[scheme] = factory
 }
 
+// redactRawURL masks any ":password@" userinfo in a raw URL string so
+// credentials are never leaked in diagnostics even when url.Parse fails.
+func redactRawURL(raw string) string {
+	scheme, rest, hasScheme := strings.Cut(raw, urlSchemeSep)
+	if !hasScheme {
+		return raw
+	}
+	authority, tail, hasSlash := strings.Cut(rest, "/")
+	at := strings.LastIndexByte(authority, '@')
+	if at < 0 {
+		return raw
+	}
+	userinfo, host := authority[:at], authority[at+1:]
+	user, _, hasPass := strings.Cut(userinfo, ":")
+	if !hasPass {
+		return raw
+	}
+	redacted := scheme + urlSchemeSep + user + redactedPasswordMask + host
+	if hasSlash {
+		redacted += "/" + tail
+	}
+	return redacted
+}
+
 // Open selects a registered factory for rawURL and returns its session and
 // any corrected URL. The caller must close the session when finished.
 func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, string, error) {
+	if ctx == nil {
+		return nil, "", svn.ErrIncorrectParams
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme == "" {
-		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", rawURL))
+		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", redactRawURL(rawURL)))
 	}
 	displayURL := rawURL
 	if parsed.User != nil {
@@ -53,8 +88,8 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
 	registry.RLock()
 	factory := registry.factories[parsed.Scheme]
-	if factory == nil && strings.HasPrefix(parsed.Scheme, "svn+") {
-		factory = registry.factories["svn+*"]
+	if factory == nil && strings.HasPrefix(parsed.Scheme, svnTunnelSchemePrefix) {
+		factory = registry.factories[svnTunnelWildcardScheme]
 	}
 	registry.RUnlock()
 	if factory == nil {
@@ -62,7 +97,7 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	}
 	// A bare file session is also used for replay: no authentication baton
 	// means the caller supplies svn:author, not the local account or cache.
-	if callbacks != nil || parsed.Scheme != "file" {
+	if callbacks != nil || parsed.Scheme != fileScheme {
 		var local Callbacks
 		if callbacks != nil {
 			local = *callbacks

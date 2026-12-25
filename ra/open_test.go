@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/auth"
@@ -104,5 +105,15 @@ func TestOpenRejectsInvalidAndUnsupportedURLs(t *testing.T) {
 	cancel()
 	if _, _, err := Open(ctx, "unknown://example.com", nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled error = %v", err)
+	}
+	// Nil context must return ErrIncorrectParams without panicking.
+	if _, _, err := Open(nil, "unknown://example.com", nil); !errors.Is(err, svn.ErrIncorrectParams) { //nolint:staticcheck // intentionally testing nil context guard
+		t.Fatalf("nil ctx error = %v, want ErrIncorrectParams", err)
+	}
+	// Malformed URLs with embedded passwords (including '@') must never leak secrets.
+	const secret = "s3cr@t-pass"
+	_, _, err := Open(t.Context(), "https://alice:"+secret+"@example.com/repo%ZZ", nil)
+	if !errors.Is(err, svn.ErrRAIllegalURL) || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "t-pass") {
+		t.Fatalf("malformed URL leaked password or unexpected error: %v", err)
 	}
 }
