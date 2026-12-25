@@ -91,6 +91,9 @@ func (repository *Repository) AddRevision(revision Revision) svn.Revnum {
 
 // Open creates a session rooted at rawURL within the repository.
 func (repository *Repository) Open(rawURL string) (ra.Session, error) {
+	if repository == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	base, ok := relativeURL(repository.rootURL, rawURL)
 	if !ok {
 		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
@@ -120,7 +123,10 @@ func (session *Session) basePath() string {
 }
 
 // Reparent moves the session base to another URL in the same repository.
-func (session *Session) Reparent(_ context.Context, rawURL string) error {
+func (session *Session) Reparent(ctx context.Context, rawURL string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	base, ok := relativeURL(session.repository.rootURL, rawURL)
 	if !ok {
 		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("%q", rawURL))
@@ -150,7 +156,10 @@ func (session *Session) LatestRevision(context.Context) (svn.Revnum, error) {
 }
 
 // DatedRevision returns the youngest revision at or before date, defaulting to zero.
-func (session *Session) DatedRevision(_ context.Context, date time.Time) (svn.Revnum, error) {
+func (session *Session) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	session.repository.mu.RLock()
 	defer session.repository.mu.RUnlock()
 	revs := session.repository.revisions
@@ -186,7 +195,10 @@ func (session *Session) RevProp(ctx context.Context, revision svn.Revnum, name s
 }
 
 // ChangeRevProp sets or deletes a revision property, checking oldValue unless dontCare is set.
-func (session *Session) ChangeRevProp(_ context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
+func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	session.repository.mu.Lock()
 	defer session.repository.mu.Unlock()
 	if !revision.IsValid() || int64(revision) >= int64(len(session.repository.revisions)) || name == "" {

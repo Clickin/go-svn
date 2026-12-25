@@ -45,8 +45,9 @@ type commitFile struct {
 }
 
 type commitWindows struct {
-	file   *commitFile
-	closed bool
+	file    *commitFile
+	scratch []byte
+	closed  bool
 }
 
 func (session *Session) newCommitEditor(props svn.Props, lockTokens map[string]string, keepLocks bool, callback func(*ra.CommitInfo) error) (delta.Editor, error) {
@@ -75,23 +76,25 @@ func (editor *commitEditor) OpenRoot(_ context.Context, revision svn.Revnum) (de
 	return &commitDir{editor: editor, node: root}, nil
 }
 
-func (editor *commitEditor) CloseEdit(context.Context) error {
+func (editor *commitEditor) CloseEdit(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if editor.done {
 		return svn.NewError(svn.ErrIncorrectParams, "commit editor complete")
 	}
 	editor.done = true
 	repository := editor.session.repository
 	changed := changedPathSet(editor.changes)
+	deletedDirs := deletedDirPaths(editor.changes)
 	repository.mu.Lock()
 	if svn.Revnum(len(repository.revisions)-1) != editor.baseYoungest {
 		repository.mu.Unlock()
 		return svn.NewError(svn.ErrFSOutOfDate, "repository changed during commit")
 	}
-	for changedPath := range changed {
-		if lock := repository.locks[changedPath]; lock != nil && editor.lockTokens[changedPath] != lock.Token {
-			repository.mu.Unlock()
-			return svn.NewError(svn.ErrFSBadLockToken, changedPath)
-		}
+	if err := editor.checkCommitLocksLocked(repository.locks, changed, deletedDirs); err != nil {
+		repository.mu.Unlock()
+		return err
 	}
 	now := time.Now().UTC()
 	revProps := editor.props.Clone()
@@ -103,9 +106,9 @@ func (editor *commitEditor) CloseEdit(context.Context) error {
 	stampMetadata(editor.root, revision, now, string(revProps[props.Author]))
 	repository.revisions = append(repository.revisions, Revision{Root: editor.root, Props: revProps, Time: now, Changes: slices.Clone(editor.changes)})
 	if !editor.keepLocks {
-		for changedPath := range changed {
-			if editor.lockTokens[changedPath] != "" {
-				delete(repository.locks, changedPath)
+		for lockPath := range repository.locks {
+			if _, ok := changed[lockPath]; (ok || underAnyDir(lockPath, deletedDirs)) && editor.lockTokens[lockPath] != "" {
+				delete(repository.locks, lockPath)
 			}
 		}
 	}
@@ -114,6 +117,41 @@ func (editor *commitEditor) CloseEdit(context.Context) error {
 		return editor.callback(&ra.CommitInfo{Revision: revision, Date: now, Author: string(revProps[props.Author]), ReposRoot: repository.rootURL})
 	}
 	return nil
+}
+
+func (editor *commitEditor) checkCommitLocksLocked(locks map[string]*svn.Lock, changed map[string]struct{}, deletedDirs []string) error {
+	for lockPath, lock := range locks {
+		if lock == nil {
+			continue
+		}
+		_, direct := changed[lockPath]
+		if !direct && !underAnyDir(lockPath, deletedDirs) {
+			continue
+		}
+		if editor.lockTokens[lockPath] != lock.Token {
+			return svn.NewError(svn.ErrFSBadLockToken, lockPath)
+		}
+	}
+	return nil
+}
+
+func deletedDirPaths(changes []svn.ChangedPath) []string {
+	var dirs []string
+	for _, c := range changes {
+		if c.Action == svn.LogDeleted && c.NodeKind == svn.NodeDir {
+			dirs = append(dirs, c.Path)
+		}
+	}
+	return dirs
+}
+
+func underAnyDir(lockPath string, dirs []string) bool {
+	for _, dir := range dirs {
+		if _, ok := svnpath.FspathIsChild(dir, lockPath); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (editor *commitEditor) AbortEdit(context.Context) error { editor.done = true; return nil }
@@ -248,13 +286,15 @@ func (file *commitFile) ChangeProp(_ context.Context, name string, value []byte)
 }
 
 func (file *commitFile) Close(_ context.Context, checksum *svn.Checksum) error {
+	candidate := file.node.Content
 	if file.delta {
-		file.node.Content = bytes.Clone(file.target.Bytes())
+		candidate = file.target.Bytes()
 	}
-	if checksum != nil && !svn.Sum(checksum.Kind, file.node.Content).Equal(*checksum) {
+	if checksum != nil && !svn.Sum(checksum.Kind, candidate).Equal(*checksum) {
 		return svn.NewError(svn.ErrChecksumMismatch, "result checksum")
 	}
 	if file.delta {
+		file.node.Content = bytes.Clone(candidate)
 		file.editor.touch(file.node)
 		file.editor.change(file.path, svn.LogModified, svn.NodeFile, nil)
 	}
@@ -277,10 +317,11 @@ func (windows *commitWindows) Window(window *delta.Window) error {
 		return svn.NewError(svn.ErrSvndiffInvalidOps, "source view")
 	}
 	start := int(window.SourceOffset)
-	content, err := delta.ApplyWindow(windows.file.base[start:start+window.SourceLength], *window)
+	content, err := delta.ApplyWindowInto(windows.scratch[:0], windows.file.base[start:start+window.SourceLength], *window)
 	if err != nil {
 		return err
 	}
+	windows.scratch = content
 	windows.file.target.Write(content) // bytes.Buffer.Write always returns a nil error.
 	return nil
 }
@@ -358,7 +399,10 @@ func changedPathSet(changes []svn.ChangedPath) map[string]struct{} {
 func changeNodeProp(node *Node, name string, value []byte) {
 	if value == nil {
 		delete(node.Props, name)
-	} else {
-		node.Props[name] = bytes.Clone(value)
+		return
 	}
+	if node.Props == nil {
+		node.Props = make(svn.Props)
+	}
+	node.Props[name] = bytes.Clone(value)
 }

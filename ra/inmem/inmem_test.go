@@ -315,3 +315,107 @@ func TestCommitConsumesLock(t *testing.T) {
 		t.Fatalf("locks=%v error=%v", locks, err)
 	}
 }
+
+func TestInmemHardeningAndDescendantLockEnforcement(t *testing.T) {
+	ctx := t.Context()
+
+	// Nil repository Open must not panic.
+	var nilRepo *inmem.Repository
+	if _, err := nilRepo.Open("memory://nil"); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Repository.Open = %v, want ErrIncorrectParams", err)
+	}
+
+	// Node with nil Props map must accept ChangeProp without panicking.
+	repository := inmem.NewRepository("memory://hardening", "uuid")
+	repository.AddRevision(inmem.Revision{Root: inmem.Directory(map[string]*inmem.Node{
+		"dir": inmem.Directory(map[string]*inmem.Node{
+			"child": {Kind: svn.NodeFile, Content: []byte("orig")},
+		}),
+	})})
+	session, err := repository.Open("memory://hardening")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, session)
+
+	// Canceled ctx checks.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err = session.Reparent(canceled, "memory://hardening/dir"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Reparent(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err = session.DatedRevision(canceled, time.Now()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DatedRevision(canceled) = %v, want context.Canceled", err)
+	}
+	if err = session.ChangeRevProp(canceled, 1, "k", []byte("v"), nil, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ChangeRevProp(canceled) = %v, want context.Canceled", err)
+	}
+
+	// Lock dir/child, then verify deleting dir without the child lock token fails.
+	var lock *svn.Lock
+	if err = session.Lock(ctx, map[string]svn.Revnum{"dir/child": 1}, "", false, func(_ string, l *svn.Lock, cbErr error) error {
+		lock = l
+		return cbErr
+	}); err != nil {
+		t.Fatal(err)
+	}
+	edNoToken, err := session.GetCommitEditor(ctx, svn.Props{}, nil, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rNoToken, err := edNoToken.OpenRoot(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = rNoToken.DeleteEntry(ctx, "dir", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err = edNoToken.CloseEdit(ctx); !errors.Is(err, svn.ErrFSBadLockToken) {
+		t.Fatalf("deleting dir with locked descendant without token = %v, want ErrFSBadLockToken", err)
+	}
+
+	// Setting a prop on a nil-Props node and deleting dir with the lock token succeeds and unlocks dir/child.
+	ed, err := session.GetCommitEditor(ctx, svn.Props{}, map[string]string{"dir/child": lock.Token}, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := ed.OpenRoot(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirEd, err := root.OpenDirectory(ctx, "dir", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileEd, err := dirEd.OpenFile(ctx, "dir/child", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = fileEd.ChangeProp(ctx, "k", []byte("v")); err != nil {
+		t.Fatalf("ChangeProp on nil-Props node: %v", err)
+	}
+	// Wrong result checksum must fail without mutating file content.
+	badSum := svn.Sum(svn.ChecksumMD5, []byte("wrong"))
+	if err = fileEd.Close(ctx, &badSum); !errors.Is(err, svn.ErrChecksumMismatch) {
+		t.Fatalf("fileEd.Close(bad checksum) = %v, want ErrChecksumMismatch", err)
+	}
+	if err = dirEd.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.DeleteEntry(ctx, "dir", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = ed.CloseEdit(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CloseEdit(canceled) = %v, want context.Canceled", err)
+	}
+	if err = ed.CloseEdit(ctx); err != nil {
+		t.Fatalf("CloseEdit with descendant lock token: %v", err)
+	}
+	locks, err := session.GetLocks(ctx, "", svn.DepthInfinity)
+	if err != nil || len(locks) != 0 {
+		t.Fatalf("expected descendant lock released on dir delete, got %v (err=%v)", locks, err)
+	}
+}
