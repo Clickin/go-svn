@@ -3,12 +3,22 @@ package mergeinfo
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
+)
+
+const (
+	decimalBase            = 10
+	revnumBitSize          = 64
+	estimatedBytesPerRange = 8
+	nonInheritableSlot     = 0
+	inheritableSlot        = 1
+	maxPreallocRevs        = 1 << 20
 )
 
 // Inheritance selects where a mergeinfo lookup may take its value from.
@@ -105,9 +115,9 @@ func findInheritanceConflict(ranges Rangelist) (Range, Range, bool) {
 	maxByInh := [2]int{-1, -1}
 	for _, idx := range order {
 		cur := ranges[idx]
-		slot := 0
+		slot := nonInheritableSlot
 		if cur.Inheritable {
-			slot = 1
+			slot = inheritableSlot
 		}
 		if other := maxByInh[1-slot]; other >= 0 && ranges[other].End > cur.Start {
 			return ranges[min(idx, other)], ranges[max(idx, other)], true
@@ -143,59 +153,63 @@ func parseRange(field string) (Range, error) {
 // String encodes info as an svn:mergeinfo property value, sorted by path. Paths without
 // ranges are omitted.
 func String(info Mergeinfo) string {
-	paths := make([]string, 0, len(info))
-	for path := range info {
-		paths = append(paths, path)
+	if len(info) == 0 {
+		return ""
 	}
-	slices.Sort(paths)
-	var result strings.Builder
-	for _, path := range paths {
+	var buf []byte
+	for _, path := range slices.Sorted(maps.Keys(info)) {
 		ranges := normalizedView(info[path])
 		if len(ranges) == 0 {
 			continue
 		}
-		if result.Len() > 0 {
-			result.WriteByte('\n')
+		if len(buf) > 0 {
+			buf = append(buf, '\n')
 		}
-		result.WriteString(path)
-		result.WriteByte(':')
-		result.WriteString(ranges.String())
+		buf = append(buf, path...)
+		buf = append(buf, ':')
+		buf = appendRangelist(buf, ranges)
 	}
-	return result.String()
+	return string(buf)
 }
 
 func (ranges Rangelist) String() string {
 	if len(ranges) == 0 {
 		return ""
 	}
-	buf := make([]byte, 0, len(ranges)*8)
+	buf := make([]byte, 0, len(ranges)*estimatedBytesPerRange)
+	return string(appendRangelist(buf, ranges))
+}
+
+func appendRangelist(buf []byte, ranges Rangelist) []byte {
+	first := true
 	for _, item := range ranges {
 		if item.Start == item.End {
 			continue
 		}
-		if len(buf) > 0 {
+		if !first {
 			buf = append(buf, ',')
 		}
+		first = false
 		switch {
 		case item.Start == item.End-1:
-			buf = strconv.AppendInt(buf, int64(item.End), 10)
+			buf = strconv.AppendInt(buf, int64(item.End), decimalBase)
 		case item.Start-1 == item.End:
 			buf = append(buf, '-')
-			buf = strconv.AppendInt(buf, int64(item.Start), 10)
+			buf = strconv.AppendInt(buf, int64(item.Start), decimalBase)
 		case item.Start < item.End:
-			buf = strconv.AppendInt(buf, int64(item.Start+1), 10)
+			buf = strconv.AppendInt(buf, int64(item.Start+1), decimalBase)
 			buf = append(buf, '-')
-			buf = strconv.AppendInt(buf, int64(item.End), 10)
+			buf = strconv.AppendInt(buf, int64(item.End), decimalBase)
 		default:
-			buf = strconv.AppendInt(buf, int64(item.Start), 10)
+			buf = strconv.AppendInt(buf, int64(item.Start), decimalBase)
 			buf = append(buf, '-')
-			buf = strconv.AppendInt(buf, int64(item.End+1), 10)
+			buf = strconv.AppendInt(buf, int64(item.End+1), decimalBase)
 		}
 		if !item.Inheritable {
 			buf = append(buf, '*')
 		}
 	}
-	return string(buf)
+	return buf
 }
 
 func isNormalized(ranges Rangelist) bool {
@@ -274,6 +288,12 @@ func normalizedView(ranges Rangelist) Rangelist {
 
 // MergeRangelists returns the union. A range is inheritable if either input says so.
 func MergeRangelists(first, second Rangelist) Rangelist {
+	if len(first) == 0 {
+		return Normalize(second)
+	}
+	if len(second) == 0 {
+		return Normalize(first)
+	}
 	return combineNormalized(normalizedView(first), normalizedView(second), func(pa, ia, pb, ib bool) (bool, bool) {
 		return pa || pb, ia || ib
 	})
@@ -282,6 +302,9 @@ func MergeRangelists(first, second Rangelist) Rangelist {
 // IntersectRangelists returns the revisions in both lists. With considerInheritance, only
 // those with equal inheritability.
 func IntersectRangelists(first, second Rangelist, considerInheritance bool) Rangelist {
+	if len(first) == 0 || len(second) == 0 {
+		return nil
+	}
 	return combineNormalized(normalizedView(first), normalizedView(second), func(pa, ia, pb, ib bool) (bool, bool) {
 		if considerInheritance && ia != ib {
 			return false, false
@@ -298,6 +321,12 @@ func DiffRangelists(from, to Rangelist, considerInheritance bool) (Rangelist, Ra
 // RemoveRangelist returns whiteboard without the revisions in eraser. With
 // considerInheritance, ranges of different inheritability do not erase each other.
 func RemoveRangelist(eraser, whiteboard Rangelist, considerInheritance bool) Rangelist {
+	if len(whiteboard) == 0 {
+		return nil
+	}
+	if len(eraser) == 0 {
+		return Normalize(whiteboard)
+	}
 	return combineNormalized(normalizedView(whiteboard), normalizedView(eraser), func(white, whiteInherited, erase, eraseInherited bool) (bool, bool) {
 		if considerInheritance && whiteInherited != eraseInherited {
 			erase = false
@@ -329,10 +358,23 @@ func Inheritable(ranges Rangelist) Rangelist {
 	return result
 }
 
-// ToRevs lists every revision covered by ranges in ascending order.
+// ToRevs lists every revision covered by ranges in ascending order. Callers
+// should only invoke ToRevs on bounded rangelists.
 func ToRevs(ranges Rangelist) []svn.Revnum {
-	var revisions []svn.Revnum
-	for _, item := range normalizedView(ranges) {
+	norm := normalizedView(ranges)
+	var total int64
+	for _, item := range norm {
+		if item.Start < item.End {
+			span := int64(item.End - item.Start)
+			if total > maxPreallocRevs-span {
+				total = maxPreallocRevs
+				break
+			}
+			total += span
+		}
+	}
+	revisions := make([]svn.Revnum, 0, total)
+	for _, item := range norm {
 		if item.Start >= item.End {
 			continue
 		}
@@ -349,17 +391,55 @@ func ToRevs(ranges Rangelist) []svn.Revnum {
 
 // Merge returns the union of first and second for every path.
 func Merge(first, second Mergeinfo) Mergeinfo {
-	return combineMergeinfo(first, second, MergeRangelists)
+	result := make(Mergeinfo, max(len(first), len(second)))
+	for key, r := range first {
+		if ranges := MergeRangelists(r, second[key]); len(ranges) > 0 {
+			result[key] = ranges
+		}
+	}
+	for key, r := range second {
+		if _, seen := first[key]; seen {
+			continue
+		}
+		if ranges := Normalize(r); len(ranges) > 0 {
+			result[key] = ranges
+		}
+	}
+	return result
 }
 
 // Intersect applies IntersectRangelists to every path and drops empty results.
 func Intersect(first, second Mergeinfo, considerInheritance bool) Mergeinfo {
-	return combineMergeinfo(first, second, func(a, b Rangelist) Rangelist { return IntersectRangelists(a, b, considerInheritance) })
+	if len(first) == 0 || len(second) == 0 {
+		return make(Mergeinfo)
+	}
+	// Iterate the smaller map so disjoint paths are skipped without allocating a key union.
+	iter, other := first, second
+	if len(second) < len(first) {
+		iter, other = second, first
+	}
+	result := make(Mergeinfo)
+	for key, r := range iter {
+		otherRanges, ok := other[key]
+		if !ok {
+			continue
+		}
+		if ranges := IntersectRangelists(r, otherRanges, considerInheritance); len(ranges) > 0 {
+			result[key] = ranges
+		}
+	}
+	return result
 }
 
 // Remove applies RemoveRangelist to every path and drops empty results.
 func Remove(eraser, whiteboard Mergeinfo, considerInheritance bool) Mergeinfo {
-	return combineMergeinfo(whiteboard, eraser, func(a, b Rangelist) Rangelist { return RemoveRangelist(b, a, considerInheritance) })
+	result := make(Mergeinfo)
+	for key, wb := range whiteboard {
+		if ranges := RemoveRangelist(eraser[key], wb, considerInheritance); len(ranges) > 0 {
+			result[key] = ranges
+		}
+	}
+	return result
 }
 
 // CombineForked applies both sides' range changes to a common property value.
@@ -418,23 +498,6 @@ func MergeCatalogs(first, second Catalog) Catalog {
 	return result
 }
 
-func combineMergeinfo(first, second Mergeinfo, operation func(Rangelist, Rangelist) Rangelist) Mergeinfo {
-	result := make(Mergeinfo)
-	keys := make(map[string]struct{}, len(first)+len(second))
-	for key := range first {
-		keys[key] = struct{}{}
-	}
-	for key := range second {
-		keys[key] = struct{}{}
-	}
-	for key := range keys {
-		if ranges := operation(first[key], second[key]); len(ranges) > 0 {
-			result[key] = ranges
-		}
-	}
-	return result
-}
-
 // combineNormalized sweeps two already-normalized (sorted, disjoint) rangelists
 // with two monotonic cursors so each boundary interval evaluates in O(1)
 // amortized time without re-normalizing inputs inside the loop.
@@ -450,12 +513,7 @@ func combineNormalized(first, second Rangelist, predicate func(bool, bool, bool,
 		boundaries = append(boundaries, item.Start, item.End)
 	}
 	slices.Sort(boundaries)
-	unique := boundaries[:0]
-	for _, value := range boundaries {
-		if len(unique) == 0 || unique[len(unique)-1] != value {
-			unique = append(unique, value)
-		}
-	}
+	unique := slices.Compact(boundaries)
 	var result Rangelist
 	idxA, idxB := 0, 0
 	for index := 0; index+1 < len(unique); index++ {
@@ -486,7 +544,7 @@ func advanceCover(norm Rangelist, idx *int, start, end svn.Revnum) (bool, bool) 
 }
 
 func parseRevision(value string) (svn.Revnum, error) {
-	number, err := strconv.ParseInt(value, 10, 64)
+	number, err := strconv.ParseInt(value, decimalBase, revnumBitSize)
 	if err != nil || number <= 0 {
 		return 0, svn.Wrap(svn.ErrMergeinfoParseError, fmt.Sprintf("Could not parse mergeinfo string '%s'", value), svn.NewError(svn.ErrRevnumParseFailure, fmt.Sprintf("Invalid revision number found parsing '%s'", value)))
 	}
@@ -507,7 +565,7 @@ func cloneCatalog(catalog Catalog) Catalog {
 	for path, info := range catalog {
 		copied := make(Mergeinfo, len(info))
 		for source, ranges := range info {
-			copied[source] = append(Rangelist(nil), ranges...)
+			copied[source] = slices.Clone(ranges)
 		}
 		result[path] = copied
 	}

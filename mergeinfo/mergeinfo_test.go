@@ -203,6 +203,64 @@ func TestLargeCherryPickRangelistScaling(t *testing.T) {
 	}
 }
 
+func TestEmptySideFastPathsAndIsolation(t *testing.T) {
+	t.Parallel()
+	unnorm := Rangelist{{Start: 4, End: 6, Inheritable: true}, {Start: 1, End: 3, Inheritable: true}}
+	merged := MergeRangelists(nil, unnorm)
+	if merged.String() != "2-3,5-6" {
+		t.Fatalf("MergeRangelists(nil, unnorm) = %q", merged.String())
+	}
+	merged[0].End = 99
+	if unnorm[1].End != 3 {
+		t.Fatal("MergeRangelists aliased input slice")
+	}
+	if got := MergeRangelists(unnorm, nil); got.String() != "2-3,5-6" {
+		t.Fatalf("MergeRangelists(unnorm, nil) = %q", got.String())
+	}
+	if got := IntersectRangelists(nil, unnorm, true); len(got) != 0 {
+		t.Fatalf("IntersectRangelists(nil, unnorm) = %v, want empty", got)
+	}
+	if got := IntersectRangelists(unnorm, nil, false); len(got) != 0 {
+		t.Fatalf("IntersectRangelists(unnorm, nil) = %v, want empty", got)
+	}
+	if got := RemoveRangelist(unnorm, nil, true); len(got) != 0 {
+		t.Fatalf("RemoveRangelist(unnorm, nil) = %v, want empty", got)
+	}
+	if got := RemoveRangelist(nil, unnorm, true); got.String() != "2-3,5-6" {
+		t.Fatalf("RemoveRangelist(nil, unnorm) = %q", got.String())
+	}
+	if got := String(nil); got != "" {
+		t.Fatalf("String(nil) = %q, want empty", got)
+	}
+
+	// Asymmetric Mergeinfo Intersect, Merge, and Remove.
+	small := Mergeinfo{"/a": {{Start: 0, End: 5, Inheritable: true}}}
+	large := Mergeinfo{
+		"/a": {{Start: 2, End: 7, Inheritable: true}},
+		"/b": {{Start: 0, End: 2, Inheritable: true}},
+		"/c": {{Start: 1, End: 3, Inheritable: false}},
+	}
+	if got := String(Intersect(small, large, true)); got != "/a:3-5" {
+		t.Fatalf("Intersect(small, large) = %q, want /a:3-5", got)
+	}
+	if got := String(Intersect(large, small, true)); got != "/a:3-5" {
+		t.Fatalf("Intersect(large, small) = %q, want /a:3-5", got)
+	}
+	if got := String(Intersect(nil, large, true)); got != "" {
+		t.Fatalf("Intersect(nil, large) = %q, want empty", got)
+	}
+	if got := String(Remove(large, small, true)); got != "/a:1-2" {
+		t.Fatalf("Remove(large, small) = %q, want /a:1-2", got)
+	}
+	if got := String(Merge(small, large)); got != "/a:1-7\n/b:1-2\n/c:2-3*" {
+		t.Fatalf("Merge(small, large) = %q", got)
+	}
+	revs := ToRevs(Rangelist{{Start: 0, End: 2, Inheritable: true}, {Start: 4, End: 6, Inheritable: true}})
+	if len(revs) != 4 || revs[0] != 1 || revs[1] != 2 || revs[2] != 5 || revs[3] != 6 {
+		t.Fatalf("ToRevs = %v, want [1 2 5 6]", revs)
+	}
+}
+
 func FuzzParse(f *testing.F) {
 	f.Add("/trunk:1-3,5*\n/branch:7")
 	f.Add("invalid")
