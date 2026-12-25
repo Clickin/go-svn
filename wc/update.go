@@ -222,6 +222,9 @@ func (database *Database) removeExcludedExternals(ctx context.Context, target st
 		return err
 	}
 	for _, ext := range externals {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if !svnpath.RelpathIsAncestor(target, ext.DefinitionPath) || !svnpath.RelpathIsAncestor(ext.DefinitionPath, ext.LocalPath) {
 			continue
 		}

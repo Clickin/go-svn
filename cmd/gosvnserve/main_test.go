@@ -52,7 +52,7 @@ func TestServiceOption(t *testing.T) {
 }
 
 func TestOptions(t *testing.T) {
-	for _, args := range [][]string{nil, {"-i", "-d"}, {"-i", "--tunnel-user", "alice"}, {"-t", "--tunnel-user="}, {"-i", "--config-file="}, {"-i", "-M", "-1"}, {"-i", "--memory-cache-size", "bad"}, {"-i", "--max-request-size", "-1"}, {"-i", "-T", "--single-thread"}} {
+	for _, args := range [][]string{nil, {"-i", "-d"}, {"-i", "--tunnel-user", "alice"}, {"-t", "--tunnel-user="}, {"-i", "--config-file="}, {"-i", "-M", "-1"}, {"-i", "--memory-cache-size", "bad"}, {"-i", "--max-request-size", "-1"}, {"-i", "-T", "--single-thread"}, {"-d", "--listen-port", "-1"}, {"-d", "--listen-port", "70000"}} {
 		if run(t.Context(), args, strings.NewReader(""), io.Discard, io.Discard) == 0 {
 			t.Errorf("accepted %v", args)
 		}

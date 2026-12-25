@@ -9,6 +9,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/server/dav"
+	"github.com/otuschhoff/go-svn/server/userdb"
 )
 
 func TestBasic(t *testing.T) {
@@ -18,7 +19,7 @@ func TestBasic(t *testing.T) {
 		t.Fatal(e)
 	}
 	rules := filepath.Join(dir, "authz")
-	handler := basic(dav.Handler{RootPath: root, AuthzFile: rules}, "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n", false)
+	handler := basicWithVerifier(dav.Handler{RootPath: root, AuthzFile: rules}, userdb.HTPasswdFile("alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n"), false)
 	if e := os.WriteFile(rules, []byte("[/]\n* = rw\n"), 0o600); e != nil {
 		t.Fatal(e)
 	}
@@ -56,7 +57,8 @@ func TestBasic(t *testing.T) {
 }
 
 func TestMaxRequestSize(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "repo")
+	dir := t.TempDir()
+	root := filepath.Join(dir, "repo")
 	if _, e := repos.Create(t.Context(), root, repos.CreateOptions{}); e != nil {
 		t.Fatal(e)
 	}
@@ -65,5 +67,30 @@ func TestMaxRequestSize(t *testing.T) {
 	h.ServeHTTP(w, httptest.NewRequest("OPTIONS", "/", strings.NewReader(strings.Repeat("x", 64))))
 	if w.Code != 413 {
 		t.Fatalf("oversized request: got %d, want 413", w.Code)
+	}
+
+	// JSON-configured locations must inherit MaxRequestSize from base.
+	authzPath := filepath.Join(dir, "authz")
+	if e := os.WriteFile(authzPath, []byte("[/]\n* = r\n"), 0o600); e != nil {
+		t.Fatal(e)
+	}
+	locCfgPath := filepath.Join(dir, "locations.json")
+	locJSON := `{"Locations":[{"Prefix":"/pub","Parent":"` + filepath.ToSlash(dir) + `","Mode":"anonymous"}]}`
+	if e := os.WriteFile(locCfgPath, []byte(locJSON), 0o600); e != nil {
+		t.Fatal(e)
+	}
+	opts := options{
+		config:        locCfgPath,
+		maxRequestMiB: 1,
+		base:          dav.Handler{AuthzFile: authzPath},
+	}
+	locHandler, err := opts.handler()
+	if err != nil {
+		t.Fatalf("opts.handler: %v", err)
+	}
+	locResp := httptest.NewRecorder()
+	locHandler.ServeHTTP(locResp, httptest.NewRequest("OPTIONS", "/pub/repo", strings.NewReader(strings.Repeat("x", (1<<20)+64))))
+	if locResp.Code != 413 {
+		t.Fatalf("oversized location request: got %d, want 413", locResp.Code)
 	}
 }

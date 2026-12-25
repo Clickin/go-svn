@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"maps"
 	"path/filepath"
@@ -17,7 +18,9 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-func matchesCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Certificate, pattern string) bool {
+const authCertDateLayout = "2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"
+
+func matchesCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Certificate, certHex string, pattern string) bool {
 	pattern = "*" + pattern + "*"
 	if apr.Match(pattern, string(kind)) || apr.Match(pattern, realm) {
 		return true
@@ -27,7 +30,7 @@ func matchesCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Cer
 		case "password", "passphrase":
 			continue
 		case "ascii_cert":
-			if cert != nil && matchesCertificate(cert, pattern) {
+			if cert != nil && matchesCertificate(cert, certHex, pattern) {
 				return true
 			}
 		default:
@@ -39,12 +42,12 @@ func matchesCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Cer
 	return false
 }
 
-func matchesCertificate(cert *x509.Certificate, pattern string) bool {
+func matchesCertificate(cert *x509.Certificate, certHex, pattern string) bool {
 	if apr.Match(pattern, cert.Subject.String()) || apr.Match(pattern, cert.Issuer.String()) {
 		return true
 	}
 	folded := strings.ToLower(pattern)
-	if apr.Match(folded, fmt.Sprintf("%x", sha1.Sum(cert.Raw))) {
+	if apr.Match(folded, certHex) {
 		return true
 	}
 	return slices.ContainsFunc(cert.DNSNames, func(host string) bool {
@@ -68,12 +71,17 @@ func (cmd *command) listAuth(ctx context.Context, args []string) error {
 	count := 0
 	err := disk.Walk(ctx, func(kind auth.Kind, realm string, p svn.Props) error {
 		var cert *x509.Certificate
+		var certHex string
 		if raw := p["ascii_cert"]; raw != nil {
 			der, _ := base64.StdEncoding.DecodeString(string(raw))
 			cert, _ = x509.ParseCertificate(der)
+			if cert != nil {
+				sum := sha1.Sum(cert.Raw)
+				certHex = hex.EncodeToString(sum[:])
+			}
 		}
 		for _, pattern := range patterns {
-			if !matchesCredential(kind, realm, p, cert, pattern) {
+			if !matchesCredential(kind, realm, p, cert, certHex, pattern) {
 				return nil
 			}
 		}
@@ -81,7 +89,7 @@ func (cmd *command) listAuth(ctx context.Context, args []string) error {
 		if *remove {
 			return disk.Clear(kind, realm)
 		}
-		return cmd.printCredential(kind, realm, p, cert, *show)
+		return cmd.printCredential(kind, realm, p, cert, certHex, *show)
 	})
 	if err != nil {
 		return err
@@ -89,7 +97,7 @@ func (cmd *command) listAuth(ctx context.Context, args []string) error {
 	return cmd.printAuthSummary(dir, count, len(patterns) > 0, *remove)
 }
 
-func (cmd *command) printCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Certificate, show bool) error {
+func (cmd *command) printCredential(kind auth.Kind, realm string, p svn.Props, cert *x509.Certificate, certHex string, show bool) error {
 	fmt.Fprintln(cmd.stdout, separatorLine)
 	fmt.Fprintf(cmd.stdout, "Credential kind: %s\nAuthentication realm: %s\n", kind, realm)
 	for _, key := range slices.Sorted(maps.Keys(p)) {
@@ -115,7 +123,7 @@ func (cmd *command) printCredential(kind auth.Kind, realm string, p svn.Props, c
 			}
 			continue
 		case "ascii_cert":
-			cmd.printCertificate(cert)
+			cmd.printCertificate(cert, certHex)
 			continue
 		}
 		fmt.Fprintf(cmd.stdout, "%s: %s\n", label, value)
@@ -150,12 +158,11 @@ func (cmd *command) printTrustFailures(value string) error {
 	return nil
 }
 
-func (cmd *command) printCertificate(cert *x509.Certificate) {
+func (cmd *command) printCertificate(cert *x509.Certificate, certHex string) {
 	if cert == nil {
 		return
 	}
-	const layout = "2006-01-02 15:04:05 -0700 (Mon, 02 Jan 2006)"
-	fmt.Fprintf(cmd.stdout, "Subject: %s\nValid from: %s\nValid until: %s\nIssuer: %s\nFingerprint: %x\n", cert.Subject, cert.NotBefore.Local().Format(layout), cert.NotAfter.Local().Format(layout), cert.Issuer, sha1.Sum(cert.Raw))
+	fmt.Fprintf(cmd.stdout, "Subject: %s\nValid from: %s\nValid until: %s\nIssuer: %s\nFingerprint: %s\n", cert.Subject, cert.NotBefore.Local().Format(authCertDateLayout), cert.NotAfter.Local().Format(authCertDateLayout), cert.Issuer, certHex)
 	if len(cert.DNSNames) > 0 {
 		fmt.Fprintln(cmd.stdout, "Hostnames:", strings.Join(cert.DNSNames, ", "))
 	}

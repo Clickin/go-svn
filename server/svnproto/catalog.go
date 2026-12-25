@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
@@ -38,15 +40,18 @@ func (c *connection) getMergeinfo(ctx context.Context, params []rasvn.Item) erro
 	if err != nil {
 		return c.failure(c.historyError(ctx, err, rev, rev, ""))
 	}
-	var result []rasvn.Item
-	for path, info := range catalog {
-		result = append(result, rasvn.List(str(path), str(mergeinfo.String(info))))
+	result := make([]rasvn.Item, 0, len(catalog))
+	for _, p := range slices.Sorted(maps.Keys(catalog)) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		result = append(result, rasvn.List(str(p), str(mergeinfo.String(catalog[p]))))
 	}
 	return c.reply("w(l)", "success", result)
 }
 
 func inheritedItems(parents []ra.InheritedProps) []rasvn.Item {
-	var inherited []rasvn.Item
+	inherited := make([]rasvn.Item, 0, len(parents))
 	for _, parent := range parents {
 		inherited = append(inherited, rasvn.List(str(parent.Path), rasvn.List(propItems(parent.Props)...)))
 	}
@@ -228,9 +233,12 @@ func (c *connection) getLocks(ctx context.Context, params []rasvn.Item) error {
 	if err != nil {
 		return c.failure(err)
 	}
-	var result []rasvn.Item
-	for _, lock := range locks {
-		result = append(result, lockItem(lock))
+	result := make([]rasvn.Item, 0, len(locks))
+	for _, p := range slices.Sorted(maps.Keys(locks)) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		result = append(result, lockItem(locks[p]))
 	}
 	return c.reply("w(l)", "success", result)
 }

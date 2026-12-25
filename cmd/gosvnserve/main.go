@@ -49,7 +49,22 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	return 0
 }
 
-const usage = "Type 'gosvnserve --help' for usage."
+const (
+	usage                   = "Type 'gosvnserve --help' for usage."
+	defaultListenPort       = 3690
+	minListenPort           = 0
+	maxListenPort           = 65535
+	defaultMaxThreads       = 256
+	defaultCompressionLevel = 5
+	minCompressionLevel     = 0
+	maxCompressionLevel     = 9
+	defaultMaxRequestMiB    = 16
+	maxSizeLimitMiB         = 1 << 43
+	logFilePerm             = 0o600
+	serveShutdownTimeout    = 5 * time.Second
+)
+
+var errServePanic = errors.New("gosvnserve: serve panic")
 
 type options struct {
 	server                                      svnproto.Server
@@ -98,7 +113,7 @@ func (o *options) flags(args []string) *flag.FlagSet {
 	f.BoolVar(&s.Locator.VirtualHost, "virtual-host", false, "include URL authority under root")
 	f.StringVar(&s.ConfigFile, "config-file", "", "override svnserve.conf")
 	f.StringVar(&o.host, "listen-host", "", "listen hostname or IP")
-	f.IntVar(&o.port, "listen-port", 3690, "TCP port")
+	f.IntVar(&o.port, "listen-port", defaultListenPort, "TCP port")
 	f.StringVar(&o.identity, "tunnel-user", "", "tunnel identity (default OS user)")
 	f.StringVar(&o.pidFile, "pid-file", "", "write process ID after listening")
 	f.StringVar(&o.logFile, "log-file", "", "append command and error log")
@@ -108,11 +123,11 @@ func (o *options) flags(args []string) *flag.FlagSet {
 	f.DurationVar(&s.IdleTimeout, "idle-timeout", 0, "TCP read timeout after handshake")
 	f.DurationVar(&s.WriteTimeout, "write-timeout", 0, "TCP write timeout")
 	f.IntVar(&s.MaxAuthAttempts, "max-auth-attempts", 0, "attempts per authentication exchange (0 unlimited)")
-	f.IntVar(&s.MaxConnections, "max-threads", 256, "maximum concurrent clients")
+	f.IntVar(&s.MaxConnections, "max-threads", defaultMaxThreads, "maximum concurrent clients")
 	f.Bool("foreground", true, "stay in foreground (always)")
-	f.IntVar(&o.compression, "compression", 5, "compression level (0-9)")
-	f.IntVar(&o.compression, "c", 5, "compression level (0-9)")
-	f.Uint64Var(&o.maxRequestMiB, "max-request-size", 16, "request limit in MiB (0 disables)")
+	f.IntVar(&o.compression, "compression", defaultCompressionLevel, "compression level (0-9)")
+	f.IntVar(&o.compression, "c", defaultCompressionLevel, "compression level (0-9)")
+	f.Uint64Var(&o.maxRequestMiB, "max-request-size", defaultMaxRequestMiB, "request limit in MiB (0 disables)")
 	f.Uint64Var(&o.maxResponseMiB, "max-response-size", 0, "response limit in MiB (0 disables)")
 	o.buildCache = cacheflags.Register(f)
 	for _, name := range []string{"client-speed", "min-threads"} {
@@ -170,7 +185,7 @@ func serve(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		return err
 	}
 	if o.logFile != "" {
-		logHandle, err := os.OpenFile(o.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		logHandle, err := os.OpenFile(o.logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, logFilePerm)
 		if err != nil {
 			return fmt.Errorf("open log file: %w", err)
 		}
@@ -229,6 +244,9 @@ func (o *options) checkFlag(fl *flag.Flag) error {
 
 func (o *options) applyLimits() error {
 	s := &o.server
+	if o.port < minListenPort || o.port > maxListenPort {
+		return errors.New("listen port out of range")
+	}
 	if s.HandshakeTimeout < 0 || s.IdleTimeout < 0 || s.WriteTimeout < 0 || s.MaxAuthAttempts < 0 {
 		return errors.New("timeouts and authentication attempt limit must not be negative")
 	}
@@ -237,11 +255,11 @@ func (o *options) applyLimits() error {
 	if o.single {
 		s.MaxConnections = 1
 	}
-	if o.maxRequestMiB >= 1<<43 || o.maxResponseMiB >= 1<<43 {
+	if o.maxRequestMiB >= maxSizeLimitMiB || o.maxResponseMiB >= maxSizeLimitMiB {
 		return errors.New("size limit out of range")
 	}
 	s.MaxRequestSize, s.MaxResponseSize = int64(o.maxRequestMiB<<20), int64(o.maxResponseMiB<<20)
-	o.compression = max(0, min(9, o.compression))
+	o.compression = max(minCompressionLevel, min(maxCompressionLevel, o.compression))
 	s.Compression = &o.compression
 	return nil
 }
@@ -341,14 +359,13 @@ func writePID(path string) error {
 	return nil
 }
 
-const serveShutdownTimeout = 5 * time.Second
-
 func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, once bool, identity string, stdin io.Reader, stdout io.Writer) error {
 	done := make(chan error, 1)
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
-				done <- fmt.Errorf("gosvnserve: serve panic: %v", r)
+				// Use a static error so raw panic payloads cannot leak to stderr.
+				done <- errServePanic
 			}
 		}()
 		done <- serveTransport(ctx, s, l, once, identity, stdin, stdout)

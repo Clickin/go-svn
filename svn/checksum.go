@@ -19,6 +19,8 @@ const (
 	ChecksumMD5 ChecksumKind = iota
 	ChecksumSHA1
 	ChecksumFNV1a32
+
+	fnv1a32Size = 4
 )
 
 // Checksum is a digest together with the algorithm that produced it.
@@ -60,7 +62,7 @@ func Sum(kind ChecksumKind, data []byte) Checksum {
 	case ChecksumFNV1a32:
 		hash := fnv.New32a()
 		_, _ = hash.Write(data)
-		digest = make([]byte, 4)
+		digest = make([]byte, fnv1a32Size)
 		binary.BigEndian.PutUint32(digest, hash.Sum32())
 	default:
 		return Checksum{Kind: kind}
@@ -85,7 +87,7 @@ func ParseChecksum(value string) (Checksum, error) {
 		return ParseChecksumHex(ChecksumMD5, value)
 	case sha1.Size * 2:
 		return ParseChecksumHex(ChecksumSHA1, value)
-	case 8:
+	case fnv1a32Size * 2:
 		return ParseChecksumHex(ChecksumFNV1a32, value)
 	default:
 		return Checksum{}, NewError(ErrBadChecksumParse, "invalid checksum prefix or length")
@@ -115,7 +117,7 @@ func checksumSize(kind ChecksumKind) int {
 	case ChecksumSHA1:
 		return sha1.Size
 	case ChecksumFNV1a32:
-		return 4
+		return fnv1a32Size
 	default:
 		return 0
 	}

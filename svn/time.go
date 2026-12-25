@@ -7,7 +7,12 @@ import (
 	"time"
 )
 
-const dateLayout = "2006-01-02T15:04:05.000000Z"
+const (
+	dateLayout            = "2006-01-02T15:04:05.000000Z"
+	minCanonicalDateBytes = 22 // "YYYY-MM-DDTHH:MM:SS.fZ"
+	maxCanonicalDateBytes = 27 // "YYYY-MM-DDTHH:MM:SS.ffffffZ"
+	microsecondDigits     = 6
+)
 
 var legacyDatePattern = regexp.MustCompile(`^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2})\.(\d{1,6}) \(day (\d{3}), dst ([01]), gmt_off ([+-]?\d{1,6})\)$`)
 
@@ -41,7 +46,7 @@ func parseFixedDigits(s string) (int, bool) {
 
 func parseMicroseconds(frac string) (int, bool) {
 	usec := 0
-	for i := range 6 {
+	for i := range microsecondDigits {
 		usec *= 10
 		if i < len(frac) {
 			b := frac[i]
@@ -57,7 +62,7 @@ func parseMicroseconds(frac string) (int, bool) {
 // parseCanonicalDate parses "YYYY-MM-DDTHH:MM:SS.f..fZ" (1..6 fractional digits)
 // with zero heap allocations.
 func parseCanonicalDate(value string) (time.Time, bool) {
-	if len(value) < 22 || len(value) > 27 {
+	if len(value) < minCanonicalDateBytes || len(value) > maxCanonicalDateBytes {
 		return time.Time{}, false
 	}
 	if value[4] != '-' || value[7] != '-' || value[10] != 'T' || value[13] != ':' || value[16] != ':' || value[19] != '.' || value[len(value)-1] != 'Z' {
@@ -88,13 +93,14 @@ func parseLegacyDate(match []string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, Wrap(ErrBadDate, "", err)
 	}
-	values := make([]int, 0, 7)
-	for _, field := range []string{match[2], match[4], match[5], match[6], match[7], match[8], match[11]} {
+	fields := [7]string{match[2], match[4], match[5], match[6], match[7], match[8], match[11]}
+	var values [7]int
+	for i, field := range fields {
 		value, parseErr := strconv.Atoi(field)
 		if parseErr != nil {
 			return time.Time{}, Wrap(ErrBadDate, "", parseErr)
 		}
-		values = append(values, value)
+		values[i] = value
 	}
 	microsecond, _ := parseMicroseconds(match[8])
 	offsetSeconds := values[6]

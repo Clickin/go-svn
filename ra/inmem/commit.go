@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -100,7 +101,7 @@ func (editor *commitEditor) CloseEdit(context.Context) error {
 	revProps[props.Date] = []byte(svn.FormatDate(now))
 	revision := svn.Revnum(len(repository.revisions))
 	stampMetadata(editor.root, revision, now, string(revProps[props.Author]))
-	repository.revisions = append(repository.revisions, Revision{Root: editor.root, Props: revProps, Time: now, Changes: append([]svn.ChangedPath(nil), editor.changes...)})
+	repository.revisions = append(repository.revisions, Revision{Root: editor.root, Props: revProps, Time: now, Changes: slices.Clone(editor.changes)})
 	if !editor.keepLocks {
 		for changedPath := range changed {
 			if editor.lockTokens[changedPath] != "" {
@@ -209,7 +210,7 @@ func (directory *commitDir) AddFile(_ context.Context, name string, source *delt
 	directory.node.Children[base] = node
 	directory.editor.touch(directory.node)
 	directory.editor.change(name, svn.LogAdded, svn.NodeFile, source)
-	return &commitFile{editor: directory.editor, node: node, path: name, base: append([]byte(nil), node.Content...)}, nil
+	return &commitFile{editor: directory.editor, node: node, path: name, base: bytes.Clone(node.Content)}, nil
 }
 
 func (directory *commitDir) OpenFile(_ context.Context, name string, revision svn.Revnum) (delta.FileEditor, error) {
@@ -224,7 +225,7 @@ func (directory *commitDir) OpenFile(_ context.Context, name string, revision sv
 	if revision.IsValid() && node.CreatedRev > revision {
 		return nil, svn.NewError(svn.ErrFSOutOfDate, name)
 	}
-	return &commitFile{editor: directory.editor, node: node, path: name, base: append([]byte(nil), node.Content...)}, nil
+	return &commitFile{editor: directory.editor, node: node, path: name, base: bytes.Clone(node.Content)}, nil
 }
 
 func (*commitDir) AbsentFile(context.Context, string) error { return nil }
@@ -248,7 +249,7 @@ func (file *commitFile) ChangeProp(_ context.Context, name string, value []byte)
 
 func (file *commitFile) Close(_ context.Context, checksum *svn.Checksum) error {
 	if file.delta {
-		file.node.Content = append([]byte(nil), file.target.Bytes()...)
+		file.node.Content = bytes.Clone(file.target.Bytes())
 	}
 	if checksum != nil && !svn.Sum(checksum.Kind, file.node.Content).Equal(*checksum) {
 		return svn.NewError(svn.ErrChecksumMismatch, "result checksum")

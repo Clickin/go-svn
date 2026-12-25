@@ -153,14 +153,17 @@ func (session *Session) LatestRevision(context.Context) (svn.Revnum, error) {
 func (session *Session) DatedRevision(_ context.Context, date time.Time) (svn.Revnum, error) {
 	session.repository.mu.RLock()
 	defer session.repository.mu.RUnlock()
-	result := svn.Revnum(0)
-	for index, revision := range session.repository.revisions {
-		if revision.Time.After(date) {
-			break
+	revs := session.repository.revisions
+	idx, _ := slices.BinarySearchFunc(revs, date, func(rev Revision, target time.Time) int {
+		if rev.Time.After(target) {
+			return 1
 		}
-		result = svn.Revnum(index)
+		return -1
+	})
+	if idx == 0 {
+		return 0, nil
 	}
-	return result, nil
+	return svn.Revnum(idx - 1), nil
 }
 
 // RevProps returns a copy of the revision properties.
@@ -189,20 +192,23 @@ func (session *Session) ChangeRevProp(_ context.Context, revision svn.Revnum, na
 	if !revision.IsValid() || int64(revision) >= int64(len(session.repository.revisions)) || name == "" {
 		return svn.NewError(svn.ErrIncorrectParams, "revision property")
 	}
-	revProps := session.repository.revisions[revision].Props
-	if revProps == nil {
-		revProps = make(svn.Props)
-		session.repository.revisions[revision].Props = revProps
-	}
-	current, exists := revProps[name]
+	existing := session.repository.revisions[revision].Props
+	current, exists := existing[name]
 	if !dontCare && (exists != (oldValue != nil) || !bytes.Equal(current, oldValue)) {
 		return svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("revision property %s changed", name))
 	}
-	if value == nil {
-		delete(revProps, name)
-	} else {
-		revProps[name] = bytes.Clone(value)
+	// Replace Props via copy-on-write so concurrent readers holding an unlocked
+	// Revision snapshot never race with ChangeRevProp map mutations.
+	next := existing.Clone()
+	if next == nil {
+		next = make(svn.Props)
 	}
+	if value == nil {
+		delete(next, name)
+	} else {
+		next[name] = bytes.Clone(value)
+	}
+	session.repository.revisions[revision].Props = next
 	return nil
 }
 
@@ -355,7 +361,7 @@ func (value *Revision) logEntry(revision svn.Revnum, options ra.LogOptions) *svn
 		Date:     value.Time,
 	}
 	if options.DiscoverChangedPaths {
-		entry.ChangedPaths = append([]svn.ChangedPath(nil), value.Changes...)
+		entry.ChangedPaths = slices.Clone(value.Changes)
 	}
 	return entry
 }
@@ -478,8 +484,19 @@ func (session *Session) GetMergeinfo(ctx context.Context, paths []string, revisi
 
 func (session *Session) pathMergeinfo(name string, revision svn.Revnum, inheritance mergeinfo.Inheritance) (*Node, mergeinfo.Mergeinfo, bool, error) {
 	rootNode, _, err := session.node(name, revision)
+	if err != nil || rootNode == nil {
+		return rootNode, nil, false, err
+	}
+	current := clean(name)
 	node := rootNode
-	for current := clean(name); err == nil && node != nil; current = path.Dir(current) {
+	if inheritance == mergeinfo.InheritanceNearestAncestor {
+		if current == "." || current == "" {
+			return rootNode, nil, false, nil
+		}
+		current = path.Dir(current)
+		node, _, err = session.node(current, revision)
+	}
+	for err == nil && node != nil {
 		if raw, ok := node.Props[props.Mergeinfo]; ok {
 			parsed, parseErr := mergeinfo.Parse(string(raw))
 			return rootNode, parsed, parseErr == nil, parseErr
@@ -487,7 +504,8 @@ func (session *Session) pathMergeinfo(name string, revision svn.Revnum, inherita
 		if inheritance == mergeinfo.InheritanceExplicit || current == "." || current == "" {
 			break
 		}
-		node, _, err = session.node(path.Dir(current), revision)
+		current = path.Dir(current)
+		node, _, err = session.node(current, revision)
 	}
 	return rootNode, nil, false, err
 }
@@ -1087,10 +1105,11 @@ func sendTextDelta(ctx context.Context, file delta.FileEditor, before, next *Nod
 }
 
 func changeProps(ctx context.Context, change func(context.Context, string, []byte) error, old, current svn.Props) error {
-	for name, value := range current {
+	for _, name := range slices.Sorted(maps.Keys(current)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		value := current[name]
 		if previous, exists := old[name]; exists && bytes.Equal(previous, value) {
 			continue
 		}
@@ -1106,7 +1125,7 @@ func changeProps(ctx context.Context, change func(context.Context, string, []byt
 }
 
 func deleteMissingProps(ctx context.Context, change func(context.Context, string, []byte) error, old, current svn.Props) error {
-	for name := range old {
+	for _, name := range slices.Sorted(maps.Keys(old)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1124,7 +1143,7 @@ func fullDelta(content []byte) delta.WindowReader {
 	if len(content) == 0 {
 		return delta.Windows()
 	}
-	return delta.Windows(delta.Window{TargetLength: len(content), Ops: []delta.Op{{Kind: delta.OpNew, Length: len(content)}}, NewData: append([]byte(nil), content...)})
+	return delta.Windows(delta.Window{TargetLength: len(content), Ops: []delta.Op{{Kind: delta.OpNew, Length: len(content)}}, NewData: bytes.Clone(content)})
 }
 
 func checksumOf(node *Node) *svn.Checksum {
@@ -1297,14 +1316,14 @@ func relativeURL(root, raw string) (string, bool) {
 }
 
 func cloneRevision(value Revision) Revision {
-	return Revision{Root: cloneNode(value.Root), Props: value.Props.Clone(), Time: value.Time, Changes: append([]svn.ChangedPath(nil), value.Changes...)}
+	return Revision{Root: cloneNode(value.Root), Props: value.Props.Clone(), Time: value.Time, Changes: slices.Clone(value.Changes)}
 }
 
 func cloneNode(node *Node) *Node {
 	if node == nil {
 		return nil
 	}
-	cloned := &Node{Kind: node.Kind, Props: node.Props.Clone(), Content: append([]byte(nil), node.Content...), CreatedRev: node.CreatedRev, Time: node.Time, Author: node.Author}
+	cloned := &Node{Kind: node.Kind, Props: node.Props.Clone(), Content: bytes.Clone(node.Content), CreatedRev: node.CreatedRev, Time: node.Time, Author: node.Author}
 	if node.Children != nil {
 		cloned.Children = make(map[string]*Node, len(node.Children))
 		for name, child := range node.Children {

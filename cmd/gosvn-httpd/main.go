@@ -130,10 +130,10 @@ func (o *options) handler() (http.Handler, error) {
 	if len(o.locations) == 0 && o.config == "" {
 		return wrap(o.base), nil
 	}
-	return o.multiHandler(passwords, wrap)
+	return o.multiHandler(passwords, verify, wrap)
 }
 
-func (o *options) multiHandler(passwords string, wrap func(dav.Handler) http.Handler) (http.Handler, error) {
+func (o *options) multiHandler(passwords string, verify func(string, string) bool, wrap func(dav.Handler) http.Handler) (http.Handler, error) {
 	mux := http.NewServeMux()
 	mount := func(prefix string, next http.Handler) error { return mountPrefix(mux, prefix, next) }
 	if o.base.RootPath != "" || o.base.ParentPath != "" {
@@ -153,7 +153,7 @@ func (o *options) multiHandler(passwords string, wrap func(dav.Handler) http.Han
 	if o.config == "" {
 		return mux, nil
 	}
-	return configure(o.config, o.base, passwords, mount, mux)
+	return configureWithVerifier(o.config, o.base, passwords, verify, mount, mux)
 }
 
 func mountPrefix(mux *http.ServeMux, prefix string, next http.Handler) error {
@@ -330,10 +330,6 @@ func reloadingVerifier(filePath string) (string, func(string, string) bool, erro
 		verify:      userdb.HTPasswdFile(initial),
 	}
 	return initial, reloader.check, nil
-}
-
-func basic(h dav.Handler, data string, require bool) http.Handler {
-	return basicWithVerifier(h, userdb.HTPasswdFile(data), require)
 }
 
 func basicWithVerifier(h dav.Handler, verify func(string, string) bool, require bool) http.Handler {
