@@ -177,18 +177,11 @@ func (session *Session) cachedEntryRevProps(ctx context.Context, revision svn.Re
 	if cache == nil {
 		return session.repository.RevisionProps(ctx, revision)
 	}
-	cache.mu.Lock()
-	if cached, ok := cache.props[revision]; ok {
-		cache.mu.Unlock()
-		return cached, nil
-	}
-	cache.mu.Unlock()
-	loaded, err := session.repository.RevisionProps(ctx, revision)
-	if err != nil {
-		return nil, err
-	}
-	cache.mu.Lock()
-	cache.props[revision] = loaded
-	cache.mu.Unlock()
-	return loaded, nil
+	return cache.DoContext(ctx, revision, maxEntryRevPropCache, func() (svn.Props, int, error) {
+		loaded, err := session.repository.RevisionProps(ctx, revision)
+		if err != nil {
+			return nil, 0, err
+		}
+		return loaded, 1, nil
+	})
 }

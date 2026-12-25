@@ -24,7 +24,12 @@ type AuthzFunc func(ctx context.Context, path string, write, recursive bool) (bo
 // SetAuthz restricts the session; nil (the default) disables checks. Call it
 // before using the session. These checks cover reads, history, revprops,
 // reports, replay, commits and locks.
-func (session *Session) SetAuthz(fn AuthzFunc) { session.authz = fn }
+func (session *Session) SetAuthz(fn AuthzFunc) {
+	if session == nil {
+		return
+	}
+	session.authz = fn
+}
 
 // Ported from subversion/svnserve/serve.c (1.15.0): authz_check_access_cb_func.
 func (session *Session) authzRead() func(context.Context, string) (bool, error) {
@@ -82,17 +87,26 @@ func changeLocks[T any](ctx context.Context, session *Session, targets map[strin
 	results := make(map[string]result, len(targets))
 	allowed := make(map[string]T, len(targets))
 	for name, value := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if session.lookupWrite(ctx, "/"+session.join(name)) {
 			allowed[name] = value
 		} else {
 			results[name] = result{err: svn.ErrRANotAuthorized}
 		}
 	}
-	err := apply(allowed, func(name string, lock *svn.Lock, err error) error {
-		results[name] = result{lock, err}
-		return nil
-	})
+	var err error
+	if len(allowed) > 0 {
+		err = apply(allowed, func(name string, lock *svn.Lock, cbErr error) error {
+			results[name] = result{lock, cbErr}
+			return nil
+		})
+	}
 	for _, name := range slices.Sorted(maps.Keys(targets)) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		r, ok := results[name]
 		if !ok {
 			r.err = svn.ErrFSLockOperationFailed

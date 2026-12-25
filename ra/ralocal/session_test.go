@@ -50,3 +50,32 @@ func TestGetFileRevsHandlerErrorCleansDeltaFiles(t *testing.T) {
 		t.Fatalf("delta files left behind: %v, %v", entries, readErr)
 	}
 }
+
+func TestSessionNilGuardsAndChangeLocksShortCircuit(t *testing.T) {
+	var nilSession *Session
+	if nilSession.WithPassthroughTxnProps() != nil {
+		t.Fatal("nil WithPassthroughTxnProps should return nil")
+	}
+	nilSession.SetUser("alice")
+	nilSession.SetAuthz(nil)
+
+	s := historyFixture(t)
+	s.SetUser("alice")
+	// Allow global write ("") so requireWrite passes, but deny the specific target path.
+	s.SetAuthz(func(_ context.Context, p string, write, _ bool) (bool, error) {
+		return p == "" && write, nil
+	})
+	applyCalled := false
+	err := changeLocks(t.Context(), s, map[string]svn.Revnum{"target": 1}, true, func(_ string, _ *svn.Lock, itemErr error) error {
+		return itemErr
+	}, func(_ map[string]svn.Revnum, _ ra.LockCallback) error {
+		applyCalled = true
+		return nil
+	})
+	if !errors.Is(err, svn.ErrRANotAuthorized) {
+		t.Fatalf("changeLocks all-denied = %v, want ErrRANotAuthorized", err)
+	}
+	if applyCalled {
+		t.Fatal("apply should not be called when no targets are authorized")
+	}
+}

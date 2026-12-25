@@ -15,13 +15,13 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/fs/fsfs"
+	"github.com/otuschhoff/go-svn/internal/flightlru"
 	"github.com/otuschhoff/go-svn/internal/spillbuf"
 	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/mergeinfo"
@@ -31,10 +31,7 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
-type entryRevPropCache struct {
-	mu    sync.Mutex
-	props map[svn.Revnum]svn.Props
-}
+const maxEntryRevPropCache = 4096
 
 // Session provides repository access relative to a URL within a local repository.
 type Session struct {
@@ -46,7 +43,7 @@ type Session struct {
 	credentials         *auth.Baton
 	ownsRepository      bool
 	passthroughTxnProps bool
-	entryRevProps       *entryRevPropCache // short-lived cache for client-owned file:// sessions
+	entryRevProps       *flightlru.Shard[svn.Revnum, svn.Props] // bounded LRU cache for client-owned file:// sessions
 }
 
 // WithPassthroughTxnProps disables automatic injection of default local-client
@@ -54,6 +51,9 @@ type Session struct {
 // (e.g. svnproto) forward the remote client's exact transaction properties
 // to pre-commit hooks.
 func (session *Session) WithPassthroughTxnProps() *Session {
+	if session == nil {
+		return nil
+	}
 	session.passthroughTxnProps = true
 	return session
 }
@@ -119,7 +119,7 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 		session.credentials = &callbacks.Auth
 	}
 	session.ownsRepository = true
-	session.entryRevProps = &entryRevPropCache{props: make(map[svn.Revnum]svn.Props)}
+	session.entryRevProps = &flightlru.Shard[svn.Revnum, svn.Props]{}
 	// Historically file sessions expose the decoded child path in their URL.
 	if base != "" && !strings.ContainsAny(base, "#?") {
 		session.url = rootURL + "/" + base
@@ -130,6 +130,9 @@ func open(ctx context.Context, parsed *url.URL, callbacks *ra.Callbacks) (ra.Ses
 // SetUser sets the authenticated identity for subsequent writes, bypassing
 // username callbacks. An empty name explicitly selects anonymous access.
 func (session *Session) SetUser(name string) {
+	if session == nil {
+		return
+	}
 	session.repository = session.repository.WithUser(name)
 	session.credentials = nil
 }
@@ -170,7 +173,7 @@ func findRepository(start string) (string, string, error) {
 	}
 	for candidate := absolute; ; candidate = filepath.Dir(candidate) {
 		info, statErr := os.Stat(filepath.Join(candidate, "db", "fs-type")) //nolint:gosec // G703: file URLs select a local path whose ancestors must be probed for the repository marker.
-		if statErr == nil && !info.IsDir() {
+		if statErr == nil && info.Mode().IsRegular() {
 			base, err := filepath.Rel(candidate, absolute)
 			if err != nil {
 				return "", "", fmt.Errorf("determine path relative to repository %q: %w", candidate, err)
@@ -288,9 +291,7 @@ func (session *Session) ChangeRevProp(ctx context.Context, revision svn.Revnum, 
 	}
 	err = session.history().ChangeRevisionProp(ctx, resolved, name, value, oldValue, dontCare)
 	if err == nil && session.entryRevProps != nil {
-		session.entryRevProps.mu.Lock()
-		delete(session.entryRevProps.props, resolved)
-		session.entryRevProps.mu.Unlock()
+		session.entryRevProps.Remove(resolved)
 	}
 	return err
 }
