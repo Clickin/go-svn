@@ -2,13 +2,16 @@ package dav
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
+	"time"
 
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
@@ -18,10 +21,16 @@ import (
 )
 
 const (
+	resourceKindRev = "rev"
+	baselinePath    = "/!svn/bln/"
+	revnumBase      = 10
+
 	propOpSet          = "set"
 	propOpRemove       = "remove"
 	propAttrEncoding   = "encoding"
 	propEncodingBase64 = "base64"
+	propPrefixSVN      = byte('S')
+	propPrefixCustom   = byte('C')
 
 	// mod_dav_svn formats non-200 Multi-Status <D:status> lines with the
 	// literal "(status)" placeholder rather than HTTP reason phrases.
@@ -29,9 +38,20 @@ const (
 	davStatusPreconditionFailed = "412 (status)"
 	davStatusInternalError      = "500 (status)"
 
-	proppatchFailedMsg = "Could not execute PROPPATCH."
+	proppatchFailedMsg    = "Could not execute PROPPATCH."
+	unknownEncodingMsg    = "Unknown property encoding"
+	livePropertyModifyMsg = "Cannot modify live property"
 
-	proppatchHeader = declaration + `<D:multistatus xmlns:D="DAV:" xmlns:S="` + davxml.SVNProp + `" xmlns:C="` + davxml.Custom + `"><D:response>`
+	proppatchHeader          = declaration + `<D:multistatus xmlns:D="DAV:" xmlns:S="` + davxml.SVNProp + `" xmlns:C="` + davxml.Custom + `"><D:response>`
+	davHrefOpen              = "<D:href>"
+	davHrefClosePropOpen     = "</D:href><D:propstat><D:prop>"
+	davPropCloseStatusOpen   = "</D:prop><D:status>HTTP/1.1 "
+	davStatusClose           = "</D:status>"
+	davRespDescOpen          = "<D:responsedescription>\n"
+	davRespDescClose         = "</D:responsedescription>"
+	davMultiStatusClose      = "</D:propstat></D:response></D:multistatus>"
+	davEmptyTagClose         = "/>"
+	proppatchRollbackTimeout = 5 * time.Second
 )
 
 // deadprops.c:463-561. An absent value is distinct from an empty string.
@@ -42,6 +62,11 @@ func (x *element) value() ([]byte, error) {
 	var absent bool
 	var encoding string
 	for _, a := range x.Attrs {
+		// Only honor Subversion DAV attributes (V: or unprefixed) so unrelated
+		// namespaced attributes cannot trigger property decoding errors.
+		if a.Name.Space != davxml.DAVSVN && a.Name.Space != "" {
+			continue
+		}
 		switch a.Name.Local {
 		case davxml.Absent:
 			absent = true
@@ -56,7 +81,7 @@ func (x *element) value() ([]byte, error) {
 	if encoding != "" {
 		if encoding != propEncodingBase64 {
 			// mod_dav_svn deadprops.c:493 returns 500 for unknown property encodings.
-			return nil, davError{http.StatusInternalServerError, "Unknown property encoding"}
+			return nil, davError{http.StatusInternalServerError, unknownEncodingMsg}
 		}
 		v, e := base64.StdEncoding.DecodeString(x.Text)
 		if e != nil {
@@ -113,39 +138,39 @@ func (q *request) patch() error {
 		}
 	}
 	var u string
-	if q.kind == "rev" {
-		u = q.root + "/!svn/bln/" + strconv.FormatInt(int64(q.rev), 10)
+	if q.kind == resourceKindRev {
+		u = q.root + baselinePath + strconv.FormatInt(int64(q.rev), revnumBase)
 	} else {
 		u = publicURI(q.r.URL.Path)
 	}
 	b := acquireBuffer()
 	defer releaseBuffer(b)
 	b.WriteString(proppatchHeader)
-	b.WriteString("<D:href>")
+	b.WriteString(davHrefOpen)
 	b.WriteString(escape(u))
-	b.WriteString("</D:href><D:propstat><D:prop>")
+	b.WriteString(davHrefClosePropOpen)
 	for _, c := range changes {
 		// element.change already validated safePropTag for both c.name and WireName(c.name).Local.
 		wire := davxml.WireName(c.name)
-		prefix := byte('C')
+		prefix := propPrefixCustom
 		if wire.Space == davxml.SVNProp {
-			prefix = 'S'
+			prefix = propPrefixSVN
 		}
 		b.WriteByte('<')
 		b.WriteByte(prefix)
 		b.WriteByte(':')
 		b.WriteString(wire.Local)
-		b.WriteString("/>")
+		b.WriteString(davEmptyTagClose)
 	}
-	b.WriteString("</D:prop><D:status>HTTP/1.1 ")
+	b.WriteString(davPropCloseStatusOpen)
 	b.WriteString(status)
-	b.WriteString("</D:status>")
+	b.WriteString(davStatusClose)
 	if description != "" {
-		b.WriteString("<D:responsedescription>\n")
+		b.WriteString(davRespDescOpen)
 		b.WriteString(escape(description))
-		b.WriteString("</D:responsedescription>")
+		b.WriteString(davRespDescClose)
 	}
-	b.WriteString("</D:propstat></D:response></D:multistatus>")
+	b.WriteString(davMultiStatusClose)
 	q.send(http.StatusMultiStatus, xmlType, b)
 	return nil
 }
@@ -178,6 +203,9 @@ func (u *propertyUpdate) changes() ([]propChange, error) {
 }
 
 func (x *element) change(set bool) (propChange, error) {
+	if x.XMLName.Space == davxml.DAV {
+		return propChange{}, davError{http.StatusConflict, livePropertyModifyMsg}
+	}
 	c := propChange{name: davxml.PropertyName(x.XMLName), cas: x.Old != nil}
 	// Reject both empty/unsafe property names and smuggled __svn_colon__ names
 	// (e.g. <C:svn__svn_colon__1bad> -> "svn:1bad") whose WireName local part
@@ -215,23 +243,33 @@ func (q *request) rejectChange(c propChange) string {
 	if e == nil && (!q.stub() || c.name != props.Author) {
 		return ""
 	}
-	if code, _ := svn.ErrorCode(e); q.kind == "rev" && code == svn.ErrBadPropertyValue && c.name == props.Date {
+	if code, _ := svn.ErrorCode(e); q.kind == resourceKindRev && code == svn.ErrBadPropertyValue && c.name == props.Date {
 		return code.Error()
 	}
 	return proppatchFailedMsg
 }
 
-// applyChanges stops at the first failure without rolling back earlier changes
-// in the same request. Failures the client can act on become the returned
-// status and description.
+// applyChanges applies all property changes atomically per RFC 4918 §9.2 and
+// mod_dav_svn deadprops.c:770-797, rolling back earlier changes in the batch on
+// failure. Failures the client can act on become the returned status and description.
 func (q *request) applyChanges(changes []propChange) (string, string, error) {
-	for _, c := range changes {
-		if err := q.ctx.Err(); err != nil {
+	var prior svn.Props
+	if len(changes) > 1 {
+		var err error
+		if prior, err = q.currentProps(); err != nil {
 			return "", "", err
 		}
-		e := q.applyChange(c)
+	}
+	for i, c := range changes {
+		e := q.ctx.Err()
+		if e == nil {
+			e = q.applyChange(q.ctx, c)
+		}
 		if e == nil {
 			continue
+		}
+		if i > 0 {
+			q.rollbackChanges(changes[:i], prior)
 		}
 		// Match mod_dav_svn deadprops.c:770-797 detailed revprop error strings.
 		code, _ := svn.ErrorCode(e)
@@ -247,23 +285,59 @@ func (q *request) applyChanges(changes []propChange) (string, string, error) {
 	return davStatusOK, "", nil
 }
 
-func (q *request) applyChange(c propChange) error {
+func (q *request) currentProps() (svn.Props, error) {
 	switch {
-	case q.kind == "rev":
+	case q.kind == resourceKindRev:
+		if q.Session == nil {
+			return nil, svn.ErrIncorrectParams
+		}
+		return q.RevProps(q.ctx, q.rev)
+	case q.stub():
+		if q.txn == nil {
+			return nil, svn.ErrFSNotFound
+		}
+		return q.txn.Properties(q.ctx)
+	default:
+		if q.tree == nil {
+			return nil, svn.ErrFSNotFound
+		}
+		return q.tree.NodeProps(q.ctx, "/"+q.name)
+	}
+}
+
+// rollbackChanges restores properties modified before a mid-batch failure using
+// a bounded detached context so client disconnects do not leave partial state.
+func (q *request) rollbackChanges(applied []propChange, prior svn.Props) {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(q.ctx), proppatchRollbackTimeout)
+	defer cancel()
+	restored := make(map[string]struct{}, len(applied))
+	for _, c := range slices.Backward(applied) {
+		if _, ok := restored[c.name]; ok {
+			continue
+		}
+		restored[c.name] = struct{}{}
+		// Best-effort rollback: the primary failure is already being returned to the client.
+		_ = q.applyChange(rollbackCtx, propChange{name: c.name, value: prior[c.name]})
+	}
+}
+
+func (q *request) applyChange(ctx context.Context, c propChange) error {
+	switch {
+	case q.kind == resourceKindRev:
 		if q.Session == nil {
 			return svn.ErrIncorrectParams
 		}
 		// deadprops.c:234-288: only revision properties use the old-value CAS.
-		return q.ChangeRevProp(q.ctx, q.rev, c.name, c.value, c.old, !c.cas)
+		return q.ChangeRevProp(ctx, q.rev, c.name, c.value, c.old, !c.cas)
 	case q.stub():
 		if q.txn == nil {
 			return svn.ErrFSNotFound
 		}
-		return q.txn.ChangeProperty(q.ctx, c.name, c.value)
+		return q.txn.ChangeProperty(ctx, c.name, c.value)
 	default:
 		if q.tree == nil {
 			return svn.ErrFSNotFound
 		}
-		return q.tree.ChangeNodeProp(q.ctx, "/"+q.name, c.name, c.value)
+		return q.tree.ChangeNodeProp(ctx, "/"+q.name, c.name, c.value)
 	}
 }

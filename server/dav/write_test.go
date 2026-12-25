@@ -136,6 +136,56 @@ func TestProppatchEdgeCases(t *testing.T) {
 		if v, err := el.value(); err != nil || v != nil {
 			t.Fatalf("absent+encoding element.value() = (%v, %v), want (nil, nil)", v, err)
 		}
+		foreign := &element{
+			Text: "plain",
+			Attrs: []xml.Attr{
+				{Name: xml.Name{Space: "http://example.com/ns", Local: propAttrEncoding}, Value: "gzip"},
+			},
+		}
+		if v, err := foreign.value(); err != nil || string(v) != "plain" {
+			t.Fatalf("foreign encoding element.value() = (%q, %v), want (\"plain\", nil)", v, err)
+		}
+	})
+
+	t.Run("live DAV property returns 409 Conflict", func(t *testing.T) {
+		h := Handler{ParentPath: fixture(t)}
+		body := `<D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><D:getetag>v</D:getetag></D:prop></D:set></D:propertyupdate>`
+		req := httptest.NewRequest("PROPPATCH", "/basic/!svn/rev/4", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusConflict {
+			t.Fatalf("live prop PROPPATCH status = %d, want 409\nbody: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("multi-property PROPPATCH rolls back earlier change on failure", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "repo")
+		repo, err := repos.Create(t.Context(), dir, repos.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = repo.Close() })
+		testutil.InstallAcceptingHook(t, dir, "pre-revprop-change")
+		h := &Handler{RootPath: dir, MountPath: "/repo"}
+
+		body := `<D:propertyupdate xmlns:D="DAV:" xmlns:C="` + davxml.Custom + `" xmlns:V="` + davxml.DAVSVN + `">` +
+			`<D:set><D:prop>` +
+			`<C:first>updated</C:first>` +
+			`<C:second><V:old-value>wrong</V:old-value>new</C:second>` +
+			`</D:prop></D:set></D:propertyupdate>`
+		req := httptest.NewRequest("PROPPATCH", "/repo/!svn/rev/0", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusMultiStatus || !strings.Contains(w.Body.String(), davStatusPreconditionFailed) {
+			t.Fatalf("PROPPATCH status = %d, want 207 with 412\nbody: %s", w.Code, w.Body.String())
+		}
+		got, err := repo.RevisionProps(t.Context(), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := got["first"]; exists {
+			t.Fatalf("expected 'first' revprop to be rolled back, got %q", got["first"])
+		}
 	})
 
 	t.Run("applyChange guards nil targets without panicking", func(t *testing.T) {
@@ -144,11 +194,11 @@ func TestProppatchEdgeCases(t *testing.T) {
 			req  request
 			want svn.Code
 		}{
-			{"nil session", request{resource: resource{kind: "rev"}}, svn.ErrIncorrectParams},
+			{"nil session", request{resource: resource{kind: resourceKindRev}}, svn.ErrIncorrectParams},
 			{"nil txn", request{resource: resource{kind: "txn"}}, svn.ErrFSNotFound},
 			{"nil tree", request{resource: resource{kind: "txr", name: "a"}}, svn.ErrFSNotFound},
 		} {
-			if err := tc.req.applyChange(propChange{name: "k", value: []byte("v")}); !errors.Is(err, tc.want) {
+			if err := tc.req.applyChange(t.Context(), propChange{name: "k", value: []byte("v")}); !errors.Is(err, tc.want) {
 				t.Errorf("%s: got %v, want %v", tc.name, err, tc.want)
 			}
 		}
