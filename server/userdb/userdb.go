@@ -18,6 +18,19 @@ import (
 	"github.com/otuschhoff/go-svn/config"
 )
 
+const (
+	challengeNonceBytes = 8
+	cramUsersSection    = "users"
+	cramErrMalformed    = "Malformed client response in authentication"
+	cramErrUserNotFound = "Username not found"
+	cramErrBadPassword  = "Password incorrect"
+)
+
+var (
+	errInvalidPasswordDB  = errors.New("cannot read svnserve password database")
+	errPasswordNotRegular = errors.New("svnserve password database is not a regular file")
+)
+
 // DB is an immutable svnserve password database.
 type DB struct {
 	doc *config.Document
@@ -28,7 +41,7 @@ func Parse(r io.Reader) (*DB, error) {
 	doc, err := config.Parse(r)
 	if err != nil {
 		// Config syntax errors can quote the entire password line.
-		return nil, errors.New("cannot read svnserve password database")
+		return nil, errInvalidPasswordDB
 	}
 	return &DB{doc: doc}, nil
 }
@@ -40,6 +53,13 @@ func Load(path string) (*DB, error) {
 		return nil, err //nolint:wrapcheck // Callers may test the *os.PathError, which already names the path.
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err //nolint:wrapcheck // Callers may test the *os.PathError.
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errPasswordNotRegular
+	}
 	return Parse(file)
 }
 
@@ -47,7 +67,7 @@ func Load(path string) (*DB, error) {
 //
 // Ported from subversion/libsvn_ra_svn/cram.c (1.15.0): make_nonce, svn_ra_svn_cram_server
 func Challenge(hostname string) (string, error) {
-	var nonce [8]byte
+	var nonce [challengeNonceBytes]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", fmt.Errorf("generate challenge: %w", err)
 	}
@@ -65,33 +85,34 @@ func (db *DB) VerifyCRAM(challenge, response string) (string, bool) {
 // VerifyCRAMResponse returns the authenticated user or svnserve's wire failure
 // message. Unlike VerifyCRAM this distinguishes unknown users from bad passwords.
 func (db *DB) VerifyCRAMResponse(challenge, response string) (string, string) {
-	const malformed = "Malformed client response in authentication"
 	sep := strings.LastIndexByte(response, ' ')
 	if sep < 0 || len(response)-sep-1 != 2*md5.Size || strings.IndexByte(response, 0) >= 0 {
-		return "", malformed
+		return "", cramErrMalformed
 	}
 	digest := response[sep+1:]
-	for _, c := range digest {
+	for i := range len(digest) {
+		c := digest[i]
 		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
 			continue
 		}
-		return "", malformed
+		return "", cramErrMalformed
 	}
 	user := response[:sep]
 	// Lookup trims option names, but whitespace in the response is significant.
-	if user == "" || strings.TrimSpace(user) != user {
-		return "", "Username not found"
+	if db == nil || db.doc == nil || user == "" || strings.TrimSpace(user) != user {
+		return "", cramErrUserNotFound
 	}
-	password, found := db.doc.Lookup("users", user)
+	password, found := db.doc.Lookup(cramUsersSection, user)
 	if !found {
-		return "", "Username not found"
+		return "", cramErrUserNotFound
 	}
 	mac := hmac.New(md5.New, []byte(password))
 	mac.Write([]byte(challenge))
+	var sumBuf [md5.Size]byte
 	var expected [2 * md5.Size]byte
-	hex.Encode(expected[:], mac.Sum(nil))
+	hex.Encode(expected[:], mac.Sum(sumBuf[:0]))
 	if subtle.ConstantTimeCompare(expected[:], []byte(digest)) != 1 {
-		return "", "Password incorrect"
+		return "", cramErrBadPassword
 	}
 	return user, ""
 }

@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -187,5 +188,36 @@ func TestLocateRedactsPasswordAndVhostUserinfo(t *testing.T) {
 	// Nil location is rejected cleanly by LoadRepoConfig.
 	if _, cfgErr := server.LoadRepoConfig(ctx, nil, ""); !errors.Is(cfgErr, svn.ErrIncorrectParams) {
 		t.Fatalf("LoadRepoConfig(nil) = %v, want ErrIncorrectParams", cfgErr)
+	}
+
+	// Password containing '@' must be fully masked (no partial leak) and vhost must use last '@'.
+	atPass := "p@ssword@1"
+	redacted := server.RedactURLPassword("svn://alice:" + atPass + "@svn.example.com/repo")
+	if want := "svn://alice:xxxxx@svn.example.com/repo"; redacted != want {
+		t.Fatalf("RedactURLPassword(@ in password) = %q, want %q", redacted, want)
+	}
+	locAt, err := (server.Locator{Root: root, VirtualHost: true}).Locate(ctx, "svn+ssh://alice:"+atPass+"@A/b/nested/x")
+	if err != nil {
+		t.Fatalf("Locate with @ in password: %v", err)
+	}
+	_ = locAt.Repository.Close()
+	if strings.Contains(locAt.ReposURL, "ssword") || locAt.ReposURL != wantRedacted {
+		t.Fatalf("ReposURL leaked password or wrong host: %q", locAt.ReposURL)
+	}
+
+	// LoadAuthzFile rejects nil repo for ^/ paths, non-regular disk files, and canceled ctx.
+	if _, err := server.LoadAuthzFile(ctx, nil, svn.InvalidRevnum, "^/authz"); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("LoadAuthzFile(nil repo, ^/authz) = %v, want ErrIncorrectParams", err)
+	}
+	if _, err := server.LoadAuthzFile(ctx, nil, svn.InvalidRevnum, t.TempDir()); !errors.Is(err, svn.ErrMalformedFile) {
+		t.Fatalf("LoadAuthzFile(dir) = %v, want ErrMalformedFile", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := (server.Locator{Root: root}).Locate(canceled, "svn://host/proj"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Locate(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := server.LoadAuthzFile(canceled, nil, svn.InvalidRevnum, "^/authz"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("LoadAuthzFile(canceled) = %v, want context.Canceled", err)
 	}
 }

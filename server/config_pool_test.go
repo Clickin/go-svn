@@ -19,7 +19,7 @@ func TestConfigPoolClearsInflightOnPanic(t *testing.T) {
 			defer func() {
 				_ = recover()
 			}()
-			_, _ = pool.get(file, configData{}, func() (*int, error) {
+			_, _ = pool.get(t.Context(), file, configData{}, func() (*int, error) {
 				close(started)
 				<-release
 				panic("sensitive parse failure")
@@ -29,7 +29,7 @@ func TestConfigPoolClearsInflightOnPanic(t *testing.T) {
 		<-started
 		waiterDone := make(chan error, 1)
 		go func() {
-			_, err := pool.get(file, configData{}, func() (*int, error) {
+			_, err := pool.get(t.Context(), file, configData{}, func() (*int, error) {
 				t.Error("waiter should coalesce with inflight call")
 				return nil, nil
 			})
@@ -47,7 +47,7 @@ func TestConfigPoolClearsInflightOnPanic(t *testing.T) {
 		}
 
 		want := 42
-		got, err := pool.get(file, configData{}, func() (*int, error) {
+		got, err := pool.get(t.Context(), file, configData{}, func() (*int, error) {
 			return &want, nil
 		})
 		if err != nil || got == nil || *got != want {

@@ -35,24 +35,32 @@ type Location struct {
 	AuthzReposName string // Name for [name:/path]; "" means only rules without a repository name apply.
 }
 
+const (
+	urlSchemeSep        = "://"
+	redactedPassMask    = ":xxxxx@"
+	urlAuthorityUserSep = '@'
+)
+
 // RedactURLPassword masks any ":password@" userinfo component in raw so
 // credentials are never echoed in server diagnostics, logs, or ReposURL,
 // while preserving passwordless "svn+ssh://user@host" authorities.
 func RedactURLPassword(raw string) string {
-	scheme, rest, hasScheme := strings.Cut(raw, "://")
+	scheme, rest, hasScheme := strings.Cut(raw, urlSchemeSep)
 	if !hasScheme {
 		return raw
 	}
 	authority, tail, hasSlash := strings.Cut(rest, "/")
-	userinfo, host, hasUser := strings.Cut(authority, "@")
-	if !hasUser {
+	// Split on the LAST '@' (RFC 3986) so passwords containing '@' are fully masked.
+	at := strings.LastIndexByte(authority, urlAuthorityUserSep)
+	if at < 0 {
 		return raw
 	}
+	userinfo, host := authority[:at], authority[at+1:]
 	user, _, hasPass := strings.Cut(userinfo, ":")
 	if !hasPass {
 		return raw
 	}
-	redacted := scheme + "://" + user + ":xxxxx@" + host
+	redacted := scheme + urlSchemeSep + user + redactedPassMask + host
 	if hasSlash {
 		redacted += "/" + tail
 	}
@@ -61,6 +69,9 @@ func RedactURLPassword(raw string) string {
 
 // Locate opens the nearest repository enclosing the requested svn:// path.
 func (l Locator) Locate(ctx context.Context, rawURL string) (*Location, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	url := RedactURLPassword(svnpath.URICanonicalize(rawURL))
 	path, mappable, err := l.requestPath(url)
 	if err != nil {
@@ -121,9 +132,11 @@ func (l Locator) requestPath(url string) (string, bool, error) {
 	authority, rest, _ := strings.Cut(path, "/")
 	// Match apr_uri_parse in serve.c:find_repos by using only the hostname
 	// (never userinfo@) when VirtualHost maps the authority to a subdirectory.
-	_, host, hasUser := strings.Cut(authority, "@")
-	if !hasUser {
-		host = authority
+	host := authority
+	hasUser := false
+	if at := strings.LastIndexByte(authority, urlAuthorityUserSep); at >= 0 {
+		host = authority[at+1:]
+		hasUser = true
 	}
 	if !l.VirtualHost {
 		path = rest

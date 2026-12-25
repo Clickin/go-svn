@@ -152,6 +152,9 @@ func diskConfig(path string) (configData, error) {
 	if err != nil {
 		return configData{}, fmt.Errorf("stat config %s: %w", path, err)
 	}
+	if !info.Mode().IsRegular() {
+		return configData{}, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("config path %s is not a regular file", path))
+	}
 	bufPtr, err := readIntoPooledBuf(f, info.Size(), maxConfigFileBytes)
 	if err != nil {
 		return configData{}, fmt.Errorf("read config %s: %w", path, err)
@@ -219,9 +222,9 @@ type configPool[T any] struct {
 
 var errConfigParseAborted = flightlru.ErrAborted
 
-func (p *configPool[T]) get(file, groups configData, parse func() (*T, error)) (*T, error) {
+func (p *configPool[T]) get(ctx context.Context, file, groups configData, parse func() (*T, error)) (*T, error) {
 	key := [2]configStamp{file.stamp, groups.stamp}
-	val, err := p.shard.Do(key, maxConfigPoolEntries, func() (*T, int, error) {
+	val, err := p.shard.DoContext(ctx, key, maxConfigPoolEntries, func() (*T, int, error) {
 		parsed, parseErr := parse()
 		if parseErr != nil || parsed == nil {
 			return parsed, 0, parseErr
@@ -265,7 +268,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 		return nil, err
 	}
 	defer data.release()
-	doc, err := configs.get(data, configData{}, func() (*config.Document, error) { return config.Parse(bytes.NewReader(data.data)) })
+	doc, err := configs.get(ctx, data, configData{}, func() (*config.Document, error) { return config.Parse(bytes.NewReader(data.data)) })
 	if err != nil {
 		// config.Parse can quote a whole line containing credentials.
 		if reason, _, quoted := strings.Cut(err.Error(), ` "`); quoted {
@@ -275,7 +278,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 	}
 	base := filepath.Dir(configFile)
 	c := &RepoConfig{}
-	if err = c.loadUsers(doc, base); err != nil {
+	if err = c.loadUsers(ctx, doc, base); err != nil {
 		return nil, err
 	}
 	if err = c.loadAuthz(ctx, loc, doc, base); err != nil {
@@ -298,7 +301,7 @@ func LoadRepoConfig(ctx context.Context, loc *Location, configFile string) (*Rep
 	return c, nil
 }
 
-func (c *RepoConfig) loadUsers(doc *config.Document, base string) error {
+func (c *RepoConfig) loadUsers(ctx context.Context, doc *config.Document, base string) error {
 	name, ok := doc.Lookup("general", "password-db")
 	if !ok {
 		return nil
@@ -306,7 +309,7 @@ func (c *RepoConfig) loadUsers(doc *config.Document, base string) error {
 	path := configPath(base, name)
 	file, err := diskConfig(path)
 	if err == nil {
-		c.Users, err = passwords.get(file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
+		c.Users, err = passwords.get(ctx, file, configData{}, func() (*userdb.DB, error) { return userdb.Parse(bytes.NewReader(file.data)) })
 		file.release()
 	}
 	// Like load_pwdb_config, omit password authentication in these two cases.
@@ -337,7 +340,7 @@ func (c *RepoConfig) loadAuthz(ctx context.Context, loc *Location, doc *config.D
 		defer groups.release()
 		path += " (groups: " + groupPath + ")"
 	}
-	c.Authz, err = rulesets.get(rules, groups, func() (*authz.Authz, error) {
+	c.Authz, err = rulesets.get(ctx, rules, groups, func() (*authz.Authz, error) {
 		var g io.Reader
 		if groups.stamp != (configStamp{}) {
 			g = bytes.NewReader(groups.data)
@@ -417,12 +420,15 @@ func readAccessFile(ctx context.Context, loc *Location, name string) (configData
 // LoadAuthzFile loads and parses an authz file from disk or a repository-relative
 // "^/" path at revision, reusing the shared SHA-256-keyed parse cache.
 func LoadAuthzFile(ctx context.Context, repo *repos.Repository, revision svn.Revnum, file string) (*authz.Authz, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rules, err := readAuthzSource(ctx, repo, revision, file)
 	if err != nil {
 		return nil, err
 	}
 	defer rules.release()
-	return rulesets.get(rules, configData{}, func() (*authz.Authz, error) {
+	return rulesets.get(ctx, rules, configData{}, func() (*authz.Authz, error) {
 		return authz.Parse(bytes.NewReader(rules.data), nil)
 	})
 }
@@ -431,6 +437,9 @@ func readAuthzSource(ctx context.Context, repo *repos.Repository, revision svn.R
 	name, ok := strings.CutPrefix(file, "^/")
 	if !ok {
 		return diskConfig(file)
+	}
+	if repo == nil {
+		return configData{}, svn.ErrIncorrectParams
 	}
 	root, _, err := repo.Root(ctx, revision)
 	if err != nil {

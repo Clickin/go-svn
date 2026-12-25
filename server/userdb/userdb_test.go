@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/md5"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -199,5 +200,15 @@ func TestHTPasswdFileConcurrentBcryptAndDelimiterSafety(t *testing.T) {
 	apr1Verify := HTPasswdFile("u:$apr1$saltsalt$abcdefghijklmnopqrstuv\n")
 	if apr1Verify("u", strings.Repeat("p", maxHTPasswdPasswordBytes+1)) {
 		t.Fatal("oversized password unexpectedly accepted")
+	}
+}
+
+func TestUserDBHardeningEdgeCases(t *testing.T) {
+	var nilDB *DB
+	if user, msg := nilDB.VerifyCRAMResponse(rfcChallenge, "tim "+rfcDigest); user != "" || msg != cramErrUserNotFound {
+		t.Fatalf("nil DB VerifyCRAMResponse = (%q, %q), want (\"\", %q)", user, msg, cramErrUserNotFound)
+	}
+	if _, err := Load(t.TempDir()); !errors.Is(err, errPasswordNotRegular) {
+		t.Fatalf("Load(dir) = %v, want errPasswordNotRegular", err)
 	}
 }

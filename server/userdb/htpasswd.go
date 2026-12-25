@@ -31,8 +31,7 @@ type htpasswdEntry struct {
 	sha1Sum    []byte
 }
 
-func parseHTPasswdEntries(data string) map[string]htpasswdEntry {
-	users := map[string]htpasswdEntry{}
+func forEachHTPasswdLine(data string, visit func(name, value string)) {
 	for line := range strings.Lines(data) {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -42,10 +41,17 @@ func parseHTPasswdEntries(data string) map[string]htpasswdEntry {
 		if !ok || name == "" {
 			continue
 		}
+		visit(name, value)
+	}
+}
+
+func parseHTPasswdEntries(data string) map[string]htpasswdEntry {
+	users := map[string]htpasswdEntry{}
+	forEachHTPasswdLine(data, func(name, value string) {
 		if entry, valid := parseHTPasswdHash(value); valid {
 			users[name] = entry
 		}
-	}
+	})
 	return users
 }
 
@@ -216,19 +222,11 @@ func parseSHAHash(value string) ([]byte, bool) {
 // These unsalted hashes are intended only for compatibility with test fixtures.
 func SHAFile(data string) func(string, string) bool {
 	users := map[string][]byte{}
-	for line := range strings.Lines(data) {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		name, value, ok := strings.Cut(trimmed, ":")
-		if !ok || name == "" {
-			continue
-		}
+	forEachHTPasswdLine(data, func(name, value string) {
 		if sum, valid := parseSHAHash(value); valid {
 			users[name] = sum
 		}
-	}
+	})
 	return func(name, password string) bool {
 		if len(password) > maxHTPasswdPasswordBytes {
 			return false
