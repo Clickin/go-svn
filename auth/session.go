@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -16,13 +17,30 @@ import (
 	"github.com/otuschhoff/go-svn/svn/hashfile"
 )
 
+const (
+	cfgSectionAuth         = "auth"
+	cfgStorePasswords      = "store-passwords"
+	cfgStoreAuthCreds      = "store-auth-creds" //nolint:gosec // Subversion config key name, not a secret.
+	cfgStorePlaintext      = "store-plaintext-passwords"
+	cfgStoreSSLCertPP      = "store-ssl-client-cert-pp"
+	cfgStoreSSLCertPPPlain = "store-ssl-client-cert-pp-plaintext"
+	cfgUsername            = "username"
+	policyAsk              = "ask"
+	authCacheKeyHexLen     = md5.Size * 2
+)
+
+var (
+	errAuthFileNotRegular = errors.New("auth cache entry is not a regular file")
+	errAuthFileTooLarge   = errors.New("auth cache file exceeds size limit")
+)
+
 // NewCommandLineBaton opts into the auth cache of a config.Load directory.
 // NoAuthCache disables writes, not reads. Set Prompt for interactive use;
 // ra.Open applies the config's per-server storage policy via ForSession.
 func NewCommandLineBaton(cfg *config.Config, noAuthCache bool) Baton {
 	b := Baton{NoAuthCache: noAuthCache, StorePasswords: true, StorePlaintext: PlaintextAsk}
 	if cfg != nil && cfg.Directory() != "" {
-		b.Providers = []Provider{NewDiskProvider(filepath.Join(cfg.Directory(), "auth"))}
+		b.Providers = []Provider{NewDiskProvider(filepath.Join(cfg.Directory(), cfgSectionAuth))}
 	}
 	return b
 }
@@ -32,8 +50,8 @@ func (b Baton) ForSession(cfg *config.Config, host string) (Baton, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	for _, opt := range []string{"store-passwords", "store-auth-creds"} {
-		enabled, err := cfg.GetBool("auth", opt, true)
+	for _, opt := range [...]string{cfgStorePasswords, cfgStoreAuthCreds} {
+		enabled, err := cfg.GetBool(cfgSectionAuth, opt, true)
 		if err != nil {
 			return b, fmt.Errorf("auth option %s: %w", opt, err)
 		}
@@ -44,34 +62,34 @@ func (b Baton) ForSession(cfg *config.Config, host string) (Baton, error) {
 		if enabled && server {
 			continue
 		}
-		if opt == "store-passwords" {
+		if opt == cfgStorePasswords {
 			b.StorePasswords = false
 		} else {
 			b.NoAuthCache = true
 		}
 	}
-	b.serverUsername = cfg.ServerOption(host, "username", "")
+	b.serverUsername = cfg.ServerOption(host, cfgUsername, "")
 	var err error
-	b.StorePlaintext, err = plaintextPolicy(cfg.ServerOption(host, "store-plaintext-passwords", ""), b.StorePlaintext)
+	b.StorePlaintext, err = plaintextPolicy(cfg.ServerOption(host, cfgStorePlaintext, ""), b.StorePlaintext)
 	if err != nil {
 		return b, err
 	}
-	enabled, err := config.ParseBool(cfg.ServerOption(host, "store-ssl-client-cert-pp", ""), true)
+	enabled, err := config.ParseBool(cfg.ServerOption(host, cfgStoreSSLCertPP, ""), true)
 	if err != nil {
-		return b, fmt.Errorf("server option store-ssl-client-cert-pp: %w", err)
+		return b, fmt.Errorf("server option %s: %w", cfgStoreSSLCertPP, err)
 	}
 	b.passphrasePolicy = PlaintextNever
 	if enabled {
-		b.passphrasePolicy, err = plaintextPolicy(cfg.ServerOption(host, "store-ssl-client-cert-pp-plaintext", ""), PlaintextAsk)
+		b.passphrasePolicy, err = plaintextPolicy(cfg.ServerOption(host, cfgStoreSSLCertPPPlain, ""), PlaintextAsk)
 	}
 	return b, err
 }
 
 func plaintextPolicy(value string, fallback PlaintextPolicy) (PlaintextPolicy, error) {
-	switch strings.ToLower(value) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "":
 		return fallback, nil
-	case "ask":
+	case policyAsk:
 		return PlaintextAsk, nil
 	}
 	yes, err := config.ParseBool(value, false)
@@ -90,7 +108,7 @@ func (b *Baton) defaults(d *DiskProvider, kind Kind, realm, name string) (*Crede
 	if d != nil {
 		p, _ = d.read(kind, realm)
 	}
-	cached := string(p["username"])
+	cached := string(p[propUsername])
 	supplied := name != ""
 	name = cmp.Or(name, cached)
 	if kind == Simple {
@@ -111,13 +129,13 @@ func (b *Baton) defaults(d *DiskProvider, kind Kind, realm, name string) (*Crede
 		c.MaySave = supplied
 		return c, name
 	}
-	hasCachedPassword := name == cached && string(p["passtype"]) == authSimplePassType && p["password"] != nil
+	hasCachedPassword := name == cached && string(p[propPassType]) == authSimplePassType && p[propPassword] != nil
 	switch {
 	case b.DefaultPassword != nil:
 		c.Password = *b.DefaultPassword
-		c.MaySave = name != cached || hasCachedPassword && c.Password != string(p["password"])
+		c.MaySave = name != cached || hasCachedPassword && c.Password != string(p[propPassword])
 	case hasCachedPassword:
-		c.Password = string(p["password"])
+		c.Password = string(p[propPassword])
 	default:
 		return nil, name
 	}
@@ -127,7 +145,7 @@ func (b *Baton) defaults(d *DiskProvider, kind Kind, realm, name string) (*Crede
 // Accepted is called only after successful authentication. Cache I/O is
 // best-effort, as in the Subversion file providers.
 func (b *Baton) Accepted(ctx context.Context, c *Credentials) {
-	if c != nil && c.MaySave {
+	if b != nil && c != nil && c.MaySave {
 		_ = b.SaveCredentials(ctx, c)
 	}
 }
@@ -143,7 +161,7 @@ type CacheEntry struct {
 func (d *DiskProvider) List(ctx context.Context) ([]CacheEntry, error) {
 	var result []CacheEntry
 	err := d.Walk(ctx, func(kind Kind, realm string, p svn.Props) error {
-		result = append(result, CacheEntry{Kind: kind, Realm: realm, Username: string(p["username"]), PasswordType: string(p["passtype"]), HasPassword: p["password"] != nil})
+		result = append(result, CacheEntry{Kind: kind, Realm: realm, Username: string(p[propUsername]), PasswordType: string(p[propPassType]), HasPassword: p[propPassword] != nil})
 		return nil
 	})
 	return result, err
@@ -151,15 +169,22 @@ func (d *DiskProvider) List(ctx context.Context) ([]CacheEntry, error) {
 
 // Walk visits validated disk records. Values may include plaintext secrets.
 func (d *DiskProvider) Walk(ctx context.Context, visit func(Kind, string, svn.Props) error) error {
-	for _, kind := range []Kind{Simple, Username, SSLServerTrust, SSHServerTrust, SSLClientCert, SSLClientCertPassword} {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d == nil || d.Directory == "" || visit == nil {
+		return nil
+	}
+	for _, kind := range allKinds {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := d.walkKind(ctx, kind, visit); err != nil {
 			return err
 		}
 	}
 	return nil
 }
-
-const authCacheKeyHexLen = md5.Size * 2
 
 func (d *DiskProvider) walkKind(ctx context.Context, kind Kind, visit func(Kind, string, svn.Props) error) error {
 	dir := filepath.Join(d.Directory, string(kind))
@@ -178,7 +203,7 @@ func (d *DiskProvider) walkKind(ctx context.Context, kind Kind, visit func(Kind,
 			continue
 		}
 		p, err := readAuthFile(filepath.Join(dir, entry.Name()))
-		realm := string(p["svn:realmstring"])
+		realm := string(p[propRealmString])
 		if err != nil || realm == "" || CacheKey(realm) != entry.Name() {
 			continue
 		}
@@ -195,7 +220,17 @@ func readAuthFile(path string) (svn.Props, error) {
 		return nil, fmt.Errorf("open auth cache file: %w", err)
 	}
 	defer f.Close()
-	p, err := hashfile.Read(f)
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat auth cache file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errAuthFileNotRegular
+	}
+	if info.Size() > maxAuthFileBytes {
+		return nil, errAuthFileTooLarge
+	}
+	p, err := hashfile.Read(io.LimitReader(f, maxAuthFileBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read auth cache file: %w", err)
 	}
@@ -208,7 +243,7 @@ func (d *DiskProvider) read(kind Kind, realm string) (svn.Props, error) {
 		return nil, err
 	}
 	p, err := readAuthFile(path)
-	if err != nil || p["svn:realmstring"] == nil || string(p["svn:realmstring"]) != realm {
+	if err != nil || p[propRealmString] == nil || string(p[propRealmString]) != realm {
 		return nil, unavailable(kind, realm)
 	}
 	return p, nil

@@ -305,3 +305,100 @@ func TestDiskProviderRejectsNilCredentials(t *testing.T) {
 		t.Fatalf("error = %v", err)
 	}
 }
+
+func TestAuthHardeningEdgeCases(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("nil baton, nil providers, and empty directory are safe", func(t *testing.T) {
+		var nilBaton *Baton
+		if _, err := nilBaton.GetCredentials(ctx, Simple, "r", "u"); !errors.Is(err, svn.ErrAuthnNoProvider) {
+			t.Fatalf("nil baton GetCredentials = %v, want ErrAuthnNoProvider", err)
+		}
+		if err := nilBaton.SaveCredentials(ctx, &Credentials{Kind: Simple, Realm: "r"}); !errors.Is(err, svn.ErrAuthnCredsNotSaved) {
+			t.Fatalf("nil baton SaveCredentials = %v, want ErrAuthnCredsNotSaved", err)
+		}
+		nilBaton.Accepted(ctx, &Credentials{Kind: Simple, Realm: "r", MaySave: true})
+
+		var typedNilDisk *DiskProvider
+		b := &Baton{Providers: []Provider{nil, typedNilDisk}, StorePasswords: true, StorePlaintext: PlaintextAlways}
+		if err := b.SaveCredentials(ctx, &Credentials{Kind: Simple, Realm: "r", Username: "u", Password: "p"}); !errors.Is(err, svn.ErrAuthnCredsNotSaved) {
+			t.Fatalf("nil/typed-nil providers SaveCredentials = %v, want ErrAuthnCredsNotSaved", err)
+		}
+		if _, err := b.GetCredentials(ctx, Simple, "r", "u"); !errors.Is(err, svn.ErrAuthnNoProvider) {
+			t.Fatalf("nil/typed-nil providers GetCredentials = %v, want ErrAuthnNoProvider", err)
+		}
+
+		empty := &DiskProvider{}
+		if err := empty.Save(ctx, &Credentials{Kind: Simple, Realm: "r", Username: "u", Password: "p"}); !errors.Is(err, svn.ErrAuthnCredsNotSaved) {
+			t.Fatalf("empty DiskProvider.Save = %v, want ErrAuthnCredsNotSaved", err)
+		}
+		if _, err := empty.Get(ctx, Simple, "r", "u"); !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
+			t.Fatalf("empty DiskProvider.Get = %v, want ErrAuthnCredsUnavailable", err)
+		}
+		if err := empty.Clear(Simple, "r"); !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
+			t.Fatalf("empty DiskProvider.Clear = %v, want ErrAuthnCredsUnavailable", err)
+		}
+		if err := empty.Walk(ctx, nil); err != nil {
+			t.Fatalf("empty DiskProvider.Walk(nil) = %v, want nil", err)
+		}
+	})
+
+	t.Run("oversized cache file and incomplete records are rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		p := NewDiskProvider(dir)
+		realm := "oversized-realm"
+		cacheFile := filepath.Join(dir, string(Simple), CacheKey(realm))
+		if err := os.MkdirAll(filepath.Dir(cacheFile), authCacheDirMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cacheFile, make([]byte, maxAuthFileBytes+1), authCacheFileMode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readAuthFile(cacheFile); !errors.Is(err, errAuthFileTooLarge) {
+			t.Fatalf("readAuthFile(oversized) = %v, want errAuthFileTooLarge", err)
+		}
+		if _, err := p.Get(ctx, Simple, realm, ""); !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
+			t.Fatalf("Get(oversized) = %v, want ErrAuthnCredsUnavailable", err)
+		}
+
+		// Write incomplete SSLClientCertPassword, SSLClientCert, and SSLServerTrust files.
+		writeRaw := func(kind Kind, props svn.Props) {
+			path := filepath.Join(dir, string(kind), CacheKey(realm))
+			if err := os.MkdirAll(filepath.Dir(path), authCacheDirMode); err != nil {
+				t.Fatal(err)
+			}
+			f, err := os.Create(path) //nolint:gosec // test dir under t.TempDir()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := hashfile.Write(f, props); err != nil {
+				t.Fatal(err)
+			}
+			_ = f.Close()
+		}
+		writeRaw(SSLClientCertPassword, svn.Props{propRealmString: []byte(realm), propPassType: []byte(authSimplePassType)})
+		writeRaw(SSLClientCert, svn.Props{propRealmString: []byte(realm)})
+		writeRaw(SSLServerTrust, svn.Props{propRealmString: []byte(realm), propFailures: []byte("0")})
+		for _, kind := range []Kind{SSLClientCertPassword, SSLClientCert, SSLServerTrust} {
+			if _, err := p.Get(ctx, kind, realm, ""); !errors.Is(err, svn.ErrAuthnCredsUnavailable) {
+				t.Errorf("Get(%s) missing required field = %v, want ErrAuthnCredsUnavailable", kind, err)
+			}
+		}
+	})
+
+	t.Run("plaintextPolicy trims whitespace and SaveCredentials/Walk honor ctx", func(t *testing.T) {
+		got, err := plaintextPolicy("  ask  ", PlaintextNever)
+		if err != nil || got != PlaintextAsk {
+			t.Fatalf("plaintextPolicy('  ask  ') = (%v, %v), want (PlaintextAsk, nil)", got, err)
+		}
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		b := &Baton{Providers: []Provider{NewDiskProvider(t.TempDir())}, StorePasswords: true, StorePlaintext: PlaintextAlways}
+		if err := b.SaveCredentials(canceled, &Credentials{Kind: Simple, Realm: "r"}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("SaveCredentials(canceled) = %v, want context.Canceled", err)
+		}
+		if err := NewDiskProvider(t.TempDir()).Walk(canceled, func(Kind, string, svn.Props) error { return nil }); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Walk(canceled) = %v, want context.Canceled", err)
+		}
+	})
+}

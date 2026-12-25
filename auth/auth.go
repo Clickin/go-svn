@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -27,7 +28,12 @@ const (
 	SSLClientCertPassword Kind = "svn.ssl.client-passphrase" //nolint:gosec // Credential kind names, not secrets.
 )
 
+//nolint:gochecknoglobals // immutable list of all supported Subversion credential kinds
+var allKinds = [...]Kind{Simple, Username, SSLServerTrust, SSHServerTrust, SSLClientCert, SSLClientCertPassword}
+
 func (kind Kind) usesUsername() bool { return kind == Simple || kind == Username }
+
+func (kind Kind) valid() bool { return slices.Contains(allKinds[:], kind) }
 
 // Credentials holds authentication data for one realm.
 type Credentials struct {
@@ -105,6 +111,9 @@ func (baton *Baton) GetCredentialsAfter(ctx context.Context, kind Kind, realm, u
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if baton == nil {
+		return nil, svn.NewError(svn.ErrAuthnNoProvider, string(kind))
+	}
 	if baton.DefaultUsername != "" && kind.usesUsername() {
 		username = baton.DefaultUsername
 	}
@@ -137,9 +146,13 @@ func (baton *Baton) providerCredentials(ctx context.Context, kind Kind, realm, u
 		if provider == nil {
 			continue
 		}
+		disk, isDisk := provider.(*DiskProvider)
+		if isDisk && disk == nil {
+			continue
+		}
 		var credentials *Credentials
 		var err error
-		if disk, ok := provider.(*DiskProvider); ok && kind.usesUsername() {
+		if isDisk && kind.usesUsername() {
 			credentials, username = baton.defaults(disk, kind, realm, username)
 		} else {
 			credentials, err = provider.Get(ctx, kind, realm, username)
@@ -159,17 +172,15 @@ func sameCredentials(first, second *Credentials) bool {
 }
 
 func containsCredentials(credentials []*Credentials, candidate *Credentials) bool {
-	for _, item := range credentials {
-		if sameCredentials(item, candidate) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(credentials, func(item *Credentials) bool { return sameCredentials(item, candidate) })
 }
 
 // SaveCredentials tries providers in order, subject to the baton's storage policy.
 func (baton *Baton) SaveCredentials(ctx context.Context, credentials *Credentials) error {
-	if credentials == nil || baton.NoAuthCache {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if baton == nil || credentials == nil || baton.NoAuthCache {
 		return svn.ErrAuthnCredsNotSaved
 	}
 	if credentials.Kind != Simple && credentials.Kind != SSLClientCertPassword {
@@ -197,15 +208,26 @@ func (baton *Baton) SaveCredentials(ctx context.Context, credentials *Credential
 
 func (baton *Baton) save(ctx context.Context, credentials *Credentials, password bool) error {
 	for _, provider := range baton.Providers {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if provider == nil {
+			continue
+		}
+		disk, isDisk := provider.(*DiskProvider)
+		if isDisk && disk == nil {
+			continue
+		}
 		var err error
-		if disk, ok := provider.(*DiskProvider); ok {
+		switch {
+		case isDisk:
 			err = disk.save(ctx, credentials, password)
 			if err == nil && !password {
 				return svn.ErrAuthnCredsNotSaved
 			}
-		} else if password {
+		case password:
 			err = provider.Save(ctx, credentials)
-		} else {
+		default:
 			continue
 		}
 		if err == nil {
@@ -253,6 +275,18 @@ const (
 	authCacheDirMode   = 0o700
 	authCacheFileMode  = 0o600
 	authSimplePassType = "simple"
+	maxAuthFileBytes   = 1 << 20 // bound disk auth cache reads against corrupt/oversized files
+	failureBase        = 10
+	failureBitSize     = 32
+
+	propRealmString = "svn:realmstring"
+	propUsername    = "username"
+	propPassword    = "password"
+	propPassType    = "passtype"
+	propASCIICert   = "ascii_cert"
+	propFailures    = "failures"
+	propPublicKey   = "public_key"
+	propCert        = "cert"
 )
 
 // DiskProvider reads and writes Subversion auth cache files.
@@ -270,7 +304,7 @@ func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferr
 	if err != nil {
 		return nil, err
 	}
-	credentials := &Credentials{Kind: kind, Realm: realm, Username: string(properties["username"])}
+	credentials := &Credentials{Kind: kind, Realm: realm, Username: string(properties[propUsername])}
 	if kind.usesUsername() && preferredUsername != "" && credentials.Username != preferredUsername {
 		return nil, unavailable(kind, realm)
 	}
@@ -278,29 +312,35 @@ func (provider *DiskProvider) Get(ctx context.Context, kind Kind, realm, preferr
 	case Username:
 		// No secret to load.
 	case Simple:
-		if string(properties["passtype"]) != authSimplePassType || properties["username"] == nil || properties["password"] == nil {
+		if string(properties[propPassType]) != authSimplePassType || properties[propUsername] == nil || properties[propPassword] == nil {
 			return nil, unavailable(kind, realm)
 		}
-		credentials.Password = string(properties["password"])
+		credentials.Password = string(properties[propPassword])
 	case SSLServerTrust:
-		credentials.Certificate = string(properties["ascii_cert"])
-		failures, parseErr := strconv.ParseUint(string(properties["failures"]), 10, 32)
+		if len(properties[propASCIICert]) == 0 {
+			return nil, unavailable(kind, realm)
+		}
+		credentials.Certificate = string(properties[propASCIICert])
+		failures, parseErr := strconv.ParseUint(string(properties[propFailures]), failureBase, failureBitSize)
 		if parseErr != nil {
 			return nil, unavailable(kind, realm)
 		}
 		credentials.Failures = uint32(failures)
 	case SSHServerTrust:
-		if len(properties["public_key"]) == 0 {
+		if len(properties[propPublicKey]) == 0 {
 			return nil, unavailable(kind, realm)
 		}
-		credentials.Certificate = string(properties["public_key"])
+		credentials.Certificate = string(properties[propPublicKey])
 	case SSLClientCert:
-		credentials.Certificate = string(properties["cert"])
-	case SSLClientCertPassword:
-		if string(properties["passtype"]) != authSimplePassType {
+		if len(properties[propCert]) == 0 {
 			return nil, unavailable(kind, realm)
 		}
-		credentials.Password = string(properties["password"])
+		credentials.Certificate = string(properties[propCert])
+	case SSLClientCertPassword:
+		if string(properties[propPassType]) != authSimplePassType || properties[propPassword] == nil {
+			return nil, unavailable(kind, realm)
+		}
+		credentials.Password = string(properties[propPassword])
 	default:
 		return nil, unavailable(kind, realm)
 	}
@@ -316,6 +356,9 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if provider == nil || provider.Directory == "" {
+		return svn.ErrAuthnCredsNotSaved
+	}
 	if credentials == nil {
 		return svn.NewError(svn.ErrAuthnCredsNotSaved, "nil credentials")
 	}
@@ -323,27 +366,27 @@ func (provider *DiskProvider) save(ctx context.Context, credentials *Credentials
 	if err != nil {
 		return err
 	}
-	properties := svn.Props{"svn:realmstring": []byte(credentials.Realm)}
+	properties := svn.Props{propRealmString: []byte(credentials.Realm)}
 	switch credentials.Kind {
 	case Simple:
-		properties["username"] = []byte(credentials.Username)
+		properties[propUsername] = []byte(credentials.Username)
 		if !password {
 			break
 		}
-		properties["password"] = []byte(credentials.Password)
-		properties["passtype"] = []byte(authSimplePassType)
+		properties[propPassword] = []byte(credentials.Password)
+		properties[propPassType] = []byte(authSimplePassType)
 	case Username:
-		properties["username"] = []byte(credentials.Username)
+		properties[propUsername] = []byte(credentials.Username)
 	case SSLServerTrust:
-		properties["ascii_cert"] = []byte(credentials.Certificate)
-		properties["failures"] = []byte(strconv.FormatUint(uint64(credentials.Failures), 10))
+		properties[propASCIICert] = []byte(credentials.Certificate)
+		properties[propFailures] = []byte(strconv.FormatUint(uint64(credentials.Failures), failureBase))
 	case SSHServerTrust:
-		properties["public_key"] = []byte(credentials.Certificate)
+		properties[propPublicKey] = []byte(credentials.Certificate)
 	case SSLClientCert:
-		properties["cert"] = []byte(credentials.Certificate)
+		properties[propCert] = []byte(credentials.Certificate)
 	case SSLClientCertPassword:
-		properties["password"] = []byte(credentials.Password)
-		properties["passtype"] = []byte(authSimplePassType)
+		properties[propPassword] = []byte(credentials.Password)
+		properties[propPassType] = []byte(authSimplePassType)
 	default:
 		return unavailable(credentials.Kind, credentials.Realm)
 	}
@@ -389,12 +432,10 @@ func (provider *DiskProvider) Clear(kind Kind, realm string) error {
 func CacheKey(realm string) string { sum := md5.Sum([]byte(realm)); return hex.EncodeToString(sum[:]) }
 
 func (provider *DiskProvider) cachePath(kind Kind, realm string) (string, error) {
-	switch kind {
-	case Simple, Username, SSLServerTrust, SSHServerTrust, SSLClientCert, SSLClientCertPassword:
-		return filepath.Join(provider.Directory, string(kind), CacheKey(realm)), nil
-	default:
+	if provider == nil || provider.Directory == "" || !kind.valid() {
 		return "", unavailable(kind, realm)
 	}
+	return filepath.Join(provider.Directory, string(kind), CacheKey(realm)), nil
 }
 
 func unavailable(kind Kind, realm string) error {
