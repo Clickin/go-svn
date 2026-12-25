@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"os"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +25,40 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	davMethodDelete          = "DELETE"
+	resourceKindWBL          = "wbl"
+	resourceKindAct          = "act"
+	resourceKindVTxn         = "vtxn"
+	davOptionReleaseLocks    = "release-locks"
+	davOptionNoMergeResponse = "no-merge-response"
+	davVCCDefaultPath        = "/!svn/vcc/default"
+	davVersionPathPrefix     = "/!svn/ver/"
+	davInvalidLockTokenChars = "\r\n\x00|<>"
+	minIfConditionLen        = 3 // "<x>": enclosing angle brackets plus at least one token byte
+
+	postCommitTimeout = 30 * time.Second
+
+	mergeSourceErrMsg         = "MERGE can only be performed using an activity or transaction resource as the source"
+	mergeResponseHeader       = declaration + `<D:merge-response xmlns:D="DAV:" xmlns:S="svn:"><D:updated-set><D:response>`
+	mergeResponseBaselineProp = `</D:href><D:propstat><D:prop><D:resourcetype><D:baseline/></D:resourcetype>`
+	mergePostCommitErrOpen    = "<S:post-commit-err>"
+	mergePostCommitErrClose   = "</S:post-commit-err>"
+	mergeVersionNameOpen      = "<D:version-name>"
+	mergeVersionNameClose     = "</D:version-name>"
+	mergeCreationDateOpen     = "<D:creationdate>"
+	mergeCreationDateClose    = "</D:creationdate>"
+	mergeAuthorOpen           = "<D:creator-displayname>"
+	mergeAuthorClose          = "</D:creator-displayname>"
+	mergePropsEnd             = `</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
+	mergeResponseFooter       = `</D:updated-set></D:merge-response>`
+	mergeChangeOpen           = "<D:response><D:href>"
+	mergeChangePropOpen       = "</D:href><D:propstat><D:prop><D:resourcetype>"
+	mergeCollectionTag        = "<D:collection/>"
+	mergeChangeCheckedInOpen  = "</D:resourcetype><D:checked-in><D:href>"
+	mergeChangeCheckedInClose = "</D:href></D:checked-in>"
+)
+
 type lockList struct {
 	Locks []struct {
 		Path  string `xml:"lock-path"`
@@ -32,8 +69,11 @@ type lockList struct {
 // version.c:1250-1390; repos.c:4380-4399. SVN sends tagged If lists on
 // edits, and paths relative to the request target in the MERGE/DELETE body.
 func (q *request) tokens(p string, list lockList) (map[string]string, error) {
-	tokens := map[string]string{}
+	tokens := make(map[string]string, len(list.Locks))
 	for _, l := range list.Locks {
+		if err := q.ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !valid(l.Path) || strings.HasPrefix(l.Path, "/") {
 			return nil, svn.ErrIncorrectParams
 		}
@@ -43,7 +83,10 @@ func (q *request) tokens(p string, list lockList) (map[string]string, error) {
 		return nil, e
 	}
 	for name, t := range tokens {
-		if strings.ContainsAny(t, "\r\n\x00|<>") {
+		if err := q.ctx.Err(); err != nil {
+			return nil, err
+		}
+		if strings.ContainsAny(t, davInvalidLockTokenChars) {
 			return nil, svn.ErrIncorrectParams
 		}
 		if !q.allowed(name, authz.Write) {
@@ -55,7 +98,7 @@ func (q *request) tokens(p string, list lockList) (map[string]string, error) {
 
 // addIfTokens reads the If header. A list without a tag applies to p.
 func (q *request) addIfTokens(p string, tokens map[string]string) error {
-	s := strings.TrimSpace(strings.Join(q.r.Header.Values("If"), " "))
+	s := strings.TrimSpace(strings.Join(q.r.Header.Values(davHeaderIf), " "))
 	for s != "" {
 		name := p
 		if strings.HasPrefix(s, "<") {
@@ -75,7 +118,7 @@ func (q *request) addIfTokens(p string, tokens map[string]string) error {
 		}
 		condition, rest, ok := strings.Cut(s[1:], ")")
 		condition = strings.TrimSpace(condition)
-		if !ok || len(condition) < 3 || condition[0] != '<' || condition[len(condition)-1] != '>' {
+		if !ok || len(condition) < minIfConditionLen || condition[0] != '<' || condition[len(condition)-1] != '>' {
 			return svn.ErrIncorrectParams
 		}
 		tokens[name] = condition[1 : len(condition)-1]
@@ -86,8 +129,9 @@ func (q *request) addIfTokens(p string, tokens map[string]string) error {
 
 func (q *request) checkLocks(p string, recursive bool) (*svn.Lock, error) {
 	var list lockList
-	if q.r.Method == "DELETE" && q.r.ContentLength != 0 {
-		if e := q.decode(&list); e != nil {
+	if q.r.Method == davMethodDelete && q.r.ContentLength != 0 {
+		// Ignore io.EOF so chunked DELETE requests with an empty body (ContentLength == -1) succeed.
+		if e := q.decode(&list); e != nil && !errors.Is(e, io.EOF) {
 			return nil, e
 		}
 	}
@@ -123,6 +167,12 @@ func (q *request) checkLocks(p string, recursive bool) (*svn.Lock, error) {
 
 func (q *request) verifyLocks(p string, locks map[string]*svn.Lock, tokens map[string]string, submitted map[string]bool) error {
 	for name, l := range locks {
+		if err := q.ctx.Err(); err != nil {
+			return err
+		}
+		if l == nil {
+			continue
+		}
 		if tokens[name] != l.Token && (name == p || !submitted[l.Token]) {
 			if name != p {
 				return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("Cannot verify lock on path '%s'; no matching lock-token available", name))
@@ -136,8 +186,6 @@ func (q *request) verifyLocks(p string, locks map[string]*svn.Lock, tokens map[s
 	return nil
 }
 
-const postCommitTimeout = 30 * time.Second
-
 // version.c:1458-1626. Lock release runs through repositories after publication.
 func (q *request) merge() error {
 	var m struct {
@@ -148,14 +196,17 @@ func (q *request) merge() error {
 		List lockList `xml:"lock-token-list"`
 	}
 	if e := q.decode(&m); e != nil {
+		if errors.Is(e, io.EOF) {
+			return svn.ErrIncorrectParams
+		}
 		return e
 	}
 	a, e := q.target(strings.TrimSpace(m.Source.Href))
 	if e != nil {
 		return e
 	}
-	if !a.stub() || a.kind == "wbl" {
-		return davError{http.StatusMethodNotAllowed, "MERGE can only be performed using an activity or transaction resource as the source"}
+	if !a.stub() || a.kind == resourceKindWBL {
+		return davError{http.StatusMethodNotAllowed, mergeSourceErrMsg}
 	}
 	tokens, e := q.tokens("/"+q.name, m.List)
 	if e != nil {
@@ -173,48 +224,63 @@ func (q *request) merge() error {
 	defer cancel()
 	q.ctx = postCommitCtx
 	switch a.kind {
-	case "act":
+	case resourceKindAct:
 		// version.c:1587-1597: DELETE must not abort a published transaction.
 		if e = q.storeActivity(a.id, ""); e != nil {
 			return e
 		}
-	case "vtxn":
+	case resourceKindVTxn:
 		_ = os.Remove(q.activity(a.id))
 	}
 	options := q.r.Header.Get(davxml.Options)
-	if strings.Contains(options, "release-locks") && len(tokens) > 0 {
+	if strings.Contains(options, davOptionReleaseLocks) && len(tokens) > 0 {
 		_ = q.repository.UnlockMany(q.ctx, "/", tokens, false, nil)
 	}
-	q.mergeResponse(info, strings.Contains(options, "no-merge-response"))
+	q.mergeResponse(info, strings.Contains(options, davOptionNoMergeResponse))
 	return nil
 }
 
 // merge.c:78-207,254-396. The first response identifies the VCC, not a node.
 func (q *request) mergeResponse(info *ra.CommitInfo, brief bool) {
+	if info == nil {
+		info = &ra.CommitInfo{}
+	}
 	b := acquireBuffer()
 	defer releaseBuffer(b)
-	b.WriteString(declaration + `<D:merge-response xmlns:D="DAV:" xmlns:S="svn:"><D:updated-set><D:response>` + href(q.root+"/!svn/vcc/default") + `<D:propstat><D:prop><D:resourcetype><D:baseline/></D:resourcetype>`)
+	b.WriteString(mergeResponseHeader)
+	b.WriteString(davHrefOpen)
+	b.WriteString(escape(q.root))
+	b.WriteString(davVCCDefaultPath)
+	b.WriteString(mergeResponseBaselineProp)
 	if info.PostCommitError != "" {
-		b.WriteString("<S:post-commit-err>" + escape(info.PostCommitError) + "</S:post-commit-err>")
+		b.WriteString(mergePostCommitErrOpen)
+		b.WriteString(escape(info.PostCommitError))
+		b.WriteString(mergePostCommitErrClose)
 	}
-	fmt.Fprintf(b, "<D:version-name>%d</D:version-name>", info.Revision)
+	b.WriteString(mergeVersionNameOpen)
+	var revBuf [24]byte
+	revBytes := strconv.AppendInt(revBuf[:0], int64(info.Revision), revnumBase)
+	b.Write(revBytes)
+	b.WriteString(mergeVersionNameClose)
 	if !info.Date.IsZero() {
-		b.WriteString("<D:creationdate>" + svn.FormatDate(info.Date) + "</D:creationdate>")
+		b.WriteString(mergeCreationDateOpen)
+		b.WriteString(svn.FormatDate(info.Date))
+		b.WriteString(mergeCreationDateClose)
 	}
 	if info.Author != "" {
-		b.WriteString("<D:creator-displayname>" + escape(info.Author) + "</D:creator-displayname>")
+		b.WriteString(mergeAuthorOpen)
+		b.WriteString(escape(info.Author))
+		b.WriteString(mergeAuthorClose)
 	}
 	b.WriteString(mergePropsEnd)
 	if !brief {
-		q.writeMergeChanges(b, info.Revision)
+		q.writeMergeChanges(b, info.Revision, string(revBytes))
 	}
-	b.WriteString(`</D:updated-set></D:merge-response>`)
+	b.WriteString(mergeResponseFooter)
 	q.send(http.StatusOK, xmlType, b)
 }
 
-const mergePropsEnd = `</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>`
-
-func (q *request) writeMergeChanges(b *bytes.Buffer, rev svn.Revnum) {
+func (q *request) writeMergeChanges(b *bytes.Buffer, rev svn.Revnum, revStr string) {
 	root, _, e := q.repository.Root(q.ctx, rev)
 	if e != nil {
 		return
@@ -223,19 +289,33 @@ func (q *request) writeMergeChanges(b *bytes.Buffer, rev svn.Revnum) {
 	if e != nil {
 		return
 	}
+	escapedRoot := escape(q.root)
 	sent := make(map[string]struct{}, len(changes))
 	send := func(p string, dir bool) {
 		if _, ok := sent[p]; ok || !q.allowed(p, authz.Read) {
 			return
 		}
 		sent[p] = struct{}{}
-		typ := ""
+		escapedPath := escape(uri(p))
+		b.WriteString(mergeChangeOpen)
+		b.WriteString(escapedRoot)
+		b.WriteString(escapedPath)
+		b.WriteString(mergeChangePropOpen)
 		if dir {
-			typ = "<D:collection/>"
+			b.WriteString(mergeCollectionTag)
 		}
-		b.WriteString("<D:response>" + href(q.root+uri(p)) + "<D:propstat><D:prop><D:resourcetype>" + typ + "</D:resourcetype><D:checked-in>" + href(fmt.Sprintf("%s/!svn/ver/%d%s", q.root, rev, uri(p))) + "</D:checked-in>" + mergePropsEnd)
+		b.WriteString(mergeChangeCheckedInOpen)
+		b.WriteString(escapedRoot)
+		b.WriteString(davVersionPathPrefix)
+		b.WriteString(revStr)
+		b.WriteString(escapedPath)
+		b.WriteString(mergeChangeCheckedInClose)
+		b.WriteString(mergePropsEnd)
 	}
 	for _, p := range slices.Sorted(maps.Keys(changes)) {
+		if q.ctx.Err() != nil {
+			return
+		}
 		c := changes[p]
 		if c.Kind != fs.ChangeDelete {
 			send(p, c.NodeKind == svn.NodeDir)

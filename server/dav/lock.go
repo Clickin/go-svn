@@ -1,6 +1,7 @@
 package dav
 
 import (
+	"bytes"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -15,24 +16,72 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	davMethodUnlock        = "UNLOCK"
+	davHeaderIf            = "If"
+	davHeaderTimeout       = "Timeout"
+	davDepthZero           = "0"
+	davDepthInfinity       = "infinity"
+	davTimeoutInfinite     = "Infinite"
+	davTimeoutSecondPrefix = "Second-"
+	davOptionLockBreak     = "lock-break"
+	davOptionLockSteal     = "lock-steal"
+	svnUserAgentPrefix     = "SVN/"
+	lockTimeoutBits        = 32
+
+	davLockPropHeader        = declaration + `<D:prop xmlns:D="DAV:"><D:lockdiscovery>`
+	davLockPropFooter        = "</D:lockdiscovery></D:prop>"
+	davActiveLockPrefix      = "<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>"
+	davActiveLockDepthEnd    = "</D:depth>"
+	davOwnerOpen             = "<D:owner>"
+	davOwnerClose            = "</D:owner>"
+	davActiveLockTimeoutOpen = "<D:timeout>"
+	davActiveLockTimeoutEnd  = "</D:timeout><D:locktoken>"
+	davActiveLockFooter      = "</D:locktoken></D:activelock>"
+)
+
 func (q *request) lockHeaders(l *svn.Lock) {
+	if l == nil {
+		return
+	}
 	q.w.Header().Set(davxml.CreationDate, svn.FormatDate(l.CreationDate))
 	q.w.Header().Set(davxml.LockOwner, l.Owner)
 }
 
 // mod_dav_svn/lock.c:70-104. DAV:owner is the comment, not the username.
-func activeLock(l *svn.Lock, depth string) string {
-	timeout := "Infinite"
-	if !l.ExpirationDate.IsZero() {
-		timeout = fmt.Sprintf("Second-%d", max(0, l.ExpirationDate.Unix()-time.Now().Unix()))
+func writeActiveLock(b *bytes.Buffer, l *svn.Lock, depth string) {
+	if l == nil {
+		return
 	}
-	owner := ""
+	b.WriteString(davActiveLockPrefix)
+	b.WriteString(depth)
+	b.WriteString(davActiveLockDepthEnd)
 	if l.IsDAVComment {
-		owner = l.Comment
+		b.WriteString(l.Comment)
 	} else if l.Comment != "" {
-		owner = "<D:owner>" + escape(l.Comment) + "</D:owner>"
+		b.WriteString(davOwnerOpen)
+		b.WriteString(escape(l.Comment))
+		b.WriteString(davOwnerClose)
 	}
-	return "<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>" + depth + "</D:depth>" + owner + "<D:timeout>" + timeout + "</D:timeout><D:locktoken>" + href(l.Token) + "</D:locktoken></D:activelock>"
+	b.WriteString(davActiveLockTimeoutOpen)
+	if l.ExpirationDate.IsZero() {
+		b.WriteString(davTimeoutInfinite)
+	} else {
+		b.WriteString(davTimeoutSecondPrefix)
+		var numBuf [24]byte
+		b.Write(strconv.AppendInt(numBuf[:0], max(0, l.ExpirationDate.Unix()-time.Now().Unix()), revnumBase))
+	}
+	b.WriteString(davActiveLockTimeoutEnd)
+	b.WriteString(davHrefOpen)
+	b.WriteString(escape(l.Token))
+	b.WriteString("</D:href>")
+	b.WriteString(davActiveLockFooter)
+}
+
+func activeLock(l *svn.Lock, depth string) string {
+	var b bytes.Buffer
+	writeActiveLock(&b, l, depth)
+	return b.String()
 }
 
 type lockInfo struct {
@@ -51,7 +100,7 @@ type lockInfo struct {
 
 // comment returns the lock comment and whether it is a DAV:owner element.
 func (x *lockInfo) comment(svnClient bool) (string, bool) {
-	if x.Owner == nil {
+	if x == nil || x.Owner == nil {
 		return "", false
 	}
 	if svnClient {
@@ -76,7 +125,7 @@ func (q *request) lockRequest() error {
 	if err != nil {
 		return err
 	}
-	if q.r.Method == "UNLOCK" {
+	if q.r.Method == davMethodUnlock {
 		return q.unlock(old)
 	}
 	return q.lock(old)
@@ -88,7 +137,7 @@ func (q *request) unlock(old *svn.Lock) error {
 		return httpError(http.StatusBadRequest)
 	}
 	q.lockHeaders(old)
-	if err := q.repository.Unlock(q.ctx, "/"+q.name, old.Token, strings.Contains(h.Get(davxml.Options), "lock-break")); err != nil {
+	if err := q.repository.Unlock(q.ctx, "/"+q.name, old.Token, strings.Contains(h.Get(davxml.Options), davOptionLockBreak)); err != nil {
 		if code, _ := svn.ErrorCode(err); code == svn.ErrFSLockOwnerMismatch {
 			return svn.NewError(code, fmt.Sprintf("User '%s' is trying to use a lock owned by '%s' in filesystem '%s'", q.repository.Username(), old.Owner, q.uuid))
 		}
@@ -103,9 +152,9 @@ func (q *request) lock(old *svn.Lock) error {
 	p := "/" + q.name
 	depth := h.Get(davxml.Depth)
 	if depth == "" {
-		depth = "infinity"
+		depth = davDepthInfinity
 	}
-	if depth != "0" && depth != "infinity" {
+	if depth != davDepthZero && depth != davDepthInfinity {
 		return httpError(http.StatusBadRequest)
 	}
 	var x lockInfo
@@ -113,7 +162,7 @@ func (q *request) lock(old *svn.Lock) error {
 	if err != nil {
 		return err
 	}
-	client := strings.HasPrefix(q.r.UserAgent(), "SVN/")
+	client := strings.HasPrefix(q.r.UserAgent(), svnUserAgentPrefix)
 	if err = q.checkLockCondition(p, old, client); err != nil {
 		return err
 	}
@@ -121,9 +170,12 @@ func (q *request) lock(old *svn.Lock) error {
 		return err
 	}
 	target := fsaccess.LockTarget{Revision: svn.InvalidRevnum}
-	token, comment, steal := fsaccess.NewLockToken(), "", strings.Contains(h.Get(davxml.Options), "lock-steal")
+	token, comment, steal := fsaccess.NewLockToken(), "", strings.Contains(h.Get(davxml.Options), davOptionLockSteal)
 	if refresh {
-		token, comment, steal, depth = old.Token, old.Comment, true, "0"
+		if old == nil {
+			return httpError(http.StatusPreconditionFailed)
+		}
+		token, comment, steal, depth = old.Token, old.Comment, true, davDepthZero
 		target.DAVComment = old.IsDAVComment
 	} else {
 		if v := h.Get(davxml.VersionName); v != "" {
@@ -134,9 +186,12 @@ func (q *request) lock(old *svn.Lock) error {
 		}
 		comment, target.DAVComment = x.comment(client)
 	}
-	l, err := q.repository.Lock(fsaccess.WithLockTarget(q.ctx, target), p, token, q.repository.Username(), comment, lockExpiry(h.Get("Timeout")), steal)
+	l, err := q.repository.Lock(fsaccess.WithLockTarget(q.ctx, target), p, token, q.repository.Username(), comment, lockExpiry(h.Get(davHeaderTimeout)), steal)
 	if err = q.lockFailure(err, target.Revision, client); err != nil {
 		return err
+	}
+	if l == nil {
+		return httpError(http.StatusInternalServerError)
 	}
 	q.lockHeaders(l)
 	if !refresh {
@@ -144,7 +199,9 @@ func (q *request) lock(old *svn.Lock) error {
 	}
 	b := acquireBuffer()
 	defer releaseBuffer(b)
-	b.WriteString(declaration + `<D:prop xmlns:D="DAV:"><D:lockdiscovery>` + activeLock(l, depth) + "</D:lockdiscovery></D:prop>")
+	b.WriteString(davLockPropHeader)
+	writeActiveLock(b, l, depth)
+	b.WriteString(davLockPropFooter)
 	q.send(http.StatusOK, xmlType, b)
 	return nil
 }
@@ -152,7 +209,7 @@ func (q *request) lock(old *svn.Lock) error {
 // readLockInfo decodes the request body. An empty body refreshes the lock named by the If header.
 func (q *request) readLockInfo(x *lockInfo) (bool, error) {
 	err := q.decode(x)
-	if errors.Is(err, io.EOF) && q.r.Header.Get("If") != "" {
+	if errors.Is(err, io.EOF) && q.r.Header.Get(davHeaderIf) != "" {
 		return true, nil
 	}
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
@@ -166,7 +223,7 @@ func (q *request) readLockInfo(x *lockInfo) (bool, error) {
 
 // checkLockCondition accepts an If header only from the owner of the lock it names.
 func (q *request) checkLockCondition(p string, old *svn.Lock, svnClient bool) error {
-	if q.r.Header.Get("If") == "" {
+	if q.r.Header.Get(davHeaderIf) == "" {
 		return nil
 	}
 	tokens, err := q.tokens(p, lockList{})
@@ -197,11 +254,11 @@ func (q *request) checkLockable() error {
 func lockExpiry(timeout string) time.Time {
 	for v := range strings.SplitSeq(timeout, ",") {
 		v = strings.TrimSpace(v)
-		if v == "Infinite" {
+		if v == davTimeoutInfinite {
 			break
 		}
-		if s, ok := strings.CutPrefix(v, "Second-"); ok {
-			if n, e := strconv.ParseUint(s, 10, 32); e == nil {
+		if s, ok := strings.CutPrefix(v, davTimeoutSecondPrefix); ok {
+			if n, e := strconv.ParseUint(s, revnumBase, lockTimeoutBits); e == nil {
 				return time.Unix(time.Now().Unix()+int64(n), 0)
 			}
 		}

@@ -1,13 +1,16 @@
 package dav
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
@@ -201,6 +204,175 @@ func TestProppatchEdgeCases(t *testing.T) {
 			if err := tc.req.applyChange(t.Context(), propChange{name: "k", value: []byte("v")}); !errors.Is(err, tc.want) {
 				t.Errorf("%s: got %v, want %v", tc.name, err, tc.want)
 			}
+		}
+	})
+}
+
+func TestMergeAndDeleteLockEdgeCases(t *testing.T) {
+	t.Run("empty MERGE body returns 400", func(t *testing.T) {
+		h := Handler{ParentPath: fixture(t)}
+		req := httptest.NewRequest("MERGE", "/basic", nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("empty MERGE status = %d, want 400\nbody: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("chunked DELETE with empty body succeeds", func(t *testing.T) {
+		h := Handler{ParentPath: fixture(t)}
+		post := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))
+		post.Header.Set("Content-Type", "application/vnd.svn-skel")
+		pw := httptest.NewRecorder()
+		h.ServeHTTP(pw, post)
+		if pw.Code != http.StatusCreated {
+			t.Fatalf("POST: %d %s", pw.Code, pw.Body)
+		}
+		txnName := pw.Header().Get("SVN-Txn-Name")
+		del := httptest.NewRequest("DELETE", "/basic/!svn/txr/"+txnName+"/trunk", io.NopCloser(strings.NewReader("")))
+		del.ContentLength = -1 // simulate chunked transfer with empty body
+		dw := httptest.NewRecorder()
+		h.ServeHTTP(dw, del)
+		if dw.Code != http.StatusNoContent {
+			t.Fatalf("chunked empty DELETE status = %d, want 204\nbody: %s", dw.Code, dw.Body.String())
+		}
+	})
+
+	t.Run("verifyLocks skips nil entries and respects canceled ctx", func(t *testing.T) {
+		q := request{ctx: t.Context()}
+		if err := q.verifyLocks("/a", map[string]*svn.Lock{"/a": nil}, nil, nil); err != nil {
+			t.Fatalf("verifyLocks nil lock: %v", err)
+		}
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		q.ctx = canceled
+		if err := q.verifyLocks("/a", map[string]*svn.Lock{"/a": {Token: "tok"}}, nil, nil); !errors.Is(err, context.Canceled) {
+			t.Fatalf("verifyLocks canceled ctx: got %v, want context.Canceled", err)
+		}
+		list := lockList{Locks: []struct {
+			Path  string `xml:"lock-path"`
+			Token string `xml:"lock-token"`
+		}{{Path: "a", Token: "tok"}}}
+		if _, err := q.tokens("/", list); !errors.Is(err, context.Canceled) {
+			t.Fatalf("tokens canceled ctx: got %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("mergeResponse handles nil CommitInfo", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		q := request{ctx: t.Context(), r: httptest.NewRequest("MERGE", "/repo", nil), w: w, root: "/repo"}
+		q.mergeResponse(nil, true)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "<D:version-name>0</D:version-name>") {
+			t.Fatalf("mergeResponse(nil) = %d %s", w.Code, w.Body.String())
+		}
+	})
+}
+
+func TestPutEdgeCases(t *testing.T) {
+	t.Run("mismatched result MD5 does not mutate txn", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "repo")
+		repo, err := repos.Create(t.Context(), dir, repos.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = repo.Close() })
+		h := &Handler{RootPath: dir, MountPath: "/repo"}
+
+		post := httptest.NewRequest("POST", "/repo/!svn/me", strings.NewReader("( create-txn )"))
+		post.Header.Set("Content-Type", "application/vnd.svn-skel")
+		pw := httptest.NewRecorder()
+		h.ServeHTTP(pw, post)
+		if pw.Code != http.StatusCreated {
+			t.Fatalf("POST: %d %s", pw.Code, pw.Body)
+		}
+		txnName := pw.Header().Get("SVN-Txn-Name")
+
+		putReq := httptest.NewRequest("PUT", "/repo/!svn/txr/"+txnName+"/corrupt.txt", strings.NewReader("hello"))
+		putReq.Header.Set(headerSVNResultMD5, "00000000000000000000000000000000")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, putReq)
+		if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `errcode="200014"`) {
+			t.Fatalf("PUT checksum mismatch = %d %s", w.Code, w.Body.String())
+		}
+
+		// Verify the file was NOT created in the transaction.
+		txn, err := repo.OpenTxn(t.Context(), txnName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := txn.Root(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kind, err := root.CheckPath(t.Context(), "/corrupt.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind != svn.NodeNone {
+			t.Fatalf("expected /corrupt.txt to remain absent after checksum failure, got %v", kind)
+		}
+	})
+
+	t.Run("malformed base MD5 returns 400", func(t *testing.T) {
+		h := Handler{ParentPath: fixture(t)}
+		post := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))
+		post.Header.Set("Content-Type", "application/vnd.svn-skel")
+		pw := httptest.NewRecorder()
+		h.ServeHTTP(pw, post)
+		if pw.Code != http.StatusCreated {
+			t.Fatalf("POST: %d %s", pw.Code, pw.Body)
+		}
+		txnName := pw.Header().Get("SVN-Txn-Name")
+		putReq := httptest.NewRequest("PUT", "/basic/!svn/txr/"+txnName+"/trunk/a.txt", strings.NewReader("hello"))
+		putReq.Header.Set(headerSVNBaseMD5, "not-valid-hex")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, putReq)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("malformed base MD5 status = %d, want 400\nbody: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("nil tree returns ErrFSNotFound without panicking", func(t *testing.T) {
+		q := request{ctx: t.Context(), r: httptest.NewRequest("PUT", "/a", nil)}
+		if err := q.put("/a", svn.NodeNone); !errors.Is(err, svn.ErrFSNotFound) {
+			t.Fatalf("put(nil tree) = %v, want ErrFSNotFound", err)
+		}
+		if _, err := q.readBase(nil, "/a", svn.NodeFile, ""); !errors.Is(err, svn.ErrFSNotFound) {
+			t.Fatalf("readBase(nil tree) = %v, want ErrFSNotFound", err)
+		}
+	})
+}
+
+func TestLockEdgeCases(t *testing.T) {
+	t.Run("nil lock and nil lockInfo are safe", func(t *testing.T) {
+		q := request{w: httptest.NewRecorder()}
+		q.lockHeaders(nil)
+		if got := activeLock(nil, davDepthZero); got != "" {
+			t.Fatalf("activeLock(nil) = %q, want empty", got)
+		}
+		var nilInfo *lockInfo
+		if c, isDAV := nilInfo.comment(false); c != "" || isDAV {
+			t.Fatalf("nil lockInfo.comment() = (%q, %v), want (\"\", false)", c, isDAV)
+		}
+	})
+
+	t.Run("activeLock formats infinite and timed locks", func(t *testing.T) {
+		gotInf := activeLock(&svn.Lock{Token: "opaquelocktoken:1", Comment: "a & b"}, davDepthInfinity) //nolint:gosec // synthetic WebDAV lock URI in test
+		if !strings.Contains(gotInf, "<D:depth>infinity</D:depth>") ||
+			!strings.Contains(gotInf, "<D:owner>a &amp; b</D:owner>") ||
+			!strings.Contains(gotInf, "<D:timeout>Infinite</D:timeout>") ||
+			!strings.Contains(gotInf, "<D:href>opaquelocktoken:1</D:href>") {
+			t.Fatalf("unexpected infinite activeLock XML:\n%s", gotInf)
+		}
+		gotTimed := activeLock(&svn.Lock{ //nolint:gosec // synthetic WebDAV lock URI in test
+			Token:          "opaquelocktoken:2",
+			Comment:        `<ns0:owner xmlns:ns0="DAV:">raw</ns0:owner>`,
+			IsDAVComment:   true,
+			ExpirationDate: time.Now().Add(60 * time.Second),
+		}, davDepthZero)
+		if !strings.Contains(gotTimed, `<ns0:owner xmlns:ns0="DAV:">raw</ns0:owner>`) ||
+			!strings.Contains(gotTimed, "<D:timeout>Second-") {
+			t.Fatalf("unexpected timed activeLock XML:\n%s", gotTimed)
 		}
 	})
 }
