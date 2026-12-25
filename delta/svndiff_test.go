@@ -146,14 +146,27 @@ func TestSvndiffRejectsOversizedEncodedNewData(t *testing.T) {
 	}
 }
 
+type countingChunkWriter struct {
+	buf    bytes.Buffer
+	writes int
+}
+
+func (w *countingChunkWriter) Write(p []byte) (int, error) {
+	w.writes++
+	return w.buf.Write(p)
+}
+
 func TestSvndiffStreamAPI(t *testing.T) {
-	var encoded bytes.Buffer
-	handler := NewSvndiffWriter(&encoded, 1, zlib.BestSpeed)
+	var sink countingChunkWriter
+	handler := NewSvndiffWriter(&sink, 1, zlib.BestSpeed)
 	want := []byte("stream contents")
 	if _, err := SendContents(want, handler); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := NewSvndiffReader(bytes.NewReader(encoded.Bytes()))
+	if sink.writes != 1 {
+		t.Fatalf("writes = %d, want 1 coalesced write for single-window stream", sink.writes)
+	}
+	reader, err := NewSvndiffReader(bytes.NewReader(sink.buf.Bytes()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,6 +176,16 @@ func TestSvndiffStreamAPI(t *testing.T) {
 	}
 	if !bytes.Equal(got.Bytes(), want) {
 		t.Fatalf("got %q, want %q", got.Bytes(), want)
+	}
+
+	// Zero-window Close still emits the 4-byte svndiff stream header.
+	var emptySink countingChunkWriter
+	emptyHandler := NewSvndiffWriter(&emptySink, 2, zlib.DefaultCompression)
+	if err := emptyHandler.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(emptySink.buf.Bytes(), []byte{'S', 'V', 'N', 2}) || emptySink.writes != 1 {
+		t.Fatalf("empty stream = %q (writes=%d), want SVN\\x02 (writes=1)", emptySink.buf.Bytes(), emptySink.writes)
 	}
 }
 

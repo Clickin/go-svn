@@ -248,7 +248,7 @@ func (c *connection) open(ctx context.Context, s *Server, url string, hooks []st
 	if err != nil {
 		return c.reject(err)
 	}
-	c.session = session
+	c.session = session.WithPassthroughTxnProps()
 	c.repository = loc.Repository
 	return nil
 }

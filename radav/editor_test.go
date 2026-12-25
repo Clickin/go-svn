@@ -430,3 +430,16 @@ func TestPrefetchBufferCapAndPoolReuse(t *testing.T) {
 		_ = sb.Close()
 	}
 }
+
+func TestSkeltaNilWindowHandlerDrainsCleanly(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	if err := streamPlainDelta(ctx, strings.NewReader("plain body"), nil); err != nil {
+		t.Fatalf("streamPlainDelta(nil): %v", err)
+	}
+	var svndiffBuf strings.Builder
+	svndiffBuf.WriteString("SVN\x00")
+	if err := streamSvndiffDelta(ctx, strings.NewReader(svndiffBuf.String()), nil); err != nil {
+		t.Fatalf("streamSvndiffDelta(nil): %v", err)
+	}
+}

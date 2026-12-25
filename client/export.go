@@ -237,6 +237,8 @@ func (e *exportEditor) runWriter() {
 	}
 }
 
+var errExportWriterPanic = errors.New("client: export writer panic")
+
 func (e *exportEditor) writeExportJobSafe(job *exportWriteJob) (bool, error) {
 	if e.failed.Load() {
 		return false, nil
@@ -248,9 +250,9 @@ func (e *exportEditor) writeExportJobSafe(job *exportWriteJob) (bool, error) {
 	var writeErr error
 	func() {
 		defer func() {
-			if r := recover(); r != nil {
+			if recover() != nil {
 				written = false
-				writeErr = fmt.Errorf("export writer panic on %s: %v", job.relDest, r)
+				writeErr = fmt.Errorf("%s: %w", job.relDest, errExportWriterPanic)
 			}
 		}()
 		reader, err := job.contents.Reader()

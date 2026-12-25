@@ -33,7 +33,7 @@ func (transaction *Transaction) mergeYoungest(ctx context.Context, youngest svn.
 	if err != nil {
 		return err
 	}
-	if err := mergeTxnDirectory(ctx, transaction.root.node, latest, "/"); err != nil {
+	if err := mergeTxnDirectory(ctx, transaction.root.node, latest, "/", 0); err != nil {
 		return err
 	}
 	transaction.base = youngest
@@ -78,7 +78,13 @@ func conflictPath(changes map[string]fsapi.PathChange, parents map[string]bool, 
 	return ""
 }
 
-func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePath string) error {
+func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePath string, depth int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if depth > maxTxnTreeDepth {
+		return svn.NewError(svn.ErrFSCorrupt, "transaction merge directory nesting exceeds maximum depth")
+	}
 	latestNode, err := latest.nodeAt(ctx, nodePath)
 	if err != nil {
 		return err
@@ -94,17 +100,24 @@ func mergeTxnDirectory(ctx context.Context, node *txnNode, latest *Root, nodePat
 		if err != nil {
 			return err
 		}
-		if err := mergeTxnChildren(ctx, node, latest, entries, nodePath); err != nil {
+		if err := mergeTxnChildren(ctx, node, latest, entries, nodePath, depth); err != nil {
 			return err
 		}
 	}
 	if !node.newNode {
 		node.base, node.baseNode, node.basePath = latest, latestNode, nodePath
+		// If upstream modified properties on this node (permitted when our txn
+		// modified only text or children), drop any cached pre-merge properties
+		// so subsequent NodeProps calls reload from the merged baseNode.
+		if !node.propsModified {
+			node.propsReady = false
+			node.properties = nil
+		}
 	}
 	return nil
 }
 
-func mergeTxnChildren(ctx context.Context, node *txnNode, latest *Root, entries map[string]directoryEntry, nodePath string) error {
+func mergeTxnChildren(ctx context.Context, node *txnNode, latest *Root, entries map[string]directoryEntry, nodePath string, depth int) error {
 	ancestor, err := node.base.directoryEntries(ctx, node.baseNode)
 	if err != nil {
 		return err
@@ -116,12 +129,15 @@ func mergeTxnChildren(ctx context.Context, node *txnNode, latest *Root, entries 
 		}
 	}
 	for name, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if old, exists := ancestor[name]; exists && entry.id == old.id {
 			continue
 		}
 		childPath := path.Join(nodePath, name)
 		if child := node.children[name]; child != nil && child.dirty {
-			if err := mergeTxnDirectory(ctx, child, latest, childPath); err != nil {
+			if err := mergeTxnDirectory(ctx, child, latest, childPath, depth+1); err != nil {
 				return err
 			}
 			continue

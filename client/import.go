@@ -338,6 +338,8 @@ func validateImportEOL(filename, basename, style, keywordSpec string) error {
 	return nil
 }
 
+var errImportDetranslatePanic = errors.New("client: import detranslate panic")
+
 func openImportStream(filename, basename, style, keywordSpec string) (io.ReadCloser, error) {
 	f, err := os.Open(filename) //nolint:gosec // user-selected import source file
 	if err != nil {
@@ -352,7 +354,7 @@ func openImportStream(filename, basename, style, keywordSpec string) (io.ReadClo
 		defer func() {
 			_ = f.Close()
 			if recover() != nil {
-				detranslateErr = errors.New("client: import detranslate panic")
+				detranslateErr = errImportDetranslatePanic
 			}
 			_ = pw.CloseWithError(detranslateErr)
 		}()

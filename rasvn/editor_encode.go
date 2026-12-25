@@ -128,7 +128,7 @@ func (editor *wireEditor) token(prefix byte) []byte {
 	id := editor.nextToken
 	editor.nextToken++
 	editor.mu.Unlock()
-	buf := make([]byte, 1, 21)
+	buf := make([]byte, 1, 1+maxUint64Digits)
 	buf[0] = prefix
 	return strconv.AppendUint(buf, id, 10)
 }

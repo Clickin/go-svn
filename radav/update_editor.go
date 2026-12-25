@@ -243,12 +243,21 @@ func writeXMLTag(buf *bytes.Buffer, name, value string) {
 	buf.WriteByte('>')
 }
 
+//nolint:gochecknoglobals // immutable XML character escaping table
+var xmlEscapeReplacer = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	`"`, "&quot;",
+	"'", "&apos;",
+)
+
 func writeXMLEscaped(buf *bytes.Buffer, value string) {
 	if !strings.ContainsAny(value, "&<>'\"") {
 		buf.WriteString(value)
 		return
 	}
-	_ = xml.EscapeText(buf, []byte(value))
+	_, _ = xmlEscapeReplacer.WriteString(buf, value)
 }
 
 func (reporter *updateReporter) requestBody() []byte {

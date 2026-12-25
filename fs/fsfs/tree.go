@@ -570,13 +570,15 @@ func (root *Root) GetFileDelta(ctx context.Context, source fsapi.Root, sourcePat
 	return reader, nil
 }
 
+var errSourceStreamPanic = errors.New("fsfs: source stream panic")
+
 func pipeFileContents(ctx context.Context, source fsapi.Root, sourcePath string) *io.PipeReader {
 	pr, pw := io.Pipe()
 	go func() {
 		var pipeErr error
 		defer func() {
 			if recover() != nil {
-				pipeErr = errors.New("fsfs: source stream panic")
+				pipeErr = errSourceStreamPanic
 			}
 			_ = pw.CloseWithError(pipeErr)
 		}()

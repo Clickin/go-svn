@@ -7,5 +7,5 @@ const (
 	nsSVN      = davxml.SVN
 	nsDAVSVN   = davxml.DAVSVN
 	contentXML = "text/xml; charset=utf-8"
-	userAgent  = "SVN/1.14.5 (go-svn)"
+	userAgent  = "SVN/1.15.0 (go-svn)"
 )

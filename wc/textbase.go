@@ -12,6 +12,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+var errTextbaseTranslatePanic = errors.New("wc: textbase translate panic")
+
 // OpenTextBase opens the pristine contents of a file or symlink.
 // The caller must close the returned reader.
 func (database *Database) OpenTextBase(ctx context.Context, targetPath string) (io.ReadCloser, error) {
@@ -61,7 +63,7 @@ func (database *Database) OpenTranslatedTextBase(ctx context.Context, targetPath
 		defer func() {
 			_ = base.Close()
 			if recover() != nil {
-				translateErr = errors.New("wc: textbase translate panic")
+				translateErr = errTextbaseTranslatePanic
 			}
 			_ = writer.CloseWithError(translateErr)
 		}()

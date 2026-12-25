@@ -32,8 +32,14 @@ type Difference struct {
 // DiffCallback receives one difference. Returning an error stops the walk.
 type DiffCallback func(context.Context, *Difference) error
 
+//nolint:gochecknoglobals // immutable zero-length io.Reader shared across empty diff sides
+var emptyDiffReader = bytes.NewReader(nil)
+
 // Diff reports local changes under targetPath in working copy path order.
 func (database *Database) Diff(ctx context.Context, targetPath string, depth svn.Depth, callback DiffCallback) error {
+	if database == nil || callback == nil {
+		return svn.ErrIncorrectParams
+	}
 	return database.diff(ctx, targetPath, depth, nil, callback)
 }
 
@@ -102,13 +108,15 @@ func (database *Database) diffNode(ctx context.Context, status *Status, info *In
 		difference.BaseChecksum = checksum
 		difference.Base = base
 	} else {
-		difference.Base = bytes.NewReader(nil)
+		difference.Base = emptyDiffReader
 	}
 	if info.Schedule == ScheduleDelete {
-		difference.Working = bytes.NewReader(nil)
+		difference.Working = emptyDiffReader
 	} else {
 		working, err = openWorkingContents(info)
-		difference.Working = working
+		if working != nil {
+			difference.Working = working
+		}
 	}
 	if err == nil {
 		err = callback(ctx, difference)
@@ -132,9 +140,28 @@ func openWorkingContents(info *Info) (io.ReadCloser, error) {
 		}
 		return io.NopCloser(bytes.NewReader(props.EncodeSpecial(target))), nil
 	}
-	file, err := os.Open(filepath.Clean(info.Path))
+	cleaned := filepath.Clean(info.Path)
+	// Reject FIFOs, sockets, and device nodes via Lstat before os.Open can block
+	// indefinitely in the kernel ignoring context cancellation.
+	lstat, err := os.Lstat(cleaned)
 	if err != nil {
 		return nil, workingContentsError(info.Path, err)
+	}
+	if lstat.Mode()&os.ModeSymlink == 0 && !lstat.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("'%s' is not a regular file", info.Path))
+	}
+	file, err := os.Open(cleaned)
+	if err != nil {
+		return nil, workingContentsError(info.Path, err)
+	}
+	st, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, workingContentsError(info.Path, err)
+	}
+	if !st.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("'%s' is not a regular file", info.Path))
 	}
 	return file, nil
 }

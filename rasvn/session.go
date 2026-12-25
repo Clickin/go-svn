@@ -630,6 +630,8 @@ func (conn *connection) readRevisionChunk() ([]byte, error) {
 	return chunk.String, nil
 }
 
+var errFileRevHandlerPanic = errors.New("rasvn: file revision handler panic")
+
 func (session *Session) streamFileRevisionDelta(ctx context.Context, revision ra.FileRevision, first []byte, handler ra.FileRevHandler) error {
 	if handler == nil {
 		return session.conn.pipeRevisionChunks(ctx, nil, first)
@@ -639,8 +641,8 @@ func (session *Session) streamFileRevisionDelta(ctx context.Context, revision ra
 	go func() {
 		var err error
 		defer func() {
-			if r := recover(); r != nil {
-				err = fmt.Errorf("rasvn: file revision handler panic: %v", r)
+			if recover() != nil {
+				err = errFileRevHandlerPanic
 			}
 			_ = pipeReader.CloseWithError(err)
 			result <- err

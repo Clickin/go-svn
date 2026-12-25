@@ -38,14 +38,24 @@ type entryRevPropCache struct {
 
 // Session provides repository access relative to a URL within a local repository.
 type Session struct {
-	repository     *repos.Repository
-	rootURL        string
-	url            string
-	base           string
-	authz          AuthzFunc
-	credentials    *auth.Baton
-	ownsRepository bool
-	entryRevProps  *entryRevPropCache // short-lived cache for client-owned file:// sessions
+	repository          *repos.Repository
+	rootURL             string
+	url                 string
+	base                string
+	authz               AuthzFunc
+	credentials         *auth.Baton
+	ownsRepository      bool
+	passthroughTxnProps bool
+	entryRevProps       *entryRevPropCache // short-lived cache for client-owned file:// sessions
+}
+
+// WithPassthroughTxnProps disables automatic injection of default local-client
+// svn:txn-* ephemeral properties in GetCommitEditor so server front-ends
+// (e.g. svnproto) forward the remote client's exact transaction properties
+// to pre-commit hooks.
+func (session *Session) WithPassthroughTxnProps() *Session {
+	session.passthroughTxnProps = true
+	return session
 }
 
 func init() { ra.Register("file", open) }
@@ -781,9 +791,9 @@ func (session *Session) GetDeletedRev(ctx context.Context, name string, peg, end
 
 const (
 	txnClientCompatVersionProp = "svn:txn-client-compat-version"
-	txnClientCompatVersion     = "1.14.5"
+	txnClientCompatVersion     = "1.15.0"
 	txnUserAgentProp           = "svn:txn-user-agent"
-	txnUserAgent               = "go-svn/0"
+	txnUserAgent               = "SVN/1.15.0 (go-svn)"
 )
 
 // GetCommitEditor starts a commit rooted at the session URL.
@@ -801,8 +811,14 @@ func (session *Session) GetCommitEditor(ctx context.Context, properties svn.Prop
 	}
 	props := make(svn.Props, len(properties)+2)
 	maps.Copy(props, properties)
-	props[txnClientCompatVersionProp] = []byte(txnClientCompatVersion)
-	props[txnUserAgentProp] = []byte(txnUserAgent)
+	if !session.passthroughTxnProps {
+		if _, ok := props[txnClientCompatVersionProp]; !ok {
+			props[txnClientCompatVersionProp] = []byte(txnClientCompatVersion)
+		}
+		if _, ok := props[txnUserAgentProp]; !ok {
+			props[txnUserAgentProp] = []byte(txnUserAgent)
+		}
+	}
 	if !keepLocks && len(tokens) > 0 {
 		// ra_plugin.c: deltify_etc releases even unchanged paths, after publication.
 		repo, base, targets, done := session.repository, session.base, maps.Clone(lockTokens), callback

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"time"
 
@@ -15,8 +14,13 @@ import (
 )
 
 const (
-	txnClientCompatVersion = "1.14.5"
-	txnUserAgent           = "go-svn/0"
+	txnClientCompatVersion = "1.15.0"
+	txnUserAgent           = "SVN/1.15.0 (go-svn)"
+)
+
+var (
+	errCommitResponsePanic = errors.New("rasvn: commit response panic")
+	errCommitWritePanic    = errors.New("rasvn: commit write panic")
 )
 
 type commitEditor struct {
@@ -88,8 +92,8 @@ func (session *Session) startCommit(ctx context.Context, revprops svn.Props, loc
 	go func() {
 		var err error
 		defer func() {
-			if r := recover(); r != nil {
-				err = fmt.Errorf("rasvn: commit response panic: %v", r)
+			if recover() != nil {
+				err = errCommitResponsePanic
 			}
 			editor.response <- err
 		}()
@@ -167,8 +171,8 @@ func (editor *commitEditor) finish(ctx context.Context, command string) error {
 	go func() {
 		var writeCmdErr error
 		defer func() {
-			if r := recover(); r != nil {
-				writeCmdErr = fmt.Errorf("rasvn: commit write panic: %v", r)
+			if recover() != nil {
+				writeCmdErr = errCommitWritePanic
 			}
 			written <- writeCmdErr
 		}()

@@ -141,6 +141,12 @@ func decodePropertyElement(decoder *xml.Decoder, start xml.StartElement) ([]byte
 	return []byte(text), nil
 }
 
+const (
+	// maxFileRevDeltaSpoolBytes caps base64-encoded <S:txdelta> bodies in
+	// file-revs-report responses (matching maxBulkTxdeltaBytes = 256 MiB).
+	maxFileRevDeltaSpoolBytes = 256 << 20
+)
+
 func deliverFileRevisionDelta(ctx context.Context, decoder *xml.Decoder, start xml.StartElement, revision ra.FileRevision, handler ra.FileRevHandler) (resultErr error) {
 	if handler == nil {
 		if err := decoder.Skip(); err != nil {
@@ -173,7 +179,7 @@ func deliverFileRevisionDelta(ctx context.Context, decoder *xml.Decoder, start x
 	return handler(ctx, revision)
 }
 
-func spoolFileDelta(ctx context.Context, decoder *xml.Decoder, name xml.Name, dst io.Writer) error {
+func spoolFileDelta(ctx context.Context, decoder *xml.Decoder, name xml.Name, dst *spillbuf.Buffer) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -184,6 +190,9 @@ func spoolFileDelta(ctx context.Context, decoder *xml.Decoder, name xml.Name, ds
 		}
 		switch value := token.(type) {
 		case xml.CharData:
+			if int64(len(value)) > maxFileRevDeltaSpoolBytes-dst.Size() {
+				return malformed("file revision delta exceeds %d bytes", maxFileRevDeltaSpoolBytes)
+			}
 			if _, err := dst.Write(value); err != nil {
 				return fmt.Errorf("spool file revision delta at byte %d: %w", decoder.InputOffset(), err)
 			}

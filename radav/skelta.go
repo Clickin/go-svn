@@ -29,6 +29,8 @@ const (
 	skeltaTempPattern     = "gosvn-skelta-*"
 )
 
+var errSkeltaPrefetchPanic = errors.New("radav: skelta prefetch panic")
+
 //nolint:gochecknoglobals // process-wide sync.Pool for skelta GET scratch buffers
 var fetchBufPool = sync.Pool{
 	New: func() any {
@@ -143,8 +145,9 @@ func (session *Session) startPrefetchWorkers(fetchCtx context.Context, batch []e
 
 func (session *Session) runPrefetchSlot(fetchCtx context.Context, slot *prefetchedSkelta, href, deltaBase string) {
 	defer func() {
-		if r := recover(); r != nil {
-			slot.err = fmt.Errorf("radav: skelta prefetch panic: %v", r)
+		if recover() != nil {
+			// Use a static sentinel so panic payloads never leak credentials or URLs.
+			slot.err = errSkeltaPrefetchPanic
 		}
 		close(slot.done)
 	}()
@@ -226,6 +229,14 @@ func (p *prefetchedSkelta) prefetch(ctx context.Context, session *Session, href,
 }
 
 func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowHandler) error {
+	// A FileEditor may return (nil, nil) from ApplyTextDelta when ignoring text.
+	if handler == nil {
+		_, err := io.Copy(io.Discard, body)
+		if err != nil {
+			return fmt.Errorf("drain fetched file: %w", err)
+		}
+		return nil
+	}
 	bufPtr, ok := fetchBufPool.Get().(*[]byte)
 	if !ok || bufPtr == nil {
 		b := make([]byte, fetchChunkSize)
@@ -274,9 +285,14 @@ func streamSvndiffDelta(ctx context.Context, body io.Reader, handler delta.Windo
 		if winErr != nil {
 			return winErr
 		}
-		if applyErr := handler.Window(window); applyErr != nil {
-			return applyErr
+		if handler != nil {
+			if applyErr := handler.Window(window); applyErr != nil {
+				return applyErr
+			}
 		}
+	}
+	if handler == nil {
+		return nil
 	}
 	return handler.Close()
 }

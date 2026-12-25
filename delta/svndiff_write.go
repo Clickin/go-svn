@@ -34,15 +34,19 @@ var zlibBufferPool = sync.Pool{
 }
 
 // Encoder writes delta windows to an svndiff stream, reusing per-stream
-// scratch buffers across windows to avoid per-window heap allocations.
+// scratch buffers across windows and coalescing each window into a single
+// Write call so framed transports (e.g. ra_svn textdelta-chunk) avoid
+// 3-4x wire frames and socket writes per window.
 type Encoder struct {
 	writer       io.Writer
 	version      byte
 	compression  int
+	wroteHeader  bool
 	closed       bool
 	instructions []byte
 	encodedInstr []byte
 	encodedNew   []byte
+	windowBuf    []byte
 }
 
 // NewEncoder writes the svndiff header for version 0, 1 or 2 and uses
@@ -57,29 +61,31 @@ func NewEncoder(output io.Writer, version int) (*Encoder, error) {
 	if _, err := output.Write([]byte{'S', 'V', 'N', byte(version)}); err != nil {
 		return nil, fmt.Errorf("write svndiff header: %w", err)
 	}
-	return &Encoder{writer: output, version: byte(version), compression: zlib.DefaultCompression}, nil
+	return &Encoder{writer: output, version: byte(version), compression: zlib.DefaultCompression, wroteHeader: true}, nil
 }
 
 // NewSvndiffWriter creates a window handler with the requested compression
-// level. Initialization failures are reported by Window and Close.
+// level. Initialization failures are reported by Window and Close, and the
+// 4-byte stream header is coalesced into the first window write (or Close).
 func NewSvndiffWriter(output io.Writer, version int, compression int) WindowHandler {
-	encoder, err := newEncoder(output, version, compression)
+	encoder, err := newDeferredEncoder(output, version, compression)
 	if err != nil {
 		return &errorWindowHandler{err: err}
 	}
 	return encoder
 }
 
-func newEncoder(output io.Writer, version, compression int) (*Encoder, error) {
+func newDeferredEncoder(output io.Writer, version, compression int) (*Encoder, error) {
+	if output == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil svndiff output writer")
+	}
+	if version < 0 || version > svndiffMaxVersion {
+		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unsupported svndiff version %d", version))
+	}
 	if compression < zlib.HuffmanOnly || compression > zlib.BestCompression {
 		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid compression level %d", compression))
 	}
-	encoder, err := NewEncoder(output, version)
-	if err != nil {
-		return nil, err
-	}
-	encoder.compression = compression
-	return encoder, nil
+	return &Encoder{writer: output, version: byte(version), compression: compression}, nil
 }
 
 type errorWindowHandler struct{ err error }
@@ -122,13 +128,21 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 	header = appendVarint(header, uint64(window.TargetLength)) //nolint:gosec // validated non-negative by window.Validate()
 	header = appendVarint(header, uint64(len(instructions)))
 	header = appendVarint(header, uint64(len(newData)))
-	if _, err := encoder.writer.Write(header); err != nil {
-		return fmt.Errorf("write svndiff window: %w", err)
+
+	prefixLen := 0
+	if !encoder.wroteHeader {
+		prefixLen = svndiffHeaderLen
 	}
-	if _, err := encoder.writer.Write(instructions); err != nil {
-		return fmt.Errorf("write svndiff window: %w", err)
+	frame := slices.Grow(encoder.windowBuf[:0], prefixLen+len(header)+len(instructions)+len(newData))
+	if !encoder.wroteHeader {
+		frame = append(frame, 'S', 'V', 'N', encoder.version)
+		encoder.wroteHeader = true
 	}
-	if _, err := encoder.writer.Write(newData); err != nil {
+	frame = append(frame, header...)
+	frame = append(frame, instructions...)
+	frame = append(frame, newData...)
+	encoder.windowBuf = frame
+	if _, err := encoder.writer.Write(frame); err != nil {
 		return fmt.Errorf("write svndiff window: %w", err)
 	}
 	return nil
@@ -156,8 +170,17 @@ func appendLZ4Section(dst, data []byte) []byte {
 // Close stops further writes and flushes output if it supports Flush.
 // It does not close the underlying writer.
 func (encoder *Encoder) Close() error {
+	if encoder.closed {
+		return nil
+	}
 	encoder.closed = true
-	encoder.instructions, encoder.encodedInstr, encoder.encodedNew = nil, nil, nil
+	encoder.instructions, encoder.encodedInstr, encoder.encodedNew, encoder.windowBuf = nil, nil, nil, nil
+	if !encoder.wroteHeader {
+		encoder.wroteHeader = true
+		if _, err := encoder.writer.Write([]byte{'S', 'V', 'N', encoder.version}); err != nil {
+			return fmt.Errorf("write svndiff header: %w", err)
+		}
+	}
 	if closer, ok := encoder.writer.(interface{ Flush() error }); ok {
 		if err := closer.Flush(); err != nil {
 			return fmt.Errorf("flush svndiff output: %w", err)
