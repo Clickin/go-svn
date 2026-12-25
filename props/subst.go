@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"runtime"
 	"slices"
 	"strconv"
@@ -16,12 +17,19 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const translateBufSize = 32 << 10
+const (
+	translateBufSize    = 32 << 10
+	keywordRevisionBase = 10
+	localKeywordAuthor  = "(local)"
+	modifiedRevSuffix   = "M"
+	specialLinkPrefix   = "link "
+)
 
 var (
-	eolCRBytes   = []byte{'\r'}       //nolint:gochecknoglobals // immutable EOL token
-	eolCRLFBytes = []byte{'\r', '\n'} //nolint:gochecknoglobals // immutable EOL token
-	eolLFBytes   = []byte{'\n'}       //nolint:gochecknoglobals // immutable EOL token
+	eolCRBytes             = []byte{'\r'}              //nolint:gochecknoglobals // immutable EOL token
+	eolCRLFBytes           = []byte{'\r', '\n'}        //nolint:gochecknoglobals // immutable EOL token
+	eolLFBytes             = []byte{'\n'}              //nolint:gochecknoglobals // immutable EOL token
+	specialLinkPrefixBytes = []byte(specialLinkPrefix) //nolint:gochecknoglobals // immutable symlink prefix token
 )
 
 //nolint:gochecknoglobals // process-wide sync.Pool for keyword/EOL translation readers
@@ -54,7 +62,7 @@ func ParseKeywords(spec string, context KeywordContext) KeywordValues {
 	if strings.TrimSpace(spec) == "" {
 		return nil
 	}
-	return parseKeywords(spec, context, strconv.FormatInt(int64(context.Revision), 10))
+	return parseKeywords(spec, context, strconv.FormatInt(int64(context.Revision), keywordRevisionBase))
 }
 
 // ParseModifiedKeywords uses the local author and revision marker for WC exports.
@@ -62,8 +70,8 @@ func ParseModifiedKeywords(spec string, context KeywordContext) KeywordValues {
 	if strings.TrimSpace(spec) == "" {
 		return nil
 	}
-	context.Author = "(local)"
-	return parseKeywords(spec, context, strconv.FormatInt(int64(context.Revision), 10)+"M")
+	context.Author = localKeywordAuthor
+	return parseKeywords(spec, context, strconv.FormatInt(int64(context.Revision), keywordRevisionBase)+modifiedRevSuffix)
 }
 
 func parseKeywords(spec string, context KeywordContext, revision string) KeywordValues {
@@ -101,6 +109,9 @@ func addStandardKeywords(values KeywordValues, name, revision string, context Ke
 // Translate copies text from reader to writer, converting line endings and expanding
 // or contracting keywords. With a target EOL, repair allows mixed input line endings.
 func Translate(reader io.Reader, writer io.Writer, eol string, keywords KeywordValues, expand, repair bool) error {
+	if reader == nil || writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	targetEOL, err := canonicalEOL(eol)
 	if err != nil {
 		return err
@@ -208,21 +219,22 @@ func plainSpanLen(chunk []byte, hasKeywords bool) int {
 
 // DetranslateFile contracts keywords and uses LF for the native EOL style.
 func DetranslateFile(reader io.Reader, writer io.Writer, eol string, keywords KeywordValues, repair bool) error {
-	if strings.EqualFold(eol, "native") {
-		eol = "LF"
+	if strings.EqualFold(eol, eolStyleNative) {
+		eol = eolStyleLF
 	}
 	return Translate(reader, writer, eol, keywords, false, repair)
 }
 
 // EncodeSpecial encodes a symlink target in Subversion repository format.
-func EncodeSpecial(target string) []byte { return []byte("link " + target) }
+func EncodeSpecial(target string) []byte { return []byte(specialLinkPrefix + target) }
 
 // DecodeSpecial extracts the target from a repository symlink representation.
 func DecodeSpecial(contents []byte) (string, error) {
-	if !bytes.HasPrefix(contents, []byte("link ")) {
+	target, ok := bytes.CutPrefix(contents, specialLinkPrefixBytes)
+	if !ok {
 		return "", svn.NewError(svn.ErrBadPropertyValue, "special file does not start with link marker")
 	}
-	return string(contents[len("link "):]), nil
+	return string(target), nil
 }
 
 type eolKind byte
@@ -295,7 +307,7 @@ func (state *translationState) emitEOL(style eolKind) error {
 
 func (state *translationState) emitTextByte(value byte) error {
 	if !state.inKeyword {
-		if value != '$' {
+		if value != '$' || len(state.keywords) == 0 {
 			if err := state.writer.WriteByte(value); err != nil {
 				return fmt.Errorf("write translated byte: %w", err)
 			}
@@ -307,13 +319,7 @@ func (state *translationState) emitTextByte(value byte) error {
 	}
 	state.keyword = append(state.keyword, value)
 	if value == '$' && len(state.keyword) > 1 {
-		result := translateKeyword(state.keyword, state.keywords, state.expand)
-		state.inKeyword = false
-		state.keyword = state.keyword[:0]
-		if _, err := state.writer.Write(result); err != nil {
-			return fmt.Errorf("write translated keyword: %w", err)
-		}
-		return nil
+		return state.finishKeyword()
 	}
 	if len(state.keyword) > maxKeywordBytes || value == '\n' || value == '\r' {
 		state.inKeyword = false
@@ -322,6 +328,26 @@ func (state *translationState) emitTextByte(value byte) error {
 		if err != nil {
 			return fmt.Errorf("write unclosed keyword: %w", err)
 		}
+	}
+	return nil
+}
+
+func (state *translationState) finishKeyword() error {
+	result, matched := translateKeyword(state.keyword, state.keywords, state.expand)
+	if !matched {
+		// Emit everything before the closing '$' and retain it as the start of
+		// a potential next keyword (libsvn_subr/subst.c:translate_chunk), so
+		// adjacent sequences like "$$Rev$" and "$foo$Rev$" still expand.
+		if _, err := state.writer.Write(state.keyword[:len(state.keyword)-1]); err != nil {
+			return fmt.Errorf("write unclosed keyword: %w", err)
+		}
+		state.keyword = append(state.keyword[:0], '$')
+		return nil
+	}
+	state.inKeyword = false
+	state.keyword = state.keyword[:0]
+	if _, err := state.writer.Write(result); err != nil {
+		return fmt.Errorf("write translated keyword: %w", err)
 	}
 	return nil
 }
@@ -340,12 +366,12 @@ func (state *translationState) close() error {
 	return nil
 }
 
-func translateKeyword(candidate []byte, values KeywordValues, expand bool) []byte {
+func translateKeyword(candidate []byte, values KeywordValues, expand bool) ([]byte, bool) {
 	inside := string(candidate[1 : len(candidate)-1])
 	name, field, colon := strings.Cut(inside, ":")
 	value, enabled := values[name]
 	if !enabled || len(name) > maxKeywordNameBytes || len(candidate) > maxKeywordBytes {
-		return candidate
+		return candidate, false
 	}
 	if strings.HasPrefix(field, ": ") && len(field) >= 4 && (strings.HasSuffix(field, " ") || strings.HasSuffix(field, "#")) {
 		width := len(field) - 3
@@ -353,27 +379,27 @@ func translateKeyword(candidate []byte, values KeywordValues, expand bool) []byt
 			value = ""
 		}
 		if len(value) > width {
-			return []byte("$" + name + ":: " + value[:width] + "#$")
+			return []byte("$" + name + ":: " + value[:width] + "#$"), true
 		}
-		return []byte("$" + name + ":: " + value + strings.Repeat(" ", width-len(value)+1) + "$")
+		return []byte("$" + name + ":: " + value + strings.Repeat(" ", width-len(value)+1) + "$"), true
 	}
 	if colon && field != "" && (!strings.HasPrefix(field, " ") || !strings.HasSuffix(field, " ")) {
-		return candidate
+		return candidate, false
 	}
 	if !expand {
-		return []byte("$" + name + "$")
+		return []byte("$" + name + "$"), true
 	}
 	if value == "" {
-		return []byte("$" + name + ": $")
+		return []byte("$" + name + ": $"), true
 	}
-	return []byte("$" + name + ": " + value[:min(len(value), maxKeywordNameBytes-len(name))] + " $")
+	return []byte("$" + name + ": " + value[:min(len(value), maxKeywordNameBytes-len(name))] + " $"), true
 }
 
 func canonicalEOL(style string) ([]byte, error) {
 	switch strings.ToLower(strings.TrimSpace(style)) {
-	case "", "none":
+	case "", eolStyleNone:
 		return nil, nil
-	case "native":
+	case eolStyleNative:
 		if runtime.GOOS == "windows" {
 			return eolCRLFBytes, nil
 		}
@@ -449,10 +475,5 @@ func formatKeywordDate(value time.Time, layout string) string {
 
 // KeywordNames returns the enabled keyword spellings in sorted order.
 func KeywordNames(values KeywordValues) []string {
-	names := make([]string, 0, len(values))
-	for name := range values {
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
+	return slices.Sorted(maps.Keys(values))
 }

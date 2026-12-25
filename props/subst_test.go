@@ -42,9 +42,49 @@ func TestKeywordLimits(t *testing.T) {
 		{"$Rev::  $", true, "$Rev::  $"},
 		{"$Rev:: xx#$", false, "$Rev::    $"},
 	} {
-		if got := string(translateKeyword([]byte(tc.input), values, tc.expand)); got != tc.want {
+		got, _ := translateKeyword([]byte(tc.input), values, tc.expand)
+		if string(got) != tc.want {
 			t.Errorf("%q: %q", tc.input, got)
 		}
+	}
+}
+
+func TestTranslateAdjacentDollarKeywordsAndNilIO(t *testing.T) {
+	values := KeywordValues{"Rev": "42"}
+	for _, tc := range []struct {
+		input string
+		want  string
+	}{
+		{"$$Rev$", "$$Rev: 42 $"},
+		{"$foo$Rev$", "$foo$Rev: 42 $"},
+		{"$Rev: bad$Rev$", "$Rev: bad$Rev: 42 $"},
+		{"$foo$", "$foo$"},
+		{"$$$", "$$$"},
+	} {
+		var out bytes.Buffer
+		if err := Translate(strings.NewReader(tc.input), &out, "LF", values, true, true); err != nil {
+			t.Fatalf("%q: %v", tc.input, err)
+		}
+		if out.String() != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.input, out.String(), tc.want)
+		}
+	}
+
+	// With no keywords enabled, $Rev$ after an EOL must pass through untouched.
+	var noKw bytes.Buffer
+	if err := Translate(strings.NewReader("a\r\n$Rev$\r\n"), &noKw, "LF", nil, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if noKw.String() != "a\n$Rev$\n" {
+		t.Fatalf("no-keyword output = %q", noKw.String())
+	}
+
+	// Nil reader or writer returns ErrIncorrectParams without panicking.
+	if err := Translate(nil, &noKw, "LF", values, true, true); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Translate(nil reader) = %v, want ErrIncorrectParams", err)
+	}
+	if err := Translate(strings.NewReader("a"), nil, "LF", values, true, true); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Translate(nil writer) = %v, want ErrIncorrectParams", err)
 	}
 }
 

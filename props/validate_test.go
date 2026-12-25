@@ -139,3 +139,22 @@ func TestPropertyNameValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalizeAuthorAndNormalizeText(t *testing.T) {
+	got, err := Canonicalize(Author, []byte("alice"), svn.NodeNone)
+	if err != nil || string(got) != "alice" {
+		t.Fatalf("Canonicalize(Author) = (%q, %v), want (\"alice\", nil)", got, err)
+	}
+	if _, kindErr := Canonicalize(Author, []byte("alice"), svn.NodeFile); !errors.Is(kindErr, svn.ErrBadPropKind) {
+		t.Fatalf("Canonicalize(Author on file) = %v, want ErrBadPropKind", kindErr)
+	}
+	src := []byte("line1\nline2")
+	norm, err := Canonicalize(Log, src, svn.NodeNone)
+	if err != nil || string(norm) != "line1\nline2\n" {
+		t.Fatalf("Canonicalize(Log) = (%q, %v)", norm, err)
+	}
+	mixed, err := Canonicalize(Log, []byte("a\r\nb\rc"), svn.NodeNone)
+	if err != nil || string(mixed) != "a\nb\nc\n" {
+		t.Fatalf("Canonicalize(Log mixed CR/CRLF) = (%q, %v)", mixed, err)
+	}
+}

@@ -31,6 +31,18 @@ const (
 	Author        = "svn:author"
 	Date          = "svn:date"
 	Log           = "svn:log"
+
+	eolStyleNative = "native"
+	eolStyleLF     = "LF"
+	eolStyleCRLF   = "CRLF"
+	eolStyleCR     = "CR"
+	eolStyleNone   = "none"
+
+	mimeTextPrefix   = "text/"
+	mimeTextPlain    = "text/plain"
+	mimeOctetStream  = "application/octet-stream"
+	mimeImageXBitmap = "image/x-xbitmap"
+	mimeImageXPixmap = "image/x-xpixmap"
 )
 
 func fileProperty(name string) bool {
@@ -63,7 +75,7 @@ func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) 
 		return bytes.Clone(value), nil
 	}
 	switch {
-	case name == Date || name == Log:
+	case name == Author || name == Date || name == Log:
 		if kind != svn.NodeNone {
 			return nil, wrongKind(name, kind)
 		}
@@ -79,6 +91,8 @@ func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) 
 		return nil, svn.NewError(svn.ErrClientPropertyName, fmt.Sprintf("reserved property %q", name))
 	}
 	switch name {
+	case Author:
+		return normalizeText(value, false)
 	case Date:
 		parsed, err := svn.ParseDate(string(value))
 		if err != nil {
@@ -104,14 +118,14 @@ func Canonicalize(name string, value []byte, kind svn.NodeKind) ([]byte, error) 
 func canonicalEOLStyle(value []byte) ([]byte, error) {
 	style := strings.TrimSpace(string(value))
 	switch strings.ToLower(style) {
-	case "native":
-		return []byte("native"), nil
+	case eolStyleNative:
+		return []byte(eolStyleNative), nil
 	case "lf":
-		return []byte("LF"), nil
+		return []byte(eolStyleLF), nil
 	case "crlf":
-		return []byte("CRLF"), nil
+		return []byte(eolStyleCRLF), nil
 	case "cr":
-		return []byte("CR"), nil
+		return []byte(eolStyleCR), nil
 	default:
 		return nil, svn.NewError(svn.ErrIOUnknownEol, fmt.Sprintf("unknown EOL style %q", style))
 	}
@@ -203,24 +217,24 @@ func isMIMEToken(s string) bool {
 }
 
 func isBinaryMediaTypeASCII(mediaType string) bool {
-	if len(mediaType) >= 5 && strings.EqualFold(mediaType[:5], "text/") {
+	if len(mediaType) >= len(mimeTextPrefix) && strings.EqualFold(mediaType[:len(mimeTextPrefix)], mimeTextPrefix) {
 		return false
 	}
-	return !strings.EqualFold(mediaType, "image/x-xbitmap") && !strings.EqualFold(mediaType, "image/x-xpixmap")
+	return !strings.EqualFold(mediaType, mimeImageXBitmap) && !strings.EqualFold(mediaType, mimeImageXPixmap)
 }
 
 // DetectMIMEType uses the filename extension, falling back to a check for binary control bytes.
 func DetectMIMEType(name string, data []byte) string {
 	if extension := filepath.Ext(name); extension != "" {
 		if detected := mime.TypeByExtension(extension); detected != "" {
-			mediaType, _, _ := mime.ParseMediaType(detected)
-			return mediaType
+			mediaType, _, _ := strings.Cut(detected, ";")
+			return strings.TrimSpace(mediaType)
 		}
 	}
 	if bytes.IndexByte(data, 0) >= 0 || hasBinaryControls(data) {
-		return "application/octet-stream"
+		return mimeOctetStream
 	}
-	return "text/plain"
+	return mimeTextPlain
 }
 
 func canonicalMIME(value []byte) ([]byte, error) {
@@ -420,12 +434,30 @@ func normalizeText(value []byte, ensureTrailingLF bool) ([]byte, error) {
 	if !utf8.Valid(value) || bytes.IndexByte(value, 0) >= 0 {
 		return nil, svn.NewError(svn.ErrBadPropertyValue, "property value is not valid UTF-8 text")
 	}
-	result := bytes.ReplaceAll(value, []byte("\r\n"), []byte("\n"))
-	result = bytes.ReplaceAll(result, []byte("\r"), []byte("\n"))
-	if ensureTrailingLF && len(result) > 0 && result[len(result)-1] != '\n' {
-		result = append(result, '\n')
+	if bytes.IndexByte(value, '\r') < 0 {
+		if ensureTrailingLF && len(value) > 0 && value[len(value)-1] != '\n' {
+			out := make([]byte, len(value)+1)
+			copy(out, value)
+			out[len(value)] = '\n'
+			return out, nil
+		}
+		return bytes.Clone(value), nil
 	}
-	return result, nil
+	out := make([]byte, 0, len(value)+1)
+	for i := 0; i < len(value); i++ {
+		if value[i] == '\r' {
+			out = append(out, '\n')
+			if i+1 < len(value) && value[i+1] == '\n' {
+				i++
+			}
+			continue
+		}
+		out = append(out, value[i])
+	}
+	if ensureTrailingLF && len(out) > 0 && out[len(out)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	return out, nil
 }
 
 func hasBinaryControls(data []byte) bool {
