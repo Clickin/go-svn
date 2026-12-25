@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,12 @@ type cropper struct {
 // CropDepth removes the nodes below targetPath that a sticky depth leaves out. It needs no server. Local
 // modifications stay, together with the directories above them.
 func (database *Database) CropDepth(ctx context.Context, targetPath string, depth svn.Depth, receive notify.Func) error {
+	if database == nil {
+		return svn.ErrIncorrectParams
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	target, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
@@ -72,16 +79,20 @@ func (database *Database) CropDepth(ctx context.Context, targetPath string, dept
 	if err = c.apply(ctx); err != nil {
 		return err
 	}
+	c.notify(receive)
+	return nil
+}
+
+func (c *cropper) notify(receive notify.Func) {
 	if receive == nil {
-		return nil
+		return
 	}
 	if c.excluded != "" {
-		receive(notify.Notify{Action: notify.ActionUpdateDelete, Path: database.absolutePath(c.excluded)})
+		receive(notify.Notify{Action: notify.ActionUpdateDelete, Path: c.database.absolutePath(c.excluded)})
 	}
 	for _, relpath := range c.notified {
-		receive(notify.Notify{Action: notify.ActionCommitDeleted, Path: database.absolutePath(relpath)})
+		receive(notify.Notify{Action: notify.ActionCommitDeleted, Path: c.database.absolutePath(relpath)})
 	}
-	return nil
 }
 
 // checkTarget rejects a target that is scheduled for deletion or addition.
@@ -222,11 +233,14 @@ func (c *cropper) apply(ctx context.Context) error {
 
 func (c *cropper) updateRows(ctx context.Context, transaction *sql.Tx, moved []cropNode) error {
 	exec := func(relpath, query string, args ...any) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		_, err := transaction.ExecContext(ctx, query, append([]any{c.database.wcID}, args...)...)
 		return sqlTargetError("crop working copy node", relpath, err)
 	}
-	for relpath, depth := range c.depths {
-		if err := exec(relpath, `UPDATE NODES SET depth=?2 WHERE wc_id=?1 AND local_relpath=?3 AND op_depth=0`, depth.String(), relpath); err != nil {
+	for _, relpath := range slices.Sorted(maps.Keys(c.depths)) {
+		if err := exec(relpath, `UPDATE NODES SET depth=?2 WHERE wc_id=?1 AND local_relpath=?3 AND op_depth=0`, c.depths[relpath].String(), relpath); err != nil {
 			return err
 		}
 	}
@@ -237,7 +251,7 @@ func (c *cropper) updateRows(ctx context.Context, transaction *sql.Tx, moved []c
 		}
 	}
 	for _, relpath := range c.removed {
-		for _, table := range []string{"ACTUAL_NODE", "NODES"} {
+		for _, table := range [...]string{"ACTUAL_NODE", "NODES"} {
 			if err := exec(relpath, `DELETE FROM `+table+` WHERE wc_id=? AND (local_relpath LIKE ? ESCAPE '#' OR local_relpath=? AND ?<>local_relpath)`, descendantPattern(relpath), relpath, c.excluded); err != nil {
 				return err
 			}

@@ -639,6 +639,7 @@ func (cmd *command) copyOrMove(ctx context.Context, args []string, move bool) er
 		return err
 	}
 	cmd.copyToURL = !isURL(sources[0])
+	defer func() { cmd.copyToURL = false }()
 	commit, err := cmd.client.CopyToURL(ctx, root, sources, dest, rev, *parents, move, client.CopyURLOptions{RevisionProperties: revprops(msg), PinExternals: *pin})
 	if err == nil {
 		cmd.printCommitted(commit)

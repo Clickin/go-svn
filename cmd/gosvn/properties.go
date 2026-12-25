@@ -609,10 +609,15 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 		return svn.ErrCLArgParsingError
 	}
 	// svn's propedit has no notifications, only the lines printed here.
-	notifier := cmd.client.Callbacks.Notify
-	cmd.client.Callbacks.Notify = nil
-	defer func() { cmd.client.Callbacks.Notify = notifier }()
+	if cmd.client.Callbacks != nil {
+		notifier := cmd.client.Callbacks.Notify
+		cmd.client.Callbacks.Notify = nil
+		defer func() { cmd.client.Callbacks.Notify = notifier }()
+	}
 	for _, target := range targets {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if err = cmd.editProperty(ctx, target, e); err != nil {
 			return err
 		}

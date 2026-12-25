@@ -104,6 +104,9 @@ func (client *Client) Import(ctx context.Context, source, repositoryURL, destina
 func (i *importer) checkDestination(ctx context.Context, session ra.Session, rev svn.Revnum) error {
 	i.existing = i.destination
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		kind, err := session.CheckPath(ctx, i.existing, rev)
 		switch {
 		case err != nil:
@@ -140,7 +143,7 @@ func (i *importer) readRules(ctx context.Context, session ra.Session, rev svn.Re
 	if !i.dir || i.existing == i.destination {
 		i.localIgnores = strings.Fields(string(p[props.Ignore]))
 	}
-	i.options.GlobalIgnores = append([]string(nil), i.options.GlobalIgnores...)
+	i.options.GlobalIgnores = slices.Clone(i.options.GlobalIgnores)
 	for _, item := range append(ancestors, ra.InheritedProps{Props: p}) {
 		i.autoProps = append(i.autoProps, item.Props[props.AutoProps])
 		i.options.GlobalIgnores = append(i.options.GlobalIgnores, strings.Fields(string(item.Props[props.GlobalIgnores]))...)
@@ -148,10 +151,10 @@ func (i *importer) readRules(ctx context.Context, session ra.Session, rev svn.Re
 	return nil
 }
 
-func (i *importer) addDirectory(name string) {
+func (i *importer) addDirectory(name string, report func()) {
 	name = strings.TrimPrefix(path.Clean("/"+name), "/")
 	if name != "" && name != "." && !i.seen[name] {
-		i.actions = append(i.actions, Action{Kind: ActionMkdir, Path: name})
+		i.actions = append(i.actions, Action{Kind: ActionMkdir, Path: name, report: report})
 		i.seen[name] = true
 	}
 }
@@ -170,7 +173,7 @@ func (i *importer) addDestination() {
 		}
 	}
 	for _, name := range slices.Backward(missing) {
-		i.addDirectory(name)
+		i.addDirectory(name, nil)
 	}
 }
 
@@ -196,8 +199,7 @@ func (i *importer) visit(ctx context.Context, filename string, entry os.DirEntry
 	}
 	name := path.Join(i.destination, filepath.ToSlash(relative))
 	if entry.IsDir() {
-		i.addDirectory(name)
-		i.actions[len(i.actions)-1].report = i.client.reportAdded(filename, svn.NodeDir, "")
+		i.addDirectory(name, i.client.reportAdded(filename, svn.NodeDir, ""))
 		return nil
 	}
 	return i.addFile(filename, name, entry.Name())

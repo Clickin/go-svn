@@ -135,3 +135,18 @@ func TestRefreshInheritedRestoresSessionOnFailure(t *testing.T) {
 		t.Fatalf("canceled query = %v", err)
 	}
 }
+
+func TestCropDepthNilAndCanceledGuards(t *testing.T) {
+	t.Parallel()
+	var nilDB *Database
+	if err := nilDB.CropDepth(t.Context(), ".", svn.DepthEmpty, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil CropDepth error = %v, want %v", err, svn.ErrIncorrectParams)
+	}
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := db.CropDepth(canceled, db.RootPath(), svn.DepthEmpty, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled CropDepth error = %v, want %v", err, context.Canceled)
+	}
+}

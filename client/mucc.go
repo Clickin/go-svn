@@ -198,7 +198,9 @@ func driveMucc(ctx context.Context, editor delta.Editor, base svn.Revnum, groupe
 		_ = editcleanup.Abort(ctx, editor)
 		return err
 	}
-	finalizing()
+	if finalizing != nil {
+		finalizing()
+	}
 	return editor.CloseEdit(ctx)
 }
 

@@ -70,3 +70,13 @@ func TestURLCommitProgress(t *testing.T) {
 		t.Errorf("rejected import: code %d\n%s", code, out.String())
 	}
 }
+
+func TestPrintCommittedNilInfo(t *testing.T) {
+	t.Parallel()
+	var out bytes.Buffer
+	cmd := &command{stdout: &out}
+	cmd.printCommitted(nil)
+	if out.Len() != 0 {
+		t.Fatalf("printCommitted(nil) wrote %q, want empty", out.String())
+	}
+}

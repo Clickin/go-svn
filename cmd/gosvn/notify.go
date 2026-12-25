@@ -194,6 +194,9 @@ func (cmd *command) printUpdated(event notify.Notify) {
 
 // printCommitted reports a commit of URLs. Its other lines come from notify.
 func (cmd *command) printCommitted(info *ra.CommitInfo) {
+	if info == nil {
+		return
+	}
 	fmt.Fprintf(cmd.stdout, "Committed revision %d.\n", info.Revision)
 	cmd.warnPostCommit(info)
 }
