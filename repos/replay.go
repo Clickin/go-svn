@@ -37,7 +37,7 @@ type replay struct {
 //
 // Ported from subversion/libsvn_repos/replay.c (1.15.0): svn_repos_replay2.
 func (r *Repository) Replay(ctx context.Context, root fs.Root, basePath string, lowWaterMark svn.Revnum, sendDeltas bool, editor delta.Editor, authzRead func(context.Context, string) (bool, error)) error {
-	if r == nil || root == nil || editor == nil || !root.Revision().IsValid() {
+	if r == nil || r.fs == nil || root == nil || editor == nil || !root.Revision().IsValid() {
 		return svn.ErrIncorrectParams
 	}
 	rev := root.Revision()
@@ -74,6 +74,9 @@ func (b *replay) driveRoot(ctx context.Context, editor delta.Editor, paths []str
 	dir, err := editor.OpenRoot(ctx, svn.InvalidRevnum)
 	if err != nil {
 		return err
+	}
+	if dir == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "replay editor returned nil root directory")
 	}
 	if change.PropsModified {
 		if err = b.props(ctx, replaySource{b.previous, "/"}, "/", dir.ChangeProp); err != nil {
@@ -226,6 +229,9 @@ func (b *replay) editNode(ctx context.Context, parent delta.DirEditor, name, to 
 	if err != nil {
 		return nil, err
 	}
+	if file == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "replay editor returned nil file")
+	}
 	if c.PropsModified {
 		if err = b.props(ctx, src, to, file.ChangeProp); err != nil {
 			return nil, err
@@ -247,6 +253,9 @@ func (b *replay) editDirectory(ctx context.Context, parent delta.DirEditor, name
 	}
 	if err != nil {
 		return nil, err
+	}
+	if dir == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "replay editor returned nil directory")
 	}
 	if add && (copyFrom != nil || len(b.copies) > 0) {
 		b.copies = append(b.copies, replayCopy{name, src})
@@ -301,6 +310,9 @@ func (b *replay) addSubdir(ctx context.Context, parent delta.DirEditor, name str
 	if err != nil {
 		return nil, err
 	}
+	if dir == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "replay editor returned nil directory")
+	}
 	if err = sendPropDiffs(ctx, nil, "", b.root, "/"+name, dir.ChangeProp); err != nil {
 		return nil, err
 	}
@@ -309,6 +321,9 @@ func (b *replay) addSubdir(ctx context.Context, parent delta.DirEditor, name str
 		return nil, err
 	}
 	for _, key := range reportKeys(kinds) {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
 		if err = b.addChild(ctx, dir, name+"/"+key, kinds[key].Kind, src, key, depth+1); err != nil {
 			return nil, err
 		}
@@ -330,6 +345,9 @@ func (b *replay) addChild(ctx context.Context, dir delta.DirEditor, child string
 		file, err := dir.AddFile(ctx, child, nil)
 		if err != nil {
 			return err
+		}
+		if file == nil {
+			return svn.NewError(svn.ErrIncorrectParams, "replay editor returned nil file")
 		}
 		if err = sendPropDiffs(ctx, nil, "", b.root, to, file.ChangeProp); err != nil {
 			return err
@@ -356,6 +374,9 @@ func (b *replay) addChildDir(ctx context.Context, dir delta.DirEditor, child str
 	}
 	if err != nil {
 		return err
+	}
+	if sub == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "replay editor returned nil directory")
 	}
 	return sub.Close(ctx)
 }

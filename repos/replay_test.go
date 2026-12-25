@@ -9,6 +9,7 @@ import (
 
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/repos"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -164,5 +165,36 @@ close-directory
 		if !errors.Is(err, denied) {
 			t.Errorf("authz error at %s: %v", failPath, err)
 		}
+	}
+}
+
+type nilRootReplayEditor struct{}
+
+func (nilRootReplayEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
+func (nilRootReplayEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, error) {
+	return nil, nil
+}
+func (nilRootReplayEditor) CloseEdit(context.Context) error { return nil }
+func (nilRootReplayEditor) AbortEdit(context.Context) error { return nil }
+
+func TestReplayAndLogNilGuards(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Zero-value &repos.Repository{} (nil fs) is rejected cleanly by Replay and Log.
+	if err := (&repos.Repository{}).Log(ctx, ra.LogOptions{}, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("zero-repo Log = %v, want ErrIncorrectParams", err)
+	}
+	repo := historyRepo(t)
+	root, _, err := repo.Root(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = (&repos.Repository{}).Replay(ctx, root, "/", 0, true, delta.Noop(), nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("zero-repo Replay = %v, want ErrIncorrectParams", err)
+	}
+	// An editor returning (nil, nil) from OpenRoot must fail cleanly, not panic.
+	if err = repo.Replay(ctx, root, "/", 0, true, nilRootReplayEditor{}, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Replay nil OpenRoot = %v, want ErrIncorrectParams", err)
 	}
 }

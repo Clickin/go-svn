@@ -6,12 +6,13 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
+	"maps"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,9 @@ type loadRevision struct {
 
 // Load applies a Subversion dumpfile stream from reader into repository.
 func Load(ctx context.Context, repository *Repository, reader io.Reader, options LoadOptions) error {
+	if repository == nil {
+		return svn.ErrIncorrectParams
+	}
 	return repository.Load(ctx, reader, options)
 }
 
@@ -100,6 +104,9 @@ func (repository *Repository) validateLoadOptions(ctx context.Context, options *
 
 // Load reads a Subversion dumpfile stream from input and commits its revisions.
 func (repository *Repository) Load(ctx context.Context, input io.Reader, options LoadOptions) error {
+	if repository == nil || repository.fs == nil || input == nil {
+		return svn.ErrIncorrectParams
+	}
 	parentDir, youngest, err := repository.validateLoadOptions(ctx, &options)
 	if err != nil {
 		return err
@@ -204,17 +211,17 @@ func (s *loadState) openLoadTransaction(ctx context.Context, properties svn.Prop
 	}
 	root, err := transaction.Root(ctx)
 	if err != nil {
-		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dumpAbortTimeout)
+		abortCtx, cancel := context.WithTimeout(withoutCancel(ctx), dumpAbortTimeout)
 		_ = transaction.Abort(abortCtx)
 		cancel()
 		return fmt.Errorf("open load txn root: %w", err)
 	}
 	s.current.transaction, s.current.root = transaction, root
-	for name, propVal := range properties {
+	for _, name := range slices.Sorted(maps.Keys(properties)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if propErr := transaction.ChangeProperty(ctx, name, propVal); propErr != nil {
+		if propErr := transaction.ChangeProperty(ctx, name, properties[name]); propErr != nil {
 			return fmt.Errorf("set load txn prop %s: %w", name, propErr)
 		}
 	}
@@ -222,7 +229,7 @@ func (s *loadState) openLoadTransaction(ctx context.Context, properties svn.Prop
 }
 
 func reconcileLoadedProps(ctx context.Context, current, desired svn.Props, apply func(name string, value []byte) error) error {
-	for name := range current {
+	for _, name := range slices.Sorted(maps.Keys(current)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -233,10 +240,11 @@ func reconcileLoadedProps(ctx context.Context, current, desired svn.Props, apply
 			return err
 		}
 	}
-	for name, value := range desired {
+	for _, name := range slices.Sorted(maps.Keys(desired)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		value := desired[name]
 		// Check map presence explicitly: bytes.Equal(nil, []byte{}) is true, which
 		// would otherwise silently drop newly added 0-byte properties on load.
 		if cur, exists := current[name]; exists && bytes.Equal(cur, value) {
@@ -444,7 +452,7 @@ func applyLoadDelta(ctx context.Context, root fs.TxnRoot, nodePath string, text 
 }
 
 func parseDeltaBaseChecksum(headers map[string]string) (*svn.Checksum, error) {
-	for _, candidate := range []struct {
+	for _, candidate := range [...]struct {
 		name string
 		kind svn.ChecksumKind
 	}{{"Text-delta-base-md5", svn.ChecksumMD5}, {"Text-delta-base-sha1", svn.ChecksumSHA1}} {
@@ -464,24 +472,69 @@ func verifyLoadChecksums(ctx context.Context, root fs.TxnRoot, nodePath string, 
 	if wantMD5 == "" && wantSHA1 == "" {
 		return nil
 	}
+	var expectedMD5, expectedSHA1 *svn.Checksum
+	if wantMD5 != "" {
+		parsed, err := svn.ParseChecksumHex(svn.ChecksumMD5, wantMD5)
+		if err != nil {
+			return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("invalid MD5 for %s", nodePath))
+		}
+		expectedMD5 = &parsed
+	}
+	if wantSHA1 != "" {
+		parsed, err := svn.ParseChecksumHex(svn.ChecksumSHA1, wantSHA1)
+		if err != nil {
+			return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("invalid SHA-1 for %s", nodePath))
+		}
+		expectedSHA1 = &parsed
+	}
+	// Fast path: FSFS transactions already compute and store MD5/SHA-1 during
+	// ApplyText/ApplyTextDelta, avoiding a full-file protorev re-read on load.
+	if summer, ok := root.(interface {
+		FileChecksum(context.Context, string, svn.ChecksumKind) (*svn.Checksum, error)
+	}); ok {
+		return verifyStoredLoadChecksums(ctx, summer, nodePath, expectedMD5, expectedSHA1)
+	}
 	var writers []io.Writer
 	var md5Hash, sha1Hash hash.Hash
-	if wantMD5 != "" {
+	if expectedMD5 != nil {
 		md5Hash = md5.New()
 		writers = append(writers, md5Hash)
 	}
-	if wantSHA1 != "" {
+	if expectedSHA1 != nil {
 		sha1Hash = sha1.New()
 		writers = append(writers, sha1Hash)
 	}
 	if err := root.FileContents(ctx, nodePath, io.MultiWriter(writers...)); err != nil {
 		return fmt.Errorf("read loaded file %s: %w", nodePath, err)
 	}
-	if md5Hash != nil && hex.EncodeToString(md5Hash.Sum(nil)) != wantMD5 {
+	if md5Hash != nil && !bytes.Equal(md5Hash.Sum(nil), expectedMD5.Digest) {
 		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("text content for %s", nodePath))
 	}
-	if sha1Hash != nil && hex.EncodeToString(sha1Hash.Sum(nil)) != wantSHA1 {
+	if sha1Hash != nil && !bytes.Equal(sha1Hash.Sum(nil), expectedSHA1.Digest) {
 		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("text content for %s", nodePath))
+	}
+	return nil
+}
+
+func verifyStoredLoadChecksums(
+	ctx context.Context,
+	summer interface {
+		FileChecksum(context.Context, string, svn.ChecksumKind) (*svn.Checksum, error)
+	},
+	nodePath string,
+	expectedMD5, expectedSHA1 *svn.Checksum,
+) error {
+	for _, want := range [...]*svn.Checksum{expectedMD5, expectedSHA1} {
+		if want == nil {
+			continue
+		}
+		actual, err := summer.FileChecksum(ctx, nodePath, want.Kind)
+		if err != nil {
+			return err
+		}
+		if actual == nil || !actual.Equal(*want) {
+			return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("text content for %s", nodePath))
+		}
 	}
 	return nil
 }
@@ -504,7 +557,7 @@ func (repository *Repository) finishLoadRevision(ctx context.Context, revision *
 
 func abortLoad(ctx context.Context, revision *loadRevision, err error) error {
 	if revision != nil && revision.transaction != nil {
-		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dumpAbortTimeout)
+		abortCtx, cancel := context.WithTimeout(withoutCancel(ctx), dumpAbortTimeout)
 		_ = revision.transaction.Abort(abortCtx)
 		cancel()
 	}
@@ -616,7 +669,7 @@ func readDumpContent(reader io.Reader, length int) ([]byte, error) {
 }
 
 func joinLoadPath(parentDir, value string) (string, error) {
-	if value == "" || strings.HasPrefix(value, "/") || path.Clean(value) != value || value == "." || value == ".." || strings.HasPrefix(value, "../") {
+	if value == "" || strings.ContainsRune(value, 0) || strings.HasPrefix(value, "/") || path.Clean(value) != value || value == "." || value == ".." || strings.HasPrefix(value, "../") {
 		return "", svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("non-canonical node path %q", value))
 	}
 	joined := path.Join(parentDir, value)
@@ -639,7 +692,7 @@ func dumpLength(headers map[string]string, name string) (int, error) {
 }
 
 func parseDumpProperties(data []byte, incremental bool, base svn.Props) (svn.Props, error) {
-	if !bytes.HasSuffix(data, []byte(dumpPropsEnd)) {
+	if len(data) < len(dumpPropsEnd) || string(data[len(data)-len(dumpPropsEnd):]) != dumpPropsEnd {
 		return nil, svn.NewError(svn.ErrMalformedFile, "property block has no PROPS-END")
 	}
 	stream := io.MultiReader(bytes.NewReader(data[:len(data)-len(dumpPropsEnd)]), strings.NewReader(hashfileEnd))

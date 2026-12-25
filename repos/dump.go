@@ -46,7 +46,7 @@ func Dump(ctx context.Context, repository *Repository, writer io.Writer, options
 // Dump writes the requested revision range, starting with a complete snapshot
 // for a non-incremental range that starts after revision zero.
 func (repository *Repository) Dump(ctx context.Context, writer io.Writer, options DumpOptions) error {
-	if repository == nil || writer == nil {
+	if repository == nil || repository.fs == nil || writer == nil {
 		return svn.ErrIncorrectParams
 	}
 	youngest, err := repository.Youngest(ctx)
@@ -374,6 +374,9 @@ func (repository *Repository) encodeDumpDelta(ctx context.Context, writer io.Wri
 		if winErr != nil {
 			return fmt.Errorf("read delta window %s: %w", nodePath, winErr)
 		}
+		if window == nil {
+			return svn.NewError(svn.ErrSvndiffCorruptWindow, fmt.Sprintf("nil delta window for %s", nodePath))
+		}
 		if err := encoder.WriteWindow(*window); err != nil {
 			return fmt.Errorf("encode delta window %s: %w", nodePath, err)
 		}
@@ -426,12 +429,7 @@ func dumpAction(kind fs.ChangeKind) string {
 
 func encodeDumpProperties(properties svn.Props) []byte {
 	var data bytes.Buffer
-	keys := make([]string, 0, len(properties))
-	for name := range properties {
-		keys = append(keys, name)
-	}
-	slices.Sort(keys)
-	for _, name := range keys {
+	for _, name := range slices.Sorted(maps.Keys(properties)) {
 		value := properties[name]
 		fmt.Fprintf(&data, "K %d\n%s\nV %d\n", len(name), name, len(value))
 		data.Write(value)

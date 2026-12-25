@@ -207,3 +207,60 @@ func TestLoadPreservesEmptyProperties(t *testing.T) {
 		t.Fatalf("f.txt node:empty = %v (present=%t), want empty []byte{}", val, ok)
 	}
 }
+
+func TestDumpLoadNilGuardsNULPathAndUppercaseChecksums(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Nil *Repository, zero-value &Repository{}, and nil reader/writer never panic.
+	for _, repo := range []*Repository{nil, {}} {
+		if err := Load(ctx, repo, strings.NewReader(""), LoadOptions{}); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Fatalf("Load(%+v) = %v, want ErrIncorrectParams", repo, err)
+		}
+		if err := Dump(ctx, repo, &bytes.Buffer{}, DumpOptions{}); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Fatalf("Dump(%+v) = %v, want ErrIncorrectParams", repo, err)
+		}
+	}
+
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	if err = repo.Load(ctx, nil, LoadOptions{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Load(nil reader) = %v, want ErrIncorrectParams", err)
+	}
+	if err = repo.Dump(ctx, nil, DumpOptions{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Dump(nil writer) = %v, want ErrIncorrectParams", err)
+	}
+
+	// NUL byte in Node-path is rejected cleanly.
+	if _, err = joinLoadPath("/", "bad\x00path"); !errors.Is(err, svn.ErrMalformedFile) {
+		t.Fatalf("joinLoadPath NUL = %v, want ErrMalformedFile", err)
+	}
+
+	// Uppercase hex Text-content-md5 and Text-content-sha1 are accepted by the fast path,
+	// while invalid hex or mismatched checksums return ErrChecksumMismatch.
+	content := "hello uppercase checksum\n"
+	md5Upper := strings.ToUpper(svn.Sum(svn.ChecksumMD5, []byte(content)).Hex())
+	sha1Upper := strings.ToUpper(svn.Sum(svn.ChecksumSHA1, []byte(content)).Hex())
+	propsBlock := "PROPS-END\n"
+	dumpStream := fmt.Sprintf(
+		"SVN-fs-dump-format-version: 2\n\n"+
+			"Revision-number: 1\nProp-content-length: %d\nContent-length: %d\n\n%s\n"+
+			"Node-path: upper.txt\nNode-kind: file\nNode-action: add\n"+
+			"Text-content-md5: %s\nText-content-sha1: %s\n"+
+			"Prop-content-length: %d\nText-content-length: %d\nContent-length: %d\n\n%s%s\n\n",
+		len(propsBlock), len(propsBlock), propsBlock,
+		md5Upper, sha1Upper,
+		len(propsBlock), len(content), len(propsBlock)+len(content), propsBlock, content,
+	)
+	if err = repo.Load(ctx, strings.NewReader(dumpStream), LoadOptions{}); err != nil {
+		t.Fatalf("Load with uppercase checksums failed: %v", err)
+	}
+	badHex := strings.Replace(strings.Replace(dumpStream, "upper.txt", "bad.txt", 1), md5Upper, "not-valid-hex", 1)
+	if err = repo.Load(ctx, strings.NewReader(badHex), LoadOptions{}); !errors.Is(err, svn.ErrChecksumMismatch) {
+		t.Fatalf("Load with malformed MD5 = %v, want ErrChecksumMismatch", err)
+	}
+}

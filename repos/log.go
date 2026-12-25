@@ -20,7 +20,7 @@ import (
 //
 // Ported from subversion/libsvn_repos/log.c (1.15.0): svn_repos_get_logs5, do_logs.
 func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, handler func(*svn.LogEntry) error) error {
-	if repository == nil {
+	if repository == nil || repository.fs == nil {
 		return svn.ErrIncorrectParams
 	}
 	head, err := repository.Youngest(ctx)
@@ -465,7 +465,7 @@ func (walk *logWalk) sendChildren(ctx context.Context, merged map[string]mergein
 
 func (walk *logWalk) sendBand(ctx context.Context, span mergeinfo.Range, sources map[string]struct{}, subtractive bool) error {
 	children := make(map[svn.Revnum][]string)
-	for source := range sources {
+	for _, source := range slices.Sorted(maps.Keys(sources)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
