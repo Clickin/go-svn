@@ -3,6 +3,7 @@ package radav
 import (
 	"context"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -131,5 +133,86 @@ func assertReportPath(t *testing.T, request *http.Request, expected string) {
 	t.Helper()
 	if request.URL.Path != expected {
 		t.Fatalf("report path=%q, want %q", request.URL.Path, expected)
+	}
+}
+
+type zeroProgressBody struct{}
+
+func (zeroProgressBody) Read([]byte) (int, error) { return 0, nil }
+
+func TestReportSlice2HardeningAndConformity(t *testing.T) {
+	ctx := t.Context()
+
+	// Out-of-range mergeinfo.Inheritance must return ErrIncorrectParams, not panic.
+	session := &Session{url: "http://example.test/repo", info: ServerInfo{RevRootStub: "/repo/!svn/rvr"}}
+	if _, err := session.GetMergeinfo(ctx, []string{"trunk"}, 1, mergeinfo.Inheritance(255), false); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("out-of-range inheritance = %v, want ErrIncorrectParams", err)
+	}
+
+	// Negative copyfrom-rev in log-item is rejected as ErrRADAVMalformedData.
+	if _, err := decodeLogPaths([]logPathXML{{
+		XMLName:     xml.Name{Local: "added-path"},
+		Path:        "/trunk/a",
+		CopyfromRev: "-5",
+	}}); !errors.Is(err, svn.ErrRADAVMalformedData) {
+		t.Fatalf("negative copyfrom-rev = %v, want ErrRADAVMalformedData", err)
+	}
+
+	// lockMatchesDepth matches depths accurately with 0 heap allocations.
+	if !lockMatchesDepth("/trunk", "/trunk", svn.DepthEmpty) ||
+		lockMatchesDepth("/trunk", "/trunk/a", svn.DepthEmpty) ||
+		!lockMatchesDepth("/trunk", "/trunk/a", svn.DepthFiles) ||
+		lockMatchesDepth("/trunk", "/trunk/a/b", svn.DepthFiles) ||
+		!lockMatchesDepth("/trunk", "/trunk/a/b", svn.DepthInfinity) ||
+		lockMatchesDepth("/trunk", "/trunk2/a", svn.DepthInfinity) {
+		t.Fatal("lockMatchesDepth returned unexpected result")
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if !lockMatchesDepth("/trunk", "/trunk/a", svn.DepthFiles) {
+			t.Fatal("expected match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("lockMatchesDepth allocs/op = %v, want 0", allocs)
+	}
+
+	// streamPlainDelta returns io.ErrNoProgress on broken (0, nil) readers.
+	if err := streamPlainDelta(ctx, zeroProgressBody{}, delta.WindowHandlerFunc(func(*delta.Window) error { return nil })); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("zero-progress streamPlainDelta = %v, want io.ErrNoProgress", err)
+	}
+
+	// Replay and ReplayRange reject nil and zero-value Sessions without panicking.
+	for _, s := range []*Session{nil, {}} {
+		if err := s.Replay(ctx, 1, 0, true, delta.Noop()); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Fatalf("Replay(%+v) = %v, want ErrIncorrectParams", s, err)
+		}
+		if err := s.ReplayRange(ctx, 1, 1, 0, true,
+			func(svn.Revnum, svn.Props) (delta.Editor, error) { return delta.Noop(), nil },
+			func(svn.Revnum, svn.Props, delta.Editor) error { return nil },
+		); !errors.Is(err, svn.ErrIncorrectParams) {
+			t.Fatalf("ReplayRange(%+v) = %v, want ErrIncorrectParams", s, err)
+		}
+	}
+
+	// AbortReport and withoutCancel tolerate nil ctx cleanly.
+	var nilCtx context.Context
+	if withoutCancel(nilCtx) == nil {
+		t.Fatal("withoutCancel(nil) returned nil")
+	}
+	rep, err := session.startReport(nilCtx, &updateReporter{session: session, editor: delta.Noop()})
+	if err != nil {
+		t.Fatalf("startReport(nil ctx) = %v", err)
+	}
+	if err = rep.AbortReport(nilCtx); err != nil {
+		t.Fatalf("AbortReport(nil ctx) = %v", err)
+	}
+
+	// commitDir.validateChild rejects sibling prefixes like "dir2/f" under "dir".
+	dir := &commitDir{editor: &commitEditor{}, name: "dir"}
+	if err = dir.validateChild("dir2/f"); !errors.Is(err, svn.ErrBadFilename) {
+		t.Fatalf("validateChild(sibling) = %v, want ErrBadFilename", err)
+	}
+	if err = dir.validateChild("dir/f"); err != nil {
+		t.Fatalf("validateChild(descendant) = %v, want nil", err)
 	}
 }

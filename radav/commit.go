@@ -210,7 +210,7 @@ func (editor *commitEditor) createTransaction(ctx context.Context) error {
 	if !withProperties && len(editor.revprops) > 0 {
 		if err := editor.proppatch(ctx, editor.txnURL, svn.InvalidRevnum, "", editor.revprops); err != nil {
 			// Clean up the server transaction even if the caller's context was canceled.
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortCleanupTimeout)
+			cleanupCtx, cancel := context.WithTimeout(withoutCancel(ctx), abortCleanupTimeout)
 			_ = editor.deleteTransaction(cleanupCtx)
 			cancel()
 			return err
@@ -275,7 +275,7 @@ func (editor *commitEditor) AbortEdit(ctx context.Context) error {
 		return nil
 	}
 	// Protect transaction deletion when the caller's context is already canceled.
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortCleanupTimeout)
+	cleanupCtx, cancel := context.WithTimeout(withoutCancel(ctx), abortCleanupTimeout)
 	defer cancel()
 	if err := editor.deleteTransaction(cleanupCtx); err != nil {
 		return err
@@ -410,7 +410,7 @@ func (directory *commitDir) validateChild(name string) error {
 	if err := validateRelpath(name); err != nil {
 		return err
 	}
-	if directory.name != "" && name != directory.name && !strings.HasPrefix(name, directory.name+"/") {
+	if directory.name != "" && name != directory.name && (len(name) <= len(directory.name) || name[len(directory.name)] != '/' || !strings.HasPrefix(name, directory.name)) {
 		return svn.NewError(svn.ErrBadFilename, fmt.Sprintf("%q is not below %q", name, directory.name))
 	}
 	return directory.editor.ensureActive()
@@ -516,7 +516,7 @@ func (file *commitFile) put(ctx context.Context, checksum *svn.Checksum) error {
 	if response.StatusCode != expected {
 		return responseError(response)
 	}
-	if remote := response.Header.Get(headerSVNResultMD5); remote != "" && checksum != nil && remote != checksum.Hex() {
+	if remote := response.Header.Get(headerSVNResultMD5); remote != "" && checksum != nil && !strings.EqualFold(remote, checksum.Hex()) {
 		return svn.NewError(svn.ErrChecksumMismatch, fmt.Sprintf("result checksum mismatch for %s", file.name))
 	}
 	return nil

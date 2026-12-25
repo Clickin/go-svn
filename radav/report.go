@@ -326,7 +326,7 @@ func decodeInheritedPropValue(encoding, text string) ([]byte, error) {
 	switch encoding {
 	case "":
 		return []byte(text), nil
-	case "base64":
+	case encodingBase64:
 		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))
 		if err != nil {
 			return nil, malformed("invalid inherited property encoding")
@@ -350,8 +350,12 @@ func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Dep
 	body.WriteString(depth.String())
 	body.WriteString(`"></S:get-locks-report>`)
 	rawURL := appendURLPath(session.url, name)
-	var response struct {
-		Locks []struct {
+	result := make(map[string]*svn.Lock)
+	requestedPath := "/" + strings.Trim(path.Join(session.sessionAnchor(), name), "/")
+	// Stream <S:lock> elements so large lock reports honor ctx cancellation
+	// and avoid buffering both XML structs and the resulting lock map.
+	err := session.reportElements(ctx, rawURL, []byte(body.String()), "lock", func(decoder *xml.Decoder, start xml.StartElement) error {
+		var value struct {
 			Path    string `xml:"path"`
 			Token   string `xml:"token"`
 			Owner   string `xml:"owner"`
@@ -359,31 +363,32 @@ func (session *Session) GetLocks(ctx context.Context, name string, depth svn.Dep
 			IsDAV   bool   `xml:"is-dav-comment"`
 			Created string `xml:"creationdate"`
 			Expires string `xml:"expirationdate"`
-		} `xml:"lock"`
-	}
-	err := session.report(ctx, rawURL, []byte(body.String()), func(decoder *xml.Decoder) error { return decoder.Decode(&response) })
-	if err != nil {
-		return nil, err
-	}
-	result := make(map[string]*svn.Lock, len(response.Locks))
-	requestedPath := "/" + strings.Trim(path.Join(session.sessionAnchor(), name), "/")
-	for _, value := range response.Locks {
+		}
+		if decodeErr := decoder.DecodeElement(&value, &start); decodeErr != nil {
+			return fmt.Errorf("decode lock item: %w", decodeErr)
+		}
 		lock := &svn.Lock{Path: value.Path, Token: value.Token, Owner: value.Owner, Comment: value.Comment, IsDAVComment: value.IsDAV}
 		if value.Created != "" {
-			lock.CreationDate, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(value.Created))
-			if err != nil {
-				return nil, malformed("invalid lock creation date")
+			parsed, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(value.Created))
+			if parseErr != nil {
+				return malformed("invalid lock creation date")
 			}
+			lock.CreationDate = parsed
 		}
 		if value.Expires != "" {
-			lock.ExpirationDate, err = time.Parse(time.RFC3339Nano, strings.TrimSpace(value.Expires))
-			if err != nil {
-				return nil, malformed("invalid lock expiration date")
+			parsed, parseErr := time.Parse(time.RFC3339Nano, strings.TrimSpace(value.Expires))
+			if parseErr != nil {
+				return malformed("invalid lock expiration date")
 			}
+			lock.ExpirationDate = parsed
 		}
 		if lockMatchesDepth(requestedPath, lock.Path, depth) {
 			result[lock.Path] = lock
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return result, nil
 }
@@ -394,14 +399,14 @@ func lockMatchesDepth(requested, locked string, depth svn.Depth) bool {
 	if requested == locked {
 		return true
 	}
-	if !strings.HasPrefix(locked, requested+"/") {
+	if len(locked) <= len(requested) || locked[len(requested)] != '/' || !strings.HasPrefix(locked, requested) {
 		return false
 	}
 	if depth == svn.DepthInfinity {
 		return true
 	}
 	if depth == svn.DepthFiles || depth == svn.DepthImmediates {
-		return !strings.Contains(strings.TrimPrefix(locked, requested+"/"), "/")
+		return strings.IndexByte(locked[len(requested)+1:], '/') < 0
 	}
 	return false
 }

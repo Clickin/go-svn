@@ -109,7 +109,17 @@ func (session *Session) DoDiff(ctx context.Context, revision svn.Revnum, target 
 	})
 }
 
+func withoutCancel(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(ctx)
+}
+
 func (session *Session) startReport(ctx context.Context, r *updateReporter) (ra.Reporter, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -194,10 +204,16 @@ func (reporter *updateReporter) AbortReport(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
+	if ctx == nil {
+		return nil
+	}
 	return ctx.Err()
 }
 
 func (reporter *updateReporter) FinishReport(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	reporter.mu.Lock()
 	if err := reporter.checkActive(ctx); err != nil {
 		reporter.mu.Unlock()
@@ -223,7 +239,7 @@ func (reporter *updateReporter) FinishReport(ctx context.Context) error {
 		return reporter.session.driveEditor(runCtx, decoder, reporter.editor, reporter.operation, reporter.textDeltas)
 	})
 	if err != nil {
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), abortCleanupTimeout)
+		cleanupCtx, cancelCleanup := context.WithTimeout(withoutCancel(ctx), abortCleanupTimeout)
 		abortErr := reporter.editor.AbortEdit(cleanupCtx)
 		cancelCleanup()
 		if abortErr != nil {

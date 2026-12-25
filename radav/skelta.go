@@ -20,13 +20,14 @@ import (
 )
 
 const (
-	headerDeltaBase       = "SVN-Delta-Base"
-	headerAcceptEncoding  = "Accept-Encoding"
-	encodingSvndiff       = "svndiff"
-	skeltaPrefetchWorkers = 8
-	maxSkeltaFileBytes    = 4 << 30
-	fetchChunkSize        = 32 << 10
-	skeltaTempPattern     = "gosvn-skelta-*"
+	headerDeltaBase          = "SVN-Delta-Base"
+	headerAcceptEncoding     = "Accept-Encoding"
+	encodingSvndiff          = "svndiff"
+	skeltaPrefetchWorkers    = 8
+	maxSkeltaFileBytes       = 4 << 30
+	fetchChunkSize           = 32 << 10
+	skeltaTempPattern        = "gosvn-skelta-*"
+	maxConsecutiveEmptyReads = 100
 )
 
 var errSkeltaPrefetchPanic = errors.New("radav: skelta prefetch panic")
@@ -246,12 +247,14 @@ func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowH
 	buffer := *bufPtr
 	var ops [1]delta.Op
 	window := delta.Window{Ops: ops[:]}
+	emptyReads := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		count, readErr := body.Read(buffer)
 		if count > 0 {
+			emptyReads = 0
 			ops[0] = delta.Op{Kind: delta.OpNew, Length: count}
 			window.TargetLength = count
 			window.NewData = buffer[:count]
@@ -259,14 +262,18 @@ func streamPlainDelta(ctx context.Context, body io.Reader, handler delta.WindowH
 				return winErr
 			}
 		}
-		if errors.Is(readErr, io.EOF) {
-			break
-		}
-		if readErr != nil {
+		switch {
+		case errors.Is(readErr, io.EOF):
+			return handler.Close()
+		case readErr != nil:
 			return fmt.Errorf("read fetched file: %w", readErr)
+		case count == 0:
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				return fmt.Errorf("read fetched file: %w", io.ErrNoProgress)
+			}
 		}
 	}
-	return handler.Close()
 }
 
 func streamSvndiffDelta(ctx context.Context, body io.Reader, handler delta.WindowHandler) error {

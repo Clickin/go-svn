@@ -70,6 +70,9 @@ func decodeFileRevision(ctx context.Context, decoder *xml.Decoder, start xml.Sta
 	revision := ra.FileRevision{Path: attribute(start, "path"), Revision: number, RevProps: make(svn.Props), PropDiffs: make(svn.Props)}
 	deliverMetadata := handler
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		token, err := decoder.Token()
 		if err != nil {
 			return fmt.Errorf("read file revision %d: %w", number, err)
@@ -129,7 +132,7 @@ func decodePropertyElement(decoder *xml.Decoder, start xml.StartElement) ([]byte
 		return nil, fmt.Errorf("decode file revision property at byte %d: %w", decoder.InputOffset(), err)
 	}
 	if encoding := attribute(start, "encoding"); encoding != "" {
-		if encoding != "base64" {
+		if encoding != encodingBase64 {
 			return nil, malformed("unsupported property encoding %q", encoding)
 		}
 		decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(text))

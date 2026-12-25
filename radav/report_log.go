@@ -152,7 +152,7 @@ func decodeLogRevProps(revprops svn.Props, values []logRevPropXML) error {
 		switch value.Encoding {
 		case "":
 			revprops[value.Name] = []byte(value.Value)
-		case "base64":
+		case encodingBase64:
 			decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(value.Value))
 			if err != nil {
 				return malformed("invalid log revision property %s", value.Name)
@@ -192,7 +192,7 @@ func decodeLogPaths(values []logPathXML) ([]svn.ChangedPath, error) {
 		changed := svn.ChangedPath{Path: strings.TrimSpace(value.Path), Action: action, NodeKind: kind, TextModified: parseTristate(value.TextModified), PropsModified: parseTristate(value.PropModified), CopyfromPath: value.CopyfromPath, CopyfromRev: svn.InvalidRevnum}
 		if value.CopyfromRev != "" {
 			revision, err := strconv.ParseInt(value.CopyfromRev, 10, 64)
-			if err != nil {
+			if err != nil || revision < 0 {
 				return nil, malformed("invalid copyfrom revision")
 			}
 			changed.CopyfromRev = svn.Revnum(revision)
