@@ -16,6 +16,7 @@ import (
 type editor struct {
 	delta.Editor
 	*operation
+	dstRoot                string
 	base                   svn.Revnum
 	opened, data, adjusted bool
 }
@@ -30,7 +31,7 @@ type file struct {
 
 func (e *editor) OpenRoot(ctx context.Context, r svn.Revnum) (delta.DirEditor, error) {
 	d, err := e.Editor.OpenRoot(ctx, r)
-	if err != nil {
+	if err != nil || d == nil {
 		return nil, err
 	}
 	e.opened = true
@@ -43,12 +44,15 @@ func (e *editor) copyFrom(src *delta.CopySource) *delta.CopySource {
 	if src == nil || !strings.HasPrefix(src.Path, "/") {
 		return src
 	}
-	return &delta.CopySource{Path: strings.TrimSuffix(e.Destination.URL(), "/") + svnpath.URIEncode(src.Path), Rev: src.Rev}
+	if e.dstRoot == "" && e.Destination != nil {
+		e.dstRoot = strings.TrimSuffix(e.Destination.URL(), "/")
+	}
+	return &delta.CopySource{Path: e.dstRoot + svnpath.URIEncode(src.Path), Rev: src.Rev}
 }
 
 func (d *dir) AddDirectory(ctx context.Context, n string, s *delta.CopySource) (delta.DirEditor, error) {
 	child, err := d.DirEditor.AddDirectory(ctx, n, d.e.copyFrom(s))
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &dir{child, d.e}, nil
@@ -56,7 +60,7 @@ func (d *dir) AddDirectory(ctx context.Context, n string, s *delta.CopySource) (
 
 func (d *dir) OpenDirectory(ctx context.Context, n string, r svn.Revnum) (delta.DirEditor, error) {
 	child, err := d.DirEditor.OpenDirectory(ctx, n, r)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &dir{child, d.e}, nil
@@ -64,7 +68,7 @@ func (d *dir) OpenDirectory(ctx context.Context, n string, r svn.Revnum) (delta.
 
 func (d *dir) AddFile(ctx context.Context, n string, s *delta.CopySource) (delta.FileEditor, error) {
 	child, err := d.DirEditor.AddFile(ctx, n, d.e.copyFrom(s))
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &file{child, d.e}, nil
@@ -72,7 +76,7 @@ func (d *dir) AddFile(ctx context.Context, n string, s *delta.CopySource) (delta
 
 func (d *dir) OpenFile(ctx context.Context, n string, r svn.Revnum) (delta.FileEditor, error) {
 	child, err := d.DirEditor.OpenFile(ctx, n, r)
-	if err != nil {
+	if err != nil || child == nil {
 		return nil, err
 	}
 	return &file{child, d.e}, nil

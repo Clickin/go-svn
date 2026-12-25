@@ -280,8 +280,50 @@ func TestNormalize(t *testing.T) {
 	if string(v) != "/c:1\n/d:1*,4\n/e:1-10\n/f:2\n/g:h:3" {
 		t.Fatal(string(v))
 	}
-	if _, err := removeR0([]byte("bad")); !errors.Is(err, svn.ErrMergeinfoParseError) {
-		t.Fatal(err)
+	v, err = removeR0([]byte("/a:0-0\n/b:0-0*\n/c:0-0,5\n/d:0-0*,7\n"))
+	check(t, err)
+	if string(v) != "/c:5\n/d:7" {
+		t.Fatalf("0-0 ranges: got %q, want %q", v, "/c:5\n/d:7")
+	}
+	// Mergeinfo without r0 must be returned byte-for-byte untouched.
+	untouched := []byte("/a:2-5\n/b:10*\n")
+	v, err = removeR0(untouched)
+	check(t, err)
+	if !bytes.Equal(v, untouched) {
+		t.Fatalf("no-r0 mergeinfo modified: got %q, want %q", v, untouched)
+	}
+	if _, badErr := removeR0([]byte("bad")); !errors.Is(badErr, svn.ErrMergeinfoParseError) {
+		t.Fatal(badErr)
+	}
+	// normalize handles nil count, undefined ISO-8859-3 bytes, and mixed CR/CRLF.
+	o.SourcePropEncoding = ""
+	norm, err := o.normalize([]byte("a\r\nb\r\r\nc\r"), nil)
+	check(t, err)
+	if string(norm) != "a\nb\n\nc\n" {
+		t.Fatalf("normalizeLineEndings: got %q", norm)
+	}
+	o.SourcePropEncoding = encodingISO8859_3
+	if _, isoErr := o.normalize([]byte{0xa5}, nil); isoErr == nil {
+		t.Fatal("expected error for undefined ISO-8859-3 byte 0xa5")
+	}
+}
+
+func TestReplayAndPropCancellationEdgeCases(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	o := &operation{Mirror: mirror(t)}
+	if err := o.writeProps(ctx, 0, svn.Props{"k": []byte("v")}, nil, false); !errors.Is(err, context.Canceled) {
+		t.Fatalf("writeProps canceled = %v, want context.Canceled", err)
+	}
+	if err := o.deleteExtraProps(ctx, 1, svn.Props{"k": []byte("v")}, svn.Props{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("deleteExtraProps canceled = %v, want context.Canceled", err)
+	}
+	p := replay{operation: o, next: 2}
+	if _, err := p.begin(t.Context(), 3, nil); !errors.Is(err, svn.ErrIncompleteData) {
+		t.Fatalf("begin unexpected rev = %v, want ErrIncompleteData", err)
+	}
+	if err := p.finish(t.Context(), 2, nil, nil); !errors.Is(err, svn.ErrIncompleteData) {
+		t.Fatalf("finish nil editor = %v, want ErrIncompleteData", err)
 	}
 }
 

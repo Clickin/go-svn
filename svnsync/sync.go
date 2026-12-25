@@ -30,6 +30,11 @@ const (
 	lockReleaseTimeout              = 30 * time.Second
 	lockRetryDelay                  = time.Second
 
+	revParseBase       = 10
+	revParseBitSize    = 63
+	uuidByteLen        = 16
+	uuidVersionByte    = 6
+	uuidVariantByte    = 8
 	uuidVersionMask    = 0x0f
 	uuidVersion4       = 0x40
 	uuidVariantMask    = 0x3f
@@ -57,7 +62,7 @@ type Metadata struct {
 }
 
 func revision(v []byte) (svn.Revnum, error) {
-	n, err := strconv.ParseUint(string(v), 10, 63)
+	n, err := strconv.ParseUint(string(v), revParseBase, revParseBitSize)
 	if err != nil {
 		return 0, svn.NewError(svn.ErrMalformedFile, fmt.Sprintf("invalid synchronization revision %q", v))
 	}
@@ -91,12 +96,12 @@ func newLockToken() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("determine lock owner: %w", err)
 	}
-	var id [16]byte
+	var id [uuidByteLen]byte
 	if _, err = rand.Read(id[:]); err != nil {
 		return nil, fmt.Errorf("generate lock token: %w", err)
 	}
-	id[6] = id[6]&uuidVersionMask | uuidVersion4
-	id[8] = id[8]&uuidVariantMask | uuidVariantRFC4122
+	id[uuidVersionByte] = id[uuidVersionByte]&uuidVersionMask | uuidVersion4
+	id[uuidVariantByte] = id[uuidVariantByte]&uuidVariantMask | uuidVariantRFC4122
 	return fmt.Appendf(nil, "%s:%x-%x-%x-%x-%x", host, id[:4], id[4:6], id[6:8], id[8:10], id[10:]), nil
 }
 
@@ -117,7 +122,7 @@ func (m Mirror) acquire(ctx context.Context) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	for range maxLockAcquireAttempts {
+	for attempt := range maxLockAcquireAttempts {
 		locked, err := m.tryLock(ctx, token)
 		if err != nil {
 			return nil, err
@@ -125,11 +130,18 @@ func (m Mirror) acquire(ctx context.Context) ([]byte, error) {
 		if locked {
 			return token, nil
 		}
+		// Only sleep between attempts; never sleep after the final failed attempt.
+		if attempt+1 < maxLockAcquireAttempts {
+			if err := waitLockRetry(ctx); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return nil, svn.NewError(aprEINVAL, fmt.Sprintf("Couldn't get lock on destination repos after %d attempts", maxLockAcquireAttempts))
 }
 
-// tryLock makes one attempt, waiting before it reports that another process holds the lock.
+// tryLock makes one attempt to claim the destination lock, returning (false, nil)
+// when another process currently holds it or won a concurrent CAS race.
 func (m Mirror) tryLock(ctx context.Context, token []byte) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -140,7 +152,7 @@ func (m Mirror) tryLock(ctx context.Context, token []byte) (bool, error) {
 	}
 	if found && !m.StealLock {
 		m.notify("Failed to get lock on destination repos, currently held by '%s'\n", old)
-		return false, waitLockRetry(ctx)
+		return false, nil
 	}
 	if found && old == nil {
 		old = []byte{}
@@ -187,13 +199,19 @@ func (m Mirror) withLock(ctx context.Context, fn func() error) (err error) {
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, m.release(ctx, token)) }()
+	stolen := false
+	defer func() {
+		if !stolen {
+			err = errors.Join(err, m.release(ctx, token))
+		}
+	}()
 	// Check the write as well as the CAS for older, non-atomic lock users.
 	current, _, err := m.Destination.RevProp(ctx, 0, lock)
 	if err != nil {
 		return err
 	}
 	if string(current) != string(token) {
+		stolen = true
 		return svn.NewError(svn.ErrFSPropBasevalueMismatch, fmt.Sprintf("Lock was stolen by '%s'", current))
 	}
 	return fn()
@@ -256,8 +274,13 @@ func (o *operation) perform(ctx context.Context, fn func(context.Context, *opera
 	return nil
 }
 
-func (o *operation) set(ctx context.Context, name string, v any) error {
-	return o.Destination.ChangeRevProp(ctx, 0, name, fmt.Append(nil, v), nil, true)
+func (o *operation) setString(ctx context.Context, name, v string) error {
+	return o.Destination.ChangeRevProp(ctx, 0, name, []byte(v), nil, true)
+}
+
+func (o *operation) setRev(ctx context.Context, name string, r svn.Revnum) error {
+	var buf [24]byte
+	return o.Destination.ChangeRevProp(ctx, 0, name, strconv.AppendInt(buf[:0], int64(r), revParseBase), nil, true)
 }
 
 // Init records the source (do_initialize). Set allowNonEmpty only for a known
@@ -275,13 +298,13 @@ func (m Mirror) Init(ctx context.Context, allowNonEmpty bool) error {
 		if err != nil {
 			return err
 		}
-		if err = o.set(ctx, fromURL, m.Source.URL()); err != nil {
+		if err = o.setString(ctx, fromURL, m.Source.URL()); err != nil {
 			return err
 		}
-		if err = o.set(ctx, fromUUID, uuid); err != nil {
+		if err = o.setString(ctx, fromUUID, uuid); err != nil {
 			return err
 		}
-		if err = o.set(ctx, last, head); err != nil {
+		if err = o.setRev(ctx, last, head); err != nil {
 			return err
 		}
 		return o.copyProps(ctx, head, false)
@@ -403,10 +426,11 @@ func (o *operation) copyRange(ctx context.Context, start, end svn.Revnum) error 
 }
 
 func (o *operation) complete(ctx context.Context, r svn.Revnum) error {
-	if err := o.set(ctx, last, r); err != nil {
+	if err := o.setRev(ctx, last, r); err != nil {
 		return err
 	}
-	return o.Destination.ChangeRevProp(ctx, 0, copying, nil, fmt.Append(nil, r), false)
+	var buf [24]byte
+	return o.Destination.ChangeRevProp(ctx, 0, copying, nil, strconv.AppendInt(buf[:0], int64(r), revParseBase), false)
 }
 
 // Sync replays through source HEAD, resuming interrupted revisions (do_synchronize).
@@ -495,9 +519,9 @@ func (p *replay) begin(ctx context.Context, r svn.Revnum, props svn.Props) (delt
 		return nil, err
 	}
 	if p.active != nil || r != p.next {
-		return nil, fmt.Errorf("unexpected replay revision %d, expected %d", r, p.next)
+		return nil, svn.NewError(svn.ErrIncompleteData, fmt.Sprintf("unexpected replay revision %d, expected %d", r, p.next))
 	}
-	if err := p.set(ctx, copying, r); err != nil {
+	if err := p.setRev(ctx, copying, r); err != nil {
 		return nil, err
 	}
 	filtered := filter(props, p.commitProps, true)
@@ -524,8 +548,8 @@ func (p *replay) begin(ctx context.Context, r svn.Revnum, props svn.Props) (delt
 
 // replay_rev_finished. Never advance the checkpoint before revprops are durable.
 func (p *replay) finish(ctx context.Context, r svn.Revnum, props svn.Props, ed delta.Editor) error {
-	if r != p.next || p.active == nil {
-		return fmt.Errorf("unexpected end of replay revision %d", r)
+	if r != p.next || p.active == nil || ed == nil {
+		return svn.NewError(svn.ErrIncompleteData, fmt.Sprintf("unexpected end of replay revision %d", r))
 	}
 	if err := ed.CloseEdit(ctx); err != nil {
 		return err
