@@ -63,9 +63,15 @@ type Error struct {
 	} `xml:"human-readable"`
 }
 
-const propertyColonEscape = "__svn_colon__"
+const (
+	propertyColonEscape  = "__svn_colon__"
+	maxColonEscapePasses = 16
+)
 
-var invalidQualifiedProperty = regexp.MustCompile(`(<\/?[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*):([A-Za-z_][A-Za-z0-9_.-]*)`)
+var (
+	invalidQualifiedProperty = regexp.MustCompile(`(<\/?[A-Za-z_][A-Za-z0-9_.-]*:[A-Za-z_][A-Za-z0-9_.-]*):([A-Za-z_][A-Za-z0-9_.-]*)`)
+	colonEscapeReplacement   = []byte("${1}" + propertyColonEscape + "${2}") //nolint:gochecknoglobals // immutable regexp replacement template
+)
 
 func isXMLTagChar(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '.' || b == '-'
@@ -107,11 +113,18 @@ func hasMultiplyQualifiedTag(body []byte) bool {
 	return false
 }
 
-// PropertyDecoder accepts Apache custom tags like <C:matrix:root>,
-// which encoding/xml otherwise rejects as multiply qualified.
+// PropertyDecoder accepts Apache custom tags like <C:matrix:root> or
+// <C:a:b:c>, which encoding/xml otherwise rejects as multiply qualified.
 func PropertyDecoder(body []byte) *xml.Decoder {
-	if hasMultiplyQualifiedTag(body) {
-		body = invalidQualifiedProperty.ReplaceAll(body, []byte("${1}"+propertyColonEscape+"${2}"))
+	for range maxColonEscapePasses {
+		if !hasMultiplyQualifiedTag(body) {
+			break
+		}
+		next := invalidQualifiedProperty.ReplaceAll(body, colonEscapeReplacement)
+		if bytes.Equal(next, body) {
+			break
+		}
+		body = next
 	}
 	return xml.NewDecoder(bytes.NewReader(body))
 }
@@ -152,15 +165,20 @@ func EncodeValue(value []byte) (string, string) {
 }
 
 func xmlSafe(value []byte) bool {
-	if !utf8.Valid(value) {
-		return false
-	}
-	for len(value) > 0 {
-		character, size := utf8.DecodeRune(value)
-		if character != '\t' && character != '\n' && character != '\r' && (character < 0x20 || character == 0xfffe || character == 0xffff) {
+	for i := 0; i < len(value); {
+		b := value[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(value[i:])
+		if r == utf8.RuneError && size == 1 || r == 0xfffe || r == 0xffff {
 			return false
 		}
-		value = value[size:]
+		i += size
 	}
 	return true
 }

@@ -8,7 +8,7 @@ import (
 
 func TestPropertyDecoderAndEncodeValue(t *testing.T) {
 	t.Parallel()
-	const payload = `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><C:matrix:root>yes</C:matrix:root><S:eol-style>LF</S:eol-style></D:prop>`
+	const payload = `<D:prop xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><C:matrix:root>yes</C:matrix:root><C:a:b:c>multi</C:a:b:c><S:eol-style>LF</S:eol-style></D:prop>`
 	var doc struct {
 		Items []struct {
 			XMLName xml.Name
@@ -18,8 +18,14 @@ func TestPropertyDecoderAndEncodeValue(t *testing.T) {
 	if err := PropertyDecoder([]byte(payload)).Decode(&doc); err != nil {
 		t.Fatal(err)
 	}
-	if len(doc.Items) != 2 || PropertyName(doc.Items[0].XMLName) != "matrix:root" || PropertyName(doc.Items[1].XMLName) != "svn:eol-style" {
+	if len(doc.Items) != 3 || PropertyName(doc.Items[0].XMLName) != "matrix:root" || PropertyName(doc.Items[1].XMLName) != "a:b:c" || PropertyName(doc.Items[2].XMLName) != "svn:eol-style" {
 		t.Fatalf("decoded items = %+v", doc.Items)
+	}
+
+	for _, unsafe := range [][]byte{{0xff}, {0x00}, []byte("\ufffe"), []byte("\uffff")} {
+		if _, enc := EncodeValue(unsafe); enc != "base64" {
+			t.Errorf("EncodeValue(%x) encoding = %q, want base64", unsafe, enc)
+		}
 	}
 
 	for _, raw := range [][]byte{

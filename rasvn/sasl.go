@@ -13,21 +13,34 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-// maxSASLAttempts bounds credential retries so a misbehaving server paired with
-// a non-exhausting provider cannot spin indefinitely.
-const maxSASLAttempts = 8
+const (
+	// maxSASLAttempts bounds credential retries so a misbehaving server paired with
+	// a non-exhausting provider cannot spin indefinitely.
+	maxSASLAttempts       = 8
+	maxSASLChallengeItems = 16
+	maxSASLChallengeBytes = 64 << 10
+
+	saslMechExternal  = "EXTERNAL"
+	saslMechAnonymous = "ANONYMOUS"
+	saslMechCRAMMD5   = "CRAM-MD5"
+	saslMechPlain     = "PLAIN"
+
+	saslStatusFailure = "failure"
+	saslStatusStep    = "step"
+	saslStatusSuccess = "success"
+)
 
 func (conn *connection) runSASL(ctx context.Context, mechanisms []string, serverRealm string) error {
-	if conn.tunneled && slices.Contains(mechanisms, "EXTERNAL") {
-		_, err := conn.exchangeSASL("EXTERNAL", []byte{}, nil)
+	if conn.tunneled && slices.Contains(mechanisms, saslMechExternal) {
+		_, err := conn.exchangeSASL(saslMechExternal, []byte{}, nil)
 		return err
 	}
-	if slices.Contains(mechanisms, "ANONYMOUS") {
-		_, err := conn.exchangeSASL("ANONYMOUS", []byte{}, nil)
+	if slices.Contains(mechanisms, saslMechAnonymous) {
+		_, err := conn.exchangeSASL(saslMechAnonymous, []byte{}, nil)
 		return err
 	}
-	cram := slices.Contains(mechanisms, "CRAM-MD5")
-	plain := conn.confidential && slices.Contains(mechanisms, "PLAIN")
+	cram := slices.Contains(mechanisms, saslMechCRAMMD5)
+	plain := conn.confidential && slices.Contains(mechanisms, saslMechPlain)
 	if !cram && !plain {
 		return svn.ErrRASvnNoMechanisms
 	}
@@ -89,13 +102,21 @@ func (conn *connection) authBaton(serverRealm string) auth.Baton {
 
 func (conn *connection) exchangeCredentials(cram bool, credentials *auth.Credentials) (bool, error) {
 	if !cram {
-		token := "\x00" + credentials.Username + "\x00" + credentials.Password
-		return conn.exchangeSASL("PLAIN", []byte(base64.StdEncoding.EncodeToString([]byte(token))), nil)
+		raw := make([]byte, 0, len(credentials.Username)+len(credentials.Password)+2)
+		raw = append(raw, 0)
+		raw = append(raw, credentials.Username...)
+		raw = append(raw, 0)
+		raw = append(raw, credentials.Password...)
+		encoded := base64.StdEncoding.AppendEncode(nil, raw)
+		return conn.exchangeSASL(saslMechPlain, encoded, nil)
 	}
-	return conn.exchangeSASL("CRAM-MD5", nil, func(token []byte) string {
+	return conn.exchangeSASL(saslMechCRAMMD5, nil, func(token []byte) string {
 		mac := hmac.New(md5.New, []byte(credentials.Password))
 		_, _ = mac.Write(token)
-		return credentials.Username + " " + hex.EncodeToString(mac.Sum(nil))
+		var sumBuf [md5.Size]byte
+		var hexBuf [2 * md5.Size]byte
+		hex.Encode(hexBuf[:], mac.Sum(sumBuf[:0]))
+		return credentials.Username + " " + string(hexBuf[:])
 	})
 }
 
@@ -130,15 +151,15 @@ func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge
 			return false, err
 		}
 		switch {
-		case status == "failure" && len(args) == 1:
+		case status == saslStatusFailure && len(args) == 1:
 			return true, svn.NewError(svn.ErrRANotAuthorized, "Authentication error from server: "+string(args[0].String))
-		case status == "step" && challenge != nil && len(args) == 1:
+		case status == saslStatusStep && challenge != nil && len(args) == 1:
 			response := challenge(args[0].String)
 			challenge = nil
 			if err := conn.write(String([]byte(response))); err != nil {
 				return false, err
 			}
-		case status == "success" && challenge == nil && len(args) == 0:
+		case status == saslStatusSuccess && challenge == nil && len(args) == 0:
 			return false, nil
 		default:
 			return false, svn.NewError(svn.ErrRANotAuthorized, "Unexpected server response to authentication")
@@ -147,7 +168,7 @@ func (conn *connection) exchangeSASL(mechanism string, initial []byte, challenge
 }
 
 func (conn *connection) readSASLChallenge() (string, []Item, error) {
-	item, err := conn.reader.Decode()
+	item, err := conn.reader.DecodeLimited(maxSASLChallengeItems, maxSASLChallengeBytes)
 	if err != nil {
 		return "", nil, err
 	}

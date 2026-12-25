@@ -116,6 +116,9 @@ func (decoder *Decoder) Decode() (Item, error) {
 // DecodeLimited bounds the total item count (including lists) and aggregate
 // string payload of one Decode. Negative limits disable the respective budget.
 func (decoder *Decoder) DecodeLimited(items, stringBytes int) (Item, error) {
+	if decoder == nil || decoder.reader == nil {
+		return Item{}, svn.ErrIncorrectParams
+	}
 	if decoder.limited != nil {
 		decoder.limited.N = decoder.limit - int64(decoder.reader.Buffered())
 	}
