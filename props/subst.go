@@ -23,12 +23,22 @@ const (
 	localKeywordAuthor  = "(local)"
 	modifiedRevSuffix   = "M"
 	specialLinkPrefix   = "link "
+
+	keywordFormatID          = "%b %r %d %a"
+	keywordFormatHeader      = "%u %r %d %a"
+	keywordFormatHeaderShort = "%P %r %d %a"
+
+	// Fixed-width keyword fields have the form ": <width-bytes><' ' or '#'>":
+	// 2 bytes for ": ", 1 byte for the trailing space/'#', and >= 1 byte of width.
+	fixedWidthOverhead    = 3
+	fixedWidthMinFieldLen = fixedWidthOverhead + 1
 )
 
 var (
 	eolCRBytes             = []byte{'\r'}              //nolint:gochecknoglobals // immutable EOL token
 	eolCRLFBytes           = []byte{'\r', '\n'}        //nolint:gochecknoglobals // immutable EOL token
 	eolLFBytes             = []byte{'\n'}              //nolint:gochecknoglobals // immutable EOL token
+	keywordColonBytes      = []byte{':'}               //nolint:gochecknoglobals // immutable keyword separator
 	specialLinkPrefixBytes = []byte(specialLinkPrefix) //nolint:gochecknoglobals // immutable symlink prefix token
 )
 
@@ -79,6 +89,9 @@ func parseKeywords(spec string, context KeywordContext, revision string) Keyword
 	for field := range strings.FieldsSeq(spec) {
 		name, format, custom := strings.Cut(field, "=")
 		if custom {
+			if name == "" {
+				continue
+			}
 			values[name] = expandKeywordFormat(format, context, revision)
 			continue
 		}
@@ -87,22 +100,23 @@ func parseKeywords(spec string, context KeywordContext, revision string) Keyword
 	return values
 }
 
-// libsvn_subr/subst.c enables every spelling in a standard keyword family.
+// libsvn_subr/subst.c:svn_subst_build_keywords3 matches all standard keyword
+// spellings case-insensitively and enables every alias in the family.
 func addStandardKeywords(values KeywordValues, name, revision string, context KeywordContext) {
-	switch {
-	case strings.EqualFold(name, "Rev") || name == "Revision" || name == "LastChangedRevision":
+	switch strings.ToLower(name) {
+	case "rev", "revision", "lastchangedrevision":
 		values["Rev"], values["Revision"], values["LastChangedRevision"] = revision, revision, revision
-	case strings.EqualFold(name, "Date") || name == "LastChangedDate":
+	case "date", "lastchangeddate":
 		date := formatKeywordDate(context.Date.Local(), keywordLongDateLayout)
 		values["Date"], values["LastChangedDate"] = date, date
-	case strings.EqualFold(name, "Author") || name == "LastChangedBy":
+	case "author", "lastchangedby":
 		values["Author"], values["LastChangedBy"] = context.Author, context.Author
-	case strings.EqualFold(name, "URL") || name == "HeadURL":
+	case "url", "headurl":
 		values["URL"], values["HeadURL"] = context.URL, context.URL
-	case strings.EqualFold(name, "Id"):
-		values["Id"] = expandKeywordFormat("%b %r %d %a", context, revision)
-	case strings.EqualFold(name, "Header"):
-		values["Header"] = expandKeywordFormat("%u %r %d %a", context, revision)
+	case "id":
+		values["Id"] = expandKeywordFormat(keywordFormatID, context, revision)
+	case "header":
+		values["Header"] = expandKeywordFormat(keywordFormatHeader, context, revision)
 	}
 }
 
@@ -144,7 +158,8 @@ func Translate(reader io.Reader, writer io.Writer, eol string, keywords KeywordV
 		translateWriters.Put(bw)
 	}()
 
-	state := &translationState{writer: bw, eol: targetEOL, keywords: keywords, expand: expand, repair: repair}
+	state := translationState{writer: bw, eol: targetEOL, keywords: keywords, expand: expand, repair: repair}
+	state.keyword = state.keywordBuf[:0]
 	if err := state.translate(buffered); err != nil {
 		return err
 	}
@@ -199,22 +214,19 @@ func (state *translationState) writePlainPrefix(buffered *bufio.Reader) (bool, e
 }
 
 func plainSpanLen(chunk []byte, hasKeywords bool) int {
-	if !hasKeywords {
-		span := len(chunk)
-		if idx := bytes.IndexByte(chunk, '\n'); idx >= 0 {
+	span := len(chunk)
+	if idx := bytes.IndexByte(chunk, '\n'); idx >= 0 {
+		span = idx
+	}
+	if idx := bytes.IndexByte(chunk[:span], '\r'); idx >= 0 {
+		span = idx
+	}
+	if hasKeywords {
+		if idx := bytes.IndexByte(chunk[:span], '$'); idx >= 0 {
 			span = idx
 		}
-		if idx := bytes.IndexByte(chunk[:span], '\r'); idx >= 0 {
-			span = idx
-		}
-		return span
 	}
-	for i, b := range chunk {
-		if b == '\r' || b == '\n' || b == '$' {
-			return i
-		}
-	}
-	return len(chunk)
+	return span
 }
 
 // DetranslateFile contracts keywords and uses LF for the native EOL style.
@@ -250,15 +262,16 @@ const (
 )
 
 type translationState struct {
-	writer    *bufio.Writer
-	eol       []byte
-	keywords  KeywordValues
-	expand    bool
-	repair    bool
-	keyword   []byte
-	inKeyword bool
-	pendingCR bool
-	seenEOL   eolKind
+	writer     *bufio.Writer
+	eol        []byte
+	keywords   KeywordValues
+	expand     bool
+	repair     bool
+	keyword    []byte
+	keywordBuf [maxKeywordBytes + 2]byte
+	inKeyword  bool
+	pendingCR  bool
+	seenEOL    eolKind
 }
 
 func (state *translationState) consume(value byte) error {
@@ -297,10 +310,15 @@ func (state *translationState) emitEOL(style eolKind) error {
 			eol = eolLFBytes
 		}
 	}
-	for _, value := range eol {
-		if err := state.emitTextByte(value); err != nil {
-			return err
+	if state.inKeyword {
+		state.inKeyword = false
+		if _, err := state.writer.Write(state.keyword); err != nil {
+			return fmt.Errorf("write unclosed keyword: %w", err)
 		}
+		state.keyword = state.keyword[:0]
+	}
+	if _, err := state.writer.Write(eol); err != nil {
+		return fmt.Errorf("write translated eol: %w", err)
 	}
 	return nil
 }
@@ -367,14 +385,19 @@ func (state *translationState) close() error {
 }
 
 func translateKeyword(candidate []byte, values KeywordValues, expand bool) ([]byte, bool) {
-	inside := string(candidate[1 : len(candidate)-1])
-	name, field, colon := strings.Cut(inside, ":")
-	value, enabled := values[name]
-	if !enabled || len(name) > maxKeywordNameBytes || len(candidate) > maxKeywordBytes {
+	if len(candidate) < 2 || len(candidate) > maxKeywordBytes {
 		return candidate, false
 	}
-	if strings.HasPrefix(field, ": ") && len(field) >= 4 && (strings.HasSuffix(field, " ") || strings.HasSuffix(field, "#")) {
-		width := len(field) - 3
+	inside := candidate[1 : len(candidate)-1]
+	nameBytes, fieldBytes, colon := bytes.Cut(inside, keywordColonBytes)
+	value, enabled := values[string(nameBytes)]
+	if !enabled || len(nameBytes) > maxKeywordNameBytes {
+		return candidate, false
+	}
+	name := string(nameBytes)
+	field := string(fieldBytes)
+	if strings.HasPrefix(field, ": ") && len(field) >= fixedWidthMinFieldLen && (strings.HasSuffix(field, " ") || strings.HasSuffix(field, "#")) {
+		width := len(field) - fixedWidthOverhead
 		if !expand {
 			value = ""
 		}
@@ -446,9 +469,9 @@ func keywordFormatSpecifier(code byte, context KeywordContext, revision string) 
 	case 'D':
 		return formatKeywordDate(context.Date.Local(), keywordLongDateLayout), true
 	case 'H':
-		return expandKeywordFormat("%P %r %d %a", context, revision), true
+		return expandKeywordFormat(keywordFormatHeaderShort, context, revision), true
 	case 'I':
-		return expandKeywordFormat("%b %r %d %a", context, revision), true
+		return expandKeywordFormat(keywordFormatID, context, revision), true
 	case 'P':
 		return context.Path, true
 	case 'r':

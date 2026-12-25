@@ -86,6 +86,32 @@ func TestTranslateAdjacentDollarKeywordsAndNilIO(t *testing.T) {
 	if err := Translate(strings.NewReader("a"), nil, "LF", values, true, true); !errors.Is(err, svn.ErrIncorrectParams) {
 		t.Fatalf("Translate(nil writer) = %v, want ErrIncorrectParams", err)
 	}
+
+	// Empty custom keyword name ("=foo") must be ignored so "$$" is never expanded.
+	kwCtx := KeywordContext{Author: "alice", Date: time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC), Revision: 7, URL: "https://host/repo/f"}
+	parsed := ParseKeywords("=foo revision lastchangeddate lastchangedby headurl", kwCtx)
+	if _, hasEmpty := parsed[""]; hasEmpty {
+		t.Fatalf("empty custom keyword should be ignored: %#v", parsed)
+	}
+	for _, alias := range []string{"Rev", "Revision", "LastChangedRevision", "Date", "LastChangedDate", "Author", "LastChangedBy", "URL", "HeadURL"} {
+		if _, ok := parsed[alias]; !ok {
+			t.Errorf("missing case-insensitive alias %q in %#v", alias, parsed)
+		}
+	}
+	var dollarOut bytes.Buffer
+	if err := Translate(strings.NewReader("$$ $unclosed\n"), &dollarOut, "CRLF", parsed, true, true); err != nil {
+		t.Fatal(err)
+	}
+	if dollarOut.String() != "$$ $unclosed\r\n" {
+		t.Fatalf("unexpected output = %q, want %q", dollarOut.String(), "$$ $unclosed\r\n")
+	}
+
+	// Short candidates must not panic in translateKeyword.
+	for _, short := range [][]byte{nil, {}, {'$'}} {
+		if got, matched := translateKeyword(short, values, true); matched || !bytes.Equal(got, short) {
+			t.Errorf("translateKeyword(%q) = (%q, %v), want (%q, false)", short, got, matched, short)
+		}
+	}
 }
 
 func TestTranslateFixedWidthKeyword(t *testing.T) {
