@@ -187,3 +187,75 @@ func TestReportGuardsRevInfoCapAndSpillClose(t *testing.T) {
 		t.Fatalf("reportStream.close on already-removed file = %v, want nil", err)
 	}
 }
+
+func TestReporterConformityNilCtxAndZeroAllocPrefix(t *testing.T) {
+	ctx := t.Context()
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	// BeginReport rejects invalid target revision upfront.
+	if _, err = repo.BeginReport(ctx, svn.InvalidRevnum, "/", "", "", delta.Noop(), false, svn.DepthInfinity, false, false, nil); !errors.Is(err, svn.ErrFSNoSuchRevision) {
+		t.Fatalf("BeginReport(InvalidRevnum) = %v, want ErrFSNoSuchRevision", err)
+	}
+
+	// BeginReport and FinishReport tolerate nil ctx cleanly.
+	var nilCtx context.Context
+	rep, err := repo.BeginReport(nilCtx, 0, "/", "", "", delta.Noop(), false, svn.DepthInfinity, false, false, nil)
+	if err != nil {
+		t.Fatalf("BeginReport(nil ctx) = %v", err)
+	}
+	// SetPath rejects InvalidRevnum for non-excluded paths, while DepthExclude
+	// legitimately allows InvalidRevnum (matching reporter.c:svn_repos_set_path3).
+	if err = rep.SetPath(ctx, "sub", svn.InvalidRevnum, svn.DepthInfinity, false, ""); !errors.Is(err, svn.ErrReposBadRevisionReport) {
+		t.Fatalf("SetPath(InvalidRevnum, DepthInfinity) = %v, want ErrReposBadRevisionReport", err)
+	}
+	if err = rep.SetPath(nilCtx, "", 0, svn.DepthInfinity, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = rep.SetPath(ctx, "excluded", svn.InvalidRevnum, svn.DepthExclude, false, ""); err != nil {
+		t.Fatalf("SetPath(InvalidRevnum, DepthExclude) = %v, want nil", err)
+	}
+	if err = rep.FinishReport(nilCtx); err != nil {
+		t.Fatalf("FinishReport(nil ctx) = %v", err)
+	}
+
+	// FinishReport fails fast on an already-canceled context and releases resources.
+	repCanceled, err := repo.BeginReport(ctx, 0, "/", "", "", delta.Noop(), false, svn.DepthInfinity, false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err = repCanceled.FinishReport(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FinishReport(canceled) = %v, want context.Canceled", err)
+	}
+
+	// fetchPathInfo handles nil lookahead without panicking.
+	empty := &Report{}
+	if name, info, fetchErr := empty.fetchPathInfo("a"); name != "" || info != nil || fetchErr != nil {
+		t.Fatalf("fetchPathInfo(nil lookahead) = (%q, %v, %v)", name, info, fetchErr)
+	}
+
+	// relevant and fetchPathInfo perform 0 heap allocations on nested prefixes.
+	probe := &Report{paths: reportStream{lookahead: &pathInfo{name: "dir/sub/file"}}}
+	if !probe.relevant("dir") || !probe.relevant("dir/sub") || probe.relevant("dir/su") || probe.relevant("dir/sub/file") {
+		t.Fatal("relevant returned unexpected match")
+	}
+	if name, info, fetchErr := probe.fetchPathInfo("dir"); name != "sub" || info != nil || fetchErr != nil {
+		t.Fatalf("fetchPathInfo(dir) = (%q, %v, %v), want (\"sub\", nil, nil)", name, info, fetchErr)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if !probe.relevant("dir") {
+			t.Fatal("expected relevant")
+		}
+		if name, _, _ := probe.fetchPathInfo("dir"); name != "sub" {
+			t.Fatalf("got %q", name)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("relevant+fetchPathInfo allocs/op = %v, want 0", allocs)
+	}
+}

@@ -64,8 +64,14 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	editor delta.Editor, textDeltas bool, depth svn.Depth, ignoreAncestry, sendCopyfrom bool,
 	authzRead func(ctx context.Context, path string) (bool, error),
 ) (*Report, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if r == nil || r.fs == nil || editor == nil {
 		return nil, svn.ErrIncorrectParams
+	}
+	if !revision.IsValid() {
+		return nil, svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", revision))
 	}
 	if depth == svn.DepthExclude || depth < svn.DepthUnknown || depth > svn.DepthInfinity {
 		return nil, svn.ErrReposBadArgs
@@ -98,6 +104,15 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 //
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_set_path3
 func (b *Report) SetPath(ctx context.Context, name string, rev svn.Revnum, depth svn.Depth, startEmpty bool, token string) error {
+	if b == nil || b.done {
+		return svn.ErrIncorrectParams
+	}
+	// Reject InvalidRevnum for non-excluded paths because DeletePath uses
+	// InvalidRevnum (with DepthInfinity) as its tombstone in reportStream.
+	// DepthExclude nodes have no base revision and legitimately pass InvalidRevnum.
+	if !rev.IsValid() && depth != svn.DepthExclude {
+		return svn.NewError(svn.ErrReposBadRevisionReport, fmt.Sprintf("invalid revision %d for path", rev))
+	}
 	return b.writePathInfo(ctx, pathInfo{name, "", rev, depth, startEmpty, token})
 }
 
@@ -105,7 +120,7 @@ func (b *Report) SetPath(ctx context.Context, name string, rev svn.Revnum, depth
 //
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_link_path3
 func (b *Report) LinkPath(ctx context.Context, name, link string, rev svn.Revnum, depth svn.Depth, startEmpty bool, token string) error {
-	if b == nil {
+	if b == nil || b.done {
 		return svn.ErrIncorrectParams
 	}
 	if depth == svn.DepthExclude {
@@ -149,13 +164,27 @@ func (b *Report) writePathInfo(ctx context.Context, p pathInfo) error {
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): relevant, any_path_info
 func (b *Report) relevant(prefix string) bool {
-	return b.paths.lookahead != nil && (prefix == "" || strings.HasPrefix(b.paths.lookahead.name, prefix+"/"))
+	if b.paths.lookahead == nil {
+		return false
+	}
+	if prefix == "" {
+		return true
+	}
+	name := b.paths.lookahead.name
+	// Check prefix + "/" without allocating a concatenated string on this hot path.
+	return len(name) > len(prefix) && name[len(prefix)] == '/' && strings.HasPrefix(name, prefix)
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): fetch_path_info
 func (b *Report) fetchPathInfo(prefix string) (string, *pathInfo, error) {
 	info := b.paths.lookahead
-	rel := strings.TrimPrefix(info.name, prefix+"/")
+	if info == nil {
+		return "", nil, nil
+	}
+	rel := info.name
+	if prefix != "" && len(rel) > len(prefix) && rel[len(prefix)] == '/' && strings.HasPrefix(rel, prefix) {
+		rel = rel[len(prefix)+1:]
+	}
 	name, _, child := strings.Cut(rel, "/")
 	if child {
 		return name, nil, nil
@@ -220,12 +249,18 @@ func (b *Report) FinishReport(ctx context.Context) (err error) {
 	if b == nil || b.done {
 		return svn.ErrIncorrectParams
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b.done = true
 	defer func() {
 		if closeErr := b.paths.close(); closeErr != nil {
 			err = errors.Join(err, closeErr)
 		}
 	}()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	if err = b.paths.rewind(); err != nil {
 		return err
 	}
