@@ -7,9 +7,20 @@ import (
 	"strings"
 )
 
+const (
+	schemeSep        = "://"
+	schemeFile       = "file"
+	fileURLPrefix    = "file://"
+	fileURLHostLocal = "localhost"
+
+	defaultHTTPPort  = "80"
+	defaultHTTPSPort = "443"
+	defaultSVNPort   = "3690"
+)
+
 // IsURL checks for a valid scheme followed by ://, not the validity of the entire URL.
 func IsURL(value string) bool {
-	separator := strings.Index(value, "://")
+	separator := strings.Index(value, schemeSep)
 	if separator <= 0 {
 		return false
 	}
@@ -28,13 +39,13 @@ func IsURL(value string) bool {
 // URICanonicalize normalizes the scheme, authority, path and escapes of a Subversion URI.
 // It returns an empty string if no scheme precedes ://.
 func URICanonicalize(value string) string {
-	separator := strings.Index(value, "://")
+	separator := strings.Index(value, schemeSep)
 	if separator < 1 {
 		return ""
 	}
 	origScheme := value[:separator]
 	scheme := strings.ToLower(origScheme)
-	remainder := value[separator+3:]
+	remainder := value[separator+len(schemeSep):]
 	pathIndex := strings.IndexByte(remainder, '/')
 	origAuthority := remainder
 	rawPath := ""
@@ -51,7 +62,7 @@ func URICanonicalize(value string) string {
 	if scheme == origScheme && authority == origAuthority && canonicalPath == rawPath {
 		return value
 	}
-	return scheme + "://" + authority + canonicalPath
+	return scheme + schemeSep + authority + canonicalPath
 }
 
 // URIIsCanonical reports whether value is a URL in canonical Subversion form.
@@ -60,11 +71,11 @@ func URIIsCanonical(value string) bool { return IsURL(value) && value == URICano
 // URIIsRoot reports whether the URI has no path and, for file URLs, no host.
 func URIIsRoot(value string) bool {
 	value = URICanonicalize(value)
-	separator := strings.Index(value, "://")
-	if separator < 0 || strings.Contains(value[separator+3:], "/") {
+	separator := strings.Index(value, schemeSep)
+	if separator < 0 || strings.Contains(value[separator+len(schemeSep):], "/") {
 		return false
 	}
-	return value[:separator] != "file" || value[separator+3:] == ""
+	return value[:separator] != schemeFile || value[separator+len(schemeSep):] == ""
 }
 
 // URIJoin appends unescaped path components, starting over at each complete URL.
@@ -99,7 +110,10 @@ func URIBasename(value string) string {
 
 // URISplit returns the encoded parent URI and decoded final component.
 func URISplit(value string) (string, string) {
-	return URIDirname(value), URIBasename(value)
+	value = URICanonicalize(value)
+	directory, basename := splitPath(value, uriRoot(value))
+	decoded, _ := URIDecode(basename)
+	return directory, decoded
 }
 
 // URISkipAncestor returns the decoded path from parent to child if child is at or below parent.
@@ -215,10 +229,10 @@ func URIDecode(value string) (string, error) {
 // URIToDirent converts a file URL to a local path, accepting remote hosts only on Windows.
 func URIToDirent(value string) (string, error) {
 	canonical := URICanonicalize(value)
-	if !strings.HasPrefix(canonical, "file://") {
+	if !strings.HasPrefix(canonical, fileURLPrefix) {
 		return "", fmt.Errorf("%q is not a file URL", value)
 	}
-	remainder := canonical[len("file://"):]
+	remainder := canonical[len(fileURLPrefix):]
 	slash := strings.IndexByte(remainder, '/')
 	host, rawPath := remainder, ""
 	if slash >= 0 {
@@ -228,7 +242,7 @@ func URIToDirent(value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if host != "" && host != "localhost" {
+	if host != "" && host != fileURLHostLocal {
 		if runtime.GOOS != "windows" {
 			return "", fmt.Errorf("file URL host %q is not local", host)
 		}
@@ -243,12 +257,6 @@ func URIToDirent(value string) (string, error) {
 	return DirentCanonicalize(decoded), nil
 }
 
-const (
-	defaultHTTPPort  = "80"
-	defaultHTTPSPort = "443"
-	defaultSVNPort   = "3690"
-)
-
 // DirentToFileURL converts an absolute local path to a canonical file URL.
 func DirentToFileURL(value string) (string, error) {
 	value = DirentCanonicalize(value)
@@ -258,7 +266,7 @@ func DirentToFileURL(value string) (string, error) {
 	if runtime.GOOS == "windows" {
 		return windowsDirentToFileURL(value), nil
 	}
-	return URICanonicalize("file://" + URIEncode(value)), nil
+	return URICanonicalize(fileURLPrefix + URIEncode(value)), nil
 }
 
 // windowsDirentToFileURL percent-encodes Windows drive and UNC path segments
@@ -271,19 +279,19 @@ func windowsDirentToFileURL(value string) string {
 		if len(parts) == 3 {
 			encoded += "/" + URIEncode(parts[2])
 		}
-		return URICanonicalize("file://" + encoded)
+		return URICanonicalize(fileURLPrefix + encoded)
 	}
-	return URICanonicalize("file:///" + URIEncode(value))
+	return URICanonicalize(fileURLPrefix + "/" + URIEncode(value))
 }
 
 func uriRoot(value string) string {
-	separator := strings.Index(value, "://")
+	separator := strings.Index(value, schemeSep)
 	if separator < 0 {
 		return ""
 	}
-	remainder := value[separator+3:]
+	remainder := value[separator+len(schemeSep):]
 	if slash := strings.IndexByte(remainder, '/'); slash >= 0 {
-		return value[:separator+3+slash]
+		return value[:separator+len(schemeSep)+slash]
 	}
 	return value
 }

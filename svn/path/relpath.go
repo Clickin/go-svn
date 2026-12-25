@@ -1,9 +1,5 @@
 package path
 
-import (
-	stdpath "path"
-)
-
 // RelpathCanonicalize removes leading slashes, empty components and single dots from a relative path.
 func RelpathCanonicalize(value string) string {
 	return canonicalComponents(value, false)
@@ -11,7 +7,7 @@ func RelpathCanonicalize(value string) string {
 
 // RelpathIsCanonical reports whether value is a normalized relative path.
 func RelpathIsCanonical(value string) bool {
-	return !stdpath.IsAbs(value) && value == RelpathCanonicalize(value)
+	return isCanonicalComponents(value, false)
 }
 
 // RelpathIsRoot reports whether value is the empty relative path.

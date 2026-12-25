@@ -1,9 +1,5 @@
 package path
 
-import (
-	stdpath "path"
-)
-
 // FspathCanonicalize normalizes a repository path with a single leading slash.
 func FspathCanonicalize(value string) string {
 	return canonicalComponents(value, true)
@@ -11,7 +7,7 @@ func FspathCanonicalize(value string) string {
 
 // FspathIsCanonical reports whether value is an absolute, normalized repository path.
 func FspathIsCanonical(value string) bool {
-	return stdpath.IsAbs(value) && value == FspathCanonicalize(value)
+	return isCanonicalComponents(value, true)
 }
 
 // FspathIsRoot reports whether value is the repository root "/".

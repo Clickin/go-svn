@@ -61,18 +61,36 @@ func canonicalComponents(value string, absolute bool) string {
 }
 
 func joinCanonical(base string, components ...string) string {
-	result := base
-	for _, component := range components {
-		if component == "" {
+	if len(components) == 0 {
+		return base
+	}
+	if len(components) == 1 {
+		c := components[0]
+		if c == "" {
+			return base
+		}
+		if base == "" || strings.HasSuffix(base, "/") {
+			return base + c
+		}
+		return base + "/" + c
+	}
+	var b strings.Builder
+	total := len(base)
+	for _, c := range components {
+		total += len(c) + 1
+	}
+	b.Grow(total)
+	b.WriteString(base)
+	for _, c := range components {
+		if c == "" {
 			continue
 		}
-		if result == "" || strings.HasSuffix(result, "/") {
-			result += component
-		} else {
-			result += "/" + component
+		if b.Len() > 0 && b.String()[b.Len()-1] != '/' {
+			b.WriteByte('/')
 		}
+		b.WriteString(c)
 	}
-	return result
+	return b.String()
 }
 
 func splitPath(value, root string) (string, string) {

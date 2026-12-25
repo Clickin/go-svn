@@ -520,6 +520,46 @@ func TestFileURLReferenceTables(t *testing.T) {
 	}
 }
 
+func TestWindowsPathTraversalAndHardening(t *testing.T) {
+	t.Parallel()
+	// Windows backslash-absolute, lowercase drive, drive-relative, UNC, and .. escapes must be rejected.
+	for _, escapePath := range []string{
+		`\windows\system32`,
+		`C:\windows\system32`,
+		`c:/windows/system32`,
+		`C:relative`,
+		`c:relative`,
+		`\\host\share\file`,
+		`sub\..\..\outside`,
+		`a/C:evil`,
+	} {
+		if got, ok := direntIsUnderRoot(`C:\wc`, escapePath, true); ok {
+			t.Errorf("direntIsUnderRoot(C:\\wc, %q, true) = (%q, true), want false", escapePath, got)
+		}
+	}
+	for _, tc := range []struct{ rel, want string }{
+		{`sub\file`, "C:/wc/sub/file"},
+		{`a\b\..\c`, "C:/wc/a/c"},
+		{`.`, "C:/wc"},
+	} {
+		if got, ok := direntIsUnderRoot(`C:\wc`, tc.rel, true); !ok || got != tc.want {
+			t.Errorf("direntIsUnderRoot(C:\\wc, %q, true) = (%q, %v), want (%q, true)", tc.rel, got, ok, tc.want)
+		}
+	}
+	if !direntIsAbsolute("c:/foo", true) || !direntIsAbsolute("C:/foo", true) || direntIsAbsolute("c:foo", true) {
+		t.Fatal("direntIsAbsolute Windows drive handling failed")
+	}
+	if got := direntCanonicalize(`\\HOST\share\.\a\.\b`, true); got != "//host/share/a/b" {
+		t.Fatalf("direntCanonicalize UNC = %q, want //host/share/a/b", got)
+	}
+	if got := joinCanonical("a", "", "b", "c", ""); got != "a/b/c" {
+		t.Fatalf("joinCanonical multi = %q, want a/b/c", got)
+	}
+	if RelpathIsCanonical("/a/b") || !RelpathIsCanonical("a/b") || FspathIsCanonical("a/b") || !FspathIsCanonical("/a/b") {
+		t.Fatal("IsCanonical checks failed")
+	}
+}
+
 func BenchmarkPathHotPaths(b *testing.B) {
 	b.Run("FspathCanonicalize_Canonical", func(b *testing.B) {
 		b.ReportAllocs()
