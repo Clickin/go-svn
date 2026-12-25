@@ -17,6 +17,7 @@ func TestUpdateBeforeConnecting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = repo.Close() })
 	u := repo.URL()
 	t.Chdir(t.TempDir())
 	write := func(name, text string) {

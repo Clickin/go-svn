@@ -196,6 +196,12 @@ func (database *Database) update(ctx context.Context, session ra.Session, target
 // SkipsUpdate reports whether an update leaves targetPath alone, and tells options.Notify why. It needs no server.
 // Ported from libsvn_client/update.c: update_internal. The update editor handles tree conflicts.
 func (database *Database) SkipsUpdate(ctx context.Context, targetPath string, options UpdateOptions) (bool, error) {
+	if database == nil {
+		return false, svn.ErrIncorrectParams
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	target, err := database.localRelpath(targetPath)
 	if err != nil {
 		return false, err

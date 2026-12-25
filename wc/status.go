@@ -1052,6 +1052,9 @@ func (database *Database) scheduledStatus(ctx context.Context, info *Info) (*Sta
 
 // dropResolved clears the text and property conflicts whose marker files are all removed, a manual resolution.
 func (c *Conflict) dropResolved() {
+	if c == nil {
+		return
+	}
 	gone := func(p string) bool {
 		if p == "" {
 			return true

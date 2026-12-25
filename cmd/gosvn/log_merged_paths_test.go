@@ -35,9 +35,10 @@ func TestLogMergedPaths(t *testing.T) {
 	step("merge", u+"/br", "wc/trunk")
 
 	got := runCLI(t, "log", "-gv", u+"/trunk")
+	changedPathRe := regexp.MustCompile(`(?m)^   [AMDR] (/\S+)`)
 	for entry := range strings.SplitSeq(got, separatorLine+"\n") {
 		seen := map[string]bool{}
-		for _, m := range regexp.MustCompile(`(?m)^   [AMDR] (/\S+)`).FindAllStringSubmatch(entry, -1) {
+		for _, m := range changedPathRe.FindAllStringSubmatch(entry, -1) {
 			if seen[m[1]] {
 				t.Errorf("%s is listed twice:\n%s", m[1], entry)
 			}

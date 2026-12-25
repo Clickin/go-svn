@@ -138,32 +138,37 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		}
 		read = o.readRevision
 	}
-	var failure error
+	unversioned := false
 	for _, target := range targets {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
 		err = read(ctx, target)
-		if err != nil && (get || !errors.Is(err, svn.ErrUnversionedResource)) {
-			return err
-		}
 		if err == nil {
 			continue
+		}
+		if get || !errors.Is(err, svn.ErrUnversionedResource) {
+			return err
 		}
 		if !cmd.global.quiet && !o.quiet {
 			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
 		}
-		failure = svn.Wrap(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned", svn.ErrIllegalTarget)
+		unversioned = true
 	}
-	if o.xml {
-		if err = o.writeXML(); err != nil {
-			return err
-		}
+	if err = o.writeXML(); err != nil {
+		return err
 	}
-	return failure
+	if unversioned {
+		// Wrap bare ErrIllegalTarget so reportRunError prints both the summary and E200009 cause line like svn proplist.
+		return svn.Wrap(svn.ErrIllegalTarget, "Could not display properties of all targets because some targets are not versioned", svn.ErrIllegalTarget)
+	}
+	return nil
 }
 
 func (o *propReader) writeXML() error {
+	if !o.xml {
+		return nil
+	}
 	if o.get || o.verbose {
 		return writeXML(o.cmd.stdout, o.result)
 	}
@@ -438,12 +443,16 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 }
 
 func checkLocalTargets(targets []string) error {
-	for _, target := range targets {
-		if isURL(target) != isURL(targets[0]) {
+	if len(targets) == 0 {
+		return nil
+	}
+	firstIsURL := isURL(targets[0])
+	for _, target := range targets[1:] {
+		if isURL(target) != firstIsURL {
 			return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
 		}
 	}
-	if isURL(targets[0]) {
+	if firstIsURL {
 		return svn.NewError(svn.ErrIllegalTarget, "Targets must be working copy paths")
 	}
 	return nil
