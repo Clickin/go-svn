@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -23,6 +24,11 @@ const (
 	// per hashfile stream so corrupt or untrusted inputs cannot grow unboundedly.
 	maxHashRecords = 1_000_000
 	maxHashBytes   = 256 << 20
+
+	minRecordHeaderLen = 3 // "<kind> <digit>"
+	decimalBase        = 10
+	endRecordToken     = "END"
+	endRecordLine      = "END\n"
 )
 
 //nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled bufio.Reader references
@@ -91,14 +97,12 @@ func ReadIncremental(reader io.Reader, base svn.Props) (svn.Props, error) {
 
 // Write emits properties in key order followed by an END record.
 func Write(writer io.Writer, properties svn.Props) error {
+	if writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	buffered, pooled := acquireHashWriter(writer)
 	defer releaseHashWriter(buffered, pooled)
-	keys := make([]string, 0, len(properties))
-	for key := range properties {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
+	for _, key := range slices.Sorted(maps.Keys(properties)) {
 		value := properties[key]
 		if len(key) > maxRecordSize || len(value) > maxRecordSize {
 			return malformed("record exceeds %d bytes", maxRecordSize)
@@ -110,13 +114,16 @@ func Write(writer io.Writer, properties svn.Props) error {
 			return err
 		}
 	}
-	if _, err := buffered.WriteString("END\n"); err != nil {
+	if _, err := buffered.WriteString(endRecordLine); err != nil {
 		return err
 	}
 	return buffered.Flush()
 }
 
 func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error) {
+	if reader == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	properties := base.Clone()
 	if properties == nil {
 		properties = make(svn.Props)
@@ -137,7 +144,7 @@ func read(reader io.Reader, base svn.Props, incremental bool) (svn.Props, error)
 }
 
 func readEntry(buffered *bufio.Reader, properties svn.Props, incremental bool, records *int, totalBytes *int64) (bool, error) {
-	kind, payload, err := readRecord(buffered)
+	kind, payload, err := readRecord(buffered, maxHashBytes-*totalBytes)
 	if err != nil {
 		return false, err
 	}
@@ -157,7 +164,7 @@ func readEntry(buffered *bufio.Reader, properties svn.Props, incremental bool, r
 		delete(properties, string(payload))
 		return false, nil
 	case 'K':
-		valueKind, value, valErr := readRecord(buffered)
+		valueKind, value, valErr := readRecord(buffered, maxHashBytes-*totalBytes)
 		if valErr != nil {
 			return false, valErr
 		}
@@ -175,7 +182,7 @@ func readEntry(buffered *bufio.Reader, properties svn.Props, incremental bool, r
 	}
 }
 
-func readRecord(reader *bufio.Reader) (byte, []byte, error) {
+func readRecord(reader *bufio.Reader, remainingBytes int64) (byte, []byte, error) {
 	header, err := reader.ReadSlice('\n')
 	if err != nil {
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -186,14 +193,21 @@ func readRecord(reader *bufio.Reader) (byte, []byte, error) {
 		}
 		return 0, nil, svn.Wrap(svn.ErrMalformedFile, "read hash record header", err)
 	}
-	header = bytes.TrimSuffix(header, []byte{'\n'})
-	header = bytes.TrimSuffix(header, []byte{'\r'})
-	if string(header) == "END" {
+	if len(header) > 0 && header[len(header)-1] == '\n' {
+		header = header[:len(header)-1]
+	}
+	if len(header) > 0 && header[len(header)-1] == '\r' {
+		header = header[:len(header)-1]
+	}
+	if string(header) == endRecordToken {
 		return 'E', nil, nil
 	}
 	kind, length, err := parseRecordHeader(header)
 	if err != nil {
 		return 0, nil, err
+	}
+	if int64(length) > remainingBytes {
+		return 0, nil, malformed("hashfile exceeds maximum size")
 	}
 	payload := make([]byte, length)
 	if _, readFullErr := io.ReadFull(reader, payload); readFullErr != nil {
@@ -216,7 +230,7 @@ func readRecord(reader *bufio.Reader) (byte, []byte, error) {
 }
 
 func parseRecordHeader(header []byte) (byte, int, error) {
-	if len(header) < 3 || header[1] != ' ' {
+	if len(header) < minRecordHeaderLen || header[1] != ' ' {
 		return 0, 0, malformed("invalid record header %q", header)
 	}
 	kind := header[0]
@@ -229,7 +243,7 @@ func parseRecordHeader(header []byte) (byte, int, error) {
 		if b < '0' || b > '9' {
 			return 0, 0, malformed("invalid record length %q", digits)
 		}
-		length = length*10 + uint64(b-'0')
+		length = length*decimalBase + uint64(b-'0')
 		if length > maxRecordSize {
 			return 0, 0, malformed("invalid record length %q", digits)
 		}
@@ -240,7 +254,7 @@ func parseRecordHeader(header []byte) (byte, int, error) {
 func writeRecordHeader(writer *bufio.Writer, kind byte, length int) error {
 	hdr := writer.AvailableBuffer()
 	hdr = append(hdr, kind, ' ')
-	hdr = strconv.AppendInt(hdr, int64(length), 10)
+	hdr = strconv.AppendInt(hdr, int64(length), decimalBase)
 	hdr = append(hdr, '\n')
 	_, err := writer.Write(hdr)
 	return err

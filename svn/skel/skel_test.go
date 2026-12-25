@@ -176,6 +176,17 @@ func TestRejectsMalformedSkeletons(t *testing.T) {
 	if _, err := Parse(deep); !errors.Is(err, svn.ErrFSMalformedSkel) {
 		t.Errorf("deep Parse error = %v", err)
 	}
+	if _, err := Read(nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("Read(nil) error = %v, want ErrIncorrectParams", err)
+	}
+	if err := NewString("a").Write(nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("Write(nil) error = %v, want ErrIncorrectParams", err)
+	}
+	// Oversized atom must fail proactively in write() without allocating a 64+ MiB output buffer.
+	oversized := &Node{Atom: make([]byte, maxSize+1)}
+	if _, err := oversized.MarshalBinary(); !errors.Is(err, svn.ErrFSMalformedSkel) {
+		t.Errorf("MarshalBinary(oversized) error = %v, want ErrFSMalformedSkel", err)
+	}
 }
 
 func BenchmarkParseMarshal(b *testing.B) {

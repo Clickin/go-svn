@@ -132,6 +132,23 @@ func TestReadPreservesBufferedReaderPosition(t *testing.T) {
 	}
 }
 
+func TestNilIOAndRemainingBytesBudget(t *testing.T) {
+	if _, err := Read(nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("Read(nil) = %v, want ErrIncorrectParams", err)
+	}
+	if _, err := ReadIncremental(nil, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("ReadIncremental(nil) = %v, want ErrIncorrectParams", err)
+	}
+	if err := Write(nil, svn.Props{"a": []byte("1")}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("Write(nil) = %v, want ErrIncorrectParams", err)
+	}
+	// readRecord must reject lengths exceeding remainingBytes before allocating payload.
+	br := bufio.NewReader(strings.NewReader("K 100\n"))
+	if _, _, err := readRecord(br, 50); !errors.Is(err, svn.ErrMalformedFile) {
+		t.Errorf("readRecord(exceeds budget) = %v, want ErrMalformedFile", err)
+	}
+}
+
 func FuzzRead(f *testing.F) {
 	f.Add([]byte("END\n"))
 	f.Add([]byte("K 1\na\nV 1\nb\nEND\n"))

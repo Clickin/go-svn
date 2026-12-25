@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 
@@ -17,6 +18,9 @@ const (
 	// maxNodes bounds total allocated *Node structs so a dense input of tiny
 	// atoms/lists cannot amplify memory far beyond maxSize.
 	maxNodes = 1_000_000
+	// maxImplicitAtomLen matches libsvn_subr/skel.c:unparse (< 100 bytes).
+	maxImplicitAtomLen = 100
+	decimalBase        = 10
 )
 
 // Node is either a byte-string atom or an ordered list of nodes.
@@ -37,7 +41,7 @@ func NewString(value string) *Node { return NewAtom([]byte(value)) }
 
 // NewList copies the slice of children but shares the nodes it contains.
 func NewList(children ...*Node) *Node {
-	return &Node{Children: append([]*Node(nil), children...), list: true}
+	return &Node{Children: slices.Clone(children), list: true}
 }
 
 // IsAtom reports whether node is a non-nil atom.
@@ -61,16 +65,12 @@ func IsValidProplist(node *Node) bool {
 
 // PropsToProplist copies the properties into a list ordered by name.
 func PropsToProplist(properties svn.Props) *Node {
-	keys := make([]string, 0, len(properties))
-	for key := range properties {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
+	keys := slices.Sorted(maps.Keys(properties))
 	children := make([]*Node, 0, len(keys)*2)
 	for _, key := range keys {
 		children = append(children, NewString(key), NewAtom(properties[key]))
 	}
-	return NewList(children...)
+	return &Node{Children: children, list: true}
 }
 
 // ProplistToProps copies name-value pairs from node, keeping the last value for each name.
@@ -111,6 +111,9 @@ func Parse(data []byte) (*Node, error) {
 
 // Read reads and parses a single skeleton of at most 64 MiB.
 func Read(reader io.Reader) (*Node, error) {
+	if reader == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	data, err := io.ReadAll(io.LimitReader(reader, maxSize+1))
 	if err != nil {
 		return nil, svn.Wrap(svn.ErrFSMalformedSkel, "read skeleton", err)
@@ -135,6 +138,9 @@ func (node *Node) MarshalBinary() ([]byte, error) {
 
 // Write writes the binary skeleton to writer after validating the entire tree.
 func (node *Node) Write(writer io.Writer) error {
+	if writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	data, err := node.MarshalBinary()
 	if err != nil {
 		return err
@@ -150,6 +156,9 @@ func (node *Node) write(output *bytes.Buffer, depth int) error {
 	if depth > maxDepth {
 		return malformed("skeleton nesting exceeds %d", maxDepth)
 	}
+	if output.Len() > maxSize {
+		return malformed("skeleton exceeds %d bytes", maxSize)
+	}
 	if node.list {
 		output.WriteByte('(')
 		for index, child := range node.Children {
@@ -163,12 +172,18 @@ func (node *Node) write(output *bytes.Buffer, depth int) error {
 		output.WriteByte(')')
 		return nil
 	}
+	if len(node.Atom) > maxSize || output.Len() > maxSize-len(node.Atom) {
+		return malformed("skeleton exceeds %d bytes", maxSize)
+	}
 	if useImplicit(node.Atom) {
 		output.Write(node.Atom)
 		return nil
 	}
-	prefix := strconv.AppendInt(output.AvailableBuffer(), int64(len(node.Atom)), 10)
+	prefix := strconv.AppendInt(output.AvailableBuffer(), int64(len(node.Atom)), decimalBase)
 	prefix = append(prefix, ' ')
+	if output.Len()+len(prefix)+len(node.Atom) > maxSize {
+		return malformed("skeleton exceeds %d bytes", maxSize)
+	}
 	output.Write(prefix)
 	output.Write(node.Atom)
 	return nil
@@ -211,7 +226,7 @@ func (parser *parser) parseList(depth int) (*Node, error) {
 		}
 		if parser.data[parser.position] == ')' {
 			parser.position++
-			return NewList(children...), nil
+			return &Node{Children: children, list: true}, nil
 		}
 		child, err := parser.parse(depth + 1)
 		if err != nil {
@@ -270,7 +285,7 @@ func (parser *parser) skipSpace() {
 }
 
 func useImplicit(atom []byte) bool {
-	if len(atom) == 0 || len(atom) >= 100 || !isName(atom[0]) {
+	if len(atom) == 0 || len(atom) >= maxImplicitAtomLen || !isName(atom[0]) {
 		return false
 	}
 	for _, current := range atom[1:] {
