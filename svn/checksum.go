@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"hash/fnv"
 	"strings"
 )
 
@@ -20,7 +19,13 @@ const (
 	ChecksumSHA1
 	ChecksumFNV1a32
 
-	fnv1a32Size = 4
+	fnv1a32Size   = 4
+	fnv1a32Offset = uint32(2166136261)
+	fnv1a32Prime  = uint32(16777619)
+	md5Prefix     = "$md5 $"
+	md5AltPrefix  = "$md5$"
+	sha1Prefix    = "$sha1$"
+	fnv1a32Prefix = "$fnv1$"
 )
 
 // Checksum is a digest together with the algorithm that produced it.
@@ -60,10 +65,13 @@ func Sum(kind ChecksumKind, data []byte) Checksum {
 		sum := sha1.Sum(data)
 		digest = sum[:]
 	case ChecksumFNV1a32:
-		hash := fnv.New32a()
-		_, _ = hash.Write(data)
+		h := fnv1a32Offset
+		for _, b := range data {
+			h ^= uint32(b)
+			h *= fnv1a32Prime
+		}
 		digest = make([]byte, fnv1a32Size)
-		binary.BigEndian.PutUint32(digest, hash.Sum32())
+		binary.BigEndian.PutUint32(digest, h)
 	default:
 		return Checksum{Kind: kind}
 	}
@@ -72,15 +80,17 @@ func Sum(kind ChecksumKind, data []byte) Checksum {
 
 // ParseChecksum parses a serialized ("$md5 $...", "$sha1$...", "$fnv1$...") or bare hex checksum.
 func ParseChecksum(value string) (Checksum, error) {
-	switch {
-	case strings.HasPrefix(value, "$md5 $"):
-		return ParseChecksumHex(ChecksumMD5, value[len("$md5 $"):])
-	case strings.HasPrefix(value, "$md5$"):
-		return ParseChecksumHex(ChecksumMD5, value[len("$md5$"):])
-	case strings.HasPrefix(value, "$sha1$"):
-		return ParseChecksumHex(ChecksumSHA1, value[len("$sha1$"):])
-	case strings.HasPrefix(value, "$fnv1$"):
-		return ParseChecksumHex(ChecksumFNV1a32, value[len("$fnv1$"):])
+	if hexDigest, ok := strings.CutPrefix(value, md5Prefix); ok {
+		return ParseChecksumHex(ChecksumMD5, hexDigest)
+	}
+	if hexDigest, ok := strings.CutPrefix(value, md5AltPrefix); ok {
+		return ParseChecksumHex(ChecksumMD5, hexDigest)
+	}
+	if hexDigest, ok := strings.CutPrefix(value, sha1Prefix); ok {
+		return ParseChecksumHex(ChecksumSHA1, hexDigest)
+	}
+	if hexDigest, ok := strings.CutPrefix(value, fnv1a32Prefix); ok {
+		return ParseChecksumHex(ChecksumFNV1a32, hexDigest)
 	}
 	switch len(value) {
 	case md5.Size * 2:
@@ -130,9 +140,16 @@ func (checksum Checksum) String() string { return checksum.Hex() }
 
 // Serialize returns the kind-prefixed form that ParseChecksum accepts, such as "$sha1$...".
 func (checksum Checksum) Serialize() string {
-	prefix := "$" + checksum.Kind.String() + "$"
-	if checksum.Kind == ChecksumMD5 {
-		prefix = "$md5 $"
+	var prefix string
+	switch checksum.Kind {
+	case ChecksumMD5:
+		prefix = md5Prefix
+	case ChecksumSHA1:
+		prefix = sha1Prefix
+	case ChecksumFNV1a32:
+		prefix = fnv1a32Prefix
+	default:
+		prefix = "$" + checksum.Kind.String() + "$"
 	}
 	return prefix + checksum.Hex()
 }

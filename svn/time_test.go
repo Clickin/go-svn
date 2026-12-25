@@ -27,6 +27,9 @@ func TestDateGoldenVectors(t *testing.T) {
 		"2024-06-08T24:00:00.000000Z",
 		"2024-06-08T13:06:14.Z",
 		"2024-06-08T13:06:14.1234567Z",
+		"Mon 13 May 2002 00:65:00.000000 (day 133, dst 1, gmt_off 000000)",
+		"Mon 13 May 2002 00:00:65.000000 (day 133, dst 1, gmt_off 000000)",
+		"Mon 13 May 2002 24:00:00.000000 (day 133, dst 1, gmt_off 000000)",
 	} {
 		if _, err := ParseDate(invalid); err == nil {
 			t.Errorf("ParseDate(%q) succeeded unexpectedly", invalid)

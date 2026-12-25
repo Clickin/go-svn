@@ -70,6 +70,13 @@ func TestParseRevisionRange(t *testing.T) {
 			t.Errorf("ParseRevisionRange(%q) = %q, want %q", input, got, want)
 		}
 	}
+	// Stray closing brace must not push brace depth negative and hide the real separator.
+	if idx := revisionRangeSeparator("}:HEAD"); idx != 1 {
+		t.Errorf("revisionRangeSeparator('}:HEAD') = %d, want 1", idx)
+	}
+	if _, err := ParseRevisionRange("}{2024-01-01}:HEAD"); err == nil {
+		t.Error("ParseRevisionRange with stray '}' succeeded unexpectedly")
+	}
 }
 
 func TestDepthRoundTrip(t *testing.T) {

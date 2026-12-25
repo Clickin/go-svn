@@ -12,6 +12,12 @@ const (
 	minCanonicalDateBytes = 22 // "YYYY-MM-DDTHH:MM:SS.fZ"
 	maxCanonicalDateBytes = 27 // "YYYY-MM-DDTHH:MM:SS.ffffffZ"
 	microsecondDigits     = 6
+	nsPerMicrosecond      = 1000
+	decimalBase           = 10
+	maxMonth              = 12
+	maxDay                = 31
+	maxHour               = 23
+	maxMinuteOrSecond     = 59
 )
 
 var legacyDatePattern = regexp.MustCompile(`^(Sun|Mon|Tue|Wed|Thu|Fri|Sat) (\d{1,2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2})\.(\d{1,6}) \(day (\d{3}), dst ([01]), gmt_off ([+-]?\d{1,6})\)$`)
@@ -78,10 +84,10 @@ func parseCanonicalDate(value string) (time.Time, bool) {
 	if !okYear || !okMonth || !okDay || !okHour || !okMin || !okSec || !okUsec {
 		return time.Time{}, false
 	}
-	if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || sec > 59 {
+	if month < 1 || month > maxMonth || day < 1 || day > maxDay || hour > maxHour || minute > maxMinuteOrSecond || sec > maxMinuteOrSecond {
 		return time.Time{}, false
 	}
-	parsed := time.Date(year, time.Month(month), day, hour, minute, sec, usec*1000, time.UTC)
+	parsed := time.Date(year, time.Month(month), day, hour, minute, sec, usec*nsPerMicrosecond, time.UTC)
 	if parsed.Year() != year || int(parsed.Month()) != month || parsed.Day() != day {
 		return time.Time{}, false
 	}
@@ -93,8 +99,8 @@ func parseLegacyDate(match []string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, Wrap(ErrBadDate, "", err)
 	}
-	fields := [7]string{match[2], match[4], match[5], match[6], match[7], match[8], match[11]}
-	var values [7]int
+	fields := [6]string{match[2], match[4], match[5], match[6], match[7], match[11]}
+	var values [6]int
 	for i, field := range fields {
 		value, parseErr := strconv.Atoi(field)
 		if parseErr != nil {
@@ -102,11 +108,17 @@ func parseLegacyDate(match []string) (time.Time, error) {
 		}
 		values[i] = value
 	}
-	microsecond, _ := parseMicroseconds(match[8])
-	offsetSeconds := values[6]
+	day, year, hour, minute, sec, offsetSeconds := values[0], values[1], values[2], values[3], values[4], values[5]
+	if day < 1 || day > maxDay || hour < 0 || hour > maxHour || minute < 0 || minute > maxMinuteOrSecond || sec < 0 || sec > maxMinuteOrSecond {
+		return time.Time{}, NewError(ErrBadDate, "invalid calendar time")
+	}
+	microsecond, ok := parseMicroseconds(match[8])
+	if !ok {
+		return time.Time{}, NewError(ErrBadDate, "invalid fractional seconds")
+	}
 	location := time.FixedZone("legacy-svn", offsetSeconds)
-	parsed := time.Date(values[1], month.Month(), values[0], values[2], values[3], values[4], microsecond*1000, location)
-	if parsed.Year() != values[1] || int(parsed.Month()) != int(month.Month()) || parsed.Day() != values[0] {
+	parsed := time.Date(year, month.Month(), day, hour, minute, sec, microsecond*nsPerMicrosecond, location)
+	if parsed.Year() != year || int(parsed.Month()) != int(month.Month()) || parsed.Day() != day {
 		return time.Time{}, NewError(ErrBadDate, "invalid calendar date")
 	}
 	return parsed.UTC(), nil

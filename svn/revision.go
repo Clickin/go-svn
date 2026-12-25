@@ -8,6 +8,11 @@ import (
 	"time"
 )
 
+const (
+	revnumBitSize      = 64
+	revisionDateLayout = "2006-01-02"
+)
+
 var errUnsupportedDateFormat = errors.New("unsupported date format")
 
 // Revnum is a repository revision number.
@@ -75,7 +80,7 @@ func ParseRevision(value string) (Revision, error) {
 	if len(number) > 0 && (number[0] == 'r' || number[0] == 'R') {
 		number = number[1:]
 	}
-	parsed, err := strconv.ParseInt(number, 10, 64)
+	parsed, err := strconv.ParseInt(number, decimalBase, revnumBitSize)
 	if err != nil || parsed < 0 {
 		return Revision{}, fmt.Errorf("invalid revision %q", value)
 	}
@@ -107,7 +112,9 @@ func revisionRangeSeparator(value string) int {
 		case '{':
 			braces++
 		case '}':
-			braces--
+			if braces > 0 {
+				braces--
+			}
 		case ':':
 			if braces == 0 {
 				return index
@@ -118,8 +125,7 @@ func revisionRangeSeparator(value string) int {
 }
 
 func parseRevisionDate(value string) (time.Time, error) {
-	formats := []string{"2006-01-02", time.RFC3339Nano}
-	for _, format := range formats {
+	for _, format := range [...]string{revisionDateLayout, time.RFC3339Nano} {
 		if parsed, err := time.Parse(format, value); err == nil {
 			return parsed, nil
 		}
@@ -130,7 +136,7 @@ func parseRevisionDate(value string) (time.Time, error) {
 func (r Revision) String() string {
 	switch r.Kind {
 	case RevisionNumber:
-		return strconv.FormatInt(int64(r.Number), 10)
+		return strconv.FormatInt(int64(r.Number), decimalBase)
 	case RevisionDate:
 		return "{" + r.Date.Format(time.RFC3339Nano) + "}"
 	case RevisionCommitted:
