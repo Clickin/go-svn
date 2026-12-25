@@ -394,25 +394,47 @@ func (builder *commitBuilder) childMergeinfoChange(ctx context.Context, node *tx
 			return 0, err
 		}
 	}
-	change := int64(0)
-	for name, child := range node.children {
+	added, err := builder.addedChildMergeinfo(ctx, node.children, previous)
+	if err != nil {
+		return 0, err
+	}
+	removed, err := removedChildMergeinfo(ctx, node, previous)
+	if err != nil {
+		return 0, err
+	}
+	return added - removed, nil
+}
+
+func (builder *commitBuilder) addedChildMergeinfo(ctx context.Context, children map[string]*txnNode, previous map[string]directoryEntry) (int64, error) {
+	var total int64
+	for name, child := range children {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		if old, found := previous[name]; found && !child.dirty && child.baseNode.ID == old.id {
 			continue
 		}
 		if info := builder.nodes[child]; info != nil {
-			change += info.mergeinfoCount
+			total += info.mergeinfoCount
 			continue
 		}
 		if err := child.loadBaseNode(ctx); err != nil {
 			return 0, err
 		}
-		change += child.baseNode.MergeinfoCount
+		total += child.baseNode.MergeinfoCount
 	}
+	return total, nil
+}
+
+func removedChildMergeinfo(ctx context.Context, node *txnNode, previous map[string]directoryEntry) (int64, error) {
+	var total int64
 	for name, old := range previous {
-		child := node.children[name]
-		if child != nil && child.baseNode.ID == old.id {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if child := node.children[name]; child != nil && child.baseNode.ID == old.id {
 			if child.dirty {
-				change -= child.baseNode.MergeinfoCount
+				total += child.baseNode.MergeinfoCount
 			}
 			continue
 		}
@@ -420,9 +442,9 @@ func (builder *commitBuilder) childMergeinfoChange(ctx context.Context, node *tx
 		if err != nil {
 			return 0, err
 		}
-		change -= replaced.MergeinfoCount
+		total += replaced.MergeinfoCount
 	}
-	return change, nil
+	return total, nil
 }
 
 func (builder *commitBuilder) addNode(node *txnNode, info *commitNode) {

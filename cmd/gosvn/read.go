@@ -20,8 +20,12 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
-// separatorLine is the standard 72-hyphen Subversion CLI record divider.
-const separatorLine = "------------------------------------------------------------------------"
+const (
+	// separatorLine is the standard 72-hyphen Subversion CLI record divider.
+	separatorLine = "------------------------------------------------------------------------"
+	// blameMissingDate right-aligns "-" to len(cliLongDateLayout) (44 bytes).
+	blameMissingDate = "                                           -"
+)
 
 // logXMLFrame accumulates nested merge-history XML entries by value so growing
 // a sibling slice never invalidates an interior pointer to a parent's Children.
@@ -469,7 +473,7 @@ func (b blameOutput) print(line client.BlameLine) error {
 	}
 	fmt.Fprintf(out, "%6s %10.10s ", rev, line.Author)
 	if b.verbose {
-		date := fmt.Sprintf("%44s", "-")
+		date := blameMissingDate
 		if !line.Date.IsZero() {
 			date = line.Date.Local().Format(cliLongDateLayout)
 		}

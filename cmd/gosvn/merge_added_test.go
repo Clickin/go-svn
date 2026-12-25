@@ -13,8 +13,11 @@ func TestMergeRecordsAddedDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Chdir(t.TempDir())
 	u := repo.URL()
+	if err = repo.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(t.TempDir())
 	runCLI(t, "mkdir", "--parents", u+"/trunk/d", "-m1")
 	runCLI(t, "cp", u+"/trunk", u+"/branch", "-m2")
 	runCLI(t, "co", u, "wc")

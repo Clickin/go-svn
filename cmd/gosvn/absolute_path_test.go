@@ -14,14 +14,18 @@ func TestErrorsNameTheAbsolutePath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	u := repo.URL()
+	if err = repo.Close(); err != nil {
+		t.Fatal(err)
+	}
 	t.Chdir(t.TempDir())
-	runCLI(t, "co", repo.URL(), "wc")
+	runCLI(t, "co", u, "wc")
 	missing, err := filepath.Abs("wc/none")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{
-		{"merge", repo.URL(), "wc/none"},
+		{"merge", u, "wc/none"},
 		{"blame", "wc/none"},
 		{"pg", "p", "wc/none"},
 		{"cleanup", "wc/none"},
