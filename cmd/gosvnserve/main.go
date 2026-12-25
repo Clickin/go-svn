@@ -60,6 +60,7 @@ const (
 	maxCompressionLevel     = 9
 	defaultMaxRequestMiB    = 16
 	maxSizeLimitMiB         = 1 << 43
+	mibShift                = 20
 	logFilePerm             = 0o600
 	serveShutdownTimeout    = 5 * time.Second
 )
@@ -258,7 +259,7 @@ func (o *options) applyLimits() error {
 	if o.maxRequestMiB >= maxSizeLimitMiB || o.maxResponseMiB >= maxSizeLimitMiB {
 		return errors.New("size limit out of range")
 	}
-	s.MaxRequestSize, s.MaxResponseSize = int64(o.maxRequestMiB<<20), int64(o.maxResponseMiB<<20)
+	s.MaxRequestSize, s.MaxResponseSize = int64(o.maxRequestMiB<<mibShift), int64(o.maxResponseMiB<<mibShift)
 	o.compression = max(minCompressionLevel, min(maxCompressionLevel, o.compression))
 	s.Compression = &o.compression
 	return nil
@@ -292,6 +293,13 @@ func (o *options) resolvePaths() error {
 		return fmt.Errorf("open config file: %w", err)
 	}
 	defer file.Close()
+	cfgInfo, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat config file: %w", err)
+	}
+	if !cfgInfo.Mode().IsRegular() {
+		return errors.New("config file is not a regular file")
+	}
 	if _, err = config.Parse(file); err != nil {
 		return errors.New("invalid config file")
 	}
@@ -299,6 +307,7 @@ func (o *options) resolvePaths() error {
 }
 
 func (o *options) start(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
+	o.server.BaseContext = func(net.Listener) context.Context { return ctx }
 	if o.tunnel && o.identity == "" {
 		u, err := user.Current()
 		if err != nil {
@@ -375,6 +384,9 @@ func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, o
 		if ctx.Err() == nil {
 			return err
 		}
+		shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), serveShutdownTimeout)
+		defer cancel()
+		return s.Shutdown(shutdown)
 	case <-ctx.Done():
 	}
 	if once {
@@ -384,7 +396,9 @@ func serveConnections(ctx context.Context, s *svnproto.Server, l net.Listener, o
 	}
 	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), serveShutdownTimeout)
 	defer cancel()
-	return s.Shutdown(shutdown)
+	shutdownErr := s.Shutdown(shutdown)
+	<-done //nolint:errcheck // transport error is superseded by shutdownErr after ctx cancellation
+	return shutdownErr
 }
 
 func serveTransport(ctx context.Context, s *svnproto.Server, l net.Listener, once bool, identity string, stdin io.Reader, stdout io.Writer) error {

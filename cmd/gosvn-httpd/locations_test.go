@@ -162,3 +162,27 @@ func TestRedirectsRejectInvalidHostAndTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestGroupFileCommentsAndNonRegularRejection(t *testing.T) {
+	dir := t.TempDir()
+	groupFile := filepath.Join(dir, "groups")
+	if err := os.WriteFile(groupFile, []byte("# admins: mallory\n  # ops: eve\ndevs: alice bob\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	groups, ok := loadParsedGroupFile(groupFile)
+	if !ok {
+		t.Fatal("loadParsedGroupFile failed")
+	}
+	if _, commented := groups["# admins"]; commented {
+		t.Fatal("comment line parsed as group")
+	}
+	if _, ok := groups["devs"]["alice"]; !ok {
+		t.Fatal("expected alice in devs group")
+	}
+	if _, ok := loadParsedGroupFile(dir); ok {
+		t.Fatal("expected directory to be rejected by loadParsedGroupFile")
+	}
+	if _, err := readBoundedConfigFile(dir, "locations config"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("readBoundedConfigFile(dir) = %v, want non-regular file error", err)
+	}
+}

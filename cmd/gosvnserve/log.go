@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -16,6 +17,7 @@ import (
 type logHandler struct {
 	mu  sync.Mutex
 	out io.Writer
+	pid int
 }
 
 func (h *logHandler) Enabled(context.Context, slog.Level) bool { return true }
@@ -28,7 +30,7 @@ func (h *logHandler) Handle(_ context.Context, r slog.Record) error {
 		if a.Value.String() != "" {
 			switch a.Key {
 			case "host":
-				host = a.Value.String()
+				host = sanitizeLogField(a.Value.String())
 			case "user":
 				user = svnpath.URIEncode(a.Value.String())
 			case "repo":
@@ -39,12 +41,27 @@ func (h *logHandler) Handle(_ context.Context, r slog.Record) error {
 		}
 		return true
 	})
-	msg := r.Message
+	msg := sanitizeLogField(r.Message)
 	if r.Level != slog.LevelInfo {
 		msg = fmt.Sprintf("ERR - 0 %d %s", code, msg)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	_, err := fmt.Fprintf(h.out, "%d %s %s %s %s %s\n", os.Getpid(), svn.FormatDate(r.Time), host, user, repo, msg)
+	if h.pid == 0 {
+		h.pid = os.Getpid()
+	}
+	_, err := fmt.Fprintf(h.out, "%d %s %s %s %s %s\n", h.pid, svn.FormatDate(r.Time), host, user, repo, msg)
 	return err
+}
+
+func sanitizeLogField(s string) string {
+	if !strings.ContainsAny(s, "\r\n") {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' {
+			return ' '
+		}
+		return r
+	}, s)
 }

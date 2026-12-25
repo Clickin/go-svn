@@ -26,6 +26,7 @@ import (
 
 const (
 	maxRequestMiB          = 1 << 43
+	mibShift               = 20
 	readHeaderTimeout      = 10 * time.Second
 	idleTimeout            = 60 * time.Second
 	shutdownTimeout        = 10 * time.Second
@@ -111,7 +112,7 @@ func (o *options) handler() (http.Handler, error) {
 	if err := o.checkRepositories(); err != nil {
 		return nil, err
 	}
-	o.base.MaxRequestSize = int64(o.maxRequestMiB << 20) //nolint:gosec // checkRepositories limits the value.
+	o.base.MaxRequestSize = int64(o.maxRequestMiB << mibShift) //nolint:gosec // checkRepositories limits the value.
 	var passwords string
 	var verify func(string, string) bool
 	if o.passwordFile != "" {
@@ -276,6 +277,15 @@ func readBoundedConfigFile(path, label string) ([]byte, error) {
 	f, err := os.Open(path) //nolint:gosec // operator-configured server config/password path
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", label, err)
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat %s: %w", label, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s is not a regular file", label)
 	}
 	data, readErr := io.ReadAll(io.LimitReader(f, maxHTTPDConfigBytes+1))
 	closeErr := f.Close()

@@ -91,3 +91,16 @@ func TestCommand(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestParseArgsStopsAtDoubleDash(t *testing.T) {
+	var o options
+	f := o.flags()
+	positional, err := parseArgs(f, []string{"sync", "--", "-not-a-flag", "--also-positional"})
+	if err != nil {
+		t.Fatalf("parseArgs with --: %v", err)
+	}
+	want := []string{"sync", "-not-a-flag", "--also-positional"}
+	if len(positional) != len(want) || positional[0] != want[0] || positional[1] != want[1] || positional[2] != want[2] {
+		t.Fatalf("positional = %q, want %q", positional, want)
+	}
+}

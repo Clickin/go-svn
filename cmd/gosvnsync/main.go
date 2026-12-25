@@ -116,17 +116,29 @@ func (o *options) flags() *flag.FlagSet {
 }
 
 // parseArgs returns the positional arguments, between which options may appear.
+// Once "--" is encountered, all remaining arguments are treated as positional.
 func parseArgs(f *flag.FlagSet, args []string) ([]string, error) {
 	args = slices.Clone(args)
 	var positional []string
 	for len(args) > 0 {
+		if args[0] == "--" {
+			positional = append(positional, args[1:]...)
+			break
+		}
 		if strings.HasPrefix(args[0], "-r") && len(args[0]) > 2 && args[0][2] != '=' {
 			args[0] = "-r=" + args[0][2:]
 		}
 		if err := f.Parse(args); err != nil {
 			return nil, err //nolint:wrapcheck // Printed to the user, who needs no further context.
 		}
-		args = f.Args()
+		remaining := f.Args()
+		// If flag.Parse consumed "--", treat all remaining arguments as positional.
+		consumed := len(args) - len(remaining)
+		if consumed > 0 && args[consumed-1] == "--" {
+			positional = append(positional, remaining...)
+			break
+		}
+		args = remaining
 		if len(args) > 0 {
 			positional = append(positional, args[0])
 			args = args[1:]

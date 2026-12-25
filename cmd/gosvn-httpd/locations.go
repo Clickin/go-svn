@@ -140,6 +140,8 @@ const (
 	maxGroupFileBytes    = 16 << 20
 	maxGroupCacheBudget  = 8 << 20
 	groupEntryBaseCost   = 256
+	groupMapEntryCost    = 64
+	groupMemberCost      = 16
 )
 
 type groupReloader struct {
@@ -239,6 +241,11 @@ func loadParsedGroupFile(file string) (map[string]map[string]struct{}, bool) {
 	if err != nil {
 		return nil, false
 	}
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, false
+	}
 	bufPtr, readErr := readGroupBytes(f, maxGroupFileBytes)
 	_ = f.Close()
 	if readErr != nil {
@@ -254,7 +261,11 @@ func loadParsedGroupFile(file string) (map[string]map[string]struct{}, bool) {
 		parsed := make(map[string]map[string]struct{})
 		cost := groupEntryBaseCost + len(data)
 		for line := range bytes.Lines(data) {
-			name, users, ok := bytes.Cut(line, []byte(":"))
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) == 0 || trimmed[0] == '#' {
+				continue
+			}
+			name, users, ok := bytes.Cut(trimmed, []byte(":"))
 			if !ok {
 				continue
 			}
@@ -263,11 +274,11 @@ func loadParsedGroupFile(file string) (map[string]map[string]struct{}, bool) {
 			if set == nil {
 				set = make(map[string]struct{})
 				parsed[key] = set
-				cost += 64 + len(key)
+				cost += groupMapEntryCost + len(key)
 			}
 			for u := range bytes.FieldsSeq(users) {
 				set[string(u)] = struct{}{}
-				cost += 16
+				cost += groupMemberCost
 			}
 		}
 		return parsed, min(cost, maxGroupCacheBudget), nil
