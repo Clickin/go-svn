@@ -118,3 +118,87 @@ func TestTreeBuilderRejectsInvalidOperations(t *testing.T) {
 		t.Fatalf("result checksum error = %v", err)
 	}
 }
+
+func TestTreeBuilderNilGuardsAndMalformedWindows(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Nil *TreeBuilder receiver never panics.
+	var nilBuilder *TreeBuilder
+	if nilBuilder.Root() != nil {
+		t.Fatal("nil Root() should return nil")
+	}
+	if err := nilBuilder.SetTargetRevision(ctx, 1); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil SetTargetRevision = %v", err)
+	}
+	if _, err := nilBuilder.OpenRoot(ctx, 1); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil OpenRoot = %v", err)
+	}
+	if err := nilBuilder.CloseEdit(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil CloseEdit = %v", err)
+	}
+	if err := nilBuilder.AbortEdit(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil AbortEdit = %v", err)
+	}
+
+	// Caller-supplied root with nil Children and Props maps initializes lazily.
+	builder := NewTreeBuilderFrom(&TreeNode{Kind: svn.NodeDir})
+	root, err := builder.OpenRoot(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = root.ChangeProp(ctx, "k", []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.AbsentDirectory(ctx, "abs-dir"); err != nil {
+		t.Fatal(err)
+	}
+	if err = root.AbsentFile(ctx, "abs-file"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = root.AddDirectory(ctx, "sub", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = root.AddDirectory(ctx, "sub", nil); !errors.Is(err, svn.ErrFSAlreadyExists) {
+		t.Fatalf("duplicate AddDirectory = %v, want ErrFSAlreadyExists", err)
+	}
+	if _, err = root.OpenFile(ctx, "sub", 0); !errors.Is(err, svn.ErrFSNotFile) {
+		t.Fatalf("OpenFile on dir = %v, want ErrFSNotFile", err)
+	}
+	if err = root.DeleteEntry(ctx, "missing", 0); !errors.Is(err, svn.ErrFSNotFound) {
+		t.Fatalf("DeleteEntry missing = %v, want ErrFSNotFound", err)
+	}
+
+	file, err := root.AddFile(ctx, "f", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = root.OpenDirectory(ctx, "f", 0); !errors.Is(err, svn.ErrFSNotDirectory) {
+		t.Fatalf("OpenDirectory on file = %v, want ErrFSNotDirectory", err)
+	}
+	handler, err := file.ApplyTextDelta(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Negative SourceLength must fail with ErrSvndiffInvalidOps, not panic on slice bounds.
+	if err = handler.Window(&Window{SourceLength: -1}); !errors.Is(err, svn.ErrSvndiffInvalidOps) {
+		t.Fatalf("negative SourceLength = %v, want ErrSvndiffInvalidOps", err)
+	}
+	// Multi-window reconstruction reuses target capacity via ApplyWindowInto.
+	if err = handler.Window(&Window{TargetLength: 3, Ops: []Op{{Kind: OpNew, Length: 3}}, NewData: []byte("abc")}); err != nil {
+		t.Fatal(err)
+	}
+	if err = handler.Window(&Window{TargetLength: 3, Ops: []Op{{Kind: OpNew, Length: 3}}, NewData: []byte("def")}); err != nil {
+		t.Fatal(err)
+	}
+	// Nil window closes the handler cleanly; a second Close reports errTreeTextDeltaReclosed.
+	if err = handler.Window(nil); err != nil {
+		t.Fatalf("Window(nil) = %v", err)
+	}
+	if err = handler.Close(); !errors.Is(err, errTreeTextDeltaReclosed) {
+		t.Fatalf("second Close = %v, want errTreeTextDeltaReclosed", err)
+	}
+	if got := string(builder.Root().Children["f"].Content); got != "abcdef" {
+		t.Fatalf("content = %q, want %q", got, "abcdef")
+	}
+}

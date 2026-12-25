@@ -21,6 +21,7 @@ const (
 	maxInstructionSectionSize = MaxWindowSize * maxBytesPerInstruction
 	// Apache svndiff.c allows SVN__MAX_ENCODED_UINT_LEN bytes for the original length.
 	maxEncodedVarintLen    = 10
+	svndiffHeaderPrefix    = "SVN"
 	svndiffHeaderLen       = 4
 	svndiffMaxVersion      = 2
 	svndiffReaderBufSize   = 512
@@ -68,7 +69,7 @@ func NewDecoder(input io.Reader) (*Decoder, error) {
 	if _, err := io.ReadFull(reader, header[:]); err != nil {
 		return nil, svn.Wrap(svn.ErrSvndiffInvalidHeader, "", normalizeEOF(err))
 	}
-	if header[0] != 'S' || header[1] != 'V' || header[2] != 'N' || header[3] > svndiffMaxVersion {
+	if string(header[:len(svndiffHeaderPrefix)]) != svndiffHeaderPrefix || header[3] > svndiffMaxVersion {
 		return nil, svn.NewError(svn.ErrSvndiffInvalidHeader, fmt.Sprintf("%q", header[:]))
 	}
 	return &Decoder{reader: reader, version: header[3]}, nil
@@ -80,10 +81,18 @@ func NewSvndiffReader(input io.Reader) (WindowReader, error) {
 }
 
 // Version returns the svndiff version from the stream header.
-func (decoder *Decoder) Version() int { return int(decoder.version) }
+func (decoder *Decoder) Version() int {
+	if decoder == nil {
+		return 0
+	}
+	return int(decoder.version)
+}
 
 // NextWindow decodes one window or returns io.EOF at a clean window boundary.
 func (decoder *Decoder) NextWindow() (*Window, error) {
+	if decoder == nil || decoder.reader == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil svndiff decoder")
+	}
 	if _, err := decoder.reader.Peek(1); errors.Is(err, io.EOF) {
 		return nil, io.EOF
 	} else if err != nil {
@@ -97,7 +106,7 @@ func (decoder *Decoder) NextWindow() (*Window, error) {
 		}
 		header[index] = value
 	}
-	if header[0] > math.MaxInt64 || header[1] > MaxWindowSize || header[2] > MaxWindowSize || header[3] > maxInstructionSectionSize || header[4] > MaxWindowSize+maxEncodedVarintLen {
+	if header[1] > MaxWindowSize || header[2] > MaxWindowSize || header[0] > uint64(math.MaxInt64)-header[1] || header[3] > maxInstructionSectionSize || header[4] > MaxWindowSize+maxEncodedVarintLen {
 		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, "window sizes exceed limits")
 	}
 	sourceOffset := int64(header[0]) //nolint:gosec // bounded by math.MaxInt64 check above

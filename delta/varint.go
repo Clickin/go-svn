@@ -6,31 +6,37 @@ import (
 	"math"
 )
 
+const (
+	varintPayloadBits     = 7
+	varintPayloadMask     = 0x7f
+	varintContinuationBit = 0x80
+)
+
 var errVarintOverflow = errors.New("svndiff integer overflow")
 
 func appendVarint(destination []byte, value uint64) []byte {
-	var encoded [10]byte
+	var encoded [maxEncodedVarintLen]byte
 	position := len(encoded) - 1
-	encoded[position] = byte(value & 0x7f)
-	for value >>= 7; value != 0; value >>= 7 {
+	encoded[position] = byte(value & varintPayloadMask)
+	for value >>= varintPayloadBits; value != 0; value >>= varintPayloadBits {
 		position--
-		encoded[position] = byte(value&0x7f) | 0x80
+		encoded[position] = byte(value&varintPayloadMask) | varintContinuationBit
 	}
 	return append(destination, encoded[position:]...)
 }
 
 func readVarint(reader io.ByteReader) (uint64, error) {
 	var value uint64
-	for range 10 {
+	for range maxEncodedVarintLen {
 		current, err := reader.ReadByte()
 		if err != nil {
 			return 0, err
 		}
-		if value > math.MaxUint64>>7 {
+		if value > math.MaxUint64>>varintPayloadBits {
 			return 0, errVarintOverflow
 		}
-		value = value<<7 | uint64(current&0x7f)
-		if current&0x80 == 0 {
+		value = value<<varintPayloadBits | uint64(current&varintPayloadMask)
+		if current&varintContinuationBit == 0 {
 			return value, nil
 		}
 	}
@@ -39,17 +45,17 @@ func readVarint(reader io.ByteReader) (uint64, error) {
 
 func consumeVarint(data []byte, position *int) (uint64, error) {
 	var value uint64
-	for range 10 {
+	for range maxEncodedVarintLen {
 		if *position >= len(data) {
 			return 0, io.ErrUnexpectedEOF
 		}
 		current := data[*position]
 		*position++
-		if value > math.MaxUint64>>7 {
+		if value > math.MaxUint64>>varintPayloadBits {
 			return 0, errVarintOverflow
 		}
-		value = value<<7 | uint64(current&0x7f)
-		if current&0x80 == 0 {
+		value = value<<varintPayloadBits | uint64(current&varintPayloadMask)
+		if current&varintContinuationBit == 0 {
 			return value, nil
 		}
 	}

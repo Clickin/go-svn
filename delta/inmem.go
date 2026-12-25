@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -49,16 +50,27 @@ func NewTreeBuilderFrom(root *TreeNode) *TreeBuilder {
 }
 
 // Root returns the live tree, including changes made during an edit.
-func (builder *TreeBuilder) Root() *TreeNode { return builder.root }
+func (builder *TreeBuilder) Root() *TreeNode {
+	if builder == nil {
+		return nil
+	}
+	return builder.root
+}
 
 // SetTargetRevision records the revision the edit is building.
 func (builder *TreeBuilder) SetTargetRevision(_ context.Context, revision svn.Revnum) error {
+	if builder == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "nil tree builder")
+	}
 	builder.TargetRevision = revision
 	return nil
 }
 
 // OpenRoot opens the current tree for editing unless the edit has ended.
 func (builder *TreeBuilder) OpenRoot(context.Context, svn.Revnum) (DirEditor, error) {
+	if builder == nil || builder.root == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil tree builder")
+	}
 	if builder.closed || builder.aborted {
 		return nil, errTreeEditorClosed
 	}
@@ -66,10 +78,22 @@ func (builder *TreeBuilder) OpenRoot(context.Context, svn.Revnum) (DirEditor, er
 }
 
 // CloseEdit marks the edit complete and prevents reopening the root.
-func (builder *TreeBuilder) CloseEdit(context.Context) error { builder.closed = true; return nil }
+func (builder *TreeBuilder) CloseEdit(context.Context) error {
+	if builder == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "nil tree builder")
+	}
+	builder.closed = true
+	return nil
+}
 
 // AbortEdit stops the edit without rolling back changes already made.
-func (builder *TreeBuilder) AbortEdit(context.Context) error { builder.aborted = true; return nil }
+func (builder *TreeBuilder) AbortEdit(context.Context) error {
+	if builder == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "nil tree builder")
+	}
+	builder.aborted = true
+	return nil
+}
 
 type (
 	treeDir  struct{ node *TreeNode }
@@ -89,10 +113,17 @@ func newDirectoryNode() *TreeNode {
 	return &TreeNode{Kind: svn.NodeDir, Props: make(svn.Props), Children: make(map[string]*TreeNode)}
 }
 
+func ensureChildren(node *TreeNode) map[string]*TreeNode {
+	if node.Children == nil {
+		node.Children = make(map[string]*TreeNode)
+	}
+	return node.Children
+}
+
 func (directory *treeDir) DeleteEntry(_ context.Context, path string, _ svn.Revnum) error {
 	name := svnpath.RelpathBasename(path)
 	if _, ok := directory.node.Children[name]; !ok {
-		return fmt.Errorf("delete missing entry %q", path)
+		return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("delete missing entry %q", path))
 	}
 	delete(directory.node.Children, name)
 	return nil
@@ -100,12 +131,13 @@ func (directory *treeDir) DeleteEntry(_ context.Context, path string, _ svn.Revn
 
 func (directory *treeDir) AddDirectory(_ context.Context, path string, source *CopySource) (DirEditor, error) {
 	name := svnpath.RelpathBasename(path)
-	if _, exists := directory.node.Children[name]; exists {
-		return nil, fmt.Errorf("entry %q already exists", path)
+	children := ensureChildren(directory.node)
+	if _, exists := children[name]; exists {
+		return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("entry %q already exists", path))
 	}
 	node := newDirectoryNode()
 	node.CopyFrom = cloneCopySource(source)
-	directory.node.Children[name] = node
+	children[name] = node
 	return &treeDir{node: node}, nil
 }
 
@@ -124,17 +156,18 @@ func (directory *treeDir) ChangeProp(_ context.Context, name string, value []byt
 
 func (directory *treeDir) AbsentDirectory(_ context.Context, path string) error {
 	name := svnpath.RelpathBasename(path)
-	directory.node.Children[name] = &TreeNode{Kind: svn.NodeDir, Absent: true, Props: make(svn.Props), Children: make(map[string]*TreeNode)}
+	ensureChildren(directory.node)[name] = &TreeNode{Kind: svn.NodeDir, Absent: true, Props: make(svn.Props), Children: make(map[string]*TreeNode)}
 	return nil
 }
 
 func (directory *treeDir) AddFile(_ context.Context, path string, source *CopySource) (FileEditor, error) {
 	name := svnpath.RelpathBasename(path)
-	if _, exists := directory.node.Children[name]; exists {
-		return nil, fmt.Errorf("entry %q already exists", path)
+	children := ensureChildren(directory.node)
+	if _, exists := children[name]; exists {
+		return nil, svn.NewError(svn.ErrFSAlreadyExists, fmt.Sprintf("entry %q already exists", path))
 	}
 	node := &TreeNode{Kind: svn.NodeFile, Props: make(svn.Props), ContentChecksum: svn.EmptyMD5, CopyFrom: cloneCopySource(source)}
-	directory.node.Children[name] = node
+	children[name] = node
 	return &treeFile{node: node}, nil
 }
 
@@ -148,7 +181,7 @@ func (directory *treeDir) OpenFile(_ context.Context, path string, _ svn.Revnum)
 
 func (directory *treeDir) AbsentFile(_ context.Context, path string) error {
 	name := svnpath.RelpathBasename(path)
-	directory.node.Children[name] = &TreeNode{Kind: svn.NodeFile, Absent: true, Props: make(svn.Props), ContentChecksum: svn.EmptyMD5}
+	ensureChildren(directory.node)[name] = &TreeNode{Kind: svn.NodeFile, Absent: true, Props: make(svn.Props), ContentChecksum: svn.EmptyMD5}
 	return nil
 }
 
@@ -157,8 +190,15 @@ func (directory *treeDir) Close(context.Context) error { return nil }
 func (directory *treeDir) child(path string, kind svn.NodeKind) (*TreeNode, error) {
 	name := svnpath.RelpathBasename(path)
 	node, ok := directory.node.Children[name]
-	if !ok || node.Kind != kind {
-		return nil, fmt.Errorf("entry %q is not a %s", path, kind)
+	if !ok {
+		return nil, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("entry %q is not a %s", path, kind))
+	}
+	if node.Kind != kind {
+		code := svn.ErrFSNotFile
+		if kind == svn.NodeDir {
+			code = svn.ErrFSNotDirectory
+		}
+		return nil, svn.NewError(code, fmt.Sprintf("entry %q is not a %s", path, kind))
 	}
 	return node, nil
 }
@@ -181,7 +221,7 @@ func (file *treeFile) ApplyTextDelta(_ context.Context, base *svn.Checksum) (Win
 			return nil, svn.NewError(svn.ErrChecksumMismatch, "base checksum")
 		}
 	}
-	file.source = append([]byte(nil), file.node.Content...)
+	file.source = bytes.Clone(file.node.Content)
 	file.target = nil
 	return &treeWindows{file: file}, nil
 }
@@ -205,22 +245,28 @@ func (file *treeFile) Close(_ context.Context, result *svn.Checksum) error {
 }
 
 func (windows *treeWindows) Window(window *Window) error {
+	if window == nil {
+		return windows.Close()
+	}
 	if windows.closed {
 		return errTreeTextDeltaClosed
 	}
-	if window.SourceOffset < 0 || window.SourceOffset > int64(len(windows.file.source)) || int64(window.SourceLength) > int64(len(windows.file.source))-window.SourceOffset {
+	if window.SourceOffset < 0 || window.SourceLength < 0 || window.TargetLength < 0 {
+		return invalidOps("negative window offset or length")
+	}
+	if window.SourceOffset > int64(len(windows.file.source)) || int64(window.SourceLength) > int64(len(windows.file.source))-window.SourceOffset {
 		return invalidOps("source view exceeds file contents")
 	}
 	start := int(window.SourceOffset)
-	contents, err := ApplyWindow(windows.file.source[start:start+window.SourceLength], *window)
+	// Grow target directly and apply into its spare capacity to avoid allocating
+	// a separate window slice and copying it a second time.
+	prevLen := len(windows.file.target)
+	target := slices.Grow(windows.file.target, window.TargetLength)
+	applied, err := ApplyWindowInto(target[prevLen:prevLen], windows.file.source[start:start+window.SourceLength], *window)
 	if err != nil {
 		return err
 	}
-	if windows.file.target == nil {
-		windows.file.target = contents
-	} else {
-		windows.file.target = append(windows.file.target, contents...)
-	}
+	windows.file.target = target[:prevLen+len(applied)]
 	return nil
 }
 
@@ -238,6 +284,9 @@ func changeNodeProp(node *TreeNode, name string, value []byte) {
 	if value == nil {
 		delete(node.Props, name)
 		return
+	}
+	if node.Props == nil {
+		node.Props = make(svn.Props)
 	}
 	node.Props[name] = bytes.Clone(value)
 }

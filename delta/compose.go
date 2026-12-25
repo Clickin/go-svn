@@ -16,7 +16,21 @@ func Compose(editors ...Editor) Editor {
 			filtered = append(filtered, editor)
 		}
 	}
-	return &composedEditor{editors: filtered}
+	switch len(filtered) {
+	case 0:
+		return Noop()
+	case 1:
+		return filtered[0]
+	default:
+		return &composedEditor{editors: filtered}
+	}
+}
+
+func withoutCancel(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(ctx)
 }
 
 type (
@@ -39,7 +53,7 @@ func (editor *composedEditor) OpenRoot(ctx context.Context, revision svn.Revnum)
 	for i, child := range editor.editors {
 		opened, err := child.OpenRoot(ctx, revision)
 		if err != nil {
-			abortCtx := context.WithoutCancel(ctx)
+			abortCtx := withoutCancel(ctx)
 			for _, prev := range children {
 				_ = prev.Close(abortCtx)
 			}
@@ -92,7 +106,7 @@ func (directory *composedDir) openDirs(ctx context.Context, open func(DirEditor)
 	for _, child := range directory.editors {
 		opened, err := open(child)
 		if err != nil {
-			closeCtx := context.WithoutCancel(ctx)
+			closeCtx := withoutCancel(ctx)
 			for _, prev := range children {
 				_ = prev.Close(closeCtx)
 			}
@@ -134,7 +148,7 @@ func (directory *composedDir) openFiles(ctx context.Context, open func(DirEditor
 	for _, child := range directory.editors {
 		opened, err := open(child)
 		if err != nil {
-			closeCtx := context.WithoutCancel(ctx)
+			closeCtx := withoutCancel(ctx)
 			for _, prev := range children {
 				_ = prev.Close(closeCtx, nil)
 			}

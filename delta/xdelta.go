@@ -11,9 +11,12 @@ const (
 	xdeltaMaxBucketChain = xdeltaMaxCandidates * 4
 	xdeltaGoodMatch      = 1024
 	xdeltaHashBits       = 16
+	xdeltaHashShift      = 32 - xdeltaHashBits
 	xdeltaHashBuckets    = 1 << xdeltaHashBits
 	xdeltaHashMultiplier = 2654435761
 	xdeltaMinCopyLen     = 4
+	xdeltaRollHalfBits   = 16
+	xdeltaRollHalfMask   = 0xffff
 )
 
 // xdeltaIndex stores rolling-hash candidate chains in flat arrays so 100 KiB
@@ -75,7 +78,7 @@ func releaseSourceIndex(idx *xdeltaIndex) {
 }
 
 func (idx *xdeltaIndex) insert(hash uint32, position int) {
-	bucket := (hash * xdeltaHashMultiplier) >> (32 - xdeltaHashBits)
+	bucket := (hash * xdeltaHashMultiplier) >> xdeltaHashShift
 	pos := int32(position) //nolint:gosec // window positions are bounded by len(source)
 	idx.hash[position] = hash
 	idx.next[position] = -1
@@ -139,23 +142,31 @@ func appendSourceMatches(window *Window, source, target []byte, position int) in
 	literalStart := position
 	index := acquireSourceIndex(source)
 	defer releaseSourceIndex(index)
+	// Maintain the rolling hash in O(1) across non-matching byte steps and
+	// only recompute from scratch after jumping past a matched span.
+	hash := rollingHash(target[position : position+xdeltaBlockSize])
 	for position+xdeltaBlockSize <= len(target) {
-		block := target[position : position+xdeltaBlockSize]
-		matchOffset, matchLength := index.findMatch(source, target[position:], rollingHash(block))
+		matchOffset, matchLength := index.findMatch(source, target[position:], hash)
 		if matchLength == 0 {
 			position++
+			if position+xdeltaBlockSize <= len(target) {
+				hash = rollHash(hash, target[position-1], target[position+xdeltaBlockSize-1])
+			}
 			continue
 		}
 		appendLiteral(window, target[literalStart:position])
 		window.Ops = append(window.Ops, Op{Kind: OpSource, Offset: matchOffset, Length: matchLength})
 		position += matchLength
 		literalStart = position
+		if position+xdeltaBlockSize <= len(target) {
+			hash = rollingHash(target[position : position+xdeltaBlockSize])
+		}
 	}
 	return literalStart
 }
 
 func (idx *xdeltaIndex) findMatch(source, target []byte, hash uint32) (int, int) {
-	bucket := (hash * xdeltaHashMultiplier) >> (32 - xdeltaHashBits)
+	bucket := (hash * xdeltaHashMultiplier) >> xdeltaHashShift
 	if idx.stamp[bucket] != idx.gen {
 		return -1, 0
 	}
@@ -205,11 +216,11 @@ func rollingHash(block []byte) uint32 {
 		low += uint32(value)
 		high += low
 	}
-	return low | high<<16
+	return low | high<<xdeltaRollHalfBits
 }
 
 func rollHash(hash uint32, outgoing, incoming byte) uint32 {
-	low := hash&0xffff - uint32(outgoing) + uint32(incoming)
-	high := hash>>16 - uint32(xdeltaBlockSize)*uint32(outgoing) + low
-	return low&0xffff | high<<16
+	low := hash&xdeltaRollHalfMask - uint32(outgoing) + uint32(incoming)
+	high := hash>>xdeltaRollHalfBits - uint32(xdeltaBlockSize)*uint32(outgoing) + low
+	return low&xdeltaRollHalfMask | high<<xdeltaRollHalfBits
 }

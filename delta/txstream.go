@@ -38,7 +38,7 @@ func newTxDeltaStream(source, target io.Reader) *TxDeltaStream {
 }
 
 func acquireWindowBuffer() *[MaxWindowSize]byte {
-	if buf, ok := windowBuffers.Get().(*[MaxWindowSize]byte); ok {
+	if buf, ok := windowBuffers.Get().(*[MaxWindowSize]byte); ok && buf != nil {
 		return buf
 	}
 	return new([MaxWindowSize]byte)
@@ -46,6 +46,9 @@ func acquireWindowBuffer() *[MaxWindowSize]byte {
 
 // NextWindow returns the next delta window or io.EOF when the target is exhausted.
 func (stream *TxDeltaStream) NextWindow() (*Window, error) {
+	if stream == nil || stream.digest == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil delta stream")
+	}
 	if stream.done {
 		return nil, io.EOF
 	}
@@ -58,8 +61,7 @@ func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 	}
 	if len(target) == 0 {
 		stream.done = true
-		digest := append([]byte(nil), stream.digest.Sum(nil)...)
-		stream.checksum = &svn.Checksum{Kind: svn.ChecksumMD5, Digest: digest}
+		stream.checksum = &svn.Checksum{Kind: svn.ChecksumMD5, Digest: bytes.Clone(stream.digest.Sum(nil))}
 		return nil, io.EOF
 	}
 	sourceBuf := acquireWindowBuffer()
@@ -76,11 +78,11 @@ func (stream *TxDeltaStream) NextWindow() (*Window, error) {
 
 // MD5 returns a copy of the target checksum, or nil until NextWindow returns io.EOF.
 func (stream *TxDeltaStream) MD5() *svn.Checksum {
-	if stream.checksum == nil {
+	if stream == nil || stream.checksum == nil {
 		return nil
 	}
 	checksum := *stream.checksum
-	checksum.Digest = append([]byte(nil), checksum.Digest...)
+	checksum.Digest = bytes.Clone(checksum.Digest)
 	return &checksum
 }
 

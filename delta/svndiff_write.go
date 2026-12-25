@@ -58,7 +58,7 @@ func NewEncoder(output io.Writer, version int) (*Encoder, error) {
 	if version < 0 || version > svndiffMaxVersion {
 		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("unsupported svndiff version %d", version))
 	}
-	if _, err := output.Write([]byte{'S', 'V', 'N', byte(version)}); err != nil {
+	if _, err := output.Write([]byte{svndiffHeaderPrefix[0], svndiffHeaderPrefix[1], svndiffHeaderPrefix[2], byte(version)}); err != nil {
 		return nil, fmt.Errorf("write svndiff header: %w", err)
 	}
 	return &Encoder{writer: output, version: byte(version), compression: zlib.DefaultCompression, wroteHeader: true}, nil
@@ -95,6 +95,9 @@ func (handler *errorWindowHandler) Close() error         { return handler.err }
 
 // WriteWindow validates and encodes a single window.
 func (encoder *Encoder) WriteWindow(window Window) error {
+	if encoder == nil || encoder.writer == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "nil svndiff encoder")
+	}
 	if encoder.closed {
 		return errSvndiffEncoderClosed
 	}
@@ -135,7 +138,8 @@ func (encoder *Encoder) WriteWindow(window Window) error {
 	}
 	frame := slices.Grow(encoder.windowBuf[:0], prefixLen+len(header)+len(instructions)+len(newData))
 	if !encoder.wroteHeader {
-		frame = append(frame, 'S', 'V', 'N', encoder.version)
+		frame = append(frame, svndiffHeaderPrefix...)
+		frame = append(frame, encoder.version)
 		encoder.wroteHeader = true
 	}
 	frame = append(frame, header...)
@@ -170,6 +174,9 @@ func appendLZ4Section(dst, data []byte) []byte {
 // Close stops further writes and flushes output if it supports Flush.
 // It does not close the underlying writer.
 func (encoder *Encoder) Close() error {
+	if encoder == nil || encoder.writer == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "nil svndiff encoder")
+	}
 	if encoder.closed {
 		return nil
 	}
@@ -177,7 +184,7 @@ func (encoder *Encoder) Close() error {
 	encoder.instructions, encoder.encodedInstr, encoder.encodedNew, encoder.windowBuf = nil, nil, nil, nil
 	if !encoder.wroteHeader {
 		encoder.wroteHeader = true
-		if _, err := encoder.writer.Write([]byte{'S', 'V', 'N', encoder.version}); err != nil {
+		if _, err := encoder.writer.Write([]byte{svndiffHeaderPrefix[0], svndiffHeaderPrefix[1], svndiffHeaderPrefix[2], encoder.version}); err != nil {
 			return fmt.Errorf("write svndiff header: %w", err)
 		}
 	}
@@ -207,6 +214,9 @@ func appendInstructions(dst []byte, operations []Op) []byte {
 }
 
 func appendZlibSection(dst, data []byte, compression int) ([]byte, error) {
+	if compression < zlib.HuffmanOnly || compression > zlib.BestCompression {
+		return nil, svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid compression level %d", compression))
+	}
 	if len(data) < minZlibCompressSize {
 		dst = slices.Grow(dst[:0], maxEncodedVarintLen+len(data))
 		dst = appendVarint(dst, uint64(len(data)))

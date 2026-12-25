@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 
@@ -149,5 +150,83 @@ func TestEditorWrappersNilHandlerAndPartialOpenCleanup(t *testing.T) {
 	// OpenRoot + Close(root) + AbortEdit == 3 calls on first.
 	if first.calls != 3 {
 		t.Fatalf("first.calls = %d, want 3 (OpenRoot + Close + AbortEdit)", first.calls)
+	}
+}
+
+func TestNilCodecStreamGuardsAndComposeFastPaths(t *testing.T) {
+	t.Parallel()
+
+	// Nil and zero-value Decoder/Encoder/TxDeltaStream never panic.
+	var nilDec *Decoder
+	if nilDec.Version() != 0 {
+		t.Fatalf("nil Decoder.Version() = %d", nilDec.Version())
+	}
+	if _, err := nilDec.NextWindow(); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Decoder.NextWindow() = %v", err)
+	}
+	if _, err := (&Decoder{}).NextWindow(); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("zero Decoder.NextWindow() = %v", err)
+	}
+
+	var nilEnc *Encoder
+	if err := nilEnc.WriteWindow(Window{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Encoder.WriteWindow() = %v", err)
+	}
+	if err := nilEnc.Close(); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Encoder.Close() = %v", err)
+	}
+	if err := (&Encoder{}).WriteWindow(Window{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("zero Encoder.WriteWindow() = %v", err)
+	}
+	if _, err := appendZlibSection(nil, bytes.Repeat([]byte("a"), minZlibCompressSize), 99); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("appendZlibSection invalid compression = %v", err)
+	}
+
+	var nilStream *TxDeltaStream
+	if nilStream.MD5() != nil {
+		t.Fatal("nil TxDeltaStream.MD5() should be nil")
+	}
+	if _, err := nilStream.NextWindow(); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil TxDeltaStream.NextWindow() = %v", err)
+	}
+
+	// Svndiff header whose SourceOffset + SourceLength overflows int64 is rejected.
+	var raw bytes.Buffer
+	raw.WriteString("SVN\x00")
+	var hdr []byte
+	hdr = appendVarint(hdr, math.MaxInt64) // SourceOffset
+	hdr = appendVarint(hdr, 1)             // SourceLength -> overflows int64
+	hdr = appendVarint(hdr, 1)             // TargetLength
+	hdr = appendVarint(hdr, 0)             // instructions len
+	hdr = appendVarint(hdr, 0)             // new data len
+	raw.Write(hdr)
+	dec, err := NewDecoder(&raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = dec.NextWindow(); !errors.Is(err, svn.ErrSvndiffCorruptWindow) {
+		t.Fatalf("overflow svndiff header error = %v, want ErrSvndiffCorruptWindow", err)
+	}
+
+	// Compose fast-paths: 0 editors -> Noop, 1 editor -> returned unwrapped.
+	if _, ok := Compose(nil, nil).(noopEditor); !ok {
+		t.Fatalf("Compose(nil, nil) returned %T, want noopEditor", Compose(nil, nil))
+	}
+	single := &countingEditor{}
+	if got := Compose(nil, single, nil); got != single {
+		t.Fatalf("Compose(single) returned %T, want original editor unwrapped", got)
+	}
+
+	// Compose cleanup and PathDriver tolerate nil ctx without panicking.
+	var nilCtx context.Context
+	first := &countingEditor{}
+	if _, err = Compose(first, failingRootEditor{}).OpenRoot(nilCtx, 0); !errors.Is(err, svn.ErrFSNotFound) {
+		t.Fatalf("Compose nil ctx OpenRoot = %v", err)
+	}
+	root, _ := Noop().OpenRoot(t.Context(), 1)
+	if err = PathDriver(nilCtx, root, []string{"a/b"}, 1, func(context.Context, DirEditor, string) (DirEditor, error) {
+		return nil, nil
+	}); err != nil {
+		t.Fatalf("PathDriver(nil ctx) = %v", err)
 	}
 }

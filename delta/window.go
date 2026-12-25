@@ -3,6 +3,7 @@ package delta
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -61,8 +62,14 @@ func ApplyWindowInto(dst, source []byte, window Window) ([]byte, error) {
 			if operation.Offset+operation.Length <= len(target) {
 				target = append(target, target[operation.Offset:operation.Offset+operation.Length]...)
 			} else {
-				for index := range operation.Length {
-					target = append(target, target[operation.Offset+index])
+				// Overlapping target copy repeats the already-produced period
+				// (libsvn_delta/text_delta.c:patterning_copy). cap(target) >=
+				// TargetLength is guaranteed above and Validate() verified bounds.
+				start := len(target)
+				target = target[:start+operation.Length]
+				period := copy(target[start:], target[operation.Offset:start])
+				for copied := period; copied < operation.Length; copied *= 2 {
+					copy(target[start+copied:], target[start:start+copied])
 				}
 			}
 		case OpNew:
@@ -79,6 +86,9 @@ func ApplyWindowInto(dst, source []byte, window Window) ([]byte, error) {
 func (window Window) Validate() error {
 	if window.SourceOffset < 0 || window.SourceLength < 0 || window.TargetLength < 0 {
 		return invalidOps("negative window offset or length")
+	}
+	if window.SourceOffset > math.MaxInt64-int64(window.SourceLength) {
+		return invalidOps("source view offset and length overflow int64")
 	}
 	produced := 0
 	for index, operation := range window.Ops {
