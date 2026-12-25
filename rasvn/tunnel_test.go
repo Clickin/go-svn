@@ -96,4 +96,9 @@ func TestTunnelHostInfoPreservesPort(t *testing.T) {
 	if _, err := tunnelHostInfo(invalid); err == nil {
 		t.Fatal("expected invalid hostinfo error")
 	}
+	// Leading '-' on hostname must be rejected even when a username precedes '@'.
+	dashHost, _ := url.Parse("svn+ssh://alice@-oProxyCommand=evil/repo")
+	if _, err := tunnelHostInfo(dashHost); err == nil {
+		t.Fatal("expected option-injection hostname error")
+	}
 }

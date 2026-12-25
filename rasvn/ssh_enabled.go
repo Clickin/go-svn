@@ -14,6 +14,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,6 +32,7 @@ const (
 	defaultSSHPort          = 22
 	defaultSSHRemoteCommand = "svnserve -t"
 	maxSSHPasswordRetries   = 3
+	maxSSHIdentityKeyBytes  = 1 << 20 // bound identity key reads against corrupt/oversized files
 )
 
 // SSHTunnelOptions configures the built-in pure-Go SSHv2 transport for svn+ssh://.
@@ -158,7 +160,7 @@ func resolveSSHTarget(host string, port int) (string, string, error) {
 	if port == 0 {
 		port = defaultSSHPort
 	}
-	if port < 1 || port > 65535 {
+	if port < minTCPPort || port > maxTCPPort {
 		return "", "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid SSH port %d", port))
 	}
 	address := net.JoinHostPort(host, strconv.Itoa(port))
@@ -268,6 +270,9 @@ func verifyUnknownHostKey(ctx context.Context, realm string, key ssh.PublicKey, 
 
 func checkCachedSSHHostKey(ctx context.Context, realm, encoded string, baton *auth.Baton) (bool, error) {
 	for _, provider := range baton.Providers {
+		if provider == nil {
+			continue
+		}
 		creds, err := provider.Get(ctx, auth.SSHServerTrust, realm, "")
 		if errors.Is(err, svn.ErrAuthnCredsUnavailable) {
 			continue
@@ -308,7 +313,7 @@ func filterReadableFiles(paths []string) []string {
 	var existing []string
 	for _, candidate := range paths {
 		info, err := os.Stat(candidate)
-		if err == nil && !info.IsDir() {
+		if err == nil && info.Mode().IsRegular() {
 			existing = append(existing, candidate)
 		}
 	}
@@ -354,7 +359,7 @@ func buildSSHAuthMethods(ctx context.Context, realm, username, urlPassword strin
 	if options.Callbacks != nil {
 		state.baton = &options.Callbacks.Auth
 	}
-	methods := append([]ssh.AuthMethod(nil), options.AuthMethods...)
+	methods := slices.Clone(options.AuthMethods)
 	if hasURLPassword {
 		methods = append(methods, ssh.Password(urlPassword))
 	}
@@ -438,7 +443,17 @@ func loadSSHIdentitySigners(ctx context.Context, explicit []string, callbacks *r
 }
 
 func appendIdentitySigner(ctx context.Context, signers []ssh.Signer, keyPath string, callbacks *ra.Callbacks) []ssh.Signer {
-	raw, err := os.ReadFile(keyPath) //nolint:gosec // user-configured or default ~/.ssh identity file
+	f, err := os.Open(keyPath) //nolint:gosec // user-configured or default ~/.ssh identity file
+	if err != nil {
+		return signers
+	}
+	info, statErr := f.Stat()
+	if statErr != nil || !info.Mode().IsRegular() || info.Size() > maxSSHIdentityKeyBytes {
+		_ = f.Close()
+		return signers
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSSHIdentityKeyBytes))
+	_ = f.Close()
 	if err != nil {
 		return signers
 	}
@@ -471,7 +486,7 @@ func appendIdentitySigner(ctx context.Context, signers []ssh.Signer, keyPath str
 
 func normalizeSSHConnectError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("ssh tunnel canceled: %w", ctxErr)
+		return ctxErr
 	}
 	if strings.Contains(err.Error(), "unable to authenticate") {
 		return svn.Wrap(svn.ErrRANotAuthorized, "", err)

@@ -92,7 +92,7 @@ func isBuiltinTunnelKeyword(value string) bool {
 
 func openTunnelProcessWithCommand(ctx context.Context, tunnelName, commandLine string, parsed *url.URL) (io.ReadWriteCloser, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("tunnel canceled: %w", err)
+		return nil, err
 	}
 	commandLine, err := resolveTunnelCommand(commandLine)
 	if err != nil {
@@ -135,6 +135,10 @@ func openTunnelProcessWithCommand(ctx context.Context, tunnelName, commandLine s
 }
 
 func tunnelHostInfo(parsed *url.URL) (string, error) {
+	hostname := parsed.Hostname()
+	if hostname == "" || strings.HasPrefix(hostname, "-") {
+		return "", fmt.Errorf("invalid tunnel host %q", parsed.Host)
+	}
 	host := parsed.Host
 	if parsed.User != nil && parsed.User.Username() != "" {
 		host = parsed.User.Username() + "@" + host

@@ -352,3 +352,33 @@ func TestPureGoSSHCancelDuringDial(t *testing.T) {
 	}
 	_ = io.EOF
 }
+
+func TestSSHHardeningEdgeCases(t *testing.T) {
+	ctx := t.Context()
+
+	// Nil provider in baton.Providers must not panic in checkCachedSSHHostKey.
+	baton := &auth.Baton{Providers: []auth.Provider{nil}}
+	if matched, err := checkCachedSSHHostKey(ctx, "<svn+ssh://host:22>", "ssh-ed25519 AAAA", baton); err != nil || matched {
+		t.Fatalf("checkCachedSSHHostKey(nil provider) = (%v, %v), want (false, nil)", matched, err)
+	}
+
+	// Oversized and directory identity files are skipped safely.
+	dir := t.TempDir()
+	bigKey := filepath.Join(dir, "id_oversized")
+	if err := os.WriteFile(bigKey, make([]byte, maxSSHIdentityKeyBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if signers := appendIdentitySigner(ctx, nil, bigKey, nil); len(signers) != 0 {
+		t.Fatalf("expected oversized key to be skipped, got %d signers", len(signers))
+	}
+	if signers := appendIdentitySigner(ctx, nil, dir, nil); len(signers) != 0 {
+		t.Fatalf("expected directory key path to be skipped, got %d signers", len(signers))
+	}
+
+	// Canceled ctx returns unwrapped context.Canceled from normalizeSSHConnectError.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := normalizeSSHConnectError(canceled, errors.New("boom")); !errors.Is(err, context.Canceled) || errors.Unwrap(err) != nil {
+		t.Fatalf("normalizeSSHConnectError(canceled) = %v, want unwrapped context.Canceled", err)
+	}
+}
