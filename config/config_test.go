@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -240,4 +241,91 @@ func TestExpandMemoizesDAGAndCapsAmplification(t *testing.T) {
 	if got, ok := bombDoc.Lookup("s", "b12"); !ok || got != "" {
 		t.Fatalf("oversized expansion = (%q, %t), want (\"\", true)", got, ok)
 	}
+}
+
+func TestConfigHardeningEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nil receivers, nil reader/writer, and zero-value Document are safe", func(t *testing.T) {
+		if _, err := Parse(nil); !errors.Is(err, errNilReader) {
+			t.Fatalf("Parse(nil) = %v, want errNilReader", err)
+		}
+		var nilCfg *Config
+		if nilCfg.Directory() != "" || nilCfg.File("config") != nil || nilCfg.Get("auth", "x", "fb") != "fb" ||
+			nilCfg.ServerGroups("host") != nil || nilCfg.ServerOption("host", "opt", "fb") != "fb" {
+			t.Fatal("nil Config accessor returned unexpected value")
+		}
+		if err := nilCfg.ApplyOverride("config:auth:x=1"); !errors.Is(err, errNilDocument) {
+			t.Fatalf("nil Config.ApplyOverride = %v, want errNilDocument", err)
+		}
+		if err := nilCfg.Save(&bytes.Buffer{}); !errors.Is(err, errNilDocument) {
+			t.Fatalf("nil Config.Save = %v, want errNilDocument", err)
+		}
+
+		var nilDoc *Document
+		if len(nilDoc.Section("auth")) != 0 {
+			t.Fatal("nil Document.Section should be empty")
+		}
+		if _, ok := nilDoc.Lookup("auth", "x"); ok {
+			t.Fatal("nil Document.Lookup should be false")
+		}
+		nilDoc.Set("auth", "x", "1")
+		if err := nilDoc.Write(&bytes.Buffer{}); !errors.Is(err, errNilDocument) {
+			t.Fatalf("nil Document.Write = %v, want errNilDocument", err)
+		}
+
+		zeroDoc := &Document{}
+		zeroDoc.Set("auth", "x", "1")
+		if got := zeroDoc.Get("auth", "x", ""); got != "1" {
+			t.Fatalf("zero-value Document.Set/Get = %q, want 1", got)
+		}
+		if err := zeroDoc.Write(nil); !errors.Is(err, errNilWriter) {
+			t.Fatalf("Document.Write(nil) = %v, want errNilWriter", err)
+		}
+	})
+
+	t.Run("ApplyOverride rejects empty section or option", func(t *testing.T) {
+		cfg := New()
+		for _, bad := range []string{"config::opt=val", "config:auth:=val", "config:auth:bad opt=val"} {
+			if err := cfg.ApplyOverride(bad); err == nil {
+				t.Errorf("ApplyOverride(%q) succeeded, want error", bad)
+			}
+		}
+	})
+
+	t.Run("ParseBool and GetInt treat whitespace-only as empty", func(t *testing.T) {
+		if got, err := ParseBool("   ", true); err != nil || !got {
+			t.Fatalf("ParseBool('   ', true) = (%v, %v), want (true, nil)", got, err)
+		}
+		cfg := New()
+		cfg.File("config").Set("miscellany", "num", "  \t ")
+		if got, err := cfg.GetInt("miscellany", "num", 42); err != nil || got != 42 {
+			t.Fatalf("GetInt whitespace = (%d, %v), want (42, nil)", got, err)
+		}
+	})
+
+	t.Run("empty pattern in servers groups does not match empty host", func(t *testing.T) {
+		cfg := New()
+		doc, err := Parse(strings.NewReader("[groups]\ng = a.example, , b.example\n[g]\nhttp-timeout = 99\n[global]\nhttp-timeout = 10\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.files["servers"] = doc
+		if got := cfg.ServerOption("", "http-timeout", "0"); got != "10" {
+			t.Fatalf("ServerOption('') = %q, want global '10'", got)
+		}
+		if got := cfg.ServerOption("b.example", "http-timeout", "0"); got != "99" {
+			t.Fatalf("ServerOption('b.example') = %q, want group '99'", got)
+		}
+	})
+
+	t.Run("Load rejects non-regular config file", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "config"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(dir); !errors.Is(err, errConfigNotRegular) {
+			t.Fatalf("Load(dir-as-config) = %v, want errConfigNotRegular", err)
+		}
+	})
 }

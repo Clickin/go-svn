@@ -39,12 +39,27 @@ type line struct {
 const (
 	maxConfigBytes   = 16 << 20
 	maxExpandedBytes = 1 << 20
+	decimalBase      = 10
+	int64BitSize     = 64
+
+	fileConfig     = "config"
+	fileServers    = "servers"
+	sectionGroups  = "groups"
+	sectionGlobal  = "global"
+	sectionDefault = "default"
+	utf8BOM        = "\ufeff"
+	interpPrefix   = "%("
+	interpSuffix   = ")s"
 )
 
 // ErrConfigTooLarge is returned when a configuration file exceeds maxConfigBytes.
 var ErrConfigTooLarge = errors.New("config exceeds maximum size")
 
 var (
+	errNilReader                 = errors.New("nil config reader")
+	errNilWriter                 = errors.New("nil config writer")
+	errNilDocument               = errors.New("nil config document")
+	errConfigNotRegular          = errors.New("config path is not a regular file")
 	errSectionHeaderUnterminated = errors.New("section header must end with ']'")
 	errEmptySectionName          = errors.New("empty section name")
 	errEmptyOptionName           = errors.New("empty option name")
@@ -52,6 +67,9 @@ var (
 
 // Parse reads a Subversion INI file, preserving physical lines for Write.
 func Parse(reader io.Reader) (*Document, error) {
+	if reader == nil {
+		return nil, errNilReader
+	}
 	document := &Document{values: make(map[string]map[string]string)}
 	data, err := io.ReadAll(io.LimitReader(reader, maxConfigBytes+1))
 	if err != nil {
@@ -66,7 +84,7 @@ func Parse(reader io.Reader) (*Document, error) {
 		raw := physical.raw
 		logical := strings.ReplaceAll(raw, "\r", "")
 		if index == 0 {
-			logical = strings.TrimPrefix(logical, "\ufeff")
+			logical = strings.TrimPrefix(logical, utf8BOM)
 		}
 		trimmed := strings.TrimSpace(logical)
 		entry := line{raw: raw, ending: physical.ending, section: section}
@@ -147,7 +165,7 @@ func (document *Document) clone() *Document {
 // New returns a fresh Config populated from the embedded default templates.
 func New() *Config {
 	cfg, srv := parsedDefaultTemplates()
-	return &Config{files: map[string]*Document{"config": cfg.clone(), "servers": srv.clone()}}
+	return &Config{files: map[string]*Document{fileConfig: cfg.clone(), fileServers: srv.clone()}}
 }
 
 // DefaultDirectory returns the current user's platform-specific Subversion configuration directory.
@@ -178,40 +196,72 @@ func Load(configDir string) (*Config, error) {
 	}
 	result := New()
 	result.directory = configDir
-	for _, name := range []string{"config", "servers"} {
-		file, err := os.Open(filepath.Join(configDir, name)) //nolint:gosec // The caller selects the directory; both filenames are fixed here.
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
+	for _, name := range [...]string{fileConfig, fileServers} {
+		document, found, err := loadConfigFile(configDir, name)
 		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", name, err)
+			return nil, err
 		}
-		document, parseErr := Parse(file)
-		closeErr := file.Close()
-		if parseErr != nil {
-			return nil, fmt.Errorf("parse %s: %w", name, parseErr)
+		if found {
+			result.files[name] = document
 		}
-		if closeErr != nil {
-			return nil, fmt.Errorf("close %s: %w", name, closeErr)
-		}
-		result.files[name] = document
 	}
 	return result, nil
 }
 
+func loadConfigFile(configDir, name string) (*Document, bool, error) {
+	file, err := os.Open(filepath.Join(configDir, name)) //nolint:gosec // The caller selects the directory; both filenames are fixed here.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("open %s: %w", name, err)
+	}
+	info, statErr := file.Stat()
+	if statErr != nil {
+		_ = file.Close()
+		return nil, false, fmt.Errorf("stat %s: %w", name, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, false, fmt.Errorf("read %s: %w", name, errConfigNotRegular)
+	}
+	document, parseErr := Parse(file)
+	closeErr := file.Close()
+	if parseErr != nil {
+		return nil, false, fmt.Errorf("parse %s: %w", name, parseErr)
+	}
+	if closeErr != nil {
+		return nil, false, fmt.Errorf("close %s: %w", name, closeErr)
+	}
+	return document, true, nil
+}
+
 // Directory reports the directory passed to Load, or "" for in-memory config.
-func (config *Config) Directory() string { return config.directory }
+func (config *Config) Directory() string {
+	if config == nil {
+		return ""
+	}
+	return config.directory
+}
 
 // File returns the editable document named config or servers, or nil if unknown.
-func (config *Config) File(name string) *Document { return config.files[normalize(name)] }
+func (config *Config) File(name string) *Document {
+	if config == nil {
+		return nil
+	}
+	return config.files[normalize(name)]
+}
 
 // Get returns the expanded option from the config file, or fallback if unset.
 func (config *Config) Get(section, option, fallback string) string {
-	return config.GetFile("config", section, option, fallback)
+	return config.GetFile(fileConfig, section, option, fallback)
 }
 
 // GetFile looks up an option in a named file, using fallback if the file or option is absent.
 func (config *Config) GetFile(file, section, option, fallback string) string {
+	if config == nil {
+		return fallback
+	}
 	document := config.files[normalize(file)]
 	if document == nil {
 		return fallback
@@ -222,6 +272,9 @@ func (config *Config) GetFile(file, section, option, fallback string) string {
 // Section returns a snapshot of the expanded option values.
 func (document *Document) Section(section string) map[string]string {
 	values := make(map[string]string)
+	if document == nil {
+		return values
+	}
 	for key := range document.values[normalize(section)] {
 		values[key] = document.Get(section, key, "")
 	}
@@ -239,12 +292,15 @@ func (document *Document) Get(section, option, fallback string) string {
 
 // Lookup is like Get but reports whether the option is set (svn_config_get with a NULL default).
 func (document *Document) Lookup(section, option string) (string, bool) {
+	if document == nil {
+		return "", false
+	}
 	section, option = normalize(section), normalize(option)
 	value, ok := document.rawValue(section, option)
 	if !ok {
 		return "", false
 	}
-	if !strings.Contains(value, "%(") {
+	if !strings.Contains(value, interpPrefix) {
 		return value, true
 	}
 	expanded, valid := document.expand(section, value, map[string]bool{section + "\x00" + option: true}, make(map[string]string))
@@ -261,10 +317,11 @@ func (config *Config) GetBool(section, option string, fallback bool) (bool, erro
 
 // ParseBool accepts yes/no, true/false, on/off and 1/0, using fallback for an empty value.
 func ParseBool(value string, fallback bool) (bool, error) {
-	if value == "" {
+	trimmed := strings.ToLower(strings.TrimSpace(value))
+	if trimmed == "" {
 		return fallback, nil
 	}
-	switch strings.ToLower(strings.TrimSpace(value)) {
+	switch trimmed {
 	case "yes", "true", "on", "1":
 		return true, nil
 	case "no", "false", "off", "0":
@@ -276,13 +333,13 @@ func ParseBool(value string, fallback bool) (bool, error) {
 
 // GetInt parses a decimal option, returning fallback for missing or empty values.
 func (config *Config) GetInt(section, option string, fallback int64) (int64, error) {
-	value := config.Get(section, option, "")
-	if value == "" {
+	trimmed := strings.TrimSpace(config.Get(section, option, ""))
+	if trimmed == "" {
 		return fallback, nil
 	}
-	parsed, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
+	parsed, err := strconv.ParseInt(trimmed, decimalBase, int64BitSize)
 	if err != nil {
-		return fallback, fmt.Errorf("invalid integer %q: %w", value, err)
+		return fallback, fmt.Errorf("invalid integer %q: %w", trimmed, err)
 	}
 	return parsed, nil
 }
@@ -297,6 +354,9 @@ func (config *Config) GetList(section, option string, fallback []string) []strin
 }
 
 func (document *Document) storeValue(section, option, value string) {
+	if document.values == nil {
+		document.values = make(map[string]map[string]string)
+	}
 	if document.values[section] == nil {
 		document.values[section] = make(map[string]string)
 	}
@@ -305,6 +365,9 @@ func (document *Document) storeValue(section, option, value string) {
 
 // Set updates the last definition of an option or appends a new definition.
 func (document *Document) Set(section, option, value string) {
+	if document == nil {
+		return
+	}
 	section, option = normalize(section), normalize(option)
 	document.storeValue(section, option, value)
 	sectionFound := false
@@ -333,6 +396,9 @@ func (document *Document) Set(section, option, value string) {
 
 // ApplyOverride applies a file:section:option=value assignment in memory.
 func (config *Config) ApplyOverride(value string) error {
+	if config == nil {
+		return errNilDocument
+	}
 	file, rest, ok := strings.Cut(value, ":")
 	if !ok {
 		return fmt.Errorf("invalid config override %q", value)
@@ -343,7 +409,9 @@ func (config *Config) ApplyOverride(value string) error {
 	}
 	option, optionValue, ok := strings.Cut(assignment, "=")
 	file = normalize(file)
-	if !ok || file != "config" && file != "servers" {
+	section = normalize(section)
+	option = normalize(option)
+	if !ok || (file != fileConfig && file != fileServers) || section == "" || option == "" || strings.ContainsAny(option, " \t\r\n") {
 		return fmt.Errorf("invalid config override %q", value)
 	}
 	document := config.files[file]
@@ -356,12 +424,23 @@ func (config *Config) ApplyOverride(value string) error {
 
 // Write emits the document with edits, preserving untouched lines and their endings.
 func (document *Document) Write(writer io.Writer) error {
+	if document == nil {
+		return errNilDocument
+	}
+	if writer == nil {
+		return errNilWriter
+	}
 	for _, item := range document.lines {
 		if item.removed {
 			continue
 		}
-		if _, err := io.WriteString(writer, item.raw+item.ending); err != nil {
+		if _, err := io.WriteString(writer, item.raw); err != nil {
 			return err
+		}
+		if item.ending != "" {
+			if _, err := io.WriteString(writer, item.ending); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -397,21 +476,29 @@ func splitPhysicalLines(value string) []physicalLine {
 }
 
 // Save writes the config document, excluding the separate servers file.
-func (config *Config) Save(writer io.Writer) error { return config.files["config"].Write(writer) }
+func (config *Config) Save(writer io.Writer) error {
+	if config == nil {
+		return errNilDocument
+	}
+	return config.files[fileConfig].Write(writer)
+}
 
 // ServerGroups lists groups matching host in servers file order.
 func (config *Config) ServerGroups(host string) []string {
-	document := config.files["servers"]
+	if config == nil {
+		return nil
+	}
+	document := config.files[fileServers]
 	if document == nil {
 		return nil
 	}
 	var groups []string
 	seen := make(map[string]bool)
 	for _, item := range document.lines {
-		if item.section != "groups" || item.option == "" || item.continuation || seen[item.option] {
+		if item.section != sectionGroups || item.option == "" || item.continuation || seen[item.option] {
 			continue
 		}
-		group, patterns := item.option, document.values["groups"][item.option]
+		group, patterns := item.option, document.values[sectionGroups][item.option]
 		for pattern := range strings.SplitSeq(patterns, ",") {
 			if hostMatch(strings.TrimSpace(pattern), host) {
 				groups = append(groups, group)
@@ -423,16 +510,32 @@ func (config *Config) ServerGroups(host string) []string {
 	return groups
 }
 
+func firstServerGroup(document *Document, host string) string {
+	for _, item := range document.lines {
+		if item.section != sectionGroups || item.option == "" || item.continuation {
+			continue
+		}
+		for pattern := range strings.SplitSeq(document.values[sectionGroups][item.option], ",") {
+			if hostMatch(strings.TrimSpace(pattern), host) {
+				return item.option
+			}
+		}
+	}
+	return ""
+}
+
 // ServerOption consults the first matching group, then global settings, then fallback.
 func (config *Config) ServerOption(host, option, fallback string) string {
-	document := config.files["servers"]
+	if config == nil {
+		return fallback
+	}
+	document := config.files[fileServers]
 	if document == nil {
 		return fallback
 	}
-	result := document.Get("global", option, fallback)
-	groups := config.ServerGroups(host)
-	if len(groups) > 0 {
-		result = document.Get(groups[0], option, result)
+	result := document.Get(sectionGlobal, option, fallback)
+	if group := firstServerGroup(document, host); group != "" {
+		result = document.Get(group, option, result)
 	}
 	return result
 }
@@ -443,7 +546,7 @@ func (config *Config) ServerOption(host, option, fallback string) string {
 func (document *Document) expand(section, value string, seen map[string]bool, memo map[string]string) (string, bool) {
 	var result strings.Builder
 	for {
-		start := strings.Index(value, "%(")
+		start := strings.Index(value, interpPrefix)
 		if start < 0 {
 			if result.Len()+len(value) > maxExpandedBytes {
 				return "", false
@@ -451,7 +554,7 @@ func (document *Document) expand(section, value string, seen map[string]bool, me
 			result.WriteString(value)
 			break
 		}
-		end := strings.Index(value[start+2:], ")s")
+		end := strings.Index(value[start+len(interpPrefix):], interpSuffix)
 		if end < 0 {
 			if result.Len()+len(value) > maxExpandedBytes {
 				return "", false
@@ -459,18 +562,18 @@ func (document *Document) expand(section, value string, seen map[string]bool, me
 			result.WriteString(value)
 			break
 		}
-		end += start + 2
+		end += start + len(interpPrefix)
 		if result.Len()+start > maxExpandedBytes {
 			return "", false
 		}
 		result.WriteString(value[:start])
-		name := normalize(value[start+2 : end])
-		expanded, valid := document.resolveToken(section, name, value[start:end+2], seen, memo)
+		name := normalize(value[start+len(interpPrefix) : end])
+		expanded, valid := document.resolveToken(section, name, value[start:end+len(interpSuffix)], seen, memo)
 		if !valid || result.Len()+len(expanded) > maxExpandedBytes {
 			return "", false
 		}
 		result.WriteString(expanded)
-		value = value[end+2:]
+		value = value[end+len(interpSuffix):]
 	}
 	return result.String(), true
 }
@@ -500,8 +603,8 @@ func (document *Document) rawValue(section, option string) (string, bool) {
 	if value, ok := document.values[section][option]; ok {
 		return value, true
 	}
-	if section != "default" {
-		value, ok := document.values["default"][option]
+	if section != sectionDefault {
+		value, ok := document.values[sectionDefault][option]
 		return value, ok
 	}
 	return "", false
@@ -521,6 +624,9 @@ func cutOption(value string) (string, string, bool) {
 }
 
 func hostMatch(pattern, host string) bool {
+	if pattern == "" {
+		return false
+	}
 	pattern, host = strings.ToLower(pattern), strings.ToLower(host)
 	matched, err := path.Match(pattern, host)
 	return err == nil && matched
