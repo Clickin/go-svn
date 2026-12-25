@@ -97,4 +97,18 @@ func TestWriteUnifiedStopsOnWriterError(t *testing.T) {
 			t.Fatalf("write %d: got %+v, remaining %d", n, err, w.remaining)
 		}
 	}
+	if err := WriteUnified(t.Context(), nil, []byte("a\n"), []byte("b\n"), "old", "new", Options{}, nil); !errors.Is(err, errNilWriter) {
+		t.Fatalf("WriteUnified(nil) = %v, want errNilWriter", err)
+	}
+	if err := WriteProperty(t.Context(), nil, []byte("a\n"), []byte("b\n")); !errors.Is(err, errNilWriter) {
+		t.Fatalf("WriteProperty(nil) = %v, want errNilWriter", err)
+	}
+	lf := Lines([]byte("a\nb\nc"))
+	if len(lf) != 3 || lf[0] != "a\n" || lf[1] != "b\n" || lf[2] != "c" {
+		t.Fatalf("Lines(LF) = %q", lf)
+	}
+	crlf := Lines([]byte("a\r\nb\rc"))
+	if len(crlf) != 3 || crlf[0] != "a\r\n" || crlf[1] != "b\r" || crlf[2] != "c" {
+		t.Fatalf("Lines(CRLF/CR) = %q", crlf)
+	}
 }

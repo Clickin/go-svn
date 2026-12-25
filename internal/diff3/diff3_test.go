@@ -22,6 +22,7 @@ func TestMerge(t *testing.T) {
 		{name: "incoming edit bridges two local edits", base: "a\nb\nc\nd\ne\n", mine: "AB\nc\nDE\n", theirs: "a\nBCD\ne\n", want: "<<<<<<< .mine\nAB\nc\nDE\n||||||| .r1\na\nb\nc\nd\ne\n=======\na\nBCD\ne\n>>>>>>> .r2\n", conflict: true},
 		{name: "same edit", base: "a\n", mine: "b\n", theirs: "b\n", want: "b\n"},
 		{name: "conflict", base: "a\n", mine: "mine\n", theirs: "theirs\n", want: "<<<<<<< .mine\nmine\n||||||| .r1\na\n=======\ntheirs\n>>>>>>> .r2\n", conflict: true},
+		{name: "conflict without trailing newline", base: "base", mine: "mine", theirs: "theirs", want: "<<<<<<< .mine\nmine\n||||||| .r1\nbase\n=======\ntheirs\n>>>>>>> .r2\n", conflict: true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

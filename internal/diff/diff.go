@@ -3,6 +3,7 @@ package diff
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -10,6 +11,8 @@ import (
 )
 
 var (
+	errNilWriter = errors.New("diff: nil output writer")
+
 	diffPrefixEqual  = []byte{' '} //nolint:gochecknoglobals // immutable diff line prefix
 	diffPrefixDelete = []byte{'-'} //nolint:gochecknoglobals // immutable diff line prefix
 	diffPrefixAdd    = []byte{'+'} //nolint:gochecknoglobals // immutable diff line prefix
@@ -40,11 +43,23 @@ func Lines(data []byte) []string {
 	if len(data) == 0 {
 		return nil
 	}
-	lineCount := bytes.Count(data, []byte{'\n'})
-	if lineCount == 0 {
-		lineCount = bytes.Count(data, []byte{'\r'})
+	hasCR := bytes.IndexByte(data, '\r') >= 0
+	lineCount := bytes.Count(data, diffLineLF)
+	if lineCount == 0 && hasCR {
+		lineCount = bytes.Count(data, diffLineCR)
 	}
 	lines := make([]string, 0, lineCount+1)
+	if !hasCR {
+		for s := string(data); len(s) > 0; {
+			i := strings.IndexByte(s, '\n')
+			if i < 0 {
+				return append(lines, s)
+			}
+			lines = append(lines, s[:i+1])
+			s = s[i+1:]
+		}
+		return lines
+	}
 	for s := string(data); len(s) > 0; {
 		i := strings.IndexAny(s, "\r\n")
 		if i < 0 {
@@ -59,6 +74,11 @@ func Lines(data []byte) []string {
 	return lines
 }
 
+var (
+	diffLineLF = []byte{'\n'} //nolint:gochecknoglobals // immutable newline byte for bytes.Count
+	diffLineCR = []byte{'\r'} //nolint:gochecknoglobals // immutable CR byte for bytes.Count
+)
+
 // libsvn_diff/util.c:264-306: even leading and trailing runs count for -b.
 func normalize(line string, o Options) string {
 	if o.IgnoreEOL && strings.HasSuffix(line, "\r\n") {
@@ -70,6 +90,7 @@ func normalize(line string, o Options) string {
 		return line
 	}
 	var b strings.Builder
+	b.Grow(len(line))
 	space := false
 	for i := 0; i < len(line); i++ {
 		switch line[i] {
@@ -132,6 +153,9 @@ func WriteUnified(ctx context.Context, w io.Writer, a, b []byte, oldLabel, newLa
 }
 
 func unified(ctx context.Context, output io.Writer, a, b []byte, options Options, startHeader func() error, marker, noun string) error {
+	if output == nil {
+		return errNilWriter
+	}
 	operations, err := operations(ctx, a, b, options)
 	if err != nil {
 		return err

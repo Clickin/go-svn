@@ -62,6 +62,9 @@ func MergeWithFavor(base, mine, theirs []byte, mineLabel, oldLabel, newLabel str
 
 // MergeWithFavorContext performs a 3-way merge honoring ctx cancellation.
 func MergeWithFavorContext(ctx context.Context, base, mine, theirs []byte, mineLabel, oldLabel, newLabel string, options diff.Options, favor Favor) (Result, error) {
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	baseLines := diff.Lines(base)
 	var local []string
 	if options.IgnoreSpaceChange || options.IgnoreAllSpace || options.IgnoreEOL {
@@ -89,8 +92,13 @@ func mergeHunks(baseLines []string, mineHunks, theirHunks []hunk, sizeHint int, 
 		end, mineEnd, theirEnd := advanceTouchingHunks(next, mineHunks, mineIndex, theirHunks, theirIndex)
 		mineChanged := mineEnd > mineIndex
 		theirsChanged := theirEnd > theirIndex
-		mineResult := apply(baseLines, next, end, mineHunks[mineIndex:mineEnd])
-		theirResult := apply(baseLines, next, end, theirHunks[theirIndex:theirEnd])
+		var mineResult, theirResult []string
+		if mineChanged {
+			mineResult = apply(baseLines, next, end, mineHunks[mineIndex:mineEnd])
+		}
+		if theirsChanged {
+			theirResult = apply(baseLines, next, end, theirHunks[theirIndex:theirEnd])
+		}
 		if renderHunkChoice(&output, baseLines[next:end], mineResult, theirResult, mineChanged, theirsChanged, mineLabel, oldLabel, newLabel, favor) {
 			conflicted = true
 		}
@@ -161,17 +169,31 @@ func renderHunkChoice(output *bytes.Buffer, baseSlice, mineResult, theirResult [
 		output.WriteString(conflictMarkerMine)
 		output.WriteString(mineLabel)
 		output.WriteByte('\n')
-		writeLines(output, mineResult)
+		writeConflictSection(output, mineResult)
 		output.WriteString(conflictMarkerBase)
 		output.WriteString(oldLabel)
 		output.WriteByte('\n')
-		writeLines(output, baseSlice)
+		writeConflictSection(output, baseSlice)
 		output.WriteString(conflictMarkerSep)
-		writeLines(output, theirResult)
+		writeConflictSection(output, theirResult)
 		output.WriteString(conflictMarkerTheirs)
 		output.WriteString(newLabel)
 		output.WriteByte('\n')
 		return true
+	}
+}
+
+// writeConflictSection writes lines inside a conflict block, ensuring a
+// trailing newline before the next marker when the last line lacks one
+// (matching libsvn_diff/diff_file.c:output_conflict).
+func writeConflictSection(output *bytes.Buffer, lines []string) {
+	if len(lines) == 0 {
+		return
+	}
+	writeLines(output, lines)
+	last := lines[len(lines)-1]
+	if len(last) > 0 && last[len(last)-1] != '\n' && last[len(last)-1] != '\r' {
+		output.WriteByte('\n')
 	}
 }
 
