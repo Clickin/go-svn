@@ -16,6 +16,8 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
+const legacyDiffParamCount = 5
+
 type reportRequest struct {
 	rev                    svn.Revnum
 	target, url            string
@@ -40,7 +42,7 @@ func parseReport(command string, params []rasvn.Item) (reportRequest, error) {
 	case "status":
 		err = rasvn.ParseTuple(params, "cb?(?r)?w", &r.target, &recurse, &r.rev, &depth)
 	case "diff":
-		if len(params) == 5 {
+		if len(params) == legacyDiffParamCount {
 			err = rasvn.ParseTuple(params, "(?r)cbbc", &r.rev, &r.target, &recurse, &r.ignore, &r.url)
 			r.text = true
 		} else {
@@ -149,7 +151,7 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 	if reportErr != nil {
 		return c.failure(reportErr)
 	}
-	return c.reply("w()", "success")
+	return c.reply("w()", wireSuccess)
 }
 
 // serve.c: report_commands. Parse the entire pipeline even after a reporter failure, but never
@@ -158,6 +160,9 @@ func (c *connection) acceptReport(ctx context.Context, reporter ra.Reporter, pee
 func (c *connection) readReport(ctx context.Context, reporter ra.Reporter) (bool, error, error) {
 	var reportErr error
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, nil, err
+		}
 		var name string
 		var params []rasvn.Item
 		if err := c.read("wl", &name, &params); err != nil {
@@ -324,7 +329,7 @@ func (p *editPeer) finish(ctx context.Context, driveErr error) error {
 	if driveErr != nil {
 		return c.failure(driveErr)
 	}
-	return c.reply("w()", "success")
+	return c.reply("w()", wireSuccess)
 }
 
 // wait returns the peer's status unless pending has already reported it, or an error that ends

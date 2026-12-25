@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -16,6 +17,8 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const minLogRevPropsParams = 9
+
 // Streaming commands terminate the item list even on a repository failure.
 func (c *connection) done(err error) error {
 	if e := c.writer.Encode(rasvn.Word("done")); e != nil {
@@ -24,7 +27,7 @@ func (c *connection) done(err error) error {
 	if err != nil {
 		return c.failure(err)
 	}
-	return c.reply("w()", "success")
+	return c.reply("w()", wireSuccess)
 }
 
 // libsvn_repos/rev_hunt.c and FSFS supply these diagnostics to serve.c.
@@ -149,7 +152,7 @@ func parseLog(params []rasvn.Item) (ra.LogOptions, error) {
 		o.RevProps = []string{props.Author, props.Date, props.Log}
 	case "all-revprops":
 	case "revprops":
-		if len(params) < 9 {
+		if len(params) < minLogRevPropsParams {
 			return o, svn.ErrRASvnMalformedData
 		}
 		o.RevProps, err = stringsFrom(revPropItems, false)
@@ -178,11 +181,11 @@ func extraLogPropItems(revProps svn.Props) []rasvn.Item {
 		return nil
 	}
 	items := make([]rasvn.Item, 0, len(revProps))
-	for name, value := range revProps {
+	for _, name := range slices.Sorted(maps.Keys(revProps)) {
 		if name == props.Author || name == props.Date || name == props.Log {
 			continue
 		}
-		items = append(items, rasvn.List(str(name), rasvn.String(value)))
+		items = append(items, rasvn.List(str(name), rasvn.String(revProps[name])))
 	}
 	return items
 }
@@ -198,11 +201,17 @@ func (c *connection) log(ctx context.Context, params []rasvn.Item) error {
 		return err
 	}
 	err = c.session.Log(ctx, o, func(entry *svn.LogEntry) error {
+		if entry == nil {
+			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		changes := make([]rasvn.Item, 0, len(entry.ChangedPaths))
 		for _, ch := range entry.ChangedPaths {
 			from := rasvn.List()
-			if ch.CopyfromPath != "" {
-				from = rasvn.List(str(ch.CopyfromPath), rasvn.Number(uint64(ch.CopyfromRev))) //nolint:gosec // A copy source has a valid revision.
+			if ch.CopyfromPath != "" && ch.CopyfromRev.IsValid() {
+				from = rasvn.List(str(ch.CopyfromPath), rasvn.Number(uint64(ch.CopyfromRev))) //nolint:gosec // Validated non-negative by CopyfromRev.IsValid().
 			}
 			flags := rasvn.List(str(ch.NodeKind.String()), boolean(ch.TextModified == svn.TristateTrue), boolean(ch.PropsModified == svn.TristateTrue))
 			changes = append(changes, rasvn.List(str(ch.Path), rasvn.Word(string(ch.Action)), from, flags))
@@ -257,12 +266,12 @@ func (c *connection) getLocations(ctx context.Context, params []rasvn.Item) erro
 	}
 	locations, err := c.session.GetLocations(ctx, name, peg, revs)
 	if err == nil {
-		for rev, path := range locations {
+		for _, rev := range slices.Sorted(maps.Keys(locations)) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				err = ctxErr
 				break
 			}
-			if e := c.writer.WriteTuple("rc", rev, path); e != nil {
+			if e := c.writer.WriteTuple("rc", rev, locations[rev]); e != nil {
 				return e
 			}
 		}
@@ -313,6 +322,9 @@ func (c *connection) getLocationSegments(ctx context.Context, params []rasvn.Ite
 		return err
 	}
 	err = c.session.GetLocationSegments(ctx, name, peg, start, max(end, 0), func(segment ra.LocationSegment) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if segment.Path == "" && full != "/" {
 			return c.writer.WriteTuple("rr()", segment.RangeStart, segment.RangeEnd)
 		}
@@ -357,9 +369,9 @@ func (w deltaChunks) Write(p []byte) (int, error) {
 }
 
 func (c *connection) fileRev(ctx context.Context, rev ra.FileRevision) error {
-	var diffs []rasvn.Item
-	for name, value := range rev.PropDiffs {
-		diffs = append(diffs, rasvn.List(str(name), optionalValue(value)))
+	diffs := make([]rasvn.Item, 0, len(rev.PropDiffs))
+	for _, name := range slices.Sorted(maps.Keys(rev.PropDiffs)) {
+		diffs = append(diffs, rasvn.List(str(name), optionalValue(rev.PropDiffs[name])))
 	}
 	if err := c.writer.WriteTuple("crllb", rev.Path, rev.Revision, propItems(rev.RevProps), diffs, rev.Merged); err != nil {
 		return err
@@ -416,5 +428,5 @@ func (c *connection) getDeletedRev(ctx context.Context, params []rasvn.Item) err
 		}
 		return c.failure(svn.NewError(svn.ErrEntryMissingRevision, fmt.Sprintf("svn protocol command 'get-deleted-rev': path '%s' was not deleted in r%d-%d; NOTE: newer clients handle this case and do not report it as an error", full, peg, end)))
 	}
-	return c.reply("w(r)", "success", rev)
+	return c.reply("w(r)", wireSuccess, rev)
 }

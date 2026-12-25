@@ -1,6 +1,8 @@
 package svnproto
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -46,5 +48,24 @@ func TestMalformedLog(t *testing.T) {
 		if _, err := parseLog(item.List); err == nil {
 			t.Errorf("accepted %q", params)
 		}
+	}
+}
+
+func TestExtraLogPropItemsDeterministicAndReadReportCanceled(t *testing.T) {
+	items := extraLogPropItems(svn.Props{
+		"svn:author": []byte("alice"),
+		"z-prop":     []byte("3"),
+		"a-prop":     []byte("1"),
+		"m-prop":     []byte("2"),
+	})
+	if len(items) != 3 || string(items[0].List[0].String) != "a-prop" || string(items[1].List[0].String) != "m-prop" || string(items[2].List[0].String) != "z-prop" {
+		t.Fatalf("extraLogPropItems not sorted: %#v", items)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	c := &connection{}
+	if _, _, err := c.readReport(canceled, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("readReport(canceled) = %v, want context.Canceled", err)
 	}
 }
