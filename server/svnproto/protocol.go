@@ -165,7 +165,7 @@ func (c *connection) handshake(ctx context.Context, s *Server) error {
 	if err = c.open(ctx, s, url, hooks); err != nil {
 		return err
 	}
-	if err = c.authRequest(server.ReadAccess, false); err != nil {
+	if err = c.authRequest(ctx, server.ReadAccess, false); err != nil {
 		return err
 	}
 	uuid, err := c.session.UUID(ctx)

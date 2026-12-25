@@ -142,7 +142,12 @@ type lockTargets struct {
 }
 
 func parseLockTargets(requests []rasvn.Item, unlock bool) (lockTargets, error) {
-	targets := lockTargets{names: make([]string, len(requests)), revisions: map[string]svn.Revnum{}, tokens: map[string]string{}}
+	targets := lockTargets{names: make([]string, len(requests))}
+	if unlock {
+		targets.tokens = make(map[string]string, len(requests))
+	} else {
+		targets.revisions = make(map[string]svn.Revnum, len(requests))
+	}
 	for i, item := range requests {
 		if item.Kind != rasvn.ListKind {
 			return lockTargets{}, svn.ErrRASvnMalformedData

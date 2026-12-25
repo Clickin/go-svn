@@ -3,6 +3,7 @@ package svnproto
 import (
 	"context"
 	"os"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/server"
@@ -10,25 +11,38 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	mechAnonymous = "ANONYMOUS"
+	mechExternal  = "EXTERNAL"
+	mechCRAMMD5   = "CRAM-MD5"
+
+	wireSuccess = "success"
+	wireFailure = "failure"
+	wireStep    = "step"
+)
+
+//nolint:gochecknoglobals // cached process hostname for CRAM-MD5 challenges
+var cachedHostname = sync.OnceValues(os.Hostname)
+
 type mechanisms struct{ anonymous, external, cram bool }
 
 func (m mechanisms) items() []rasvn.Item {
 	var items []rasvn.Item
 	if m.anonymous {
-		items = append(items, rasvn.Word("ANONYMOUS"))
+		items = append(items, rasvn.Word(mechAnonymous))
 	}
 	if m.external {
-		items = append(items, rasvn.Word("EXTERNAL"))
+		items = append(items, rasvn.Word(mechExternal))
 	}
 	if m.cram {
-		items = append(items, rasvn.Word("CRAM-MD5"))
+		items = append(items, rasvn.Word(mechCRAMMD5))
 	}
 	return items
 }
 
 // serve.c (1.15.0): send_mechs, internal_auth_request and auth. Advertise
 // once; a rejected attempt starts again at mechanism selection.
-func (c *connection) authRequest(required server.Access, needsUsername bool) error {
+func (c *connection) authRequest(ctx context.Context, required server.Access, needsUsername bool) error {
 	offered := mechanisms{
 		anonymous: !needsUsername && c.cfg.AnonAccess >= required,
 		external:  c.tunnelUser != "" && c.cfg.AuthAccess >= required,
@@ -37,10 +51,13 @@ func (c *connection) authRequest(required server.Access, needsUsername bool) err
 	if offered == (mechanisms{}) {
 		return c.reject(svn.NewError(svn.ErrRANotAuthorized, "No access allowed to this repository"))
 	}
-	if err := c.reply("w(lc)", "success", offered.items(), c.cfg.Realm); err != nil {
+	if err := c.reply("w(lc)", wireSuccess, offered.items(), c.cfg.Realm); err != nil {
 		return err
 	}
 	for attempts := 0; c.maxAuthAttempts <= 0 || attempts < c.maxAuthAttempts; attempts++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		user, accepted, err := c.authAttempt(offered)
 		if err != nil {
 			return err
@@ -53,7 +70,7 @@ func (c *connection) authRequest(required server.Access, needsUsername bool) err
 		c.allowed = permissions(c.cfg, c.repo, user)
 		c.session.SetUser(user)
 		c.session.SetAuthz(c.allowed)
-		return c.reply("w()", "success")
+		return c.reply("w()", wireSuccess)
 	}
 	return svn.ErrAuthnFailed
 }
@@ -69,9 +86,9 @@ func (c *connection) authAttempt(offered mechanisms) (string, bool, error) {
 		return "", false, err
 	}
 	if failure != "" {
-		return "", false, c.reply("w(c)", "failure", failure)
+		return "", false, c.reply("w(c)", wireFailure, failure)
 	}
-	if user == "" && mech == "CRAM-MD5" {
+	if user == "" && mech == mechCRAMMD5 {
 		return "", false, nil // Non-string response: no failure tuple (cram.c).
 	}
 	return user, true, nil
@@ -81,14 +98,14 @@ func (c *connection) authAttempt(offered mechanisms) (string, bool, error) {
 // failure to report. Only transport errors are returned as errors.
 func (c *connection) authenticate(offered mechanisms, mech, token string) (string, string, error) {
 	switch {
-	case offered.external && mech == "EXTERNAL":
+	case offered.external && mech == mechExternal:
 		if token != "" && token != c.tunnelUser {
 			return "", "Requested username does not match", nil
 		}
 		return c.tunnelUser, "", nil
-	case offered.anonymous && mech == "ANONYMOUS":
+	case offered.anonymous && mech == mechAnonymous:
 		return "", "", nil
-	case offered.cram && mech == "CRAM-MD5":
+	case offered.cram && mech == mechCRAMMD5:
 		return c.cram()
 	default:
 		return "", "Must authenticate with listed mechanism", nil
@@ -99,7 +116,7 @@ func (c *connection) authenticate(offered mechanisms, mech, token string) (strin
 // string, not a tuple. Only transport errors end the authentication loop.
 func (c *connection) cram() (string, string, error) {
 	const internal = "Internal server error in authentication"
-	host, err := os.Hostname()
+	host, err := cachedHostname()
 	if err != nil {
 		return "", internal, nil //nolint:nilerr // The client sees only the fixed failure text.
 	}
@@ -107,7 +124,7 @@ func (c *connection) cram() (string, string, error) {
 	if err != nil {
 		return "", internal, nil //nolint:nilerr // The client sees only the fixed failure text.
 	}
-	if err = c.reply("w(c)", "step", challenge); err != nil {
+	if err = c.reply("w(c)", wireStep, challenge); err != nil {
 		return "", "", err
 	}
 	item, err := c.reader.DecodeLimited(maxControlItems, maxControlBytes)
@@ -120,7 +137,7 @@ func (c *connection) cram() (string, string, error) {
 
 // serve.c: trivial_auth_request.
 func (c *connection) trivialAuthRequest() error {
-	return c.reply("w(()c)", "success", "")
+	return c.reply("w(()c)", wireSuccess, "")
 }
 
 // serve.c: must_have_access. Handlers call this instead of trivialAuthRequest
@@ -142,7 +159,7 @@ func (c *connection) mustHaveAccess(ctx context.Context, path string, write, nee
 	if c.user != "" || c.cfg.AuthAccess < required || (c.tunnelUser == "" && c.cfg.Users == nil) {
 		return svn.ErrRANotAuthorized
 	}
-	if err = c.authRequest(required, true); err != nil {
+	if err = c.authRequest(ctx, required, true); err != nil {
 		return err
 	}
 	ok, err = c.allowed(ctx, path, write, false)

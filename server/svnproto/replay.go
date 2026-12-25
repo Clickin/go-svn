@@ -32,15 +32,21 @@ func (c *connection) replay(ctx context.Context, params []rasvn.Item, revs bool)
 	if err = c.trivialAuthRequest(); err != nil {
 		return err
 	}
-	for rev := start; rev <= end; rev++ {
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		if ok, err := c.replayRevision(ctx, rev, low, send, revs); err != nil || !ok {
-			return err
+	// Match svnserve/serve.c:replay_range: an empty range (start > end) succeeds with 0 replays.
+	if start <= end {
+		for rev := start; ; rev++ {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			if ok, err := c.replayRevision(ctx, rev, low, send, revs); err != nil || !ok {
+				return err
+			}
+			if rev == end {
+				break
+			}
 		}
 	}
-	return c.reply("w()", "success")
+	return c.reply("w()", wireSuccess)
 }
 
 // replayRevision reports false after telling the client about a repository failure, which ends
