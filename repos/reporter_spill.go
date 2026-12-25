@@ -20,6 +20,7 @@ const (
 	// maxReportSpillBytes caps total report stream bytes (memory + spill file)
 	// so a misbehaving client cannot exhaust server temporary storage.
 	maxReportSpillBytes int64 = 256 << 20
+	reportSpillPattern        = "svn-report-*"
 )
 
 //nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled bufio.Reader references
@@ -62,7 +63,7 @@ func (s *reportStream) Write(p []byte) (int, error) {
 			s.written += int64(n)
 			return n, nil
 		}
-		f, err := os.CreateTemp("", "svn-report-*")
+		f, err := os.CreateTemp("", reportSpillPattern)
 		if err != nil {
 			return 0, fmt.Errorf("create report spill file: %w", err)
 		}
@@ -92,7 +93,12 @@ func (s *reportStream) close() error {
 	if f == nil {
 		return nil
 	}
-	return errors.Join(f.Close(), os.Remove(f.Name()))
+	closeErr := f.Close()
+	removeErr := os.Remove(f.Name())
+	if errors.Is(removeErr, os.ErrNotExist) {
+		removeErr = nil
+	}
+	return errors.Join(closeErr, removeErr)
 }
 
 // reporter.c: write_path_info. This private stream uses binary varints

@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -88,5 +90,100 @@ func TestSendReportWindows(t *testing.T) {
 	cancel()
 	if err := sendReportWindows(canceled, delta.Windows(), handler); err != context.Canceled { //nolint:errorlint // Check cancellation identity and precedence over EOF.
 		t.Fatalf("canceled stream: %v", err)
+	}
+}
+
+type nilChecksumRoot struct {
+	fs.Root
+	md5  *svn.Checksum
+	sha1 *svn.Checksum
+}
+
+func (r nilChecksumRoot) FileChecksum(_ context.Context, _ string, kind svn.ChecksumKind) (*svn.Checksum, error) {
+	if kind == svn.ChecksumMD5 {
+		return r.md5, nil
+	}
+	return r.sha1, nil
+}
+
+type nilOpenRootReportEditor struct{}
+
+func (nilOpenRootReportEditor) SetTargetRevision(context.Context, svn.Revnum) error { return nil }
+func (nilOpenRootReportEditor) OpenRoot(context.Context, svn.Revnum) (delta.DirEditor, error) {
+	return nil, nil
+}
+func (nilOpenRootReportEditor) CloseEdit(context.Context) error { return nil }
+func (nilOpenRootReportEditor) AbortEdit(context.Context) error { return nil }
+
+func TestReportGuardsRevInfoCapAndSpillClose(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Zero-value &Repository{} (nil fs) is rejected cleanly by BeginReport.
+	if _, err := (&Repository{}).BeginReport(ctx, 0, "/", "", "", delta.Noop(), false, svn.DepthInfinity, false, false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("zero-repo BeginReport = %v, want ErrIncorrectParams", err)
+	}
+
+	// Nil *Report and nil ctx in SetPath/DeletePath never panic.
+	var nilReport *Report
+	var nilCtx context.Context
+	if err := nilReport.SetPath(nilCtx, "", 0, svn.DepthInfinity, false, ""); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Report.SetPath = %v, want ErrIncorrectParams", err)
+	}
+
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	// Report editor returning (nil, nil) from OpenRoot fails cleanly, not panicking.
+	rep, err := repo.BeginReport(ctx, 0, "/", "", "", nilOpenRootReportEditor{}, false, svn.DepthInfinity, false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = rep.SetPath(nilCtx, "", 0, svn.DepthInfinity, false, ""); err != nil {
+		t.Fatalf("SetPath(nil ctx) = %v", err)
+	}
+	if err = rep.FinishReport(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("FinishReport nil OpenRoot = %v, want ErrIncorrectParams", err)
+	}
+
+	// fileDeltaBase handles nil MD5 / nil SHA-1 checksums without panicking.
+	md5Val := svn.Sum(svn.ChecksumMD5, []byte("x"))
+	b := &Report{root: nilChecksumRoot{md5: &md5Val, sha1: nil}}
+	if _, unchanged, baseErr := b.fileDeltaBase(ctx, nilChecksumRoot{md5: nil}, "/a", "/a", &md5Val); baseErr != nil || unchanged {
+		t.Fatalf("nil base MD5 = (unchanged=%v, err=%v), want (false, nil)", unchanged, baseErr)
+	}
+	if _, unchanged, baseErr := b.fileDeltaBase(ctx, nilChecksumRoot{md5: &md5Val, sha1: nil}, "/a", "/a", &md5Val); baseErr != nil || unchanged {
+		t.Fatalf("nil SHA-1 = (unchanged=%v, err=%v), want (false, nil)", unchanged, baseErr)
+	}
+
+	// revisionInfo caches rev bytes and caps b.infos at maxReportRevInfoCache.
+	capReport := &Report{repo: repo, infos: make(map[svn.Revnum]reportRevInfo, maxReportRevInfoCache)}
+	for i := range maxReportRevInfoCache {
+		capReport.infos[svn.Revnum(i+1)] = reportRevInfo{rev: []byte("x")}
+	}
+	info, err := capReport.revisionInfo(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(info.rev) != "0" || len(capReport.infos) != 1 {
+		t.Fatalf("revisionInfo(0) = %q, cache len = %d, want \"0\" and 1", info.rev, len(capReport.infos))
+	}
+
+	// reportStream.close ignores os.ErrNotExist if the temp file was already removed.
+	f, err := os.CreateTemp(t.TempDir(), reportSpillPattern)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := f.Name()
+	if err = os.Remove(name); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	s := &reportStream{file: f}
+	if err = s.close(); err != nil {
+		t.Fatalf("reportStream.close on already-removed file = %v, want nil", err)
 	}
 }

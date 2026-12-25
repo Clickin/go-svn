@@ -21,18 +21,33 @@ const (
 	// DJBX33A hash multiplier (33) in apr_hash.c / libsvn_subr/hash.c.
 	aprHashInitialMax = 15
 	aprHashMultiplier = 33
+
+	entryPropCommittedRev  = "svn:entry:committed-rev"
+	entryPropCommittedDate = "svn:entry:committed-date"
+	entryPropLastAuthor    = "svn:entry:last-author"
+	entryPropUUID          = "svn:entry:uuid"
+	entryPropLock          = "svn:entry:lock-token"
 )
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): get_revision_info
-func (b *Report) revisionInfo(ctx context.Context, rev svn.Revnum) (svn.Props, error) {
+func (b *Report) revisionInfo(ctx context.Context, rev svn.Revnum) (reportRevInfo, error) {
 	if info, ok := b.infos[rev]; ok {
 		return info, nil
 	}
 	props, err := b.repo.fs.RevisionProps(ctx, rev)
 	if err != nil {
-		return nil, err
+		return reportRevInfo{}, err
 	}
-	info := svn.Props{svnprops.Date: props[svnprops.Date], svnprops.Author: props[svnprops.Author]}
+	info := reportRevInfo{
+		rev:    strconv.AppendInt(nil, int64(rev), 10),
+		date:   props[svnprops.Date],
+		author: props[svnprops.Author],
+	}
+	if b.infos == nil {
+		b.infos = make(map[svn.Revnum]reportRevInfo)
+	} else if len(b.infos) >= maxReportRevInfoCache {
+		clear(b.infos)
+	}
 	b.infos[rev] = info
 	return info, nil
 }
@@ -95,24 +110,24 @@ func (b *Report) revisionProps(ctx context.Context, from, to string, change func
 	if !rev.IsValid() {
 		return nil
 	}
-	if err = change(ctx, "svn:entry:committed-rev", strconv.AppendInt(nil, int64(rev), 10)); err != nil {
-		return err
-	}
 	info, err := b.revisionInfo(ctx, rev)
 	if err != nil {
 		return err
 	}
-	if date := info[svnprops.Date]; date != nil || from != "" {
-		if err = change(ctx, "svn:entry:committed-date", date); err != nil {
+	if err = change(ctx, entryPropCommittedRev, info.rev); err != nil {
+		return err
+	}
+	if info.date != nil || from != "" {
+		if err = change(ctx, entryPropCommittedDate, info.date); err != nil {
 			return err
 		}
 	}
-	if author := info[svnprops.Author]; author != nil || from != "" {
-		if err = change(ctx, "svn:entry:last-author", author); err != nil {
+	if info.author != nil || from != "" {
+		if err = change(ctx, entryPropLastAuthor, info.author); err != nil {
 			return err
 		}
 	}
-	return change(ctx, "svn:entry:uuid", b.uuid)
+	return change(ctx, entryPropUUID, b.uuid)
 }
 
 func (b *Report) checkLockToken(ctx context.Context, to, token string, change func(context.Context, string, []byte) error) error {
@@ -121,7 +136,7 @@ func (b *Report) checkLockToken(ctx context.Context, to, token string, change fu
 		return err
 	}
 	if lock == nil || lock.Token != token {
-		return change(ctx, "svn:entry:lock-token", nil)
+		return change(ctx, entryPropLock, nil)
 	}
 	return nil
 }
@@ -197,7 +212,7 @@ func (b *Report) fileDeltaBase(ctx context.Context, src fs.Root, from, to string
 	if err != nil {
 		return nil, false, err
 	}
-	if !base.Equal(*sum) {
+	if base == nil || sum == nil || !base.Equal(*sum) {
 		return base, false, nil
 	}
 	// FSFS file_text_rep_equal also checks SHA1 on an MD5 match.
@@ -209,7 +224,7 @@ func (b *Report) fileDeltaBase(ctx context.Context, src fs.Root, from, to string
 	if err != nil {
 		return nil, false, err
 	}
-	return base, a.Equal(*z), nil
+	return base, a != nil && z != nil && a.Equal(*z), nil
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): delta_files

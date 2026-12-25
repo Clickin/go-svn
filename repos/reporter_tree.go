@@ -213,6 +213,9 @@ func (b *Report) updateDirectory(ctx context.Context, dir delta.DirEditor, e *re
 	if err != nil {
 		return err
 	}
+	if child == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "report editor returned nil directory")
+	}
 	if err = b.deltaDirs(ctx, child, e.src, e.from, e.to, e.name, empty, e.wc, e.requested, treeDepth+1); err != nil {
 		return err
 	}
@@ -229,6 +232,9 @@ func (b *Report) updateFile(ctx context.Context, dir delta.DirEditor, e *reportE
 	}
 	if err != nil {
 		return err
+	}
+	if file == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "report editor returned nil file")
 	}
 	return b.deltaFiles(ctx, file, e.src, e.from, e.to, token)
 }

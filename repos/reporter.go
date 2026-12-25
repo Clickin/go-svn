@@ -22,6 +22,20 @@ type pathInfo struct {
 	token      string
 }
 
+const (
+	// reportSourceRootCacheSize matches reporter.c's 4-slot source-root LRU.
+	reportSourceRootCacheSize = 4
+	// maxReportRevInfoCache bounds the per-report revision-metadata cache so
+	// checkouts touching tens of thousands of historical revisions stay bounded.
+	maxReportRevInfoCache = 4096
+)
+
+type reportRevInfo struct {
+	rev    []byte
+	date   []byte
+	author []byte
+}
+
 // Report collects an ordered working-copy description, then drives an editor.
 // Call FinishReport or AbortReport to release any temporary storage.
 //
@@ -38,8 +52,8 @@ type Report struct {
 	paths                             reportStream
 	done                              bool
 	root                              fs.Root
-	sources                           [4]fs.Root
-	infos                             map[svn.Revnum]svn.Props
+	sources                           [reportSourceRootCacheSize]fs.Root
+	infos                             map[svn.Revnum]reportRevInfo
 }
 
 // BeginReport expects a single-component (or empty) target and repository paths, not URLs.
@@ -50,7 +64,7 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	editor delta.Editor, textDeltas bool, depth svn.Depth, ignoreAncestry, sendCopyfrom bool,
 	authzRead func(ctx context.Context, path string) (bool, error),
 ) (*Report, error) {
-	if r == nil || editor == nil {
+	if r == nil || r.fs == nil || editor == nil {
 		return nil, svn.ErrIncorrectParams
 	}
 	if depth == svn.DepthExclude || depth < svn.DepthUnknown || depth > svn.DepthInfinity {
@@ -76,7 +90,7 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	return &Report{
 		repo: r, base: base, target: target, dest: dest, uuid: []byte(uuid), revision: revision,
 		editor: editor, text: textDeltas, depth: depth, ignore: ignoreAncestry, copyfrom: sendCopyfrom,
-		switching: switchPath != "", authz: authzRead, infos: make(map[svn.Revnum]svn.Props),
+		switching: switchPath != "", authz: authzRead, infos: make(map[svn.Revnum]reportRevInfo),
 	}, nil
 }
 
@@ -115,11 +129,13 @@ func (b *Report) DeletePath(ctx context.Context, name string) error {
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): write_path_info
 func (b *Report) writePathInfo(ctx context.Context, p pathInfo) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	if b == nil || b.done {
 		return svn.ErrIncorrectParams
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if p.depth < svn.DepthExclude || p.depth > svn.DepthInfinity {
 		return svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("unsupported report depth %s", p.depth))
@@ -291,6 +307,9 @@ func (b *Report) drive(ctx context.Context, rev svn.Revnum, info *pathInfo) erro
 	dir, err := b.editor.OpenRoot(ctx, rev)
 	if err != nil {
 		return err
+	}
+	if dir == nil {
+		return svn.NewError(svn.ErrIncorrectParams, "report editor returned nil root directory")
 	}
 	if b.target == "" {
 		err = b.deltaDirs(ctx, dir, src, from, b.dest, "", info.empty, info.depth, b.depth, 0)
