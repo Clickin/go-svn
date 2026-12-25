@@ -121,6 +121,9 @@ func reportRunError(stderr io.Writer, err error) {
 		if !chain || !ok {
 			return
 		}
+		if _, ok := svn.ErrorCode(e.Child); !ok && e.Message != "" && !printsCause(e.Code) {
+			return // The message already tells the cause.
+		}
 		err = e.Child
 	}
 }
