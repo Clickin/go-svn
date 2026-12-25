@@ -200,6 +200,14 @@ func TestResponseErrorStatus(t *testing.T) {
 			t.Errorf("status %d: E%06d %q, want E%06d %q", test.status, code, err, test.code, test.message)
 		}
 	}
+	// Synthetic responses without Request/Body must never panic.
+	bare := &http.Response{StatusCode: http.StatusNotFound, Status: "404 Not Found"}
+	if err := responseError(bare); !errors.Is(err, svn.ErrFSNotFound) {
+		t.Errorf("bare responseError = %v, want ErrFSNotFound", err)
+	}
+	if err := lockStatusError(bare, ""); !errors.Is(err, svn.ErrFSNotFound) {
+		t.Errorf("bare lockStatusError = %v, want ErrFSNotFound", err)
+	}
 }
 
 var _ ra.LockCallback

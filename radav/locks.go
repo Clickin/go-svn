@@ -163,10 +163,16 @@ func (session *Session) unlockPath(ctx context.Context, name, token string, brea
 	return nil
 }
 
+// svnErrorCategorySize matches SVN_ERR_CATEGORY_SIZE in svn_error_codes.h.
+const svnErrorCategorySize = 5000
+
 // lockStatusError follows run_locks in libsvn_ra_serf/lock.c.
 func lockStatusError(response *http.Response, name string) error {
+	if response == nil {
+		return statusError(nil)
+	}
 	server := serverError(response)
-	if name == "" { // The session is at the locked file itself.
+	if name == "" && response.Request != nil && response.Request.URL != nil { // The session is at the locked file itself.
 		name = path.Base(response.Request.URL.Path)
 	}
 	status := fmt.Sprintf("(%d %s)", response.StatusCode, statusReason(response))
@@ -179,7 +185,7 @@ func lockStatusError(response *http.Response, name string) error {
 	case http.StatusMethodNotAllowed:
 		err = &svn.Error{Code: svn.ErrFSOutOfDate, Message: fmt.Sprintf("Path '%s' doesn't exist in HEAD revision %s", name, status)}
 	case http.StatusLocked:
-		if server != nil && server.Code/1000 == svn.ErrFSGeneral/1000 {
+		if server != nil && server.Code/svnErrorCategorySize == svn.ErrFSGeneral/svnErrorCategorySize {
 			return server
 		}
 		err = &svn.Error{Code: svn.ErrFSPathAlreadyLocked, Message: fmt.Sprintf("Path '%s' already locked %s", name, status)}

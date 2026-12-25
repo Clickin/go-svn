@@ -459,8 +459,8 @@ func (database *Database) recordCommitEdit(ctx context.Context, node *commitNode
 }
 
 func commitError(info *Info, err error) error {
-	if err == nil {
-		return nil
+	if err == nil || info == nil {
+		return err
 	}
 	kind := "File"
 	if info.Kind == svn.NodeDir {

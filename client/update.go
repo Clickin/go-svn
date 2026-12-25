@@ -80,14 +80,11 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 
 // Update brings a working copy path to revision and updates its externals.
 func (client *Client) Update(ctx context.Context, targetPath string, revision svn.Revnum, options wc.UpdateOptions) (svn.Revnum, error) {
-	return client.UpdateAt(ctx, targetPath, revisionOrHead(revision), options)
-}
-
-func revisionOrHead(revision svn.Revnum) svn.Revision {
+	operative := svn.Revision{Kind: svn.RevisionHead}
 	if revision.IsValid() {
-		return numericRevision(revision)
+		operative = numericRevision(revision)
 	}
-	return svn.Revision{Kind: svn.RevisionHead}
+	return client.UpdateAt(ctx, targetPath, operative, options)
 }
 
 // UpdateAt is Update to any kind of revision. BASE, COMMITTED and PREV are those of targetPath.

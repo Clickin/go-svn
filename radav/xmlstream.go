@@ -24,6 +24,9 @@ func responseError(response *http.Response) error {
 
 // serverError returns the error in a DAV error body, or nil. Other bodies, such as HTML pages, are ignored like in ra_serf.
 func serverError(response *http.Response) *svn.Error {
+	if response == nil || response.Body == nil {
+		return nil
+	}
 	data, _ := io.ReadAll(io.LimitReader(response.Body, maxErrorResponseBytes))
 	var parsed davxml.Error
 	valid := xml.Unmarshal(data, &parsed) == nil
@@ -40,7 +43,16 @@ func serverError(response *http.Response) *svn.Error {
 
 // statusError follows svn_ra_serf__unexpected_status in libsvn_ra_serf/util.c.
 func statusError(response *http.Response) *svn.Error {
-	method, target := response.Request.Method, svnpath.URIEncode(response.Request.URL.Path)
+	if response == nil {
+		return &svn.Error{Code: svn.ErrRADAVRequestFailed, Message: "DAV request failed"}
+	}
+	method, target := "", ""
+	if response.Request != nil {
+		method = response.Request.Method
+		if response.Request.URL != nil {
+			target = svnpath.URIEncode(response.Request.URL.Path)
+		}
+	}
 	reason := statusReason(response)
 	code, message := svn.ErrRADAVRequestFailed, ""
 	switch response.StatusCode {
