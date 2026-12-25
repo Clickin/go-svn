@@ -1080,8 +1080,9 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 		return nil
 	}
 	fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: targetPath})
+	rootPath := filepath.Join(database.wcRoot, filepath.FromSlash(relpath))
 	for _, p := range deleted {
-		if p != filepath.Join(database.wcRoot, filepath.FromSlash(relpath)) {
+		if p != rootPath {
 			fn(notify.Notify{Action: notify.ActionCommitDeleted, Path: p})
 		}
 	}
@@ -1101,7 +1102,7 @@ func removeWorkingPath(name string, keepLocal bool) error {
 func (database *Database) checkDeleteSafe(ctx context.Context, targetPath string) error {
 	return database.Status(ctx, targetPath, StatusOptions{Depth: svn.DepthInfinity, NoIgnore: true}, func(status *Status) error {
 		// delete.c: a tree conflict alone is no local modification.
-		onlyTree := status.TreeConflicted && !status.Conflict.Text && !status.Conflict.Property
+		onlyTree := status.TreeConflicted && status.Conflict != nil && !status.Conflict.Text && !status.Conflict.Property
 		unsafe := status.TextStatus == StatusModified || status.PropertyStatus == StatusModified || status.Conflicted && !onlyTree ||
 			(status.NodeStatus == StatusAdded || status.NodeStatus == StatusReplaced) && !status.Copied && status.Kind != svn.NodeDir ||
 			status.NodeStatus == StatusObstructed || status.NodeStatus == StatusUnversioned || status.NodeStatus == StatusExternal || status.NodeStatus == StatusIgnored

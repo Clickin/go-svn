@@ -72,8 +72,14 @@ func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []stri
 		return err
 	}
 	for _, t := range targets {
-		if target, _, err := SplitPegTarget(t); err == nil && targetIsURL(target) && slices.Contains(strings.Split(target, "/"), "..") {
-			return svn.NewError(svn.ErrBadURL, fmt.Sprintf("URL '%s' contains a '..' element", target))
+		target, _, splitErr := SplitPegTarget(t)
+		if splitErr != nil || !targetIsURL(target) {
+			continue
+		}
+		for seg := range strings.SplitSeq(target, "/") {
+			if seg == ".." {
+				return svn.NewError(svn.ErrBadURL, fmt.Sprintf("URL '%s' contains a '..' element", target))
+			}
 		}
 	}
 	isRelative := func(target string) bool { return strings.HasPrefix(target, "^/") }

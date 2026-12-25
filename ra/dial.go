@@ -10,18 +10,25 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	// APR_OS_START_SYSERR and APR_OS_START_EAIERR from apr_errno.h.
+	aprOSStartSysErr = 720000
+	aprOSStartEAIErr = 670000
+	eaiNonameLinux   = 2
+	eaiNonameBSD     = 8
+	wsaHostNotFound  = 11001
+)
+
 // DialError gives a failed connection the code that APR reports for it, with message, or with unknownHost when the name
 // does not resolve. Other errors yield nil.
 func DialError(err error, message, unknownHost string) error {
-	// APR_OS_START_SYSERR and APR_OS_START_EAIERR.
-	const windowsBase, resolverBase = 720000, 670000
 	if dns, ok := errors.AsType[*net.DNSError](err); ok && dns.IsNotFound {
-		code := resolverBase + 2 // EAI_NONAME of glibc
+		code := aprOSStartEAIErr + eaiNonameLinux
 		switch runtime.GOOS {
 		case "windows":
-			code = windowsBase + 11001 // WSAHOST_NOT_FOUND
+			code = aprOSStartSysErr + wsaHostNotFound
 		case "darwin", "freebsd", "netbsd", "openbsd":
-			code = resolverBase + 8
+			code = aprOSStartEAIErr + eaiNonameBSD
 		}
 		return svn.Wrap(svn.Code(code), unknownHost, err)
 	}
@@ -31,7 +38,11 @@ func DialError(err error, message, unknownHost string) error {
 	}
 	code, text := int(errno), errno.Error()
 	if runtime.GOOS == "windows" {
-		code += windowsBase
+		code += aprOSStartSysErr
 	}
-	return svn.Wrap(svn.Code(code), message+": "+strings.ToUpper(text[:1])+text[1:], err) //nolint:gosec // system error numbers are small
+	if text != "" {
+		text = strings.ToUpper(text[:1]) + text[1:]
+		message = message + ": " + text
+	}
+	return svn.Wrap(svn.Code(code), message, err) //nolint:gosec // system error numbers are small
 }

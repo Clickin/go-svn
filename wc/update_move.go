@@ -69,9 +69,15 @@ func (db *Database) breakHiddenMoves(ctx context.Context, targetPath string) err
 		return err
 	}
 	for _, name := range children {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		child, err := db.Info(ctx, filepath.Join(db.wcRoot, filepath.FromSlash(name)))
 		if err != nil {
 			return err
+		}
+		if child.MovedTo == "" {
+			continue
 		}
 		dst, err := db.localRelpath(child.MovedTo)
 		if err != nil {

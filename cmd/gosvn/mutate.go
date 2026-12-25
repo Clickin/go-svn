@@ -798,6 +798,9 @@ func (cmd *command) resolveTarget(ctx context.Context, target string, choice wc.
 	failed := false
 	seen := map[string]bool{}
 	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		descriptions, err := cmd.client.DescribeConflicts(ctx, target, depth)
 		if err != nil {
 			return false, err

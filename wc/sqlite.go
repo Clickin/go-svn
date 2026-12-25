@@ -297,15 +297,21 @@ func (database *Database) prepare(ctx context.Context, query statement) (*sql.St
 	return prepared, nil
 }
 
+const (
+	// fineTimestampTick exceeds the ~15.6 ms Windows system timer granularity.
+	fineTimestampTick   = 20 * time.Millisecond
+	coarseTimestampTick = time.Second
+)
+
 // timestampWait is svn_io_sleep_for_timestamps: status takes a file with the recorded size and time as unchanged,
 // so an edit must not get the time of the newest recorded file again.
 func timestampWait(newest, now time.Time) time.Duration {
-	tick := 20 * time.Millisecond // File times follow the timer of the system, up to 15.6 ms on Windows.
-	if newest.Nanosecond() == 0 { // The filesystem may store only seconds.
-		tick = time.Second
-	}
-	if newest.After(now) {
+	if newest.IsZero() || newest.After(now) {
 		return 0
+	}
+	tick := fineTimestampTick
+	if newest.Nanosecond() == 0 { // The filesystem may store only seconds.
+		tick = coarseTimestampTick
 	}
 	return newest.Add(tick).Sub(now)
 }
@@ -325,12 +331,19 @@ func (database *Database) Close() error {
 	database.hydrateMu.Unlock()
 
 	database.mu.Lock()
-	defer database.mu.Unlock()
-	time.Sleep(timestampWait(database.newestFile, time.Now()))
+	newest := database.newestFile
 	var result error
 	for query, prepared := range database.statements {
 		result = errors.Join(result, prepared.Close())
 		delete(database.statements, query)
 	}
-	return errors.Join(hydrateErr, result, database.sql.Close())
+	closeErr := database.sql.Close()
+	database.mu.Unlock()
+
+	// Sleep after releasing locks and OS handles so concurrent teardown or
+	// Windows file deletion is never stalled behind the timestamp wait.
+	if wait := timestampWait(newest, time.Now()); wait > 0 {
+		time.Sleep(wait)
+	}
+	return errors.Join(hydrateErr, result, closeErr)
 }

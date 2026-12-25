@@ -108,6 +108,19 @@ func (database *Database) CommitTargetsWith(ctx context.Context, connect func(co
 	if len(targets) == 0 {
 		return nil, svn.ErrIncorrectParams
 	}
+	if connect == nil {
+		return nil, svn.NewError(svn.ErrIncorrectParams, "nil RA session connector")
+	}
+	safeConnect := func(ctx context.Context) (ra.Session, error) {
+		session, err := connect(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if session == nil {
+			return nil, svn.NewError(svn.ErrIncorrectParams, "nil RA session")
+		}
+		return session, nil
+	}
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity
 	}
@@ -117,9 +130,9 @@ func (database *Database) CommitTargetsWith(ctx context.Context, connect func(co
 	}
 	if len(targets) == 1 {
 		group := &commitGroup{db: database, paths: targets}
-		return database.commitGroups(ctx, connect, baseInfo, targets[0], []*commitGroup{group}, options)
+		return database.commitGroups(ctx, safeConnect, baseInfo, targets[0], []*commitGroup{group}, options)
 	}
-	return database.commitMultiple(ctx, connect, baseInfo, targets, options)
+	return database.commitMultiple(ctx, safeConnect, baseInfo, targets, options)
 }
 
 func (database *Database) commitMultiple(ctx context.Context, connect func(context.Context) (ra.Session, error), base *Info, targets []string, options CommitOptions) (_ *ra.CommitInfo, resultErr error) {
