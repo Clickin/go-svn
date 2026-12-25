@@ -42,3 +42,29 @@ func TestLockManyCallbackError(t *testing.T) {
 		t.Fatalf("expected callback and post-lock errors, got %v", err)
 	}
 }
+
+func TestLockManyRejectsInvalidBaseOnEmptyTargets(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "repo"), CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	if err = repo.LockMany(ctx, "../escape", nil, "alice", "", false, nil); !errors.Is(err, svn.ErrFSPathSyntax) {
+		t.Fatalf("LockMany invalid base = %v, want ErrFSPathSyntax", err)
+	}
+	if err = repo.UnlockMany(ctx, "../escape", nil, true, nil); !errors.Is(err, svn.ErrFSPathSyntax) {
+		t.Fatalf("UnlockMany invalid base = %v, want ErrFSPathSyntax", err)
+	}
+
+	// r0 mergeinfoChanges must return empty without resolving HEAD as r-1.
+	root0, _, err := repo.Root(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.mergeinfoChanges(ctx, root0, nil, []string{"/"})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("r0 mergeinfoChanges = (%v, %v), want empty nil", got, err)
+	}
+}

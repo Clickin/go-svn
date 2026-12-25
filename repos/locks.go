@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -18,11 +19,12 @@ import (
 const (
 	minPrintableASCII byte = 0x20
 	asciiDEL          byte = 0x7f
+	opaqueLockScheme       = "opaquelocktoken:"
 )
 
 // libsvn_fs/fs-loader.c: svn_fs_lock_many. Printable ASCII is XML-safe.
 func validateLockToken(token string) error {
-	if !strings.HasPrefix(token, "opaquelocktoken:") {
+	if !strings.HasPrefix(token, opaqueLockScheme) {
 		return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("lock token URI '%s' has bad scheme; expected 'opaquelocktoken'", token))
 	}
 	for i := 0; i < len(token); i++ {
@@ -55,9 +57,12 @@ func (repository *Repository) Unlock(ctx context.Context, nodePath, token string
 // LockMany locks files relative to base. WithUser overrides owner. The callback
 // receives per-path results before the single post-lock hook runs.
 func (repository *Repository) LockMany(ctx context.Context, base string, revisions map[string]svn.Revnum, owner, comment string, steal bool, callback ra.LockCallback) error {
+	if invalidEditPath(base) {
+		return svn.ErrFSPathSyntax
+	}
 	targets := make([]lockTarget, 0, len(revisions))
 	for _, name := range slices.Sorted(maps.Keys(revisions)) {
-		if invalidEditPath(base) || invalidEditPath(name) {
+		if invalidEditPath(name) {
 			return svn.ErrFSPathSyntax
 		}
 		targets = append(targets, lockTarget{name, path.Join("/", base, name), fsaccess.NewLockToken(), revisions[name]})
@@ -68,9 +73,12 @@ func (repository *Repository) LockMany(ctx context.Context, base string, revisio
 // UnlockMany unlocks paths relative to base, reporting post-unlock failure
 // separately from the per-path callback results.
 func (repository *Repository) UnlockMany(ctx context.Context, base string, tokens map[string]string, breakLock bool, callback ra.LockCallback) error {
+	if invalidEditPath(base) {
+		return svn.ErrFSPathSyntax
+	}
 	targets := make([]lockTarget, 0, len(tokens))
 	for _, name := range slices.Sorted(maps.Keys(tokens)) {
-		if invalidEditPath(base) || invalidEditPath(name) {
+		if invalidEditPath(name) {
 			return svn.ErrFSPathSyntax
 		}
 		targets = append(targets, lockTarget{name: name, path: path.Join("/", base, name), token: tokens[name]})
@@ -80,7 +88,7 @@ func (repository *Repository) UnlockMany(ctx context.Context, base string, token
 
 // Ported from libsvn_repos/fs-wrap.c: svn_repos_fs_{lock,unlock}_many.
 func (repository *Repository) changeLocks(ctx context.Context, targets []lockTarget, user, comment string, expiration time.Time, unlock, force, checkRevision bool, callback ra.LockCallback) error {
-	if repository == nil {
+	if repository == nil || repository.fs == nil {
 		return svn.ErrIncorrectParams
 	}
 	if repository.user != nil {
@@ -166,23 +174,17 @@ func (batch *lockBatch) prepare(ctx context.Context, targets []lockTarget, flag 
 
 func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiration time.Time, force, checkRevision bool) string {
 	var paths strings.Builder
+	var headRoot fs.Root
+	var headErr error
+	if !batch.unlock && checkRevision && len(ready) > 0 {
+		headRoot, _, headErr = batch.repo.Root(ctx, svn.InvalidRevnum)
+	}
 	for _, target := range ready {
 		if err := ctx.Err(); err != nil {
 			batch.report(target.name, nil, err)
 			continue
 		}
-		var lock *svn.Lock
-		var err error
-		if batch.unlock {
-			err = batch.repo.fs.Unlock(ctx, target.path, target.token, force)
-		} else {
-			if checkRevision {
-				err = batch.repo.checkLockTarget(ctx, target)
-			}
-			if err == nil {
-				lock, err = batch.repo.fs.Lock(ctx, target.path, target.token, batch.user, batch.comment, expiration, force)
-			}
-		}
+		lock, err := batch.applyTarget(ctx, headRoot, headErr, target, expiration, force, checkRevision)
 		if err == nil {
 			paths.WriteString(target.path)
 			paths.WriteByte('\n')
@@ -190,6 +192,21 @@ func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiratio
 		batch.report(target.name, lock, err)
 	}
 	return paths.String()
+}
+
+func (batch *lockBatch) applyTarget(ctx context.Context, headRoot fs.Root, headErr error, target lockTarget, expiration time.Time, force, checkRevision bool) (*svn.Lock, error) {
+	if batch.unlock {
+		return nil, batch.repo.fs.Unlock(ctx, target.path, target.token, force)
+	}
+	if checkRevision {
+		if headErr != nil {
+			return nil, headErr
+		}
+		if err := checkLockTarget(ctx, headRoot, target); err != nil {
+			return nil, err
+		}
+	}
+	return batch.repo.fs.Lock(ctx, target.path, target.token, batch.user, batch.comment, expiration, force)
 }
 
 func (batch *lockBatch) postHook(ctx context.Context, paths string) error {
@@ -210,11 +227,7 @@ func (batch *lockBatch) postHook(ctx context.Context, paths string) error {
 	return err
 }
 
-func (repository *Repository) checkLockTarget(ctx context.Context, target lockTarget) error {
-	root, _, err := repository.Root(ctx, svn.InvalidRevnum)
-	if err != nil {
-		return err
-	}
+func checkLockTarget(ctx context.Context, root fs.Root, target lockTarget) error {
 	kind, err := root.CheckPath(ctx, target.path)
 	if err != nil {
 		return err

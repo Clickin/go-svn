@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -70,14 +72,24 @@ func (out *hookOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func withoutCancel(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(ctx)
+}
+
 func postHookContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), postHookTimeout)
+	return context.WithTimeout(withoutCancel(ctx), postHookTimeout)
 }
 
 // RunHook invokes the configured runner or repository script. A missing script
 // succeeds unless it is pre-revprop-change, which must explicitly allow edits.
 // Ported from subversion/libsvn_repos/hooks.c (1.15.0): run_hook_cmd, svn_repos__hooks_pre_revprop_change
 func (repository *Repository) RunHook(ctx context.Context, name string, arguments []string, stdin []byte) (string, error) {
+	if repository == nil {
+		return "", svn.ErrIncorrectParams
+	}
 	switch name {
 	case "start-commit", "pre-commit", "post-commit", "pre-revprop-change", "post-revprop-change", "pre-lock", "post-lock", "pre-unlock", "post-unlock":
 	default:
@@ -127,7 +139,7 @@ func runHookCommand(command *exec.Cmd, name, hookPath string, stdin []byte) (str
 		if !errors.As(err, &exit) && !errors.Is(err, exec.ErrWaitDelay) {
 			return "", svn.Wrap(svn.ErrReposHookFailure, fmt.Sprintf("Failed to collect result of '%s' hook", name), err)
 		}
-		if !command.ProcessState.Success() {
+		if command.ProcessState != nil && !command.ProcessState.Success() {
 			return "", hookFailure(name, command.ProcessState.ExitCode(), stderr.buf.String())
 		}
 	}
@@ -190,6 +202,13 @@ func (repository *Repository) hookEnvironment(hookName string) ([]string, error)
 		return nil, fmt.Errorf("open hooks environment: %w", err)
 	}
 	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat hooks environment: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrMalformedFile, "hooks-env path is not a regular file")
+	}
 	values, err := readHookEnvironment(file, hookName)
 	if err != nil {
 		return nil, err
@@ -198,8 +217,8 @@ func (repository *Repository) hookEnvironment(hookName string) ([]string, error)
 		return environment, nil
 	}
 	environment = make([]string, 0, len(values))
-	for name, value := range values {
-		environment = append(environment, name+"="+value)
+	for _, name := range slices.Sorted(maps.Keys(values)) {
+		environment = append(environment, name+"="+values[name])
 	}
 	return environment, nil
 }
@@ -230,7 +249,7 @@ func readHookEnvironment(file *os.File, hookName string) (map[string]string, err
 		sections[section][strings.TrimSpace(line[:separator])] = strings.TrimSpace(line[separator+1:])
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return nil, svn.Wrap(svn.ErrMalformedFile, "read hooks-env", err)
 	}
 	if len(sections[hookName]) == 0 {
 		return sections["default"], nil

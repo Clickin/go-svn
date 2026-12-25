@@ -136,6 +136,9 @@ func OpenWithOptions(ctx context.Context, repositoryPath string, opts OpenOption
 
 // Close releases storage resources shared with views of this repository.
 func (repository *Repository) Close() error {
+	if repository == nil {
+		return nil
+	}
 	if closer, ok := repository.fs.(io.Closer); ok {
 		return closer.Close()
 	}
@@ -143,10 +146,18 @@ func (repository *Repository) Close() error {
 }
 
 // Path returns the repository directory on disk.
-func (repository *Repository) Path() string { return repository.path }
+func (repository *Repository) Path() string {
+	if repository == nil {
+		return ""
+	}
+	return repository.path
+}
 
 // URL returns the repository file URL, or an empty string if conversion fails.
 func (repository *Repository) URL() string {
+	if repository == nil || repository.path == "" {
+		return ""
+	}
 	value, err := svnpath.DirentToFileURL(repository.path)
 	if err != nil {
 		return ""
@@ -156,6 +167,9 @@ func (repository *Repository) URL() string {
 
 // UUID returns the repository identifier stored by the filesystem.
 func (repository *Repository) UUID(ctx context.Context) (string, error) {
+	if repository == nil || repository.fs == nil {
+		return "", svn.ErrIncorrectParams
+	}
 	return repository.fs.UUID(ctx)
 }
 
@@ -171,11 +185,17 @@ func (repository *Repository) applyLoadUUID(ctx context.Context, uuid string, ac
 
 // Youngest returns the most recently committed revision number.
 func (repository *Repository) Youngest(ctx context.Context) (svn.Revnum, error) {
+	if repository == nil || repository.fs == nil {
+		return svn.InvalidRevnum, svn.ErrIncorrectParams
+	}
 	return repository.fs.YoungestRevision(ctx)
 }
 
 // RevisionProps returns the revision properties visible to this history view.
 func (repository *Repository) RevisionProps(ctx context.Context, revision svn.Revnum) (svn.Props, error) {
+	if repository == nil || repository.fs == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	access, err := repository.revisionAccess(ctx, revision)
 	if err != nil {
 		return nil, err
@@ -187,6 +207,9 @@ func (repository *Repository) RevisionProps(ctx context.Context, revision svn.Re
 // Unless dontCare is true, the current value must match oldValue.
 func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	// Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_change_rev_prop4.
+	if repository == nil || repository.fs == nil {
+		return svn.ErrIncorrectParams
+	}
 	access, err := repository.revisionAccess(ctx, revision)
 	if err != nil {
 		return err
@@ -230,16 +253,25 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 
 // GetLock looks up the lock on nodePath.
 func (repository *Repository) GetLock(ctx context.Context, nodePath string) (*svn.Lock, error) {
+	if repository == nil || repository.fs == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	return repository.fs.GetLock(ctx, nodePath)
 }
 
 // GetLocks lists locks at and below nodePath up to the requested depth.
 func (repository *Repository) GetLocks(ctx context.Context, nodePath string, depth svn.Depth) (map[string]*svn.Lock, error) {
+	if repository == nil || repository.fs == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	return repository.fs.GetLocks(ctx, nodePath, depth)
 }
 
 // Root returns the filesystem root and resolved revision number for revision.
 func (repository *Repository) Root(ctx context.Context, revision svn.Revnum) (fs.Root, svn.Revnum, error) {
+	if repository == nil || repository.fs == nil {
+		return nil, svn.InvalidRevnum, svn.ErrIncorrectParams
+	}
 	resolved, err := repository.ResolveRevision(ctx, revision)
 	if err != nil {
 		return nil, svn.InvalidRevnum, err
@@ -250,6 +282,9 @@ func (repository *Repository) Root(ctx context.Context, revision svn.Revnum) (fs
 
 // ResolveRevision checks that revision exists, treating an invalid number as HEAD.
 func (repository *Repository) ResolveRevision(ctx context.Context, revision svn.Revnum) (svn.Revnum, error) {
+	if repository == nil || repository.fs == nil {
+		return svn.InvalidRevnum, svn.ErrIncorrectParams
+	}
 	if revision.IsValid() {
 		youngest, err := repository.Youngest(ctx)
 		if err != nil {
@@ -354,6 +389,9 @@ type mergeinfoChange struct {
 //
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): get_merged_mergeinfo.
 func (repository *Repository) MergeinfoChanges(ctx context.Context, revision svn.Revnum, targetPaths []string) (map[string]mergeinfo.Rangelist, error) {
+	if repository == nil || repository.fs == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	result := make(mergeinfo.Mergeinfo)
 	if revision == 0 {
 		return result, nil
@@ -366,12 +404,22 @@ func (repository *Repository) MergeinfoChanges(ctx context.Context, revision svn
 	if err != nil {
 		return nil, err
 	}
+	var previous fs.Root
 	for _, target := range targetPaths {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		name := "/" + clean(target)
 		if !ancestorPropsChanged(changes, name) {
 			continue
 		}
-		delta, err := repository.targetMergeinfoChanges(ctx, current, revision, name)
+		if previous == nil {
+			previous, _, err = repository.Root(ctx, revision-1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		delta, err := targetMergeinfoChanges(ctx, previous, current, name)
 		if err != nil {
 			return nil, err
 		}
@@ -391,11 +439,7 @@ func ancestorPropsChanged(changes map[string]fs.PathChange, name string) bool {
 	return false
 }
 
-func (repository *Repository) targetMergeinfoChanges(ctx context.Context, current fs.Root, revision svn.Revnum, name string) (mergeinfo.Mergeinfo, error) {
-	previous, _, err := repository.Root(ctx, revision-1)
-	if err != nil {
-		return nil, err
-	}
+func targetMergeinfoChanges(ctx context.Context, previous, current fs.Root, name string) (mergeinfo.Mergeinfo, error) {
 	kind, err := previous.CheckPath(ctx, name)
 	if err != nil || kind == svn.NodeNone {
 		return nil, err
@@ -418,6 +462,9 @@ func (repository *Repository) targetMergeinfoChanges(ctx context.Context, curren
 func inheritedMergeinfo(ctx context.Context, root fs.Root, name string) (mergeinfo.Mergeinfo, error) {
 	name = "/" + clean(name)
 	for parent := name; ; parent = path.Dir(parent) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		info, err := nodeMergeinfo(ctx, root, parent)
 		if err != nil {
 			return nil, err
@@ -436,12 +483,18 @@ func inheritedMergeinfo(ctx context.Context, root fs.Root, name string) (mergein
 
 // Ported from subversion/libsvn_repos/log.c (1.15.0): fs_mergeinfo_changed, get_combined_mergeinfo_changes.
 func (repository *Repository) mergeinfoChanges(ctx context.Context, current fs.Root, changes map[string]fs.PathChange, targetPaths []string) (map[string]mergeinfoChange, error) {
+	if len(changes) == 0 || current.Revision() <= 0 {
+		return make(map[string]mergeinfoChange), nil
+	}
 	previous, _, err := repository.Root(ctx, current.Revision()-1)
 	if err != nil {
 		return nil, err
 	}
 	diff := mergeinfoComparison{previous: previous, current: current, targets: targetPaths, result: make(map[string]mergeinfoChange)}
 	for changedPath, change := range changes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !change.PropsModified || change.Kind == fs.ChangeDelete {
 			continue
 		}
@@ -568,7 +621,7 @@ func nodeMergeinfo(ctx context.Context, root fs.Root, nodePath string) (mergeinf
 //
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_deleted_rev.
 func (repository *Repository) GetDeletedRev(ctx context.Context, nodePath string, peg, end svn.Revnum) (svn.Revnum, error) {
-	if repository == nil {
+	if repository == nil || repository.fs == nil {
 		return svn.InvalidRevnum, svn.ErrIncorrectParams
 	}
 	if !peg.IsValid() || !end.IsValid() {

@@ -18,6 +18,9 @@ func hookCommand(ctx context.Context, path string, args []string) *exec.Cmd {
 		return exec.CommandContext(ctx, path, args...) //nolint:gosec // Administrator-installed repository hook; direct execution without a shell.
 	}
 	shell := strings.Trim(os.Getenv("COMSPEC"), `"`)
+	if shell == "" {
+		shell = "cmd.exe"
+	}
 	cmd := exec.CommandContext(ctx, shell) //nolint:gosec // COMSPEC comes from the service environment, not the hook arguments.
 	var line strings.Builder
 	line.WriteString(syscall.EscapeArg(shell))

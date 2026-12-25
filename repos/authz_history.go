@@ -97,6 +97,9 @@ func (repository *Repository) detectChanged(ctx context.Context, changes map[str
 	return access, nil
 }
 
+//nolint:gochecknoglobals // immutable allowlist of revision properties visible under partial access
+var partialAccessRevProps = []string{svnprops.Author, svnprops.Date}
+
 // Ported from subversion/libsvn_repos/fs-wrap.c (1.15.0): svn_repos_fs_revision_proplist, svn_repos_fs_revision_prop.
 // Ported from subversion/libsvn_repos/log.c (1.15.0): fill_log_entry.
 func (repository *Repository) visibleProps(ctx context.Context, rev svn.Revnum, access revisionAccess) (svn.Props, error) {
@@ -107,5 +110,5 @@ func (repository *Repository) visibleProps(ctx context.Context, rev svn.Revnum, 
 	if err != nil || access == fullAccess {
 		return props, err
 	}
-	return filterProps(props, []string{svnprops.Author, svnprops.Date}), nil
+	return filterProps(props, partialAccessRevProps), nil
 }
