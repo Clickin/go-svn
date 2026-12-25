@@ -160,7 +160,7 @@ func loadRepoMeta(ctx context.Context, absolute string, cache *Cache) (cachedRep
 		if !ok {
 			return meta, 0, nil
 		}
-		return meta, 512 + len(absolute) + len(meta.cachePrefix), nil
+		return meta, cachedEntryBaseCost + len(absolute) + len(meta.cachePrefix), nil
 	})
 }
 
@@ -190,9 +190,17 @@ func readRepoMetaFromDisk(absolute string, stamps repoMetaStamps) (cachedRepoMet
 	return meta, nil
 }
 
+// maxSmallMetadataBytes caps small FSFS metadata files (format, db/fs-type,
+// db/format, db/uuid, db/current, db/min-unpacked-rev) so corrupt files cannot
+// trigger unbounded allocations during Open or YoungestRevision.
+const maxSmallMetadataBytes int64 = 64 << 10
+
 // OpenWithOptions opens an FSFS repository with explicit cache and rep-cache
 // driver settings.
 func OpenWithOptions(ctx context.Context, path string, opts OpenOptions) (*FS, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -234,14 +242,14 @@ func readFSFSFormat(absolute string) (Format, error) {
 	if repositoryFormat != 5 && repositoryFormat != 3 {
 		return Format{}, formatError("unsupported repository format %d", repositoryFormat)
 	}
-	fsType, err := os.ReadFile(filepath.Join(absolute, "db", "fs-type")) //nolint:gosec // Fixed metadata path under the caller-selected repository.
+	fsType, err := svnio.ReadFileLimit(filepath.Join(absolute, "db", "fs-type"), maxSmallMetadataBytes)
 	if err != nil {
 		return Format{}, svn.Wrap(svn.ErrFSNotFound, "read fs-type: "+err.Error(), err)
 	}
 	if strings.TrimSpace(string(fsType)) != "fsfs" {
 		return Format{}, formatError("filesystem type is not fsfs")
 	}
-	data, err := os.ReadFile(filepath.Join(absolute, "db", "format")) //nolint:gosec // Fixed metadata path under the caller-selected repository.
+	data, err := svnio.ReadFileLimit(filepath.Join(absolute, "db", "format"), maxSmallMetadataBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		data, err = []byte("1\n"), nil
 	}
@@ -266,7 +274,7 @@ func readMinUnpackedRev(absolute string, format Format) (int64, error) {
 }
 
 func readUUIDLines(absolute string) ([]byte, []string, error) {
-	uuidData, err := os.ReadFile(filepath.Join(absolute, "db", "uuid")) //nolint:gosec // Fixed metadata path under the caller-selected repository.
+	uuidData, err := svnio.ReadFileLimit(filepath.Join(absolute, "db", "uuid"), maxSmallMetadataBytes)
 	if err != nil {
 		return nil, nil, svn.Wrap(svn.ErrFSCorrupt, "read UUID: "+err.Error(), err)
 	}
@@ -312,10 +320,15 @@ const uuidFilePerm = 0o666
 
 // SetUUID replaces the repository UUID without changing its instance ID.
 func (filesystem *FS) SetUUID(ctx context.Context, uuid string) error {
+	if filesystem == nil {
+		return svn.ErrIncorrectParams
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if strings.TrimSpace(uuid) == "" || strings.ContainsAny(uuid, "\r\n") {
+	// readUUIDLines parses db/uuid with strings.Fields (token 0 = UUID, token 1 =
+	// instanceID), so any whitespace inside uuid would corrupt instanceID on reopen.
+	if uuid == "" || strings.ContainsAny(uuid, " \t\r\n\v\f") {
 		return svn.NewError(svn.ErrIncorrectParams, "invalid repository UUID")
 	}
 	return filesystem.withDBLock(ctx, "write-lock", func() error {
@@ -356,7 +369,7 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 		}
 		return svn.Revnum(number), 0, 0, nil
 	}
-	data, err := os.ReadFile(path) //nolint:gosec // Legacy db/current under the opened repository.
+	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
 	if err != nil {
 		return svn.InvalidRevnum, 0, 0, fmt.Errorf("read legacy current file: %w", err)
 	}
@@ -377,7 +390,7 @@ func (filesystem *FS) readCurrent(ctx context.Context) (svn.Revnum, uint64, uint
 var errEmptyFile = errors.New("empty file")
 
 func readNumber(path string) (int64, error) {
-	data, err := svnio.ReadFile(path)
+	data, err := svnio.ReadFileLimit(path, maxSmallMetadataBytes)
 	if err != nil {
 		return 0, err
 	}

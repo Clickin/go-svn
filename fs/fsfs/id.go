@@ -19,11 +19,11 @@ type ID struct {
 // ParseID decodes a committed FSFS node-revision ID of the form node.copy.rREV/ITEM.
 func ParseID(value string) (ID, error) {
 	node, rest, ok := strings.Cut(value, ".")
-	if !ok {
+	if !ok || node == "" {
 		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", value)
 	}
 	copyID, revPart, ok := strings.Cut(rest, ".")
-	if !ok || strings.IndexByte(revPart, '.') >= 0 || !strings.HasPrefix(revPart, "r") {
+	if !ok || copyID == "" || strings.IndexByte(revPart, '.') >= 0 || !strings.HasPrefix(revPart, "r") {
 		return ID{}, invalidField(svn.ErrFSGeneral, "node-revision ID", value)
 	}
 	revText, itemText, ok := strings.Cut(revPart[1:], "/")

@@ -25,6 +25,7 @@ func DefaultCacheConfig() CacheConfig {
 
 const (
 	repoMetaCacheBudget      = 64 << 10
+	cachedEntryBaseCost      = 512
 	l2pHeaderBaseCost        = 512
 	l2pHeaderSliceEntryCost  = 24
 	cachedSliceEntryOverhead = 192
@@ -66,7 +67,7 @@ type repKey struct {
 	rep  Representation
 }
 
-func (k repKey) cost() int { return 512 + len(k.repo) + len(k.rep.Uniquifier) }
+func (k repKey) cost() int { return cachedEntryBaseCost + len(k.repo) + len(k.rep.Uniquifier) }
 
 // NewCache allocates a bounded FSFS cache for cfg. Zero Size selects smaller
 // on-demand caches.
@@ -176,6 +177,9 @@ func (c *readCache[K, V]) put(key K, value V, cost int) {
 }
 
 func (c *readCache[K, V]) getOrLoad(ctx context.Context, key K, load func(context.Context) (V, int, error)) (V, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if c.budget <= 0 {
 		val, _, err := load(ctx)
 		return val, err

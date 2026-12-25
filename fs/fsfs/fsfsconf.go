@@ -40,6 +40,13 @@ type Config struct {
 	VerifyBeforeCommit       bool
 }
 
+const (
+	bytesPerKiB      = 1024
+	defaultZlibLevel = 5
+	maxZlibLevel     = 9
+	maxFSFSConfBytes = 1 << 20
+)
+
 func defaultConfig(format int) Config {
 	compression := CompressionZlib
 	if format < 2 {
@@ -54,11 +61,11 @@ func defaultConfig(format int) Config {
 		MaxDeltificationWalk:     1023,
 		MaxLinearDeltification:   16,
 		Compression:              compression,
-		CompressionLevel:         5,
-		RevPropPackSize:          16 * 1024,
-		BlockSize:                64 * 1024,
+		CompressionLevel:         defaultZlibLevel,
+		RevPropPackSize:          16 * bytesPerKiB,
+		BlockSize:                64 * bytesPerKiB,
 		L2PPageSize:              8192,
-		P2LPageSize:              1024 * 1024,
+		P2LPageSize:              bytesPerKiB * bytesPerKiB,
 	}
 }
 
@@ -70,6 +77,19 @@ func readConfig(path string, format int) (Config, error) {
 	}
 	if err != nil {
 		return Config{}, fmt.Errorf("open fsfs.conf: %w", err)
+	}
+	info, statErr := file.Stat()
+	if statErr != nil {
+		_ = file.Close()
+		return Config{}, fmt.Errorf("stat fsfs.conf: %w", statErr)
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf is not a regular file")
+	}
+	if info.Size() > maxFSFSConfBytes {
+		_ = file.Close()
+		return Config{}, svn.NewError(svn.ErrFSCorrupt, "fsfs.conf exceeds maximum size")
 	}
 	document, parseErr := config.Parse(file)
 	closeErr := file.Close()
@@ -85,24 +105,24 @@ func readConfig(path string, format int) (Config, error) {
 	if err = parseRepSettings(document, format, &result); err != nil {
 		return Config{}, err
 	}
-	if result.RevPropPackSize, err = configInt(document, "packed-revprops", "revprop-pack-size", result.RevPropPackSize/1024, 1); err != nil {
+	if result.RevPropPackSize, err = configInt(document, "packed-revprops", "revprop-pack-size", result.RevPropPackSize/bytesPerKiB, 1); err != nil {
 		return Config{}, err
 	}
-	result.RevPropPackSize *= 1024
+	result.RevPropPackSize *= bytesPerKiB
 	if result.CompressPackedRevProps, err = configBool(document, "packed-revprops", "compress-packed-revprops", result.CompressPackedRevProps); err != nil {
 		return Config{}, err
 	}
-	if result.BlockSize, err = configInt(document, "io", "block-size", result.BlockSize/1024, 1); err != nil {
+	if result.BlockSize, err = configInt(document, "io", "block-size", result.BlockSize/bytesPerKiB, 1); err != nil {
 		return Config{}, err
 	}
-	result.BlockSize *= 1024
+	result.BlockSize *= bytesPerKiB
 	if result.L2PPageSize, err = configInt(document, "io", "l2p-page-size", result.L2PPageSize, 1); err != nil {
 		return Config{}, err
 	}
-	if result.P2LPageSize, err = configInt(document, "io", "p2l-page-size", result.P2LPageSize/1024, 1); err != nil {
+	if result.P2LPageSize, err = configInt(document, "io", "p2l-page-size", result.P2LPageSize/bytesPerKiB, 1); err != nil {
 		return Config{}, err
 	}
-	result.P2LPageSize *= 1024
+	result.P2LPageSize *= bytesPerKiB
 	if !powerOfTwo(result.BlockSize) || !powerOfTwo(result.L2PPageSize) || !powerOfTwo(result.P2LPageSize) {
 		return Config{}, svn.NewError(svn.ErrFSCorrupt, "FSFS page sizes must be powers of two")
 	}
@@ -169,8 +189,8 @@ func parseCompression(document *config.Document, format int, result *Config) err
 		if value != "" {
 			return svn.NewError(svn.ErrFSCorrupt, "compression and compression-level are mutually exclusive")
 		}
-		level, err := configInt(document, "deltification", "compression-level", 5, math.MinInt32)
-		result.Compression, result.CompressionLevel = CompressionZlib, int(max(0, min(9, level)))
+		level, err := configInt(document, "deltification", "compression-level", defaultZlibLevel, math.MinInt32)
+		result.Compression, result.CompressionLevel = CompressionZlib, int(max(0, min(maxZlibLevel, level)))
 		return err
 	}
 	if value == "" {
@@ -180,7 +200,7 @@ func parseCompression(document *config.Document, format int, result *Config) err
 	case "none":
 		result.Compression, result.CompressionLevel = CompressionNone, 0
 	case "zlib":
-		result.Compression, result.CompressionLevel = CompressionZlib, 5
+		result.Compression, result.CompressionLevel = CompressionZlib, defaultZlibLevel
 	case "lz4":
 		if format < 8 {
 			return svn.NewError(svn.ErrFSUnsupportedFormat, "lz4 compression requires FSFS format 8")
@@ -189,7 +209,7 @@ func parseCompression(document *config.Document, format int, result *Config) err
 	default:
 		if after, ok := strings.CutPrefix(value, "zlib-"); ok {
 			level, err := strconv.Atoi(after)
-			if err == nil && level >= 1 && level <= 9 {
+			if err == nil && level >= 1 && level <= maxZlibLevel {
 				result.Compression, result.CompressionLevel = CompressionZlib, level
 				return nil
 			}

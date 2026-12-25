@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -302,4 +303,90 @@ func TestOpenWithCacheReusesRepoMetadataAndDetectsChanges(t *testing.T) {
 		t.Fatal("expected EnableRepSharing=false after fsfs.conf update")
 	}
 	testutil.Close(t, f4)
+}
+
+func TestFSFSSlice1HardeningAndConformity(t *testing.T) {
+	ctx := t.Context()
+
+	// ParseID rejects empty node or copy components (libsvn_fs_fs/id.c).
+	for _, bad := range []string{"..r0/0", ".0.r1/2", "0..r1/2", "0.0.r-1/0", "0.0.r0/-1"} {
+		if _, err := ParseID(bad); !errors.Is(err, svn.ErrFSGeneral) {
+			t.Fatalf("ParseID(%q) = %v, want ErrFSGeneral", bad, err)
+		}
+	}
+	if id, err := ParseID("0.0.r0/0"); err != nil || id.Node != "0" || id.Copy != "0" {
+		t.Fatalf("ParseID(valid) = (%+v, %v)", id, err)
+	}
+
+	// Nil *FS SetUUID and whitespace-containing UUIDs are rejected cleanly.
+	var nilFS *FS
+	if err := nilFS.SetUUID(ctx, "11111111-2222-3333-4444-555555555555"); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil SetUUID = %v, want ErrIncorrectParams", err)
+	}
+
+	dir := filepath.Join(t.TempDir(), "repo")
+	created, err := Create(ctx, dir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badUUID := range []string{"", " ", "a b", "uuid\t1", "uuid\n2"} {
+		if setErr := created.SetUUID(ctx, badUUID); !errors.Is(setErr, svn.ErrIncorrectParams) {
+			t.Fatalf("SetUUID(%q) = %v, want ErrIncorrectParams", badUUID, setErr)
+		}
+	}
+	testutil.Close(t, created)
+
+	// OpenWithOptions and readCache.getOrLoad tolerate nil ctx without panicking.
+	var nilCtx context.Context
+	opened, err := OpenWithOptions(nilCtx, dir, OpenOptions{})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(nil ctx) = %v", err)
+	}
+	if got, loadErr := opened.repos.getOrLoad(nilCtx, "k", func(context.Context) (cachedRepoMeta, int, error) {
+		return cachedRepoMeta{uuid: "ok"}, 64, nil
+	}); loadErr != nil || got.uuid != "ok" {
+		t.Fatalf("getOrLoad(nil ctx) = (%+v, %v)", got, loadErr)
+	}
+	testutil.Close(t, opened)
+
+	// Non-regular and oversized fsfs.conf are rejected cleanly.
+	confDir := t.TempDir()
+	if _, confErr := readConfig(confDir, 8); !errors.Is(confErr, svn.ErrFSCorrupt) {
+		t.Fatalf("directory fsfs.conf = %v, want ErrFSCorrupt", confErr)
+	}
+	oversizedConf := filepath.Join(confDir, "fsfs.conf")
+	if writeErr := os.WriteFile(oversizedConf, bytes.Repeat([]byte("a"), maxFSFSConfBytes+1), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if _, confErr := readConfig(oversizedConf, 8); !errors.Is(confErr, svn.ErrFSCorrupt) {
+		t.Fatalf("oversized fsfs.conf = %v, want ErrFSCorrupt", confErr)
+	}
+
+	// Oversized db/uuid is rejected cleanly by maxSmallMetadataBytes.
+	if writeErr := os.WriteFile(filepath.Join(dir, "db", "uuid"), bytes.Repeat([]byte("a"), int(maxSmallMetadataBytes)+1), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if _, openErr := Open(ctx, dir); !errors.Is(openErr, svn.ErrFSCorrupt) {
+		t.Fatalf("Open oversized db/uuid = %v, want ErrFSCorrupt", openErr)
+	}
+
+	// lockWithinDepth matches accurately with 0 heap allocations.
+	if !lockWithinDepth("/trunk", "/trunk", svn.DepthEmpty) ||
+		lockWithinDepth("/trunk", "/trunk/a", svn.DepthEmpty) ||
+		!lockWithinDepth("/trunk", "/trunk/a", svn.DepthFiles) ||
+		lockWithinDepth("/trunk", "/trunk/a/b", svn.DepthFiles) ||
+		!lockWithinDepth("/trunk", "/trunk/a/b", svn.DepthInfinity) ||
+		lockWithinDepth("/trunk", "/trunk2/a", svn.DepthInfinity) ||
+		!lockWithinDepth("/", "/a", svn.DepthFiles) ||
+		lockWithinDepth("/", "/a/b", svn.DepthFiles) {
+		t.Fatal("lockWithinDepth returned unexpected result")
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if !lockWithinDepth("/trunk", "/trunk/a", svn.DepthFiles) {
+			t.Fatal("expected match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("lockWithinDepth allocs/op = %v, want 0", allocs)
+	}
 }

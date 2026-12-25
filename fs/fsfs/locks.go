@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -160,10 +161,9 @@ func (filesystem *FS) Unlock(ctx context.Context, nodePath, token string, breakL
 }
 
 func (filesystem *FS) updateLockParents(nodePath, childDigest string, add bool) error {
-	for parent := filepath.ToSlash(filepath.Dir(nodePath)); ; parent = filepath.ToSlash(filepath.Dir(parent)) {
-		if !strings.HasPrefix(parent, "/") {
-			parent = "/" + parent
-		}
+	// Repository paths are always '/'-separated; use path.Dir rather than
+	// filepath.Dir so Windows volume/UNC rules never alter repository paths.
+	for parent := path.Dir(nodePath); ; parent = path.Dir(parent) {
 		if err := updateLockIndex(filesystem.lockPath(lockDigest(parent)), childDigest, add); err != nil {
 			return err
 		}
@@ -263,6 +263,7 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 	if depth == svn.DepthEmpty {
 		return result, nil
 	}
+	var hexScratch [md5.Size]byte
 	for _, child := range children {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
@@ -270,7 +271,7 @@ func (filesystem *FS) GetLocks(ctx context.Context, nodePath string, depth svn.D
 		if len(child) != md5.Size*2 {
 			return nil, lockError(svn.ErrFSCorrupt, "invalid lock digest")
 		}
-		if _, err := hex.DecodeString(child); err != nil {
+		if _, err := hex.Decode(hexScratch[:], []byte(child)); err != nil {
 			return nil, lockError(svn.ErrFSCorrupt, "invalid lock digest")
 		}
 		if _, err := filesystem.collectLock(child, canonical, depth, result); err != nil {
@@ -352,10 +353,11 @@ func lockWithinDepth(parent, child string, depth svn.Depth) bool {
 	if child == parent {
 		return true
 	}
-	relative := strings.TrimPrefix(child, strings.TrimSuffix(parent, "/")+"/")
-	if relative == child || relative == "" {
+	base := strings.TrimSuffix(parent, "/")
+	if len(child) <= len(base)+1 || child[len(base)] != '/' || !strings.HasPrefix(child, base) {
 		return false
 	}
+	relative := child[len(base)+1:]
 	switch depth {
 	case svn.DepthInfinity, svn.DepthUnknown:
 		return true
