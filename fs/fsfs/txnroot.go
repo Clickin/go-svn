@@ -3,12 +3,9 @@ package fsfs
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
-	"crypto/sha1"
 	"errors"
 	"fmt"
 	"hash"
-	"hash/fnv"
 	"io"
 	"os"
 	"path"
@@ -149,6 +146,48 @@ func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer i
 		return svn.NewError(svn.ErrFSNotFile, nodePath)
 	}
 	return root.transaction.fileContents(ctx, node, writer)
+}
+
+// FileChecksum returns the stored or computed checksum of a file in the
+// transaction without re-reading protorev when MD5/SHA-1 is already recorded.
+func (root *TxnRoot) FileChecksum(ctx context.Context, nodePath string, kind svn.ChecksumKind) (*svn.Checksum, error) {
+	digest, err := checksumHash(kind)
+	if err != nil {
+		return nil, err
+	}
+	root.transaction.mu.Lock()
+	defer root.transaction.mu.Unlock()
+	node, _, err := root.require(ctx, nodePath)
+	if err != nil {
+		return nil, err
+	}
+	if node.kind != svn.NodeFile {
+		return nil, svn.NewError(svn.ErrFSNotFile, nodePath)
+	}
+	rep := node.text
+	if rep == nil {
+		rep = node.baseNode.Text
+	}
+	if rep == nil {
+		sum := svn.Sum(kind, nil)
+		return &sum, nil
+	}
+	var hexValue string
+	switch kind { //nolint:exhaustive // FNV-1a is not stored in noderev headers and falls through to streaming hash.
+	case svn.ChecksumMD5:
+		hexValue = rep.MD5
+	case svn.ChecksumSHA1:
+		hexValue = rep.SHA1
+	}
+	if hexValue != "" {
+		sum, parseErr := svn.ParseChecksumHex(kind, hexValue)
+		return &sum, parseErr
+	}
+	if err := root.transaction.fileContents(ctx, node, digest); err != nil {
+		return nil, err
+	}
+	sum := svn.Checksum{Kind: kind, Digest: digest.Sum(nil)}
+	return &sum, nil
 }
 
 // MakeDir creates an empty directory under an existing parent.
@@ -321,42 +360,17 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	if node.kind != svn.NodeFile {
 		return nil, svn.NewError(svn.ErrFSNotFile, nodePath)
 	}
-	h := &txnWindowHandler{root: root, ctx: ctx, path: nodePath, target: t.path("delta-" + randomUUID())}
-	base, err := os.CreateTemp(t.directory(), "source-")
+	base, size, err := t.stageDeltaBase(ctx, node, checksum)
 	if err != nil {
-		return nil, fmt.Errorf("create delta source: %w", err)
+		return nil, err
 	}
-	h.base = base
+	h := &txnWindowHandler{root: root, ctx: ctx, base: base, size: size, path: nodePath, target: t.path("delta-" + randomUUID())}
 	ready := false
 	defer func() {
 		if !ready {
 			err = h.removeFiles(err)
 		}
 	}()
-	var out io.Writer = base
-	var digest hash.Hash
-	if checksum != nil {
-		switch checksum.Kind {
-		case svn.ChecksumMD5:
-			digest = md5.New()
-		case svn.ChecksumSHA1:
-			digest = sha1.New()
-		case svn.ChecksumFNV1a32:
-			digest = fnv.New32a()
-		default:
-			return nil, svn.ErrChecksumMismatch
-		}
-		out = io.MultiWriter(base, digest)
-	}
-	counted := &countingWriter{writer: out}
-	err = t.fileContents(ctx, node, counted)
-	if err != nil {
-		return nil, err
-	}
-	h.size = counted.count
-	if checksum != nil && !bytes.Equal(digest.Sum(nil), checksum.Digest) {
-		return nil, svn.NewError(svn.ErrChecksumMismatch, "base checksum")
-	}
 	targetFile, err := os.OpenFile(h.target, os.O_RDWR|os.O_CREATE|os.O_TRUNC, deltaTargetFilePerm)
 	if err != nil {
 		return nil, fmt.Errorf("create delta target: %w", err)
@@ -365,10 +379,50 @@ func (root *TxnRoot) ApplyTextDelta(ctx context.Context, nodePath string, checks
 	if t.deltaBases == nil {
 		t.deltaBases = make(map[*os.File]struct{})
 	}
-	t.deltaBases[base] = struct{}{}
+	if base != nil {
+		t.deltaBases[base] = struct{}{}
+	}
 	t.deltaBases[targetFile] = struct{}{}
 	ready = true
 	return h, nil
+}
+
+// stageDeltaBase materializes a seekable base file only when the file already
+// has content, avoiding temporary source-* file creation on newly added files.
+func (t *Transaction) stageDeltaBase(ctx context.Context, node *txnNode, checksum *svn.Checksum) (*os.File, int64, error) {
+	var digest hash.Hash
+	if checksum != nil {
+		var err error
+		digest, err = checksumHash(checksum.Kind)
+		if err != nil {
+			return nil, 0, svn.ErrChecksumMismatch
+		}
+	}
+	if node.text == nil && node.baseNode.Text == nil {
+		if checksum != nil && !checksum.IsEmpty() {
+			return nil, 0, svn.NewError(svn.ErrChecksumMismatch, "base checksum")
+		}
+		return nil, 0, nil
+	}
+	base, err := os.CreateTemp(t.directory(), "source-")
+	if err != nil {
+		return nil, 0, fmt.Errorf("create delta source: %w", err)
+	}
+	var out io.Writer = base
+	if digest != nil {
+		out = io.MultiWriter(base, digest)
+	}
+	counted := &countingWriter{writer: out}
+	if err = t.fileContents(ctx, node, counted); err == nil && checksum != nil && !bytes.Equal(digest.Sum(nil), checksum.Digest) {
+		err = svn.NewError(svn.ErrChecksumMismatch, "base checksum")
+	}
+	if err != nil {
+		baseName := base.Name()
+		_ = base.Close()
+		_ = removeIfExists(baseName)
+		return nil, 0, err
+	}
+	return base, counted.count, nil
 }
 
 type txnWindowHandler struct {

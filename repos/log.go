@@ -20,6 +20,9 @@ import (
 //
 // Ported from subversion/libsvn_repos/log.c (1.15.0): svn_repos_get_logs5, do_logs.
 func (repository *Repository) Log(ctx context.Context, options ra.LogOptions, handler func(*svn.LogEntry) error) error {
+	if repository == nil {
+		return svn.ErrIncorrectParams
+	}
 	head, err := repository.Youngest(ctx)
 	if err != nil {
 		return err

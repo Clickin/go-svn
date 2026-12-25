@@ -9,6 +9,7 @@ import (
 	"maps"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -209,7 +210,7 @@ func (repository *Repository) ChangeRevisionProp(ctx context.Context, revision s
 	} else if oldValue == nil {
 		action = "A"
 	}
-	arguments := []string{repository.path, fmt.Sprint(revision), repository.Username(), name, action}
+	arguments := []string{repository.path, strconv.FormatInt(int64(revision), 10), repository.Username(), name, action}
 	if !repository.skipPreRevprop {
 		if _, err := repository.RunHook(ctx, "pre-revprop-change", arguments, value); err != nil {
 			return err
@@ -264,12 +265,18 @@ func (repository *Repository) ResolveRevision(ctx context.Context, revision svn.
 
 // DatedRevision finds the youngest revision at or before date, falling back to r0.
 func (repository *Repository) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
+	if repository == nil {
+		return svn.InvalidRevnum, svn.ErrIncorrectParams
+	}
 	youngest, err := repository.Youngest(ctx)
 	if err != nil {
 		return svn.InvalidRevnum, err
 	}
 	low, high := svn.Revnum(0), youngest
 	for low <= high {
+		if err := ctx.Err(); err != nil {
+			return svn.InvalidRevnum, err
+		}
 		middle := low + (high-low)/2
 		props, err := repository.RevisionProps(ctx, middle)
 		if err != nil {
@@ -290,6 +297,9 @@ func (repository *Repository) DatedRevision(ctx context.Context, date time.Time)
 
 // Dirent returns the requested fields for nodePath, or nil for a missing node.
 func (repository *Repository) Dirent(ctx context.Context, root fs.Root, nodePath string, fields svn.DirentFields) (*svn.Dirent, error) {
+	if repository == nil || root == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	kind, err := root.CheckPath(ctx, nodePath)
 	if err != nil || kind == svn.NodeNone {
 		return nil, err
@@ -390,24 +400,19 @@ func (repository *Repository) targetMergeinfoChanges(ctx context.Context, curren
 	if err != nil || kind == svn.NodeNone {
 		return nil, err
 	}
-	before, after, err := inheritedMergeinfoPair(ctx, previous, current, name)
+	before, err := inheritedMergeinfo(ctx, previous, name)
+	if err == nil {
+		var after mergeinfo.Mergeinfo
+		after, err = inheritedMergeinfo(ctx, current, name)
+		if err == nil {
+			deleted, added := mergeinfo.Diff(before, after, false)
+			return mergeinfo.Merge(added, deleted), nil
+		}
+	}
 	if errors.Is(err, svn.ErrMergeinfoParseError) {
 		return nil, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	deleted, added := mergeinfo.Diff(before, after, false)
-	return mergeinfo.Merge(added, deleted), nil
-}
-
-func inheritedMergeinfoPair(ctx context.Context, previous, current fs.Root, name string) (mergeinfo.Mergeinfo, mergeinfo.Mergeinfo, error) {
-	before, err := inheritedMergeinfo(ctx, previous, name)
-	if err != nil {
-		return nil, nil, err
-	}
-	after, err := inheritedMergeinfo(ctx, current, name)
-	return before, after, err
+	return nil, err
 }
 
 func inheritedMergeinfo(ctx context.Context, root fs.Root, name string) (mergeinfo.Mergeinfo, error) {
@@ -512,7 +517,11 @@ func (diff *mergeinfoComparison) collect(ctx context.Context, base fs.Root, base
 		if len(before) == 0 || !svnpath.FspathIsAncestor(changedPath, target) {
 			continue
 		}
-		from, to, err := inheritedMergeinfoPair(ctx, diff.previous, diff.current, target)
+		from, err := inheritedMergeinfo(ctx, diff.previous, target)
+		if err != nil {
+			return err
+		}
+		to, err := inheritedMergeinfo(ctx, diff.current, target)
 		if err != nil {
 			return err
 		}
@@ -559,6 +568,9 @@ func nodeMergeinfo(ctx context.Context, root fs.Root, nodePath string) (mergeinf
 //
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_deleted_rev.
 func (repository *Repository) GetDeletedRev(ctx context.Context, nodePath string, peg, end svn.Revnum) (svn.Revnum, error) {
+	if repository == nil {
+		return svn.InvalidRevnum, svn.ErrIncorrectParams
+	}
 	if !peg.IsValid() || !end.IsValid() {
 		return svn.InvalidRevnum, svn.ErrFSNoSuchRevision
 	}
@@ -577,6 +589,9 @@ func (repository *Repository) GetDeletedRev(ctx context.Context, nodePath string
 	// At the same path, a new origin or a later copy (even of itself)
 	// means the original node has been replaced.
 	deleted := func(rev svn.Revnum) (bool, error) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, ctxErr
+		}
 		root, err := repository.fs.RevisionRoot(ctx, rev)
 		if err != nil {
 			return false, err
@@ -653,6 +668,9 @@ func (repository *Repository) copyLocation(ctx context.Context, name, copyPath s
 //
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_trace_node_locations
 func (repository *Repository) GetLocations(ctx context.Context, nodePath string, peg svn.Revnum, revisions []svn.Revnum) (map[svn.Revnum]string, error) {
+	if repository == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	root, peg, err := repository.Root(ctx, peg)
 	if err != nil {
 		return nil, err
@@ -677,6 +695,9 @@ func (repository *Repository) GetLocations(ctx context.Context, nodePath string,
 // Start at the youngest requested descendant of the peg, if any.
 func (repository *Repository) youngestDescendant(ctx context.Context, root fs.Root, name string, peg svn.Revnum, pending []svn.Revnum) (fs.Root, []svn.Revnum, error) {
 	for len(pending) > 0 && pending[0] > peg {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		future, err := repository.fs.RevisionRoot(ctx, pending[0])
 		if err != nil {
 			return nil, nil, err
@@ -700,6 +721,9 @@ func (repository *Repository) youngestDescendant(ctx context.Context, root fs.Ro
 func (repository *Repository) traceLocations(ctx context.Context, root fs.Root, name string, pending []svn.Revnum) (map[svn.Revnum]string, error) {
 	result := make(map[svn.Revnum]string)
 	for len(pending) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		appeared, prev, err := repository.previousLocation(ctx, root, name)
 		if err != nil {
 			return nil, err
@@ -742,6 +766,9 @@ func (repository *Repository) traceNodeID(ctx context.Context, root fs.Root, nam
 		return nil, err
 	}
 	for _, rev := range pending {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		candidate, err := repository.fs.RevisionRoot(ctx, rev)
 		if err != nil {
 			return nil, err
@@ -770,6 +797,9 @@ func (repository *Repository) traceNodeID(ctx context.Context, root fs.Root, nam
 //
 // Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_node_location_segments
 func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath string, peg, start, end svn.Revnum, handler func(ra.LocationSegment) error) error {
+	if repository == nil {
+		return svn.ErrIncorrectParams
+	}
 	root, peg, err := repository.Root(ctx, peg)
 	if err != nil {
 		return err
@@ -780,7 +810,7 @@ func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath 
 	}
 	send := func(name string, lo, hi svn.Revnum) error {
 		lo, hi = max(lo, end), min(hi, start)
-		if lo > hi {
+		if lo > hi || handler == nil {
 			return nil
 		}
 		return handler(ra.LocationSegment{Path: clean(name), RangeStart: lo, RangeEnd: hi})
@@ -790,6 +820,9 @@ func (repository *Repository) GetLocationSegments(ctx context.Context, nodePath 
 		return err
 	}
 	for root.Revision() >= end {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		ok, err := repository.readable(ctx, name)
 		if err != nil || !ok {
 			return err
@@ -827,6 +860,9 @@ func (repository *Repository) sendLocationSegment(ctx context.Context, root fs.R
 
 // GetInheritedProps lists nonempty ancestor properties from the root down, excluding nodePath.
 func (repository *Repository) GetInheritedProps(ctx context.Context, nodePath string, revision svn.Revnum) ([]ra.InheritedProps, error) {
+	if repository == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	root, _, err := repository.Root(ctx, revision)
 	if err != nil {
 		return nil, err
@@ -837,9 +873,14 @@ func (repository *Repository) GetInheritedProps(ctx context.Context, nodePath st
 	if nodePath == "" {
 		return result, nil
 	}
-	parts := strings.Split(nodePath, "/")
-	for index := range parts {
-		ancestor := strings.Join(parts[:index], "/")
+	for offset := -1; ; {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ancestor := ""
+		if offset >= 0 {
+			ancestor = nodePath[:offset]
+		}
 		props, err := root.NodeProps(ctx, ancestor)
 		if err != nil {
 			return nil, err
@@ -847,6 +888,11 @@ func (repository *Repository) GetInheritedProps(ctx context.Context, nodePath st
 		if len(props) != 0 {
 			result = append(result, ra.InheritedProps{Path: ancestor, Props: props})
 		}
+		next := strings.IndexByte(nodePath[offset+1:], '/')
+		if next < 0 {
+			break
+		}
+		offset += 1 + next
 	}
 	return result, nil
 }
@@ -864,12 +910,18 @@ func adjustMergeinfo(info mergeinfo.Mergeinfo, suffix string) mergeinfo.Mergeinf
 // GetMergeinfo returns mergeinfo for paths under the requested inheritance rules.
 // If descendants is true, it also includes explicit mergeinfo below each target.
 func (repository *Repository) GetMergeinfo(ctx context.Context, paths []string, revision svn.Revnum, inheritance mergeinfo.Inheritance, descendants bool) (map[string]mergeinfo.Mergeinfo, error) {
+	if repository == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	root, _, err := repository.Root(ctx, revision)
 	if err != nil {
 		return nil, err
 	}
 	result := make(map[string]mergeinfo.Mergeinfo)
 	for _, nodePath := range paths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		target := clean(nodePath)
 		info, err := mergeinfoForPath(ctx, root, target, inheritance)
 		if err != nil {
@@ -980,16 +1032,54 @@ func tristate(value bool) svn.Tristate {
 	return svn.TristateFalse
 }
 
-// ReadFile returns the complete contents of a file in root.
+const (
+	maxReadFileBytes    = 256 << 20
+	maxReadFilePrealloc = 1 << 20
+)
+
+type boundedReadBuffer struct {
+	ctx   context.Context
+	limit int
+	buf   bytes.Buffer
+}
+
+func (b *boundedReadBuffer) Write(p []byte) (int, error) {
+	if err := b.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(p) > b.limit-b.buf.Len() {
+		return 0, svn.NewError(svn.ErrMalformedFile, "repository file exceeds maximum in-memory read size")
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+// ReadFile returns the complete contents of a file in root (up to 256 MiB).
 func ReadFile(ctx context.Context, root fs.Root, nodePath string) ([]byte, error) {
-	var data bytes.Buffer
-	if err := root.FileContents(ctx, nodePath, &data); err != nil {
+	if root == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	size, err := root.FileLength(ctx, nodePath)
+	if err != nil {
 		return nil, err
 	}
-	return data.Bytes(), nil
+	if size > maxReadFileBytes {
+		return nil, svn.NewError(svn.ErrMalformedFile, "repository file exceeds maximum in-memory read size")
+	}
+	dst := boundedReadBuffer{ctx: ctx, limit: maxReadFileBytes}
+	if size > 0 {
+		dst.buf.Grow(int(min(size, maxReadFilePrealloc)))
+	}
+	if err := root.FileContents(ctx, nodePath, &dst); err != nil {
+		return nil, err
+	}
+	return dst.buf.Bytes(), nil
 }
 
 // CopyFile streams the contents of a file in root to writer.
 func CopyFile(ctx context.Context, root fs.Root, nodePath string, writer io.Writer) error {
+	if root == nil || writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	return root.FileContents(ctx, nodePath, writer)
 }

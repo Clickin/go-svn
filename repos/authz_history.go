@@ -66,6 +66,9 @@ func (repository *Repository) detectChanged(ctx context.Context, changes map[str
 	}
 	access := fullAccess
 	for key, change := range changes {
+		if err := ctx.Err(); err != nil {
+			return noAccess, err
+		}
 		ok, err := repository.readable(ctx, change.Path)
 		if err != nil {
 			return noAccess, err

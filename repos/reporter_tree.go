@@ -99,6 +99,10 @@ type reportEntry struct {
 
 func (b *Report) applyPathInfo(ctx context.Context, e *reportEntry, info *pathInfo) error {
 	e.wc = info.depth
+	if !info.rev.IsValid() {
+		e.from, e.sourceKind = "", svn.NodeNone
+		return nil
+	}
 	var err error
 	if info.link != "" && !b.switching {
 		e.to = info.link
@@ -106,10 +110,6 @@ func (b *Report) applyPathInfo(ctx context.Context, e *reportEntry, info *pathIn
 		if err != nil {
 			return err
 		}
-	}
-	if !info.rev.IsValid() {
-		e.from, e.sourceKind = "", svn.NodeNone
-		return nil
 	}
 	if e.from == "" {
 		return nil
@@ -147,9 +147,12 @@ func (b *Report) compareEntry(ctx context.Context, e *reportEntry, empty bool, t
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): update_entry
-func (b *Report) updateEntry(ctx context.Context, dir delta.DirEditor, src fs.Root, from string, sk svn.NodeKind, to string, tk svn.NodeKind, name string, info *pathInfo, wc, requested svn.Depth) error {
+func (b *Report) updateEntry(ctx context.Context, dir delta.DirEditor, src fs.Root, from string, sk svn.NodeKind, to string, tk svn.NodeKind, name string, info *pathInfo, wc, requested svn.Depth, treeDepth int) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if treeDepth > maxReposTreeDepth {
+		return svn.NewError(svn.ErrFSCorrupt, "report directory nesting exceeds maximum depth")
 	}
 	e := &reportEntry{
 		src: src, from: from, to: to, name: name,
@@ -174,7 +177,7 @@ func (b *Report) updateEntry(ctx context.Context, dir delta.DirEditor, src fs.Ro
 		e.from = ""
 	}
 	if e.targetKind == svn.NodeNone {
-		return b.skipPathInfo(e.name)
+		return b.skipPathInfo(ctx, e.name)
 	}
 	allowed, err := b.checkAuth(ctx, e.to)
 	if err != nil {
@@ -184,13 +187,13 @@ func (b *Report) updateEntry(ctx context.Context, dir delta.DirEditor, src fs.Ro
 		return b.absentEntry(ctx, dir, e)
 	}
 	if e.targetKind == svn.NodeDir {
-		return b.updateDirectory(ctx, dir, e, related, empty)
+		return b.updateDirectory(ctx, dir, e, related, empty, treeDepth)
 	}
 	return b.updateFile(ctx, dir, e, related, token)
 }
 
 func (b *Report) absentEntry(ctx context.Context, dir delta.DirEditor, e *reportEntry) error {
-	if err := b.skipPathInfo(e.name); err != nil {
+	if err := b.skipPathInfo(ctx, e.name); err != nil {
 		return err
 	}
 	if e.targetKind == svn.NodeDir {
@@ -199,7 +202,7 @@ func (b *Report) absentEntry(ctx context.Context, dir delta.DirEditor, e *report
 	return dir.AbsentFile(ctx, e.name)
 }
 
-func (b *Report) updateDirectory(ctx context.Context, dir delta.DirEditor, e *reportEntry, related, empty bool) error {
+func (b *Report) updateDirectory(ctx context.Context, dir delta.DirEditor, e *reportEntry, related, empty bool, treeDepth int) error {
 	var child delta.DirEditor
 	var err error
 	if related {
@@ -210,7 +213,7 @@ func (b *Report) updateDirectory(ctx context.Context, dir delta.DirEditor, e *re
 	if err != nil {
 		return err
 	}
-	if err = b.deltaDirs(ctx, child, e.src, e.from, e.to, e.name, empty, e.wc, e.requested); err != nil {
+	if err = b.deltaDirs(ctx, child, e.src, e.from, e.to, e.name, empty, e.wc, e.requested, treeDepth+1); err != nil {
 		return err
 	}
 	return child.Close(ctx)
@@ -278,7 +281,13 @@ func (b *Report) optimalOrderNames(ctx context.Context, to string, names []strin
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): delta_dirs
-func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root, from, to, name string, empty bool, wc, requested svn.Depth) error {
+func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root, from, to, name string, empty bool, wc, requested svn.Depth, treeDepth int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if treeDepth > maxReposTreeDepth {
+		return svn.NewError(svn.ErrFSCorrupt, "report directory nesting exceeds maximum depth")
+	}
 	base := from
 	if empty {
 		base = ""
@@ -287,7 +296,7 @@ func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root
 		return err
 	}
 	if requested == svn.DepthEmpty {
-		return b.skipPathInfo(name)
+		return b.skipPathInfo(ctx, name)
 	}
 	old, err := reportEntries(ctx, src, base)
 	if err != nil {
@@ -301,14 +310,17 @@ func (b *Report) deltaDirs(ctx context.Context, dir delta.DirEditor, src fs.Root
 	// Consume explicit reports (and intermediate directories) before
 	// reconciling unreported children at their inherited revision.
 	for b.relevant(e.name) {
-		if err = b.reportedChild(ctx, dir, e, old, entries); err != nil {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if err = b.reportedChild(ctx, dir, e, old, entries, treeDepth); err != nil {
 			return err
 		}
 	}
 	if err = b.deleteMissing(ctx, dir, e, old, entries); err != nil {
 		return err
 	}
-	return b.unreportedChildren(ctx, dir, e, old, entries)
+	return b.unreportedChildren(ctx, dir, e, old, entries, treeDepth)
 }
 
 func (e *reportEntry) childSource(name string) string {
@@ -318,7 +330,7 @@ func (e *reportEntry) childSource(name string) string {
 	return path.Join(e.from, name)
 }
 
-func (b *Report) reportedChild(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]fs.DirEntry) error {
+func (b *Report) reportedChild(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]fs.DirEntry, treeDepth int) error {
 	name, info, err := b.fetchPathInfo(e.name)
 	if err != nil {
 		return err
@@ -335,11 +347,11 @@ func (b *Report) reportedChild(ctx context.Context, dir delta.DirEditor, e *repo
 	out := path.Join(e.name, name)
 	skipDir := e.requested == svn.DepthFiles && (sk == svn.NodeDir || tk == svn.NodeDir)
 	if !excluded && !skipDir {
-		if err = b.updateEntry(ctx, dir, e.src, e.childSource(name), sk, path.Join(e.to, name), tk, out, info, below(e.wc), below(e.requested)); err != nil {
+		if err = b.updateEntry(ctx, dir, e.src, e.childSource(name), sk, path.Join(e.to, name), tk, out, info, below(e.wc), below(e.requested), treeDepth); err != nil {
 			return err
 		}
 	}
-	if err = b.skipPathInfo(out); err != nil {
+	if err = b.skipPathInfo(ctx, out); err != nil {
 		return err
 	}
 	delete(entries, name)
@@ -351,6 +363,9 @@ func (b *Report) reportedChild(ctx context.Context, dir delta.DirEditor, e *repo
 
 func (b *Report) deleteMissing(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]fs.DirEntry) error {
 	for _, child := range reportKeys(old) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if entries[child].Kind != svn.NodeNone {
 			continue
 		}
@@ -365,7 +380,7 @@ func (b *Report) deleteMissing(ctx context.Context, dir delta.DirEditor, e *repo
 	return nil
 }
 
-func (b *Report) unreportedChildren(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]fs.DirEntry) error {
+func (b *Report) unreportedChildren(ctx context.Context, dir delta.DirEditor, e *reportEntry, old, entries map[string]fs.DirEntry, treeDepth int) error {
 	childWC, childReq := below(e.wc), below(e.requested)
 	candidates := make([]string, 0, len(entries))
 	for child, te := range entries {
@@ -397,7 +412,7 @@ func (b *Report) unreportedChildren(ctx context.Context, dir delta.DirEditor, e 
 				source = e.childSource(child)
 			}
 		}
-		if err = b.updateEntry(ctx, dir, e.src, source, sk, path.Join(e.to, child), tk, path.Join(e.name, child), nil, childWC, childReq); err != nil {
+		if err = b.updateEntry(ctx, dir, e.src, source, sk, path.Join(e.to, child), tk, path.Join(e.name, child), nil, childWC, childReq, treeDepth); err != nil {
 			return err
 		}
 	}

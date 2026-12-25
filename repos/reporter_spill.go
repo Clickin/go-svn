@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -20,6 +21,19 @@ const (
 	// so a misbehaving client cannot exhaust server temporary storage.
 	maxReportSpillBytes int64 = 256 << 20
 )
+
+//nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled bufio.Reader references
+var emptyReportReader = bytes.NewReader(nil)
+
+//nolint:gochecknoglobals // process-wide sync.Pool reusing 4 KiB report stream writers across reports
+var reportWriterPool = sync.Pool{
+	New: func() any { return bufio.NewWriter(io.Discard) },
+}
+
+//nolint:gochecknoglobals // process-wide sync.Pool reusing 4 KiB report stream readers across reports
+var reportReaderPool = sync.Pool{
+	New: func() any { return bufio.NewReader(emptyReportReader) },
+}
 
 type reportStream struct {
 	memory    bytes.Buffer
@@ -64,7 +78,17 @@ func (s *reportStream) Write(p []byte) (int, error) {
 
 func (s *reportStream) close() error {
 	f := s.file
+	bw := s.writer
+	br := s.reader
 	*s = reportStream{}
+	if bw != nil {
+		bw.Reset(io.Discard)
+		reportWriterPool.Put(bw)
+	}
+	if br != nil {
+		br.Reset(emptyReportReader)
+		reportReaderPool.Put(br)
+	}
 	if f == nil {
 		return nil
 	}
@@ -75,7 +99,12 @@ func (s *reportStream) close() error {
 // instead of decimal lengths and markers; strings are still length-prefixed.
 func (s *reportStream) append(p pathInfo) error {
 	if s.writer == nil {
-		s.writer = bufio.NewWriter(s)
+		if bw, ok := reportWriterPool.Get().(*bufio.Writer); ok && bw != nil {
+			bw.Reset(s)
+			s.writer = bw
+		} else {
+			s.writer = bufio.NewWriter(s)
+		}
 	}
 	w := s.writer
 	header := binary.AppendVarint(w.AvailableBuffer(), int64(p.rev))
@@ -113,7 +142,12 @@ func (s *reportStream) rewind() error {
 		}
 		r = io.MultiReader(r, s.file)
 	}
-	s.reader = bufio.NewReader(r)
+	if br, ok := reportReaderPool.Get().(*bufio.Reader); ok && br != nil {
+		br.Reset(r)
+		s.reader = br
+	} else {
+		s.reader = bufio.NewReader(r)
+	}
 	return s.advance()
 }
 

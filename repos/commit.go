@@ -12,6 +12,7 @@ import (
 	"maps"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -125,6 +126,9 @@ func (repository *Repository) commitProperties(props svn.Props) svn.Props {
 // BeginTxnForCommit starts a HEAD transaction and runs start-commit.
 // libsvn_repos/fs-wrap.c:132-175. The caller owns the returned transaction.
 func (repository *Repository) BeginTxnForCommit(ctx context.Context, options CommitOptions) (fs.Txn, error) {
+	if repository == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	if err := options.checkAuthz(ctx, "", true, false); err != nil {
 		return nil, err
 	}
@@ -269,6 +273,9 @@ func cleanupFailedCommit(ctx context.Context, txn fs.Txn, props svn.Props, commi
 // are warnings on the returned info, never a reason to retry the commit.
 // libsvn_repos/fs-wrap.c:48-126, mod_dav_svn/version.c:1512-1546.
 func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options CommitOptions) (*ra.CommitInfo, error) {
+	if repository == nil || txn == nil {
+		return nil, svn.ErrIncorrectParams
+	}
 	// A stale MERGE must not run hooks or abort the newer writer's transaction.
 	if _, err := txn.Root(ctx); err != nil {
 		return nil, err
@@ -296,7 +303,7 @@ func (repository *Repository) CommitTxn(ctx context.Context, txn fs.Txn, options
 		return nil, fsErr
 	}
 	postCtx, cancelPost := postHookContext(ctx)
-	_, postCommitErr := repository.RunHook(postCtx, "post-commit", []string{repository.path, fmt.Sprint(revision), txn.Name()}, nil)
+	_, postCommitErr := repository.RunHook(postCtx, "post-commit", []string{repository.path, strconv.FormatInt(int64(revision), 10), txn.Name()}, nil)
 	cancelPost()
 
 	properties, err := repository.RevisionProps(context.WithoutCancel(ctx), revision)
@@ -526,6 +533,20 @@ func (file *commitFile) ChangeProp(ctx context.Context, name string, value []byt
 
 func (file *commitFile) Close(ctx context.Context, checksum *svn.Checksum) error {
 	if checksum == nil {
+		return nil
+	}
+	// Fast path: FSFS transactions already compute and store MD5/SHA-1 during
+	// ApplyTextDelta/ApplyText, avoiding a second full-file protorev read.
+	if summer, ok := file.editor.root.(interface {
+		FileChecksum(context.Context, string, svn.ChecksumKind) (*svn.Checksum, error)
+	}); ok {
+		actual, err := summer.FileChecksum(ctx, file.nodePath, checksum.Kind)
+		if err != nil {
+			return err
+		}
+		if actual == nil || !actual.Equal(*checksum) {
+			return svn.NewError(svn.ErrChecksumMismatch, "result checksum")
+		}
 		return nil
 	}
 	var digest hash.Hash

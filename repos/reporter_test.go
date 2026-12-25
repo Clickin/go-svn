@@ -152,6 +152,18 @@ func TestReport(t *testing.T) {
 		if err := r.LinkPath(ctx, "f", "/old/f", 3, svn.DepthExclude, false, ""); !errors.Is(err, svn.ErrReposBadArgs) {
 			t.Fatal(err)
 		}
+		if err := r.LinkPath(ctx, "f", "/old/f", svn.InvalidRevnum, deep, false, ""); !errors.Is(err, svn.ErrReposBadRevisionReport) {
+			t.Fatalf("invalid link rev: got %v, want ErrReposBadRevisionReport", err)
+		}
+		if err := r.LinkPath(ctx, "f", "/old/../f", 3, deep, false, ""); !errors.Is(err, svn.ErrFSPathSyntax) {
+			t.Fatalf("backpath link: got %v, want ErrFSPathSyntax", err)
+		}
+		if _, err := repo.BeginReport(ctx, 3, "/", "old/f", "", delta.NewTreeBuilder(), true, deep, false, false, nil); !errors.Is(err, svn.ErrFSPathSyntax) {
+			t.Fatalf("multi-segment target: got %v, want ErrFSPathSyntax", err)
+		}
+		if _, err := repo.BeginReport(ctx, 3, "/old/../other", "", "", delta.NewTreeBuilder(), true, deep, false, false, nil); !errors.Is(err, svn.ErrFSPathSyntax) {
+			t.Fatalf("backpath fsBase: got %v, want ErrFSPathSyntax", err)
+		}
 		mustHistory(t, r.AbortReport(ctx))
 		if err := r.FinishReport(ctx); !errors.Is(err, svn.ErrIncorrectParams) {
 			t.Fatal(err)

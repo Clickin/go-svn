@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"maps"
 	"slices"
 	"strconv"
 
@@ -40,21 +39,38 @@ func (b *Report) revisionInfo(ctx context.Context, rev svn.Revnum) (svn.Props, e
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): delta_proplists, delta_dirs
 // APR enumerates hash buckets in ascending order (libsvn_subr/hash.c:
-// hashfunc_compatible). Use name order to break ties, as for FSFS dirents.
+// hashfunc_compatible). Compute each key's DJBX33A bucket once and break ties
+// lexicographically in a single sort pass, as for FSFS dirents.
 func reportKeys[V any](entries map[string]V) []string {
+	if len(entries) == 0 {
+		return nil
+	}
 	mask := aprHashInitialMax
 	for len(entries) > mask {
 		mask = mask*2 + 1
 	}
-	bucket := func(key string) int {
+	type bucketedKey struct {
+		bucket int
+		key    string
+	}
+	items := make([]bucketedKey, 0, len(entries))
+	for key := range entries {
 		h := 0
-		for i := 0; i < len(key); i++ {
+		for i := range len(key) {
 			h = h*aprHashMultiplier + int(key[i])
 		}
-		return h & mask
+		items = append(items, bucketedKey{bucket: h & mask, key: key})
 	}
-	keys := slices.Sorted(maps.Keys(entries))
-	slices.SortStableFunc(keys, func(a, c string) int { return cmp.Compare(bucket(a), bucket(c)) })
+	slices.SortFunc(items, func(a, b bucketedKey) int {
+		if c := cmp.Compare(a.bucket, b.bucket); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key, b.key)
+	})
+	keys := make([]string, len(items))
+	for i := range items {
+		keys[i] = items[i].key
+	}
 	return keys
 }
 
@@ -96,7 +112,7 @@ func (b *Report) revisionProps(ctx context.Context, from, to string, change func
 			return err
 		}
 	}
-	return change(ctx, "svn:entry:uuid", []byte(b.uuid))
+	return change(ctx, "svn:entry:uuid", b.uuid)
 }
 
 func (b *Report) checkLockToken(ctx context.Context, to, token string, change func(context.Context, string, []byte) error) error {

@@ -15,13 +15,18 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	minPrintableASCII byte = 0x20
+	asciiDEL          byte = 0x7f
+)
+
 // libsvn_fs/fs-loader.c: svn_fs_lock_many. Printable ASCII is XML-safe.
 func validateLockToken(token string) error {
 	if !strings.HasPrefix(token, "opaquelocktoken:") {
 		return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("lock token URI '%s' has bad scheme; expected 'opaquelocktoken'", token))
 	}
 	for i := 0; i < len(token); i++ {
-		if token[i] < 32 || token[i] >= 127 {
+		if token[i] < minPrintableASCII || token[i] >= asciiDEL {
 			return svn.NewError(svn.ErrFSBadLockToken, fmt.Sprintf("lock token '%s' is not ASCII or is a control character at byte %d", token, i))
 		}
 	}
@@ -75,6 +80,9 @@ func (repository *Repository) UnlockMany(ctx context.Context, base string, token
 
 // Ported from libsvn_repos/fs-wrap.c: svn_repos_fs_{lock,unlock}_many.
 func (repository *Repository) changeLocks(ctx context.Context, targets []lockTarget, user, comment string, expiration time.Time, unlock, force, checkRevision bool, callback ra.LockCallback) error {
+	if repository == nil {
+		return svn.ErrIncorrectParams
+	}
 	if repository.user != nil {
 		user = *repository.user
 		ctx = fsaccess.WithUser(ctx, user)
@@ -128,6 +136,10 @@ func (batch *lockBatch) report(name string, lock *svn.Lock, err error) {
 func (batch *lockBatch) prepare(ctx context.Context, targets []lockTarget, flag string) []lockTarget {
 	ready := targets[:0]
 	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
+			batch.report(target.name, nil, err)
+			continue
+		}
 		arg := batch.comment
 		if batch.unlock {
 			arg = target.token
@@ -155,6 +167,10 @@ func (batch *lockBatch) prepare(ctx context.Context, targets []lockTarget, flag 
 func (batch *lockBatch) apply(ctx context.Context, ready []lockTarget, expiration time.Time, force, checkRevision bool) string {
 	var paths strings.Builder
 	for _, target := range ready {
+		if err := ctx.Err(); err != nil {
+			batch.report(target.name, nil, err)
+			continue
+		}
 		var lock *svn.Lock
 		var err error
 		if batch.unlock {

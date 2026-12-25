@@ -28,7 +28,8 @@ type pathInfo struct {
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): report_baton_t
 type Report struct {
 	repo                              *Repository
-	base, target, dest, uuid          string
+	base, target, dest                string
+	uuid                              []byte
 	revision                          svn.Revnum
 	editor                            delta.Editor
 	text, ignore, copyfrom, switching bool
@@ -41,7 +42,7 @@ type Report struct {
 	infos                             map[svn.Revnum]svn.Props
 }
 
-// BeginReport expects a relative target and repository paths, not URLs.
+// BeginReport expects a single-component (or empty) target and repository paths, not URLs.
 // An empty switchPath means update; "/" switches to the repository root.
 //
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_begin_report3
@@ -55,7 +56,12 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	if depth == svn.DepthExclude || depth < svn.DepthUnknown || depth > svn.DepthInfinity {
 		return nil, svn.ErrReposBadArgs
 	}
-	if clean(target) != target || strings.ContainsRune(target, 0) {
+	// reporter.c:1563 requires s_operand (target) to be empty or a single path
+	// component so path.Dir(dest) always names the edit anchor for authz checks.
+	if clean(target) != target || strings.ContainsRune(target, 0) || strings.ContainsAny(target, `/\`) {
+		return nil, svn.ErrFSPathSyntax
+	}
+	if invalidEditPath(fsBase) || invalidEditPath(switchPath) || strings.IndexByte(fsBase, '\\') >= 0 || strings.IndexByte(switchPath, '\\') >= 0 {
 		return nil, svn.ErrFSPathSyntax
 	}
 	uuid, err := r.UUID(ctx)
@@ -68,7 +74,7 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 		dest = path.Join("/", switchPath)
 	}
 	return &Report{
-		repo: r, base: base, target: target, dest: dest, uuid: uuid, revision: revision,
+		repo: r, base: base, target: target, dest: dest, uuid: []byte(uuid), revision: revision,
 		editor: editor, text: textDeltas, depth: depth, ignore: ignoreAncestry, copyfrom: sendCopyfrom,
 		switching: switchPath != "", authz: authzRead, infos: make(map[svn.Revnum]svn.Props),
 	}, nil
@@ -85,8 +91,17 @@ func (b *Report) SetPath(ctx context.Context, name string, rev svn.Revnum, depth
 //
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_link_path3
 func (b *Report) LinkPath(ctx context.Context, name, link string, rev svn.Revnum, depth svn.Depth, startEmpty bool, token string) error {
+	if b == nil {
+		return svn.ErrIncorrectParams
+	}
 	if depth == svn.DepthExclude {
 		return svn.ErrReposBadArgs
+	}
+	if !rev.IsValid() {
+		return svn.NewError(svn.ErrReposBadRevisionReport, fmt.Sprintf("invalid revision %d for linked path", rev))
+	}
+	if invalidEditPath(link) || strings.IndexByte(link, '\\') >= 0 {
+		return svn.ErrFSPathSyntax
 	}
 	return b.writePathInfo(ctx, pathInfo{name, path.Join("/", link), rev, depth, startEmpty, token})
 }
@@ -103,13 +118,13 @@ func (b *Report) writePathInfo(ctx context.Context, p pathInfo) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if b.done {
+	if b == nil || b.done {
 		return svn.ErrIncorrectParams
 	}
 	if p.depth < svn.DepthExclude || p.depth > svn.DepthInfinity {
 		return svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("unsupported report depth %s", p.depth))
 	}
-	if clean(p.name) != p.name || strings.ContainsRune(p.name, 0) {
+	if clean(p.name) != p.name || strings.ContainsRune(p.name, 0) || strings.IndexByte(p.name, '\\') >= 0 {
 		return svn.ErrFSPathSyntax
 	}
 	p.name = path.Join(b.target, p.name)
@@ -133,8 +148,11 @@ func (b *Report) fetchPathInfo(prefix string) (string, *pathInfo, error) {
 }
 
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): skip_path_info
-func (b *Report) skipPathInfo(prefix string) error {
+func (b *Report) skipPathInfo(ctx context.Context, prefix string) error {
 	for b.relevant(prefix) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := b.paths.advance(); err != nil {
 			return err
 		}
@@ -172,6 +190,9 @@ func (b *Report) checkAuth(ctx context.Context, name string) (bool, error) {
 //
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_abort_report
 func (b *Report) AbortReport(context.Context) error {
+	if b == nil {
+		return nil
+	}
 	b.done = true
 	return b.paths.close()
 }
@@ -180,7 +201,7 @@ func (b *Report) AbortReport(context.Context) error {
 //
 // Ported from subversion/libsvn_repos/reporter.c (1.15.0): svn_repos_finish_report, finish_report
 func (b *Report) FinishReport(ctx context.Context) (err error) {
-	if b.done {
+	if b == nil || b.done {
 		return svn.ErrIncorrectParams
 	}
 	b.done = true
@@ -272,9 +293,9 @@ func (b *Report) drive(ctx context.Context, rev svn.Revnum, info *pathInfo) erro
 		return err
 	}
 	if b.target == "" {
-		err = b.deltaDirs(ctx, dir, src, from, b.dest, "", info.empty, info.depth, b.depth)
+		err = b.deltaDirs(ctx, dir, src, from, b.dest, "", info.empty, info.depth, b.depth, 0)
 	} else {
-		err = b.updateEntry(ctx, dir, src, from, sk, b.dest, tk, b.target, info, info.depth, b.depth)
+		err = b.updateEntry(ctx, dir, src, from, sk, b.dest, tk, b.target, info, info.depth, b.depth, 0)
 	}
 	if err != nil {
 		return err
