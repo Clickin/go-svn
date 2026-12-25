@@ -7,9 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
-	"strconv"
-	"strings"
 	"sync"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -24,10 +23,13 @@ const (
 	repBaseCacheEntryOverhead = 128
 )
 
+//nolint:gochecknoglobals // immutable zero-length io.Reader used to detach pooled bufio.Readers
+var emptyRepReader = bytes.NewReader(nil)
+
 //nolint:gochecknoglobals // process-wide sync.Pool for 4 KiB FSFS representation bufio.Readers
 var repBufReaders = sync.Pool{
 	New: func() any {
-		return bufio.NewReaderSize(bytes.NewReader(nil), defaultRepHeaderBufBytes)
+		return bufio.NewReaderSize(emptyRepReader, defaultRepHeaderBufBytes)
 	},
 }
 
@@ -43,7 +45,7 @@ func releaseRepBufReader(br *bufio.Reader) {
 	if br == nil || br.Size() != defaultRepHeaderBufBytes {
 		return
 	}
-	br.Reset(bytes.NewReader(nil))
+	br.Reset(emptyRepReader)
 	repBufReaders.Put(br)
 }
 
@@ -248,33 +250,68 @@ func headerAt(reader *os.File, closeFn func() error, offset, size int64, represe
 	return parsed, nil
 }
 
+func nextASCIIField(data []byte) ([]byte, []byte) {
+	i := 0
+	for i < len(data) && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+		i++
+	}
+	start := i
+	for i < len(data) && data[i] != ' ' && data[i] != '\t' && data[i] != '\r' && data[i] != '\n' {
+		i++
+	}
+	return data[start:i], data[i:]
+}
+
+func parseNonNegInt64Bytes(field []byte) (int64, bool) {
+	if len(field) == 0 {
+		return 0, false
+	}
+	var n uint64
+	for _, b := range field {
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		digit := uint64(b - '0')
+		if n > (uint64(math.MaxInt64)-digit)/10 {
+			return 0, false
+		}
+		n = n*10 + digit
+	}
+	return int64(n), true
+}
+
 func parseRepresentationHeader(data []byte) (representationHeader, error) {
-	header := representationHeader{}
-	fields := strings.Fields(string(data))
-	if len(fields) == 1 && fields[0] == "PLAIN" {
-		header.plain = true
-		return header, nil
+	first, rest := nextASCIIField(data)
+	second, rest := nextASCIIField(rest)
+	if len(second) == 0 {
+		if string(first) == "PLAIN" {
+			return representationHeader{plain: true}, nil
+		}
+		if string(first) == "DELTA" {
+			return representationHeader{}, nil
+		}
 	}
-	if len(fields) == 1 && fields[0] == "DELTA" {
-		return header, nil
-	}
-	if len(fields) != 4 || fields[0] != "DELTA" {
+	third, rest := nextASCIIField(rest)
+	fourth, rest := nextASCIIField(rest)
+	extra, _ := nextASCIIField(rest)
+	if string(first) != "DELTA" || len(fourth) == 0 || len(extra) != 0 {
 		return representationHeader{}, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid representation header %q", data))
 	}
-	revision, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil || revision < 0 {
+	revision, ok := parseNonNegInt64Bytes(second)
+	if !ok {
 		return representationHeader{}, corruptIndex("invalid delta base revision")
 	}
-	item, err := strconv.ParseInt(fields[2], 10, 64)
-	if err != nil || item < 0 {
+	item, ok := parseNonNegInt64Bytes(third)
+	if !ok {
 		return representationHeader{}, corruptIndex("invalid delta base item")
 	}
-	length, err := strconv.ParseInt(fields[3], 10, 64)
-	if err != nil || length < 0 {
+	length, ok := parseNonNegInt64Bytes(fourth)
+	if !ok {
 		return representationHeader{}, corruptIndex("invalid delta base length")
 	}
-	header.base = &Representation{Revision: svn.Revnum(revision), Item: item, Length: length, ExpandedSize: -1}
-	return header, nil
+	return representationHeader{
+		base: &Representation{Revision: svn.Revnum(revision), Item: item, Length: length, ExpandedSize: -1},
+	}, nil
 }
 
 type contextWriter struct {

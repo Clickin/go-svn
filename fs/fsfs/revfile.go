@@ -22,7 +22,20 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-const maxCachedRevFiles = 16
+const (
+	maxCachedRevFiles          = 16
+	revEndToEOF          int64 = -1
+	initialNodeRecordLen int64 = 512
+	maxNodeRecordLen     int64 = 16 << 20
+	maxLogicalFooterRead int64 = 256
+	fnv32Basis                 = uint32(2166136261)
+	fnv32Prime                 = uint32(0x01000193)
+	fnvFourLaneBytes           = 16
+	fnvMaxCombinedBytes        = fnvFourLaneBytes + 3
+	p2lTypeMask                = 7
+	p2lItemShift               = 3
+	maxP2LInitialEntries       = 4096
+)
 
 type cachedRevFile struct {
 	key    string
@@ -50,7 +63,22 @@ func revFileMatchesDisk(entry *cachedRevFile, diskInfo os.FileInfo, statErr erro
 		entry.size == diskInfo.Size() && entry.info.ModTime().Equal(diskInfo.ModTime())
 }
 
+func (c *revFileCache) hasKey(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, e := range c.entries {
+		if e.key == key {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *revFileCache) get(key string) *cachedRevFile {
+	// Skip the os.Stat syscall completely on cache misses.
+	if !c.hasKey(key) {
+		return nil
+	}
 	diskInfo, statErr := os.Stat(key)
 	var stale *os.File
 	c.mu.Lock()
@@ -84,10 +112,13 @@ func (c *revFileCache) get(key string) *cachedRevFile {
 }
 
 func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
-	var evict *os.File
+	var toClose *os.File
 	c.mu.Lock()
 	for i, existing := range c.entries {
-		if existing.key == entry.key {
+		if existing.key != entry.key {
+			continue
+		}
+		if revFileMatchesDisk(existing, entry.info, nil) {
 			if i > 0 {
 				copy(c.entries[1:i+1], c.entries[:i])
 				c.entries[0] = existing
@@ -97,6 +128,20 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 			_ = entry.file.Close()
 			return existing
 		}
+		// Existing entry was replaced on disk while readers raced; evict it in
+		// favor of the newly opened handle.
+		existing.closed = true
+		if existing.refs == 0 {
+			toClose = existing.file
+		}
+		entry.refs = 1
+		copy(c.entries[1:i+1], c.entries[:i])
+		c.entries[0] = entry
+		c.mu.Unlock()
+		if toClose != nil {
+			_ = toClose.Close()
+		}
+		return entry
 	}
 	entry.refs = 1
 	c.entries = append(c.entries, nil)
@@ -108,12 +153,12 @@ func (c *revFileCache) put(entry *cachedRevFile) *cachedRevFile {
 		c.entries = c.entries[:len(c.entries)-1]
 		victim.closed = true
 		if victim.refs == 0 {
-			evict = victim.file
+			toClose = victim.file
 		}
 	}
 	c.mu.Unlock()
-	if evict != nil {
-		_ = evict.Close()
+	if toClose != nil {
+		_ = toClose.Close()
 	}
 	return entry
 }
@@ -200,7 +245,7 @@ func (file *revisionFile) readRange(ctx context.Context, start, end int64) ([]by
 	if start < 0 || end < start || end > file.size || end-start > int64(^uint(0)>>1) {
 		return nil, corruptIndex("invalid revision file range")
 	}
-	if size := file.blockSize; size > 0 && start < end && start/size == (end-1)/size {
+	if size := file.blockSize; size > 0 && file.blocks != nil && file.index != nil && start < end && start/size == (end-1)/size {
 		base := start / size * size
 		key := pageKey{file.index.generation, base}
 		block, err := file.blocks.getOrLoad(ctx, key, func(context.Context) ([]byte, int, error) {
@@ -223,13 +268,15 @@ func (file *revisionFile) readRange(ctx context.Context, start, end int64) ([]by
 }
 
 func (file *revisionFile) recordData(ctx context.Context, offset int64) ([]byte, error) {
-	const maxRecordSize = 16 * 1024 * 1024
 	end := file.end
 	if file.index != nil {
 		end = file.index.footer.l2pOffset
 	}
 	// cached_data.c:487 reads a single node record, not the rest of the revision.
-	for size := int64(512); size <= maxRecordSize; size *= 2 {
+	for size := initialNodeRecordLen; size <= maxNodeRecordLen; size *= 2 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		data, err := file.readRange(ctx, offset, min(end, offset+size))
 		if err != nil {
 			return nil, err
@@ -266,8 +313,12 @@ func (filesystem *FS) cachedRevisionFile(ctx context.Context, pool *revFileCache
 	if entry == nil {
 		return nil
 	}
-	if end == 0 {
+	if end == revEndToEOF {
 		end = entry.size
+	}
+	if start < 0 || end < start || end > entry.size {
+		_ = pool.release(entry)
+		return nil
 	}
 	file := &revisionFile{
 		reader: entry.file,
@@ -370,8 +421,12 @@ func (filesystem *FS) openRevisionData(ctx context.Context, revision svn.Revnum)
 			_ = reader.Close()
 			return nil, nil, fmt.Errorf("stat revision file: %w", statErr)
 		}
-		if end == 0 {
+		if end == revEndToEOF {
 			end = info.Size()
+		}
+		if start < 0 || end < start || end > info.Size() {
+			_ = reader.Close()
+			return nil, nil, corruptIndex("invalid pack manifest offset")
 		}
 		file := &revisionFile{reader: reader, size: info.Size(), start: start, end: end, first: revision, count: 1}
 		if filepath.Base(path) == "pack" {
@@ -412,17 +467,17 @@ func (filesystem *FS) advanceMinUnpackedRev(next int64) {
 func (filesystem *FS) revisionPath(ctx context.Context, revision svn.Revnum) (string, int64, int64, error) {
 	base := filepath.Join(filesystem.path, "db", "revs")
 	if filesystem.format.Layout == LayoutLinear {
-		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), 0, 0, nil
+		return filepath.Join(base, strconv.FormatInt(int64(revision), 10)), 0, revEndToEOF, nil
 	}
 	shard := int64(revision) / filesystem.format.ShardSize
 	shardText := strconv.FormatInt(shard, 10)
 	if revision >= filesystem.MinUnpackedRevision() {
-		return filepath.Join(base, shardText, strconv.FormatInt(int64(revision), 10)), 0, 0, nil
+		return filepath.Join(base, shardText, strconv.FormatInt(int64(revision), 10)), 0, revEndToEOF, nil
 	}
 	packDir := filepath.Join(base, shardText+".pack")
 	pack := filepath.Join(packDir, "pack")
 	if filesystem.format.Addressing == AddressingLogical {
-		return pack, 0, 0, nil
+		return pack, 0, revEndToEOF, nil
 	}
 	offsets, err := filesystem.loadPackManifest(ctx, shardText, filepath.Join(packDir, "manifest"))
 	if err != nil {
@@ -432,7 +487,7 @@ func (filesystem *FS) revisionPath(ctx context.Context, revision svn.Revnum) (st
 	if index < 0 || index >= int64(len(offsets)) {
 		return "", 0, 0, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("revision %d missing from pack manifest", revision))
 	}
-	var end int64
+	end := revEndToEOF
 	if index+1 < int64(len(offsets)) {
 		end = offsets[index+1]
 	}
@@ -481,7 +536,7 @@ func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, manifestP
 		offsets := make([]int64, len(fields))
 		for i, field := range fields {
 			parsed, parseErr := strconv.ParseInt(field, 10, 64)
-			if parseErr != nil || parsed < 0 {
+			if parseErr != nil || parsed < 0 || (i > 0 && parsed < offsets[i-1]) {
 				return nil, 0, corruptIndex("invalid pack manifest")
 			}
 			offsets[i] = parsed
@@ -491,6 +546,9 @@ func (filesystem *FS) loadPackManifest(ctx context.Context, shardText, manifestP
 }
 
 func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, error) {
+	if file.start < 0 || file.end < file.start {
+		return 0, 0, corruptIndex("invalid physical revision range")
+	}
 	data, err := file.readRange(ctx, max(file.start, file.end-physicalTrailerTailBytes), file.end)
 	if err != nil {
 		return 0, 0, err
@@ -501,12 +559,13 @@ func (file *revisionFile) physicalTrailer(ctx context.Context) (int64, int64, er
 	if len(fields) != 2 {
 		return 0, 0, corruptIndex("invalid physical revision trailer")
 	}
+	span := file.end - file.start
 	root, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil {
+	if err != nil || root < 0 || root > span {
 		return 0, 0, corruptIndex("invalid root offset")
 	}
 	changes, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil {
+	if err != nil || changes < 0 || changes > span {
 		return 0, 0, corruptIndex("invalid changes offset")
 	}
 	return file.start + root, file.start + changes, nil
@@ -516,19 +575,20 @@ func readFooter(reader io.ReaderAt, size int64) (logicalFooter, error) {
 	if size < 2 {
 		return logicalFooter{}, corruptIndex("empty logical revision file")
 	}
-	last := []byte{0}
-	if _, err := reader.ReadAt(last, size-1); err != nil {
+	// A logical footer length fits in one trailing byte (1..255), so a single
+	// stack-backed ReadAt of at most 256 bytes reads both length and payload.
+	readLen := min(size, maxLogicalFooterRead)
+	var buf [maxLogicalFooterRead]byte
+	tail := buf[:readLen]
+	if _, err := reader.ReadAt(tail, size-readLen); err != nil {
 		return logicalFooter{}, err
 	}
-	footerLength := int64(last[0])
-	if footerLength == 0 || footerLength+1 > size {
+	footerLength := int64(tail[len(tail)-1])
+	if footerLength == 0 || footerLength+1 > readLen {
 		return logicalFooter{}, corruptIndex("invalid logical revision footer")
 	}
-	footerData := make([]byte, footerLength+1)
-	if _, err := reader.ReadAt(footerData, size-footerLength-1); err != nil {
-		return logicalFooter{}, err
-	}
-	return parseLogicalFooterAt(footerData, size-footerLength-1)
+	footerStart := int(readLen - footerLength - 1)
+	return parseLogicalFooterAt(tail[footerStart:], size-footerLength-1)
 }
 
 func corruptIndex(detail string) error {
@@ -537,12 +597,17 @@ func corruptIndex(detail string) error {
 
 func validateLogicalIndexesReader(ctx context.Context, reader io.ReaderAt, dataSize int64, locations map[svn.Revnum][]int64, entries []p2lEntry) error {
 	var end int64
-	buffer := make([]byte, 64*1024)
+	bufPtr, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
+	if !ok || bufPtr == nil {
+		bufPtr = new([fnvChecksumChunkSize]byte)
+	}
+	defer fnvChecksumBufferPool.Put(bufPtr)
+	buffer := bufPtr[:]
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := entry.validate(reader, end, dataSize, locations, buffer); err != nil {
+		if err := entry.validate(ctx, reader, end, dataSize, locations, buffer); err != nil {
 			return err
 		}
 		end = entry.offset + entry.size
@@ -560,7 +625,7 @@ func validateLogicalIndexesReader(ctx context.Context, reader io.ReaderAt, dataS
 	return nil
 }
 
-func (entry p2lEntry) validate(reader io.ReaderAt, start, dataSize int64, locations map[svn.Revnum][]int64, buffer []byte) error {
+func (entry p2lEntry) validate(ctx context.Context, reader io.ReaderAt, start, dataSize int64, locations map[svn.Revnum][]int64, buffer []byte) error {
 	if (entry.kind == p2lChanges) != (entry.item == 1) {
 		return corruptIndex("invalid changes item type")
 	}
@@ -571,7 +636,7 @@ func (entry p2lEntry) validate(reader io.ReaderAt, start, dataSize int64, locati
 		return corruptIndex("invalid P2L item range")
 	}
 	if entry.kind == 0 {
-		return entry.validateUnused(reader, dataSize, buffer)
+		return entry.validateUnused(ctx, reader, dataSize, buffer)
 	}
 	if entry.offset+entry.size > dataSize {
 		return corruptIndex("P2L item extends beyond revision data")
@@ -592,11 +657,11 @@ func (entry p2lEntry) validate(reader io.ReaderAt, start, dataSize int64, locati
 	return nil
 }
 
-func (entry p2lEntry) validateUnused(reader io.ReaderAt, dataSize int64, buffer []byte) error {
+func (entry p2lEntry) validateUnused(ctx context.Context, reader io.ReaderAt, dataSize int64, buffer []byte) error {
 	valid := entry.item == 0 && entry.checksum == 0
 	if valid && entry.offset < dataSize {
 		var err error
-		valid, err = readerRangeAllZero(reader, entry.offset, min(entry.size, dataSize-entry.offset), buffer)
+		valid, err = readerRangeAllZero(ctx, reader, entry.offset, min(entry.size, dataSize-entry.offset), buffer)
 		if err != nil {
 			return err
 		}
@@ -607,8 +672,11 @@ func (entry p2lEntry) validateUnused(reader io.ReaderAt, dataSize int64, buffer 
 	return nil
 }
 
-func readerRangeAllZero(reader io.ReaderAt, offset, size int64, buffer []byte) (bool, error) {
+func readerRangeAllZero(ctx context.Context, reader io.ReaderAt, offset, size int64, buffer []byte) (bool, error) {
 	for size > 0 {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		length := int(min(size, int64(len(buffer))))
 		if _, err := reader.ReadAt(buffer[:length], offset); err != nil {
 			return false, err
@@ -638,43 +706,60 @@ func fnv1a32x4Reader(reader io.ReaderAt, offset, size int64) (uint32, error) {
 	return checksumRange(reader, offset, size, buf[:])
 }
 
-func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint32, error) {
-	const (
-		basis = uint32(2166136261)
-		prime = uint32(0x01000193)
-	)
-	hashes := [4]uint32{basis, basis, basis, basis}
-	complete := size &^ 3
-	for read := int64(0); read < complete; {
-		length := int(min(complete-read, int64(len(buffer))))
-		length &^= 3
-		if _, err := reader.ReadAt(buffer[:length], offset+read); err != nil {
-			return 0, err
+func fnvFourLaneStep(hashes *[4]uint32, chunk []byte) {
+	for index := 0; index < len(chunk); index += 4 {
+		for lane := range hashes {
+			hashes[lane] = (hashes[lane] ^ uint32(chunk[index+lane])) * fnv32Prime
 		}
-		for index := 0; index < length; index += 4 {
-			for lane := range hashes {
-				hashes[lane] = (hashes[lane] ^ uint32(buffer[index+lane])) * prime
-			}
-		}
-		read += int64(length)
 	}
-	var combinedBuf [19]byte
+}
+
+func fnvFinalize(hashes [4]uint32, tail []byte) uint32 {
+	var combinedBuf [fnvMaxCombinedBytes]byte
 	for index, hash := range hashes {
 		binary.BigEndian.PutUint32(combinedBuf[index*4:], hash)
 	}
-	combinedLen := 16
-	if remainder := size - complete; remainder != 0 {
-		trailing := combinedBuf[combinedLen : combinedLen+int(remainder)]
-		if _, err := reader.ReadAt(trailing, offset+complete); err != nil {
+	combinedLen := fnvFourLaneBytes + copy(combinedBuf[fnvFourLaneBytes:], tail)
+	result := fnv32Basis
+	for _, value := range combinedBuf[:combinedLen] {
+		result = (result ^ uint32(value)) * fnv32Prime
+	}
+	return result
+}
+
+func checksumRange(reader io.ReaderAt, offset, size int64, buffer []byte) (uint32, error) {
+	if offset < 0 || size < 0 || offset > math.MaxInt64-size {
+		return 0, corruptIndex("invalid checksum range")
+	}
+	hashes := [4]uint32{fnv32Basis, fnv32Basis, fnv32Basis, fnv32Basis}
+	complete := size &^ 3
+	for read := int64(0); read < complete; {
+		length := int(min(complete-read, int64(len(buffer)))) &^ 3
+		if _, err := reader.ReadAt(buffer[:length], offset+read); err != nil {
 			return 0, err
 		}
-		combinedLen += int(remainder)
+		fnvFourLaneStep(&hashes, buffer[:length])
+		read += int64(length)
 	}
-	result := basis
-	for _, value := range combinedBuf[:combinedLen] {
-		result = (result ^ uint32(value)) * prime
+	var tailBuf [3]byte
+	var tail []byte
+	if remainder := int(size - complete); remainder != 0 {
+		tail = tailBuf[:remainder]
+		if _, err := reader.ReadAt(tail, offset+complete); err != nil {
+			return 0, err
+		}
 	}
-	return result, nil
+	return fnvFinalize(hashes, tail), nil
+}
+
+func isHexString(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return len(s)%2 == 0
 }
 
 func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
@@ -690,10 +775,10 @@ func parseLogicalFooterAt(data []byte, base int64) (logicalFooter, error) {
 	if err != nil || p2lOffset <= l2pOffset || p2lOffset >= base {
 		return logicalFooter{}, corruptIndex("invalid P2L offset")
 	}
-	if _, err := hex.DecodeString(fields[1]); err != nil {
+	if !isHexString(fields[1]) {
 		return logicalFooter{}, corruptIndex("invalid L2P checksum")
 	}
-	if _, err := hex.DecodeString(fields[3]); err != nil {
+	if !isHexString(fields[3]) {
 		return logicalFooter{}, corruptIndex("invalid P2L checksum")
 	}
 	return logicalFooter{l2pOffset: l2pOffset, p2lOffset: p2lOffset, endOffset: base, l2pDigest: fields[1], p2lDigest: fields[3]}, nil
@@ -715,7 +800,10 @@ func checkMD5(reader io.Reader, want, name string) error {
 	if _, err := io.Copy(digest, reader); err != nil {
 		return err
 	}
-	if !strings.EqualFold(hex.EncodeToString(digest.Sum(nil)), want) {
+	var sum [md5.Size]byte
+	var got [md5.Size * 2]byte
+	hex.Encode(got[:], digest.Sum(sum[:0]))
+	if !strings.EqualFold(string(got[:]), want) {
 		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("%s checksum mismatch", name))
 	}
 	return nil
@@ -731,7 +819,8 @@ func parseP2L(index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error
 		return nil, err
 	}
 	data := reader.data[reader.index:]
-	byOffset := make(map[int64]p2lEntry)
+	entries := make([]p2lEntry, 0, min(len(pageSizes)*8, maxP2LInitialEntries))
+	ordered := true
 	for _, encodedSize := range pageSizes {
 		if encodedSize > uint64(len(data)) {
 			return nil, corruptIndex("truncated P2L page")
@@ -740,23 +829,42 @@ func parseP2L(index []byte, fileSize int64, first svn.Revnum) ([]p2lEntry, error
 			continue
 		}
 		page := p2lPageReader{varintReader: varintReader{data: data[:encodedSize]}, revision: int64(first)}
-		if pageErr := page.readEntries(fileSize, indexedSize, byOffset); pageErr != nil {
-			return nil, pageErr
+		var pageOrdered bool
+		entries, pageOrdered, err = page.readEntries(fileSize, indexedSize, entries)
+		if err != nil {
+			return nil, err
 		}
+		ordered = ordered && pageOrdered
 		data = data[encodedSize:]
 	}
 	if len(data) != 0 {
 		return nil, corruptIndex("P2L page size mismatch")
 	}
-	result := make([]p2lEntry, 0, len(byOffset))
-	for _, entry := range byOffset {
-		result = append(result, entry)
+	if !ordered {
+		entries, err = sortAndDeduplicateP2L(entries)
+		if err != nil {
+			return nil, err
+		}
 	}
-	slices.SortFunc(result, func(i, j p2lEntry) int { return cmp.Compare(i.offset, j.offset) })
-	if len(result) == 0 || result[len(result)-1].offset+result[len(result)-1].size != indexedSize {
+	if len(entries) == 0 || entries[len(entries)-1].offset+entries[len(entries)-1].size != indexedSize {
 		return nil, corruptIndex("incomplete P2L page coverage")
 	}
-	return result, nil
+	return entries, nil
+}
+
+func sortAndDeduplicateP2L(entries []p2lEntry) ([]p2lEntry, error) {
+	slices.SortFunc(entries, func(i, j p2lEntry) int { return cmp.Compare(i.offset, j.offset) })
+	out := entries[:0]
+	for _, e := range entries {
+		if len(out) > 0 && out[len(out)-1].offset == e.offset {
+			if out[len(out)-1] != e {
+				return nil, corruptIndex("inconsistent duplicate P2L entry")
+			}
+			continue
+		}
+		out = append(out, e)
+	}
+	return out, nil
 }
 
 func (reader *varintReader) readP2LHeader(fileSize int64, first svn.Revnum) ([]uint64, int64, error) {
@@ -798,28 +906,45 @@ type p2lPageReader struct {
 	revision int64
 }
 
-func (page *p2lPageReader) readEntries(fileSize, indexedSize int64, byOffset map[int64]p2lEntry) error {
+func appendP2LEntry(entries []p2lEntry, entry p2lEntry) ([]p2lEntry, bool, error) {
+	if len(entries) == 0 {
+		return append(entries, entry), true, nil
+	}
+	last := entries[len(entries)-1]
+	if entry.offset == last.offset {
+		if last != entry {
+			return nil, false, corruptIndex("inconsistent duplicate P2L entry")
+		}
+		return entries, true, nil
+	}
+	return append(entries, entry), entry.offset > last.offset, nil
+}
+
+func (page *p2lPageReader) readEntries(fileSize, indexedSize int64, entries []p2lEntry) ([]p2lEntry, bool, error) {
 	start, err := page.unsigned()
 	if err != nil || start > math.MaxInt64 || int64(start) > fileSize {
-		return corruptIndex("invalid P2L item offset")
+		return nil, false, corruptIndex("invalid P2L item offset")
 	}
 	offset := int64(start)
+	ordered := true
 	for page.index < len(page.data) {
 		entry, readErr := page.readEntry(offset, indexedSize)
 		if readErr != nil {
-			return readErr
+			return nil, false, readErr
 		}
 		// index.c:2023-2032 emits a zero-length filler on exact page boundaries.
 		if entry.size == 0 && (entry.kind != 0 || offset != fileSize || offset != indexedSize) {
-			return corruptIndex("invalid zero-sized P2L item")
+			return nil, false, corruptIndex("invalid zero-sized P2L item")
 		}
-		if previous, exists := byOffset[offset]; exists && previous != entry {
-			return corruptIndex("inconsistent duplicate P2L entry")
+		var stepOrdered bool
+		entries, stepOrdered, err = appendP2LEntry(entries, entry)
+		if err != nil {
+			return nil, false, err
 		}
-		byOffset[offset] = entry
+		ordered = ordered && stepOrdered
 		offset += entry.size
 	}
-	return nil
+	return entries, ordered, nil
 }
 
 func (page *p2lPageReader) readEntry(offset, indexedSize int64) (p2lEntry, error) {
@@ -831,7 +956,7 @@ func (page *p2lPageReader) readEntry(offset, indexedSize int64) (p2lEntry, error
 	if err != nil {
 		return p2lEntry{}, err
 	}
-	if page.compound < 0 || page.compound&7 > 6 {
+	if page.compound < 0 || page.compound&p2lTypeMask > p2lChanges {
 		return p2lEntry{}, corruptIndex("invalid P2L item type")
 	}
 	page.revision, err = page.readDelta(page.revision, "revision")
@@ -843,8 +968,8 @@ func (page *p2lPageReader) readEntry(offset, indexedSize int64) (p2lEntry, error
 		return p2lEntry{}, corruptIndex("invalid P2L entry")
 	}
 	return p2lEntry{
-		offset: offset, size: int64(size), kind: uint64(page.compound & 7),
-		checksum: uint32(checksum), revision: svn.Revnum(page.revision), item: page.compound / 8,
+		offset: offset, size: int64(size), kind: uint64(page.compound & p2lTypeMask),
+		checksum: uint32(checksum), revision: svn.Revnum(page.revision), item: page.compound >> p2lItemShift,
 	}, nil
 }
 
@@ -869,27 +994,10 @@ func allZero(data []byte) bool {
 }
 
 func fnv1a32x4(data []byte) uint32 {
-	const (
-		basis = uint32(2166136261)
-		prime = uint32(0x01000193)
-	)
-	hashes := [4]uint32{basis, basis, basis, basis}
+	hashes := [4]uint32{fnv32Basis, fnv32Basis, fnv32Basis, fnv32Basis}
 	complete := len(data) &^ 3
-	for index := 0; index < complete; index += 4 {
-		for lane := range hashes {
-			hashes[lane] = (hashes[lane] ^ uint32(data[index+lane])) * prime
-		}
-	}
-	combined := make([]byte, 16, 19)
-	for index, hash := range hashes {
-		binary.BigEndian.PutUint32(combined[index*4:], hash)
-	}
-	combined = append(combined, data[complete:]...)
-	result := basis
-	for _, value := range combined {
-		result = (result ^ uint32(value)) * prime
-	}
-	return result
+	fnvFourLaneStep(&hashes, data[:complete])
+	return fnvFinalize(hashes, data[complete:])
 }
 
 func powerOfTwoUnsigned(value uint64) bool { return value != 0 && value&(value-1) == 0 }
@@ -923,8 +1031,5 @@ func (reader *varintReader) signed() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if value&1 == 0 {
-		return int64(value >> 1), nil
-	}
-	return -int64(value>>1) - 1, nil
+	return int64(value>>1) ^ -int64(value&1), nil
 }

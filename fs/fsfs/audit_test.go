@@ -246,6 +246,50 @@ func TestFNV1a32x4Reader(t *testing.T) {
 			t.Fatalf("length %d: checksum %08x, want %08x", length, got, want)
 		}
 	}
+	if _, err := fnv1a32x4Reader(bytes.NewReader(nil), -1, 4); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("negative offset err = %v, want ErrFSCorrupt", err)
+	}
+	if _, err := fnv1a32x4Reader(bytes.NewReader(nil), 0, -1); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("negative size err = %v, want ErrFSCorrupt", err)
+	}
+}
+
+func TestPhysicalTrailerAndFooterBounds(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	tmp, err := os.CreateTemp(t.TempDir(), "rev-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tmp.Close() }()
+
+	// Negative or out-of-span physical trailer offsets must fail closed.
+	for _, trailer := range []string{"-1 0\n", "0 999\n"} {
+		if truncErr := tmp.Truncate(0); truncErr != nil {
+			t.Fatal(truncErr)
+		}
+		if _, writeErr := tmp.WriteAt([]byte("pad\n"+trailer), 0); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+		size := int64(len("pad\n" + trailer))
+		rf := &revisionFile{reader: tmp, size: size, start: 0, end: size}
+		if _, _, trailerErr := rf.physicalTrailer(ctx); !errors.Is(trailerErr, svn.ErrFSCorrupt) {
+			t.Fatalf("trailer %q err = %v, want ErrFSCorrupt", trailer, trailerErr)
+		}
+	}
+
+	// Single-pread readFooter matches parseLogicalFooter on valid logical footers.
+	const footerText = "10 0123456789abcdef0123456789abcdef 20 fedcba9876543210fedcba9876543210"
+	raw := append(bytes.Repeat([]byte("x"), 32), footerText...)
+	raw = append(raw, byte(len(footerText)))
+	got, err := readFooter(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := parseLogicalFooter(raw)
+	if err != nil || got != want {
+		t.Fatalf("readFooter = %+v, want %+v (err=%v)", got, want, err)
+	}
 }
 
 func TestLogicalIndexCacheIsBounded(t *testing.T) {
