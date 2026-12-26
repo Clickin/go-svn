@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestHTTPDOptions(t *testing.T) {
@@ -26,9 +28,25 @@ func TestHTTPDOptions(t *testing.T) {
 
 func TestWriteHTTPPasswordFileBasic(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "passwd")
-	writeHTTPPasswordFile(t, path, HTTPDOptions{Auth: HTTPAuthBasic, Username: "alice", Password: "secret"})
-	if got := readTestFile(t, path); !strings.HasPrefix(got, "alice:{SHA}") {
-		t.Fatalf("unexpected Basic password file: %q", got)
+	writeHTTPPasswordFile(t, path, HTTPDOptions{
+		Auth:       HTTPAuthBasic,
+		Username:   "alice",
+		Password:   "secret",
+		ExtraUsers: map[string]string{"bob": "other"},
+	})
+	lines := strings.Split(strings.TrimSuffix(readTestFile(t, path), "\n"), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("Basic password file lines = %q, want 2 entries", lines)
+	}
+	want := []struct{ user, pass string }{{"alice", "secret"}, {"bob", "other"}}
+	for i, tc := range want {
+		user, hash, ok := strings.Cut(lines[i], ":")
+		if !ok || user != tc.user {
+			t.Fatalf("line %d = %q, want user %q", i, lines[i], tc.user)
+		}
+		if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(tc.pass)); err != nil {
+			t.Fatalf("bcrypt hash mismatch for %q: %v", tc.user, err)
+		}
 	}
 }
 

@@ -4,10 +4,8 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -23,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
 )
@@ -384,11 +384,15 @@ func writeHTTPPasswordFile(t testing.TB, path string, options HTTPDOptions) {
 	for _, u := range slices.Sorted(maps.Keys(users)) {
 		p := users[u]
 		if options.Auth == HTTPAuthDigest {
+			// RFC 2617 / Apache mod_auth_digest AuthUserFile mandates MD5(user:realm:password).
 			digest := md5.Sum([]byte(u + ":" + options.Realm + ":" + p))
 			lines.WriteString(u + ":" + options.Realm + ":" + hex.EncodeToString(digest[:]) + "\n")
 		} else {
-			digest := sha1.Sum([]byte(p))
-			lines.WriteString(u + ":{SHA}" + base64.StdEncoding.EncodeToString(digest[:]) + "\n")
+			hash, err := bcrypt.GenerateFromPassword([]byte(p), bcrypt.MinCost)
+			if err != nil {
+				t.Fatalf("hash HTTP password for %q: %v", u, err)
+			}
+			lines.WriteString(u + ":" + string(hash) + "\n")
 		}
 	}
 	if err := os.WriteFile(path, []byte(lines.String()), 0o600); err != nil {
