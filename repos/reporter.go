@@ -78,10 +78,10 @@ func (r *Repository) BeginReport(ctx context.Context, revision svn.Revnum, fsBas
 	}
 	// reporter.c:1563 requires s_operand (target) to be empty or a single path
 	// component so path.Dir(dest) always names the edit anchor for authz checks.
-	if clean(target) != target || strings.ContainsRune(target, 0) || strings.ContainsAny(target, `/\`) {
+	if clean(target) != target || strings.ContainsRune(target, 0) || strings.ContainsRune(target, '/') {
 		return nil, svn.ErrFSPathSyntax
 	}
-	if invalidEditPath(fsBase) || invalidEditPath(switchPath) || strings.IndexByte(fsBase, '\\') >= 0 || strings.IndexByte(switchPath, '\\') >= 0 {
+	if invalidEditPath(fsBase) || invalidEditPath(switchPath) {
 		return nil, svn.ErrFSPathSyntax
 	}
 	uuid, err := r.UUID(ctx)
@@ -129,7 +129,7 @@ func (b *Report) LinkPath(ctx context.Context, name, link string, rev svn.Revnum
 	if !rev.IsValid() {
 		return svn.NewError(svn.ErrReposBadRevisionReport, fmt.Sprintf("invalid revision %d for linked path", rev))
 	}
-	if invalidEditPath(link) || strings.IndexByte(link, '\\') >= 0 {
+	if invalidEditPath(link) {
 		return svn.ErrFSPathSyntax
 	}
 	return b.writePathInfo(ctx, pathInfo{name, path.Join("/", link), rev, depth, startEmpty, token})
@@ -155,7 +155,7 @@ func (b *Report) writePathInfo(ctx context.Context, p pathInfo) error {
 	if p.depth < svn.DepthExclude || p.depth > svn.DepthInfinity {
 		return svn.NewError(svn.ErrReposBadArgs, fmt.Sprintf("unsupported report depth %s", p.depth))
 	}
-	if clean(p.name) != p.name || strings.ContainsRune(p.name, 0) || strings.IndexByte(p.name, '\\') >= 0 {
+	if clean(p.name) != p.name || strings.ContainsRune(p.name, 0) {
 		return svn.ErrFSPathSyntax
 	}
 	p.name = path.Join(b.target, p.name)

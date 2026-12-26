@@ -356,4 +356,13 @@ func TestHTTPv1ImportAndSpecialPathsCLI(t *testing.T) {
 			t.Errorf("svn ls missing %q:\n%s", want, listing)
 		}
 	}
+	if runtime.GOOS != "windows" {
+		wcDir := filepath.Join(t.TempDir(), "wc")
+		runSVN("checkout", baseURL+"/c:%5Chi", wcDir)
+		runSVN("mkdir", "-m", "nested folder", baseURL+"/c:%5Chi/nested")
+		runSVN("update", wcDir)
+		if info, statErr := os.Stat(filepath.Join(wcDir, "nested")); statErr != nil || !info.IsDir() {
+			t.Fatalf("expected nested dir after checkout/update of backslash path: err=%v", statErr)
+		}
+	}
 }
