@@ -136,6 +136,9 @@ func (root *TxnRoot) DirEntries(ctx context.Context, nodePath string) ([]fsapi.D
 
 // FileContents writes the current full text of a file to writer.
 func (root *TxnRoot) FileContents(ctx context.Context, nodePath string, writer io.Writer) error {
+	if writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	root.transaction.mu.Lock()
 	defer root.transaction.mu.Unlock()
 	node, _, err := root.require(ctx, nodePath)

@@ -14,6 +14,12 @@ import (
 // range start..end. It checks entire intersecting packs. Physical addressing
 // has no such indexes. This is not a tree, revprop or rep-cache verification.
 func (filesystem *FS) Verify(ctx context.Context, start, end svn.Revnum) error {
+	if filesystem == nil {
+		return svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	youngest, err := filesystem.YoungestRevision(ctx)
 	if err != nil {
 		return err

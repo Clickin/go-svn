@@ -8,6 +8,9 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+// logicalRootNodeItem matches SVN_FS_FS__ITEM_INDEX_ROOT_NODE in libsvn_fs_fs/index.h.
+const logicalRootNodeItem int64 = 2
+
 // Root provides a read-only view of a committed FSFS revision.
 type Root struct {
 	filesystem *FS
@@ -21,6 +24,12 @@ func (filesystem *FS) RevisionRoot(ctx context.Context, revision svn.Revnum) (fs
 }
 
 func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*Root, error) {
+	if filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -38,7 +47,7 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 	defer func() { _ = file.close() }()
 	var offset int64
 	if filesystem.format.Addressing == AddressingLogical {
-		offset, err = file.itemOffset(ctx, revision, 2)
+		offset, err = file.itemOffset(ctx, revision, logicalRootNodeItem)
 	} else {
 		offset, _, err = file.physicalTrailer(ctx)
 	}
@@ -63,4 +72,9 @@ func (filesystem *FS) revisionRoot(ctx context.Context, revision svn.Revnum) (*R
 }
 
 // Revision returns the revision number of this snapshot.
-func (root *Root) Revision() svn.Revnum { return root.revision }
+func (root *Root) Revision() svn.Revnum {
+	if root == nil {
+		return svn.InvalidRevnum
+	}
+	return root.revision
+}

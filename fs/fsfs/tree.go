@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/sha1"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash"
@@ -22,6 +21,12 @@ import (
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
+)
+
+const (
+	propEntryCacheCost       = 96
+	maxCachedFulltextBytes   = 128 << 10
+	maxFulltextBudgetDivisor = 8
 )
 
 // CheckPath returns the node kind, or svn.NodeNone if the path is absent.
@@ -57,7 +62,7 @@ func (root *Root) NodeProps(ctx context.Context, nodePath string) (svn.Props, er
 		if readErr != nil {
 			return nil, 0, readErr
 		}
-		cost += 96 * len(parsed)
+		cost += propEntryCacheCost * len(parsed)
 		return parsed, cost, nil
 	})
 	if err != nil {
@@ -110,12 +115,15 @@ func (root *Root) SortDirEntries(ctx context.Context, nodePath string, names []s
 
 // FileContents writes the expanded file contents to writer.
 func (root *Root) FileContents(ctx context.Context, nodePath string, writer io.Writer) error {
+	if writer == nil {
+		return svn.ErrIncorrectParams
+	}
 	rep, err := root.fileRep(ctx, nodePath)
 	if err != nil {
 		return err
 	}
 	cache := &root.filesystem.texts
-	if rep == nil || rep.ExpandedSize <= 0 || rep.ExpandedSize > min(128<<10, int64(cache.budget)/8) {
+	if rep == nil || rep.ExpandedSize <= 0 || rep.ExpandedSize > min(maxCachedFulltextBytes, int64(cache.budget)/maxFulltextBudgetDivisor) {
 		return root.filesystem.writeRepresentation(ctx, rep, writer)
 	}
 	key := repKey{root.filesystem.cachePrefix, *rep}
@@ -208,16 +216,7 @@ func (root *Root) FileChecksum(ctx context.Context, nodePath string, kind svn.Ch
 	if err := root.filesystem.writeRepresentation(ctx, node.Text, digest); err != nil {
 		return nil, err
 	}
-	valueBytes := digest.Sum(nil)
-	if kind == svn.ChecksumFNV1a32 {
-		h32, ok := digest.(hash.Hash32)
-		if !ok {
-			return nil, svn.NewError(svn.ErrFSGeneral, fmt.Sprintf("unexpected FNV-1a hash type %T", digest))
-		}
-		valueBytes = make([]byte, 4)
-		binary.BigEndian.PutUint32(valueBytes, h32.Sum32())
-	}
-	checksum := svn.Checksum{Kind: kind, Digest: valueBytes}
+	checksum := svn.Checksum{Kind: kind, Digest: digest.Sum(nil)}
 	return &checksum, nil
 }
 
@@ -242,6 +241,9 @@ func (root *Root) PathsChanged(ctx context.Context) (map[string]fsapi.PathChange
 	}
 	// libsvn_repos/log.c:299-334: pre-1.6 changes omit node kinds, even after upgrade.
 	for name, change := range changes {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if change.NodeKind != svn.NodeUnknown {
 			continue
 		}

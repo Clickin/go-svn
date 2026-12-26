@@ -118,6 +118,9 @@ func (fs *FS) openRepCache(ctx context.Context) error {
 
 // Close releases the filesystem's open revision file cache and lazy representation cache.
 func (fs *FS) Close() error {
+	if fs == nil {
+		return nil
+	}
 	fs.cacheMu.Lock()
 	defer fs.cacheMu.Unlock()
 	if fs.revFiles != nil {

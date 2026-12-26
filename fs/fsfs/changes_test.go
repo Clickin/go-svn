@@ -6,7 +6,10 @@ import (
 	"compress/zlib"
 	"context"
 	"errors"
+	"math"
+	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -107,5 +110,114 @@ func TestFSFSSlice2HardeningAndConformity(t *testing.T) {
 	}
 	if _, err = f.openStream(canceled, h); !errors.Is(err, context.Canceled) {
 		t.Fatalf("openStream(canceled) = %v, want context.Canceled", err)
+	}
+}
+
+func TestFSFSSlice3HardeningAndConformity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	var nilCtx context.Context
+
+	// Nil *FS, *Root, and *Transaction receivers never panic.
+	var nilFS *FS
+	if err := nilFS.Close(); err != nil {
+		t.Fatalf("nil Close = %v", err)
+	}
+	if _, err := nilFS.BeginTxn(nilCtx, 0); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil BeginTxn = %v, want ErrIncorrectParams", err)
+	}
+	if _, err := nilFS.RevisionRoot(nilCtx, 0); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil RevisionRoot = %v, want ErrIncorrectParams", err)
+	}
+	if err := nilFS.Verify(nilCtx, 0, 0); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Verify = %v, want ErrIncorrectParams", err)
+	}
+
+	var nilRoot *Root
+	if nilRoot.Revision() != svn.InvalidRevnum {
+		t.Fatalf("nil Root.Revision() = %d, want InvalidRevnum", nilRoot.Revision())
+	}
+
+	var nilTxn *Transaction
+	if nilTxn.Name() != "" || nilTxn.BaseRevision() != svn.InvalidRevnum {
+		t.Fatal("nil Transaction Name/BaseRevision returned non-zero values")
+	}
+	if _, err := nilTxn.Root(nilCtx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Txn.Root = %v", err)
+	}
+	if _, err := nilTxn.Properties(nilCtx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Txn.Properties = %v", err)
+	}
+	if err := nilTxn.ChangeProperty(nilCtx, "k", []byte("v")); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Txn.ChangeProperty = %v", err)
+	}
+	if err := nilTxn.Abort(nilCtx); err != nil {
+		t.Fatalf("nil Txn.Abort = %v", err)
+	}
+
+	// Valid repo: nil ctx, nil writer, FNV-1a-32 checksum, and MaxInt64 txn-current overflow.
+	dir := filepath.Join(t.TempDir(), "repo")
+	f, err := Create(ctx, dir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, f)
+
+	if err = f.Verify(nilCtx, 0, 0); err != nil {
+		t.Fatalf("Verify(nil ctx) = %v", err)
+	}
+	txnIface, err := f.BeginTxn(nilCtx, 0)
+	if err != nil {
+		t.Fatalf("BeginTxn(nil ctx) = %v", err)
+	}
+	txnRoot, err := txnIface.Root(nilCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = txnRoot.MakeFile(ctx, "/f.txt"); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("fnv1a32 parity payload\n")
+	if err = txnRoot.ApplyText(ctx, "/f.txt", bytes.NewReader(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if err = txnRoot.FileContents(ctx, "/f.txt", nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("TxnRoot.FileContents(nil writer) = %v, want ErrIncorrectParams", err)
+	}
+	rev, err := txnIface.Commit(ctx, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := f.RevisionRoot(nilCtx, rev)
+	if err != nil {
+		t.Fatalf("RevisionRoot(nil ctx) = %v", err)
+	}
+	if err = root.FileContents(ctx, "/f.txt", nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Root.FileContents(nil writer) = %v, want ErrIncorrectParams", err)
+	}
+	gotFNV, err := root.FileChecksum(ctx, "/f.txt", svn.ChecksumFNV1a32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantFNV := svn.Sum(svn.ChecksumFNV1a32, payload); !gotFNV.Equal(wantFNV) {
+		t.Fatalf("FNV-1a-32 = %s, want %s", gotFNV.Hex(), wantFNV.Hex())
+	}
+
+	// Abort(nil ctx) cleans up cleanly without panicking.
+	abortTxn, err := f.BeginTxn(ctx, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = abortTxn.Abort(nilCtx); err != nil {
+		t.Fatalf("Abort(nil ctx) = %v", err)
+	}
+
+	// db/txn-current at math.MaxInt64 must return ErrFSCorrupt, not overflow sequence+1.
+	maxSeq := strconv.FormatInt(math.MaxInt64, txnSequenceBase) + "\n"
+	if err = os.WriteFile(filepath.Join(dir, "db", "txn-current"), []byte(maxSeq), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.BeginTxn(ctx, rev); !errors.Is(err, svn.ErrFSCorrupt) {
+		t.Fatalf("BeginTxn(MaxInt64 seq) = %v, want ErrFSCorrupt", err)
 	}
 }

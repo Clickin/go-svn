@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -59,8 +60,21 @@ type Transaction struct {
 	syncCurrentDir func(string) error // test override for the sync after renaming current
 }
 
+func withoutCancel(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return context.WithoutCancel(ctx)
+}
+
 // BeginTxn creates a new FSFS transaction rooted at base revision.
 func (filesystem *FS) BeginTxn(ctx context.Context, base svn.Revnum) (fsapi.Txn, error) {
+	if filesystem == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("begin txn: %w", err)
 	}
@@ -90,12 +104,12 @@ func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*
 	var transaction *Transaction
 	err := filesystem.withDBLock(ctx, "txn-current-lock", func() error {
 		currentPath := filepath.Join(filesystem.path, "db", "txn-current")
-		data, readErr := os.ReadFile(currentPath) //nolint:gosec // repository-internal db/txn-current path
+		data, readErr := svnio.ReadFileLimit(currentPath, maxSmallMetadataBytes)
 		if readErr != nil {
 			return fmt.Errorf("read txn-current: %w", readErr)
 		}
 		sequence, parseErr := strconv.ParseInt(string(bytes.Trim(data, " \n\r\t")), txnSequenceBase, 64)
-		if parseErr != nil || sequence < 0 {
+		if parseErr != nil || sequence < 0 || sequence == math.MaxInt64 {
 			return svn.NewError(svn.ErrFSCorrupt, "invalid transaction sequence")
 		}
 		name := strconv.FormatInt(int64(base), 10) + "-" + strconv.FormatInt(sequence, txnSequenceBase)
@@ -114,10 +128,18 @@ func (filesystem *FS) beginSequencedTxn(ctx context.Context, base svn.Revnum) (*
 }
 
 // Name returns the unique FSFS transaction identifier.
-func (transaction *Transaction) Name() string { return transaction.name }
+func (transaction *Transaction) Name() string {
+	if transaction == nil {
+		return ""
+	}
+	return transaction.name
+}
 
 // BaseRevision returns the revision this transaction is based on.
 func (transaction *Transaction) BaseRevision() svn.Revnum {
+	if transaction == nil {
+		return svn.InvalidRevnum
+	}
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
 	return transaction.base
@@ -125,8 +147,13 @@ func (transaction *Transaction) BaseRevision() svn.Revnum {
 
 // Root returns the mutable root handle for this transaction.
 func (transaction *Transaction) Root(ctx context.Context) (fsapi.TxnRoot, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("txn root: %w", err)
+	if transaction == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("txn root: %w", err)
+		}
 	}
 	transaction.mu.Lock()
 	defer transaction.mu.Unlock()
@@ -138,8 +165,13 @@ func (transaction *Transaction) Root(ctx context.Context) (fsapi.TxnRoot, error)
 
 // Properties reads the current transaction properties from disk.
 func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("txn properties: %w", err)
+	if transaction == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("txn properties: %w", err)
+		}
 	}
 	file, err := os.Open(transaction.path("props"))
 	if err != nil {
@@ -155,6 +187,12 @@ func (transaction *Transaction) Properties(ctx context.Context) (svn.Props, erro
 
 // ChangeProperty sets or deletes (when value is nil) a transaction property.
 func (transaction *Transaction) ChangeProperty(ctx context.Context, name string, value []byte) error {
+	if transaction == nil {
+		return svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// libsvn_fs/fs-loader.c:941-946,976-1001. Only FS flags may preserve a client date.
 	switch name {
 	case "svn:check-ood", "svn:check-locks", "svn:client-date":
@@ -179,8 +217,11 @@ func (transaction *Transaction) ChangeProperty(ctx context.Context, name string,
 
 // Abort discards the transaction and removes its on-disk state.
 func (transaction *Transaction) Abort(ctx context.Context) error {
+	if transaction == nil {
+		return nil
+	}
 	defer func() { _ = transaction.filesystem.Close() }()
-	if err := transaction.withLock(context.WithoutCancel(ctx), transaction.removeData); err != nil {
+	if err := transaction.withLock(withoutCancel(ctx), transaction.removeData); err != nil {
 		return err
 	}
 	return transaction.finishRemoval()
@@ -238,13 +279,17 @@ func (transaction *Transaction) create(ctx context.Context) error {
 }
 
 func (transaction *Transaction) writeInitialFiles(node *txnNode) error {
-	for name, data := range map[string][]byte{
-		"node.0.0": transaction.nodeRecord(node, node.baseNode.Text, node.baseNode.Properties),
-		"changes":  nil,
-		"next-ids": []byte("0 0\n\x00"),
-	} {
-		if err := os.WriteFile(transaction.path(name), data, txnFileMode); err != nil {
-			return fmt.Errorf("write txn %s: %w", name, err)
+	initialFiles := [...]struct {
+		name string
+		data []byte
+	}{
+		{"node.0.0", transaction.nodeRecord(node, node.baseNode.Text, node.baseNode.Properties)},
+		{"changes", nil},
+		{"next-ids", []byte("0 0\n\x00")},
+	}
+	for _, f := range initialFiles {
+		if err := os.WriteFile(transaction.path(f.name), f.data, txnFileMode); err != nil {
+			return fmt.Errorf("write txn %s: %w", f.name, err)
 		}
 	}
 	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
