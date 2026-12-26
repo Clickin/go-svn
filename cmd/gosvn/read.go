@@ -83,7 +83,7 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 }
 
 func (l *logRun) writeXMLEntries() error {
-	if len(l.xmlFrames[0].entries) == 0 {
+	if len(l.xmlFrames) == 0 || len(l.xmlFrames[0].entries) == 0 {
 		return nil
 	}
 	return writeXMLElements(l.cmd.stdout, l.xmlFrames[0].entries)

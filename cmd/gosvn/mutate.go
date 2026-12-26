@@ -673,6 +673,9 @@ func (cmd *command) mkdir(ctx context.Context, args []string) error {
 		return cmd.mkdirURLs(ctx, flags.Args(), *parents, revprops)
 	}
 	for _, target := range flags.Args() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := cmd.client.Mkdir(ctx, target, *parents); err != nil {
 			return mkdirHint(err, *parents)
 		}

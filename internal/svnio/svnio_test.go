@@ -6,6 +6,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -42,5 +44,19 @@ func TestReadFileAndRename(t *testing.T) {
 	got, err = ReadFile(dst)
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("ReadFile(dst) = (%q, %v)", got, err)
+	}
+}
+
+func TestWrapErrno(t *testing.T) {
+	t.Parallel()
+	if got := WrapErrno(nil, "msg"); got != nil {
+		t.Fatalf("WrapErrno(nil) = %v, want nil", got)
+	}
+	if got := WrapErrno(errors.New("plain"), "msg"); got != nil {
+		t.Fatalf("WrapErrno(plain) = %v, want nil", got)
+	}
+	wrapped := WrapErrno(&os.PathError{Op: "open", Path: "missing", Err: syscall.ENOENT}, "Can't open file 'missing'")
+	if wrapped == nil || !errors.Is(wrapped, syscall.ENOENT) || !strings.HasPrefix(wrapped.Error(), "Can't open file 'missing': ") {
+		t.Fatalf("WrapErrno(ENOENT) = %v", wrapped)
 	}
 }

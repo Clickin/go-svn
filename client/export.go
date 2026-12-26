@@ -292,12 +292,19 @@ func (e *exportEditor) queueEvent(displayDest string, kind svn.NodeKind) *export
 
 // finishEvent sends the notifications that no longer wait for an earlier file.
 func (e *exportEditor) finishEvent(event *exportEvent) {
+	if event == nil {
+		return
+	}
 	e.notifyMu.Lock()
 	defer e.notifyMu.Unlock()
 	event.ready = true
 	for len(e.events) > 0 && e.events[0].ready {
 		e.client.notify(e.events[0].Notify)
+		e.events[0] = nil
 		e.events = e.events[1:]
+	}
+	if len(e.events) == 0 {
+		e.events = e.events[:0]
 	}
 }
 
