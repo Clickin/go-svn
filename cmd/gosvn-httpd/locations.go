@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -157,7 +158,7 @@ func (g *groupReloader) member(group, user string) bool {
 	now := time.Now()
 	g.mu.RLock()
 	current := g.groups
-	stale := current == nil || now.Sub(g.lastChecked) >= passwordReloadInterval
+	stale := now.Sub(g.lastChecked) >= passwordReloadInterval
 	g.mu.RUnlock()
 	if stale {
 		current = g.refresh(now)
@@ -169,21 +170,24 @@ func (g *groupReloader) member(group, user string) bool {
 func (g *groupReloader) refresh(now time.Time) map[string]map[string]struct{} {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.groups != nil && now.Sub(g.lastChecked) < passwordReloadInterval {
+	if now.Sub(g.lastChecked) < passwordReloadInterval {
 		return g.groups
 	}
 	g.lastChecked = now
 	st, err := os.Stat(g.filePath)
+	if err == nil && g.groups != nil && st.ModTime().Equal(g.modTime) && st.Size() == g.size {
+		return g.groups
+	}
+	var loaded map[string]map[string]struct{}
+	if err == nil {
+		loaded, err = loadParsedGroupFile(g.filePath)
+	}
 	if err != nil {
+		log.Printf("group file not reloaded, the previous groups stay valid: %v", err)
 		return g.groups
 	}
-	if g.groups != nil && st.ModTime().Equal(g.modTime) && st.Size() == g.size {
-		return g.groups
-	}
-	if loaded, ok := loadParsedGroupFile(g.filePath); ok {
-		g.groups = loaded
-		g.modTime, g.size = st.ModTime(), st.Size()
-	}
+	g.groups = loaded
+	g.modTime, g.size = st.ModTime(), st.Size()
 	return g.groups
 }
 
@@ -236,28 +240,32 @@ func releaseGroupBytes(bufPtr *[]byte) {
 	groupReadBuffers.Put(bufPtr)
 }
 
-func loadParsedGroupFile(file string) (map[string]map[string]struct{}, bool) {
+func loadParsedGroupFile(file string) (map[string]map[string]struct{}, error) {
 	f, err := os.Open(file) //nolint:gosec // operator-configured locations.json group file
 	if err != nil {
-		return nil, false
+		return nil, fmt.Errorf("open group file: %w", err)
 	}
 	info, statErr := f.Stat()
-	if statErr != nil || !info.Mode().IsRegular() {
+	if statErr != nil {
 		_ = f.Close()
-		return nil, false
+		return nil, fmt.Errorf("stat group file: %w", statErr)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, errors.New("group file is not a regular file")
 	}
 	bufPtr, readErr := readGroupBytes(f, maxGroupFileBytes)
 	_ = f.Close()
 	if readErr != nil {
-		return nil, false
+		return nil, readErr
 	}
 	defer releaseGroupBytes(bufPtr)
 	data := *bufPtr
 	if len(data) > maxGroupFileBytes {
-		return nil, false
+		return nil, fmt.Errorf("group file exceeds %d bytes", maxGroupFileBytes)
 	}
 	digest := sha256.Sum256(data)
-	groups, err := parsedGroupFiles.Do(digest, maxGroupCacheBudget, func() (map[string]map[string]struct{}, int, error) {
+	return parsedGroupFiles.Do(digest, maxGroupCacheBudget, func() (map[string]map[string]struct{}, int, error) {
 		parsed := make(map[string]map[string]struct{})
 		cost := groupEntryBaseCost + len(data)
 		for line := range bytes.Lines(data) {
@@ -283,7 +291,6 @@ func loadParsedGroupFile(file string) (map[string]map[string]struct{}, bool) {
 		}
 		return parsed, min(cost, maxGroupCacheBudget), nil
 	})
-	return groups, err == nil
 }
 
 func plain(w http.ResponseWriter, r *http.Request) {
