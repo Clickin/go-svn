@@ -43,5 +43,5 @@ func TestMoveRevision(t *testing.T) {
 		fails("E200007: Cannot specify revisions (except HEAD) with move operations", "mv", "-r", revision, "w/e2@1", "w/x")
 	}
 	fails("/e@HEAD': a peg revision is not allowed here", "mv", "-mx", "-rHEAD", url+"/e@HEAD", url+"/x")
-	fails("E200009: 'w/e2@1': a peg revision is not allowed here", "mv", "w/e2@1", "w/x")
+	fails("E200009: '"+filepath.FromSlash("w/e2")+"@1': a peg revision is not allowed here", "mv", "w/e2@1", "w/x")
 }
