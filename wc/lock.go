@@ -18,6 +18,12 @@ type WCLock struct { //nolint:revive // Preserve the exported WCLock name for AP
 // AcquireLock locks targetPath and up to levels of descendants for writing.
 // Negative levels lock the entire subtree.
 func (database *Database) AcquireLock(ctx context.Context, targetPath string, levels int) (*WCLock, error) {
+	if database == nil || database.sql == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !database.writable {
 		return nil, svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
@@ -65,6 +71,12 @@ func (lock *WCLock) Release(ctx context.Context) error {
 	if lock == nil || lock.released {
 		return nil
 	}
+	if lock.database == nil || lock.database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	result, err := lock.database.sql.ExecContext(ctx, `DELETE FROM WC_LOCK WHERE wc_id = ? AND local_dir_relpath = ?`, lock.database.wcID, lock.relpath)
 	if err != nil {
 		return sqlTargetError("release working-copy lock for", lock.relpath, err)
@@ -80,14 +92,13 @@ func lockCovers(lockPath string, levels int, candidate string) bool {
 	if lockPath == candidate {
 		return true
 	}
-	prefix := lockPath
-	if prefix != "" {
-		prefix += "/"
+	remainder := candidate
+	if lockPath != "" {
+		if len(candidate) <= len(lockPath) || candidate[len(lockPath)] != '/' || !strings.HasPrefix(candidate, lockPath) {
+			return false
+		}
+		remainder = candidate[len(lockPath)+1:]
 	}
-	if !strings.HasPrefix(candidate, prefix) {
-		return false
-	}
-	remainder := strings.TrimPrefix(candidate, prefix)
 	distance := strings.Count(path.Clean(remainder), "/") + 1
 	return levels < 0 || distance <= levels
 }

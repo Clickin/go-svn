@@ -18,7 +18,13 @@ import (
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
-const pristineSpillPattern = "gosvn-pristine-*"
+const (
+	pristineSpillPattern = "gosvn-pristine-*"
+	// maxIdleHydrateSessions caps idle RA sessions pooled per repository root
+	// during optional-pristine hydration so concurrent bursts cannot retain
+	// unbounded open network connections until Database.Close.
+	maxIdleHydrateSessions = maxWCWorkers
+)
 
 // PristineInfo describes a text base and whether its contents are stored locally.
 type PristineInfo struct {
@@ -31,6 +37,12 @@ type PristineInfo struct {
 
 // Pristine looks up the metadata for a text base by its SHA-1 checksum.
 func (db *Database) Pristine(ctx context.Context, checksum svn.Checksum) (*PristineInfo, error) {
+	if db == nil || db.sql == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var serialized, md5 string
 	info := &PristineInfo{}
 	hydrated := "1"
@@ -87,6 +99,12 @@ func (db *Database) OpenPristine(ctx context.Context, checksum svn.Checksum) (io
 }
 
 func (db *Database) openPristine(ctx context.Context, checksum svn.Checksum) (pristineReader, error) { //nolint:ireturn // Delta application needs random access to both file and memory bases.
+	if db == nil || db.sql == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if checksum.Kind != svn.ChecksumSHA1 || len(checksum.Digest) != sha1.Size {
 		return nil, svn.NewError(svn.ErrBadChecksumKind, "pristine key must be SHA-1")
 	}
@@ -138,11 +156,18 @@ func (db *Database) acquireHydrateSession(ctx context.Context, root, uuid string
 }
 
 func (db *Database) releaseHydrateSession(root string, session ra.Session, ok bool) {
-	if !ok {
-		_ = session.Close()
+	if !ok || session == nil {
+		if session != nil {
+			_ = session.Close()
+		}
 		return
 	}
 	db.hydrateMu.Lock()
+	if len(db.hydrateSessions[root]) >= maxIdleHydrateSessions {
+		db.hydrateMu.Unlock()
+		_ = session.Close()
+		return
+	}
 	if db.hydrateSessions == nil {
 		db.hydrateSessions = make(map[string][]ra.Session)
 	}

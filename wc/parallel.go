@@ -15,8 +15,11 @@ const maxWCWorkers = 8
 // goroutines using lock-free index claiming, stopping early when ctx is
 // canceled. When only one worker is selected, fn runs inline on the caller.
 func runParallel(ctx context.Context, n int, fn func(i int)) {
-	if n <= 0 {
+	if n <= 0 || fn == nil {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	workers := min(runtime.GOMAXPROCS(0), maxWCWorkers, n)
 	if workers <= 1 {

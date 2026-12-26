@@ -23,6 +23,9 @@ type Repository struct {
 
 // Open finds the working copy containing targetPath and loads its root metadata.
 func Open(ctx context.Context, targetPath string, options Options) (*Database, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	root, err := FindRoot(ctx, targetPath)
 	if err != nil {
 		return nil, err
@@ -48,6 +51,9 @@ func absolutePath(name string) string {
 
 // FindRoot searches targetPath and its ancestors for a working copy database.
 func FindRoot(ctx context.Context, targetPath string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -150,16 +156,43 @@ func (database *Database) loadRoot(ctx context.Context, discoveredRoot string) e
 }
 
 // RootPath returns the local path of the working copy root.
-func (database *Database) RootPath() string { return database.wcRoot }
+func (database *Database) RootPath() string {
+	if database == nil {
+		return ""
+	}
+	return database.wcRoot
+}
 
 // RepositoryRoot returns the root URL of the working copy's repository.
-func (database *Database) RepositoryRoot() string { return database.repository.Root }
+func (database *Database) RepositoryRoot() string {
+	if database == nil {
+		return ""
+	}
+	return database.repository.Root
+}
 
 // RepositoryUUID returns the UUID of the working copy's repository.
-func (database *Database) RepositoryUUID() string { return database.repository.UUID }
+func (database *Database) RepositoryUUID() string {
+	if database == nil {
+		return ""
+	}
+	return database.repository.UUID
+}
 
 // Relocate updates working copy references to a new root URL for the same repository.
 func (database *Database) Relocate(ctx context.Context, repositoryRoot string) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	if !database.writable {
+		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	repositoryRoot = strings.TrimSuffix(repositoryRoot, "/")
 	parsed, err := url.Parse(repositoryRoot)
 	if err != nil || parsed.Scheme == "" {
@@ -181,7 +214,7 @@ func (database *Database) Relocate(ctx context.Context, repositoryRoot string) e
 		}
 		return sqlError("look up relocation destination", err)
 	}
-	for _, query := range []string{
+	for _, query := range [...]string{
 		`UPDATE NODES SET repos_id=? WHERE repos_id=?`,
 		`UPDATE EXTERNALS SET repos_id=? WHERE repos_id=?`,
 		`UPDATE LOCK SET repos_id=? WHERE repos_id=?`,

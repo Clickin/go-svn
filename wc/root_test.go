@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -95,5 +96,107 @@ func TestRelocateSentinels(t *testing.T) {
 	}
 	if err := db.Relocate(t.Context(), destination); !errors.Is(err, svn.ErrRAUUIDMismatch) || errors.Unwrap(err) != nil {
 		t.Fatalf("relocation to a different repository: %v", err)
+	}
+}
+
+type stubHydrateSession struct {
+	ra.Session
+	closed bool
+}
+
+func (s *stubHydrateSession) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestWCSlice1HardeningAndPooling(t *testing.T) {
+	var nilCtx context.Context
+	var nilDB *Database
+
+	// Nil *Database and zero-value *WCLock never panic.
+	if nilDB.RootPath() != "" || nilDB.RepositoryRoot() != "" || nilDB.RepositoryUUID() != "" {
+		t.Fatal("nil Database accessors returned non-empty strings")
+	}
+	if err := nilDB.Relocate(nilCtx, "file:///x"); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Relocate = %v", err)
+	}
+	if _, err := nilDB.Pristine(nilCtx, svn.EmptySHA1); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Pristine = %v", err)
+	}
+	if _, err := nilDB.OpenPristine(nilCtx, svn.EmptySHA1); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil OpenPristine = %v", err)
+	}
+	if _, err := nilDB.AcquireLock(nilCtx, ".", -1); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil AcquireLock = %v", err)
+	}
+	if err := (&WCLock{}).Release(nilCtx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("zero WCLock.Release = %v", err)
+	}
+	if err := nilDB.RecordLock(nilCtx, "/a", &svn.Lock{Token: "t"}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil RecordLock = %v", err)
+	}
+	if err := nilDB.RemoveLock(nilCtx, "/a"); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil RemoveLock = %v", err)
+	}
+	if _, err := nilDB.Enqueue(nilCtx, PostUpgradeWork()); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Enqueue = %v", err)
+	}
+	if err := nilDB.RunWorkQueue(nilCtx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil RunWorkQueue = %v", err)
+	}
+
+	// runParallel and withoutCancel tolerate nil ctx and nil fn.
+	runParallel(nilCtx, 4, nil)
+	ran := 0
+	runParallel(nilCtx, 1, func(int) { ran++ })
+	if ran != 1 || withoutCancel(nilCtx) == nil {
+		t.Fatalf("runParallel ran=%d", ran)
+	}
+
+	// Read-only Database rejects Relocate, RecordLock, and RemoveLock with ErrWCNotLocked,
+	// and FindRoot / OpenDatabase tolerate nil ctx.
+	rw := createTestWorkingCopy(t)
+	defer testutil.Close(t, rw)
+	if got, err := FindRoot(nilCtx, rw.RootPath()); err != nil || got != rw.RootPath() {
+		t.Fatalf("FindRoot(nil ctx) = (%q, %v)", got, err)
+	}
+	ro, err := Open(nilCtx, rw.RootPath(), Options{Writable: false})
+	if err != nil {
+		t.Fatalf("Open(nil ctx, ro) = %v", err)
+	}
+	defer testutil.Close(t, ro)
+	if err = ro.Relocate(nilCtx, "file:///other"); !errors.Is(err, svn.ErrWCNotLocked) {
+		t.Fatalf("ro Relocate = %v, want ErrWCNotLocked", err)
+	}
+	if err = ro.RecordLock(nilCtx, "/a", &svn.Lock{Token: "t"}); !errors.Is(err, svn.ErrWCNotLocked) {
+		t.Fatalf("ro RecordLock = %v, want ErrWCNotLocked", err)
+	}
+	if err = ro.RemoveLock(nilCtx, "/a"); !errors.Is(err, svn.ErrWCNotLocked) {
+		t.Fatalf("ro RemoveLock = %v, want ErrWCNotLocked", err)
+	}
+
+	// releaseHydrateSession caps idle sessions per root at maxIdleHydrateSessions.
+	var poolDB Database
+	const rootURL = "http://example.test/repo"
+	for range maxIdleHydrateSessions {
+		poolDB.releaseHydrateSession(rootURL, &stubHydrateSession{}, true)
+	}
+	extra := &stubHydrateSession{}
+	poolDB.releaseHydrateSession(rootURL, extra, true)
+	if !extra.closed || len(poolDB.hydrateSessions[rootURL]) != maxIdleHydrateSessions {
+		t.Fatalf("extra.closed=%v pooled=%d, want true and %d", extra.closed, len(poolDB.hydrateSessions[rootURL]), maxIdleHydrateSessions)
+	}
+
+	// lockCovers matches accurately with 0 heap allocations.
+	if !lockCovers("a", -1, "a/b/c") || lockCovers("a", -1, "ab/c") || !lockCovers("a", 1, "a/b") || lockCovers("a", 1, "a/b/c") || !lockCovers("", 1, "a") {
+		t.Fatal("lockCovers returned unexpected result")
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if !lockCovers("dir/sub", 2, "dir/sub/a/b") {
+			t.Fatal("expected cover")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("lockCovers allocs/op = %v, want 0", allocs)
 	}
 }
