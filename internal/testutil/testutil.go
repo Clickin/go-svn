@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 var updateGoldens = flag.Bool("update", false, "update golden test files") //nolint:gochecknoglobals // Test flags must be registered before flag.Parse runs.
@@ -75,6 +76,10 @@ func Golden(t testing.TB, name string, got []byte) {
 	}
 
 	offset := firstDifference(want, got)
+	if utf8.Valid(want) && utf8.Valid(got) {
+		t.Fatalf("golden %q differs at byte %d (want %d bytes, got %d); run tests with -update to replace it\n%s",
+			name, offset, len(want), len(got), DiffLines("want", string(want), "got", string(got)))
+	}
 	t.Fatalf("golden %q differs at byte %d (want %d bytes, got %d); run tests with -update to replace it", name, offset, len(want), len(got))
 }
 

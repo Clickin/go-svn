@@ -96,3 +96,28 @@ func TestRevisionDateComparisonSupportsComparableRevision(t *testing.T) {
 		t.Fatal("equal date revisions differ")
 	}
 }
+
+func FuzzParseRevisionRange(f *testing.F) {
+	for _, seed := range []string{
+		"", "0", "1", "HEAD", "BASE", "COMMITTED", "PREV", "WORKING",
+		"1:2", "HEAD:1", "{2024-01-01}:{2024-01-02}", "{2024-01-01T12:34:56Z}:HEAD",
+		"}:HEAD", "}{2024-01-01}:HEAD", "-1", "99999999999999999999999", "a:b:c", "\x00",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, input string) {
+		if len(input) > 256 {
+			return
+		}
+		if rev, err := ParseRevision(input); err == nil {
+			if rev2, err2 := ParseRevision(rev.String()); err2 == nil && rev2.Kind != rev.Kind {
+				t.Fatalf("ParseRevision(%q) -> %q changed kind: %v vs %v", input, rev.String(), rev.Kind, rev2.Kind)
+			}
+		}
+		if rr, err := ParseRevisionRange(input); err == nil {
+			if rr2, err2 := ParseRevisionRange(rr.String()); err2 == nil && (rr2.Start.Kind != rr.Start.Kind || rr2.End.Kind != rr.End.Kind) {
+				t.Fatalf("ParseRevisionRange(%q) -> %q changed kinds: %+v vs %+v", input, rr.String(), rr, rr2)
+			}
+		}
+	})
+}

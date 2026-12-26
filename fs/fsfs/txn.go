@@ -58,6 +58,12 @@ type Transaction struct {
 	legacyChanges os.FileInfo // Pre-1.5 transaction names can be reused.
 
 	syncCurrentDir func(string) error // test override for the sync after renaming current
+	io             commitIO           // optional test fault-injection hook for Sync/Rename
+}
+
+type commitIO interface {
+	SyncFile(*os.File) error
+	Rename(oldpath, newpath string) error
 }
 
 func withoutCancel(ctx context.Context) context.Context {
@@ -420,10 +426,20 @@ func writeFileAtomic(name string, data []byte, mode os.FileMode) error {
 }
 
 func replaceFile(name string, data []byte, mode os.FileMode) error {
-	return replaceFileAtomic(name, data, mode, true)
+	return replaceFileAtomicWith(name, data, mode, true, nil)
 }
 
 func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) error {
+	return replaceFileAtomicWith(name, data, mode, flush, nil)
+}
+
+func replaceFileAtomicWith(name string, data []byte, mode os.FileMode, flush bool, hooks commitIO) error {
+	syncFn := syncFile
+	renameFn := svnio.Rename
+	if hooks != nil {
+		syncFn = hooks.SyncFile
+		renameFn = hooks.Rename
+	}
 	dir := filepath.Dir(name)
 	info, err := os.Stat(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -443,7 +459,7 @@ func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) e
 		err = temporary.Chmod(info.Mode().Perm())
 	}
 	if err == nil && flush {
-		err = syncFile(temporary)
+		err = syncFn(temporary)
 	}
 	if closeErr := temporary.Close(); err == nil {
 		err = closeErr
@@ -451,7 +467,7 @@ func replaceFileAtomic(name string, data []byte, mode os.FileMode, flush bool) e
 	if err != nil {
 		return fmt.Errorf("write temp file %s: %w", temporaryName, err)
 	}
-	if err := svnio.Rename(temporaryName, name); err != nil {
+	if err := renameFn(temporaryName, name); err != nil {
 		return fmt.Errorf("replace %s: %w", name, err)
 	}
 	return nil

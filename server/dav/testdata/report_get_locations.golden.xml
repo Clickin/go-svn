@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<S:get-locations-report xmlns:S="svn:" xmlns:D="DAV:">
+<S:location rev="4" path="/trunk/README.txt"/></S:get-locations-report>

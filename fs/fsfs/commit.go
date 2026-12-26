@@ -216,7 +216,7 @@ func (builder *commitBuilder) publish(ctx context.Context, currentPath string, s
 	if err := transaction.writeRevision(ctx, builder.revision, revisionData); err != nil {
 		return err
 	}
-	return replaceFile(currentPath, []byte(current), txnFileMode)
+	return replaceFileAtomicWith(currentPath, []byte(current), txnFileMode, true, transaction.io)
 }
 
 func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revnum, revisionData []byte) error {
@@ -294,15 +294,21 @@ func (transaction *Transaction) finalize(ctx context.Context, dest string, suffi
 	if err = transaction.prepareProto(f, info.Size()); err != nil {
 		return closeProto(f, err)
 	}
+	syncFn := syncFile
+	renameFn := svnio.Rename
+	if transaction.io != nil {
+		syncFn = transaction.io.SyncFile
+		renameFn = transaction.io.Rename
+	}
 	if _, err = f.Write(suffix); err != nil {
 		err = fmt.Errorf("append revision metadata: %w", err)
 	} else if err = f.Chmod(perms.Mode().Perm()); err != nil {
 		err = fmt.Errorf("set revision permissions: %w", err)
 	} else {
-		err = syncFile(f)
+		err = syncFn(f)
 	}
 	if err = closeProto(f, err); err == nil {
-		err = svnio.Rename(name, dest)
+		err = renameFn(name, dest)
 	}
 	if err != nil {
 		_ = os.Chmod(name, info.Mode().Perm())

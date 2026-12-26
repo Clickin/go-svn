@@ -8,7 +8,14 @@
 ./radav FuzzMultistatusXML
 ./rasvn FuzzItemRoundTrip
 ./rasvn FuzzReader
+./server/authz FuzzCheck
+./server/authz FuzzParse
+./server/dav FuzzDAVControlXML
+./server/dav FuzzDAVHandler
+./server/userdb FuzzVerifyCRAM
 ./svn/hashfile FuzzRead
+./svn/path FuzzRelpathAndFspathCanonicalize
 ./svn/path FuzzURICanonicalize
 ./svn/skel FuzzParse
 ./svn FuzzParseDate
+./svn FuzzParseRevisionRange

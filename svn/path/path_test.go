@@ -4,6 +4,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -598,6 +599,37 @@ func FuzzURICanonicalize(f *testing.F) {
 		canonical := URICanonicalize(value)
 		if got := URICanonicalize(canonical); got != canonical {
 			t.Fatalf("canonicalization is not idempotent: %q -> %q -> %q", value, canonical, got)
+		}
+	})
+}
+
+func FuzzRelpathAndFspathCanonicalize(f *testing.F) {
+	for _, seed := range []string{
+		"", "/", "//", ".", "..", "../escape", "a/b/../../c", "/trunk//file",
+		"trunk/a/./b", "/\x00/bad", "\xff\xfe/invalid-utf8", "a/b/c/",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, value string) {
+		if len(value) > 512 {
+			return
+		}
+		rel := RelpathCanonicalize(value)
+		if got := RelpathCanonicalize(rel); got != rel {
+			t.Fatalf("RelpathCanonicalize not idempotent: %q -> %q -> %q", value, rel, got)
+		}
+		fs := FspathCanonicalize(value)
+		if got := FspathCanonicalize(fs); got != fs {
+			t.Fatalf("FspathCanonicalize not idempotent: %q -> %q -> %q", value, fs, got)
+		}
+		if !strings.HasPrefix(fs, "/") {
+			t.Fatalf("FspathCanonicalize(%q) = %q missing leading slash", value, fs)
+		}
+		const root = "/repo"
+		if joined, ok := DirentIsUnderRoot(root, value); ok {
+			if joined != root && !strings.HasPrefix(joined, root+"/") {
+				t.Fatalf("DirentIsUnderRoot(%q, %q) escaped root: %q", root, value, joined)
+			}
 		}
 	})
 }

@@ -6,7 +6,7 @@ STATICCHECK_VERSION ?= v0.8.1
 GOVULNCHECK_VERSION ?= v1.7.0
 ACTIONLINT_VERSION ?= v1.7.12
 
-.PHONY: all build check test race fmt format-check lint lint-pr lint-report golangci-lint vet tools fuzz integration benchmark fixtures fixtures-check transcripts
+.PHONY: all build check test race test-integration fmt format-check lint lint-pr lint-report golangci-lint vet tools fuzz fuzz-smoke integration benchmark fixtures fixtures-check transcripts
 
 all: check
 
@@ -28,7 +28,10 @@ test:
 
 race:
 	@packages="$$(CGO_ENABLED=1 $(GO) list ./...)"; \
-	if [ -n "$$packages" ]; then CGO_ENABLED=1 $(GO) test -race $$packages; else echo 'no Go packages to test'; fi
+	if [ -n "$$packages" ]; then CGO_ENABLED=1 $(GO) test -race -shuffle=on -count=1 $$packages; else echo 'no Go packages to test'; fi
+
+test-integration:
+	CGO_ENABLED=1 $(GO) test -tags=integration -race -count=1 ./...
 
 vet:
 	@packages="$$(CGO_ENABLED=0 $(GO) list ./...)"; \
@@ -79,6 +82,9 @@ fuzz:
 		echo "fuzz $$package/$$target"; \
 		CGO_ENABLED=0 $(GO) test "$$package" -run '^$$' -fuzz="^$$target$$" -fuzztime="$${FUZZTIME:-10s}" || exit 1; \
 	done < scripts/fuzz-targets.txt
+
+fuzz-smoke: FUZZTIME := 10s
+fuzz-smoke: fuzz
 
 benchmark:
 	CGO_ENABLED=0 $(GO) test -run '^$$' -bench . -benchmem ./delta ./fs/fsfs ./rasvn ./wc
