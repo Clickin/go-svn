@@ -694,7 +694,12 @@ func (op *copyMetadata) copyMoveTarget(ctx context.Context, transaction *sql.Tx,
 	return movedTo, nil
 }
 
-// copyActual copies the working properties and, as svn does for copies too, the changelist.
+// copyActual copies working properties and changelists, matching svn 1.15.0
+// (libsvn_wc/wc_db.c): locally deleted children (base-deleted) do not copy
+// their ACTUAL_NODE row to the destination, and a source without working
+// properties or a changelist leaves any pre-existing destination ACTUAL_NODE
+// untouched (so moving back after removing a changelist restores the prior
+// changelist unless a property edit overwrites the row).
 func (op *copyMetadata) copyActual(ctx context.Context, transaction *sql.Tx, node *nodeRow, relpath, parent string) error {
 	if node.presence == string(PresenceBaseDeleted) {
 		return nil
@@ -1092,7 +1097,9 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 	if _, err := database.sql.ExecContext(ctx, "UPDATE ACTUAL_NODE SET properties=NULL WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')", database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		return sqlTargetError("clear working properties of", relpath, err)
 	}
-	// A deleted addition leaves no node, so it leaves its changelist too.
+	// A deleted addition leaves no node, so prune its ACTUAL_NODE row. Match
+	// svn 1.15.0 by checking any NODES row (including a not-present BASE row
+	// left after committing a prior deletion without updating the parent).
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM ACTUAL_NODE WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#')
  AND NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=ACTUAL_NODE.wc_id AND n.local_relpath=ACTUAL_NODE.local_relpath)`, database.wcID, relpath, descendantPattern(relpath)); err != nil {
 		return sqlTargetError("clear changelists of", relpath, err)

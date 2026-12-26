@@ -73,3 +73,95 @@ func TestCopyAndMoveKeepChangelists(t *testing.T) {
 	runCLI(t, "revert", "w/m/g")
 	check("D       w/e/g\nR  +    w/m\n   +    w/m/g\n        > moved to w/x\n?       w/new\nA  +    w/x\n        > moved from w/m/g\n", "st", "w")
 }
+
+// TestChangelistSVN115Quirks pins three non-obvious WC-NG changelist behaviors
+// verified empirically against Apache Subversion 1.15.0.
+func TestChangelistSVN115Quirks(t *testing.T) {
+	setup := func(t *testing.T) {
+		t.Helper()
+		repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = repo.Close() })
+		t.Chdir(t.TempDir())
+		runCLI(t, "co", repo.URL(), "w")
+		runCLI(t, "mkdir", "w/d")
+		for _, name := range []string{"w/d/f", "w/f"} {
+			if err = os.WriteFile(filepath.FromSlash(name), []byte("a\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runCLI(t, "add", name)
+		}
+		runCLI(t, "ci", "-mx", "w")
+		runCLI(t, "up", "w")
+	}
+	check := func(t *testing.T, want string, args ...string) {
+		t.Helper()
+		if got := filepath.ToSlash(runCLI(t, args...)); got != want {
+			t.Errorf("%q:\n%s\nwant:\n%s", args, got, want)
+		}
+	}
+
+	t.Run("deleted_child_changelist_not_copied_or_moved", func(t *testing.T) {
+		setup(t)
+		runCLI(t, "changelist", "cl", "w/d/f")
+		runCLI(t, "rm", "w/d/f")
+		runCLI(t, "cp", "w/d", "w/e")
+		check(t, "A  +    w/e\nD  +    w/e/f\n\n--- Changelist 'cl':\nD       w/d/f\n", "st", "w")
+		runCLI(t, "revert", "w/e/f")
+		check(t, "A  +    w/e\n\n--- Changelist 'cl':\nD       w/d/f\n", "st", "w")
+
+		runCLI(t, "revert", "-R", "w/e")
+		if err := os.RemoveAll("w/e"); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "mv", "w/d", "w/m")
+		check(t, "D       w/d\n        > moved to w/m\nA  +    w/m\n        > moved from w/d\nD  +    w/m/f\n\n--- Changelist 'cl':\nD       w/d/f\n", "st", "w")
+		runCLI(t, "revert", "w/m/f")
+		check(t, "D       w/d\n        > moved to w/m\nA  +    w/m\n        > moved from w/d\n\n--- Changelist 'cl':\nD       w/d/f\n", "st", "w")
+	})
+
+	t.Run("move_back_changelist_depends_on_prop_edit", func(t *testing.T) {
+		setup(t)
+		runCLI(t, "changelist", "cl", "w/f")
+		runCLI(t, "mv", "w/f", "w/g")
+		runCLI(t, "changelist", "--remove", "w/g")
+		runCLI(t, "mv", "w/g", "w/f")
+		check(t, "\n--- Changelist 'cl':\n        w/f\n", "st", "w")
+
+		runCLI(t, "mv", "w/f", "w/g")
+		runCLI(t, "changelist", "--remove", "w/g")
+		runCLI(t, "ps", "p", "v", "w/g")
+		runCLI(t, "mv", "w/g", "w/f")
+		check(t, " M      w/f\n", "st", "w")
+	})
+
+	t.Run("not_present_base_keeps_changelist", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			undo []string
+		}{
+			{"rm_force", []string{"rm", "--force", "w/f"}},
+			{"revert", []string{"revert", "w/f"}},
+			{"mv", []string{"mv", "w/f", "w/g"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				setup(t)
+				runCLI(t, "rm", "w/f")
+				runCLI(t, "ci", "-mx", "w/f") // leaves a not-present BASE row without updating w
+				if err := os.WriteFile(filepath.Join("w", "f"), []byte("new1\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runCLI(t, "add", "w/f")
+				runCLI(t, "changelist", "cl", "w/f")
+				runCLI(t, tc.undo...)
+				if err := os.WriteFile(filepath.Join("w", "f"), []byte("new2\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				runCLI(t, "add", "w/f")
+				check(t, "\n--- Changelist 'cl':\nA       w/f\n", "st", "w/f")
+			})
+		}
+	})
+}
