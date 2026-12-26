@@ -208,6 +208,8 @@ jobs:
           - { package: ./radav, target: FuzzMultistatusXML }
           - { package: ./rasvn, target: FuzzItemRoundTrip }
           - { package: ./rasvn, target: FuzzReader }
+          - { package: ./server/dav, target: FuzzDAVControlXML }
+          - { package: ./server/dav, target: FuzzDAVHandler }
           - { package: ./svn/hashfile, target: FuzzRead }
           - { package: ./svn/path, target: FuzzURICanonicalize }
           - { package: ./svn/skel, target: FuzzParse }
