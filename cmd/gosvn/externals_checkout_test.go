@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,6 +45,12 @@ func TestDroppedExternals(t *testing.T) {
 	check("Checked out revision 2.\n", "co", url+"/a", "outer/new")
 	check("?       outer/new/ext\n", "st", "outer/new")
 
+	runCLI(t, "mkdir", "outer/gone")
+	if err := os.RemoveAll(filepath.Join("outer", "gone")); err != nil {
+		t.Fatal(err)
+	}
+	check("Checked out revision 2.\n", "co", url+"/a", "outer/gone")
+
 	// A locked external stays registered until an update can remove it.
 	lock := func() {
 		t.Helper()
@@ -77,4 +84,16 @@ func TestDroppedExternals(t *testing.T) {
 	runCLI(t, "cleanup", "w/l/ext")
 	check("Updating 'w':\nRemoved external 'w/l/ext'\nUpdated to revision 3.\n", "up", "w")
 	check("", "st", "w")
+
+	// An update of the parent also removes the externals that an external lost.
+	runCLI(t, "mkdir", "-mx", url+"/b", url+"/c")
+	runCLI(t, "co", url+"/b", "b")
+	runCLI(t, "ps", "svn:externals", "^/a in", "b")
+	runCLI(t, "ci", "-mx", "b")
+	runCLI(t, "co", url+"/c", "c")
+	runCLI(t, "ps", "svn:externals", "^/b ext", "c")
+	runCLI(t, "up", "c")
+	runCLI(t, "pd", "svn:externals", "b")
+	runCLI(t, "ci", "-mx", "b")
+	check("Updating 'c':\n\nFetching external item into 'c/ext':\n U   c/ext\nRemoved external 'c/ext/in'\nUpdated external to revision 6.\n\nAt revision 6.\n", "up", "c")
 }

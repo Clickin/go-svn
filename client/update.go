@@ -83,7 +83,7 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 			options.SetDepth = &options.Depth // As wc.Checkout does for an existing working copy.
 		}
 		err = database.WithLock(ctx, destination, false, func() error {
-			return client.reconcileExternals(ctx, database, destination, previous, options)
+			return client.reconcileExternals(ctx, database, destination, previous, options, make(map[string]bool))
 		})
 		if err != nil && !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
 			return svn.InvalidRevnum, err
@@ -94,6 +94,9 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 
 // checkedOutExternals returns the externals of the working copy that a checkout to destination resumes, if any.
 func checkedOutExternals(ctx context.Context, destination string) ([]wc.External, error) {
+	if _, err := os.Lstat(destination); errors.Is(err, os.ErrNotExist) {
+		return nil, nil // A missing directory gets a working copy of its own, even if the one around it has a node there.
+	}
 	database, err := wc.Open(ctx, destination, wc.Options{})
 	if errors.Is(err, svn.ErrWCNotWorkingCopy) || errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -177,7 +180,7 @@ func (client *Client) updateLocked(ctx context.Context, database *wc.Database, t
 	}
 	updated, err := database.Update(ctx, session, targetPath, revision, options)
 	if err == nil && updated.IsValid() && !options.IgnoreExternals {
-		err = client.reconcileExternals(ctx, database, targetPath, previous, options)
+		err = client.reconcileExternals(ctx, database, targetPath, previous, options, make(map[string]bool))
 	}
 	return updated, err
 }
@@ -271,7 +274,7 @@ func (client *Client) switchLocked(ctx context.Context, database *wc.Database, s
 	}
 	updated, err := database.Switch(ctx, session, targetPath, switchURL, revision, options)
 	if err == nil && !options.IgnoreExternals {
-		err = client.reconcileExternals(ctx, database, targetPath, previous, options)
+		err = client.reconcileExternals(ctx, database, targetPath, previous, options, make(map[string]bool))
 	}
 	return updated, err
 }
