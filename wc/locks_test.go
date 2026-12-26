@@ -54,3 +54,25 @@ func TestRemoveLockCanceledKeepsCachedLock(t *testing.T) {
 		t.Fatalf("cached lock after canceled removal: %v, %v", lock, err)
 	}
 }
+
+func TestWithLockInvalidArguments(t *testing.T) {
+	t.Parallel()
+	db := createTestWorkingCopy(t)
+	defer testutil.Close(t, db)
+	var none *Database
+	if _, err := none.LockDirectory(t.Context(), "x", false); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("LockDirectory without a database: %v", err)
+	}
+	if err := none.WithLock(t.Context(), "x", false, func() error { return nil }); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("WithLock without a database: %v", err)
+	}
+	if err := db.WithLock(t.Context(), db.RootPath(), false, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Errorf("WithLock without an operation: %v", err)
+	}
+	if err := db.WithLock(nil, db.RootPath(), false, func() error { return nil }); !errors.Is(err, svn.ErrIncorrectParams) { //nolint:staticcheck // A nil context is the case under test.
+		t.Errorf("WithLock without a context: %v", err)
+	}
+	if err := db.WithLock(t.Context(), db.RootPath(), false, func() error { return nil }); err != nil {
+		t.Errorf("a call above left a lock behind: %v", err)
+	}
+}
