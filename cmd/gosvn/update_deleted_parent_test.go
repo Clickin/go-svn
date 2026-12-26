@@ -114,4 +114,22 @@ func TestUpdateBelowDeletedDirectory(t *testing.T) {
 	write("o/k/i/f", "k\n")
 	runCLI(t, "ci", "-mx", "o")
 	check("Updating 'w':\n   C w/h/i\n   D w/h/i/n\n   U w/h/i/f\n   C w/k/i\n   U w/k/i/f\nUpdated to revision 6.\nSummary of conflicts:\n  Tree conflicts: 2\n", "up", "w")
+
+	// So do those of a folder that is new in BASE below it.
+	runCLI(t, "revert", "-R", "w")
+	runCLI(t, "up", "o")
+	runCLI(t, "mkdir", "o/h/i/new")
+	write("o/h/i/new/f", "new\n")
+	runCLI(t, "add", "o/h/i/new/f")
+	runCLI(t, "ci", "-mx", "o")
+	runCLI(t, "up", "-r6", "w")
+	runCLI(t, "rm", "w/h")
+	runCLI(t, "cp", "w/k", "w/h")
+	runCLI(t, "rm", "w/h/i")
+	runCLI(t, "up", "w/h/i")
+	runCLI(t, "revert", "-R", "w/h/i")
+	check("R  +    w/h\n", "st", "w")
+	if _, statErr := os.Stat(filepath.Join("w", "h", "i", "new")); !os.IsNotExist(statErr) {
+		t.Errorf("folder of BASE in the copy: %v", statErr)
+	}
 }
