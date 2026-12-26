@@ -141,15 +141,15 @@ func upgradeWithVisited(ctx context.Context, target string, format int, cb *ra.C
 
 // checkUpgradeRoot reports whether the root uses legacy per-directory entries.
 func checkUpgradeRoot(root string) (bool, error) {
-	admin := filepath.Join(root, ".svn")
+	admin := filepath.Join(root, adminDirName)
 	stat, err := os.Lstat(admin)
 	if err != nil {
-		return false, notUpgradeRoot(root, err)
+		return false, notUpgradeRoot(root, admin, err)
 	}
 	if !stat.IsDir() {
 		return false, svn.ErrWCObstructedUpdate
 	}
-	stat, err = os.Lstat(filepath.Join(admin, "wc.db"))
+	stat, err = os.Lstat(filepath.Join(admin, wcDBFileName))
 	if err == nil {
 		if !stat.Mode().IsRegular() {
 			return false, svn.ErrWCObstructedUpdate
@@ -160,19 +160,18 @@ func checkUpgradeRoot(root string) (bool, error) {
 		return false, fmt.Errorf("inspect working copy database: %w", err)
 	}
 	if _, err = os.Stat(filepath.Join(admin, "entries")); err != nil {
-		return false, notUpgradeRoot(root, err)
+		return false, notUpgradeRoot(root, admin, err)
 	}
 	return true, nil
 }
 
 // notUpgradeRoot adds to the error that neither the database nor the legacy entries were found.
-func notUpgradeRoot(root string, cause error) error {
-	admin := filepath.Join(root, ".svn")
+func notUpgradeRoot(root, admin string, cause error) error {
 	if entries := svnio.WrapErrno(cause, fmt.Sprintf("Can't open file '%s'", filepath.Join(admin, "entries"))); entries != nil {
 		cause = entries
 	}
 	cause = svn.Wrap(svn.ErrComposedError, "Additional errors:", cause)
-	cause = svn.Wrap(svn.ErrAPRNoEnt, fmt.Sprintf("Working copy database '%s' not found", filepath.Join(admin, "wc.db")), cause)
+	cause = svn.Wrap(svn.ErrAPRNoEnt, fmt.Sprintf("Working copy database '%s' not found", filepath.Join(admin, wcDBFileName)), cause)
 	return svn.Wrap(svn.ErrWCInvalidOpOnCwd, fmt.Sprintf("Can't upgrade '%s' as it is not a working copy root", root), cause)
 }
 

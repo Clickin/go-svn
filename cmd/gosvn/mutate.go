@@ -895,6 +895,9 @@ func (cmd *command) cleanup(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse cleanup flags: %w", err)
 	}
 	for _, target := range defaultTargets(flags.Args()) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Without these options cleanup recovers the working copy and breaks its locks.
 		tidy := *removeUnversioned || *removeIgnored || *vacuum
 		opts := wc.CleanupOptions{RemoveUnversioned: *removeUnversioned, RemoveIgnored: *removeIgnored, VacuumPristines: *vacuum || !tidy, IncludeExternals: *includeExternals, KeepLocks: tidy}
@@ -943,7 +946,7 @@ func (cmd *command) upgrade(ctx context.Context, args []string) error {
 		}); err != nil {
 			return err
 		}
-		if *version == "" {
+		if *version == "" && !cmd.global.quiet {
 			if err := cmd.suggestUpgrade(ctx, target); err != nil {
 				return err
 			}

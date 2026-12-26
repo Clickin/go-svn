@@ -334,7 +334,10 @@ func (client *Client) Cleanup(ctx context.Context, targetPath string) error {
 }
 
 // CleanupWithOptions cleans up the working copy of targetPath as options select.
-func (client *Client) CleanupWithOptions(ctx context.Context, targetPath string, options wc.CleanupOptions) error {
+func (client *Client) CleanupWithOptions(ctx context.Context, targetPath string, options wc.CleanupOptions) (result error) {
+	if client == nil {
+		return svn.ErrIncorrectParams
+	}
 	options.Target = targetPath
 	database, err := wc.Open(ctx, targetPath, wc.Options{Writable: true, Callbacks: client.Callbacks})
 	if errors.Is(err, svn.ErrWCNotWorkingCopy) {
@@ -343,7 +346,11 @@ func (client *Client) CleanupWithOptions(ctx context.Context, targetPath string,
 	if err != nil {
 		return err
 	}
-	defer func() { _ = database.Close() }()
+	defer func() {
+		if closeErr := database.Close(); closeErr != nil {
+			result = errors.Join(result, closeErr)
+		}
+	}()
 	return database.CleanupWithOptions(ctx, options)
 }
 
