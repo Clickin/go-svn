@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -61,6 +62,10 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		options.Format = format
 	}
 	options.Callbacks = client.Callbacks
+	previous, err := checkedOutExternals(ctx, destination)
+	if err != nil {
+		return svn.InvalidRevnum, err
+	}
 	database, err := wc.Checkout(ctx, session, destination, revision, options)
 	if err != nil {
 		return svn.InvalidRevnum, err
@@ -71,14 +76,30 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		return svn.InvalidRevnum, err
 	}
 	if !options.IgnoreExternals {
+		if options.Depth != svn.DepthUnknown {
+			options.SetDepth = &options.Depth // As wc.Checkout does for an existing working copy.
+		}
 		err = database.WithLock(ctx, destination, false, func() error {
-			return client.processExternals(ctx, database, destination, options, make(map[string]bool), false)
+			return client.reconcileExternals(ctx, database, destination, previous, options)
 		})
 		if err != nil && !errors.Is(err, svn.ErrCLErrorProcessingExternals) {
 			return svn.InvalidRevnum, err
 		}
 	}
 	return info.Revision, err // the checkout is complete without the failed externals
+}
+
+// checkedOutExternals returns the externals of the working copy that a checkout to destination resumes, if any.
+func checkedOutExternals(ctx context.Context, destination string) ([]wc.External, error) {
+	database, err := wc.Open(ctx, destination, wc.Options{})
+	if errors.Is(err, svn.ErrWCNotWorkingCopy) || errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = database.Close() }()
+	return database.Externals(ctx)
 }
 
 // Update brings a working copy path to revision and updates its externals.
