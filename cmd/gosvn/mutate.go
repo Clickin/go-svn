@@ -58,6 +58,7 @@ func (cmd *command) checkout(ctx context.Context, args []string) error {
 	}
 	options := wc.UpdateOptions{Depth: depth, IgnoreExternals: *ignoreExternals, Force: *force, Format: format, StorePristine: setting}
 	cmd.checkingOut = true
+	defer func() { cmd.checkingOut = false }()
 	for i, target := range targets {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -422,7 +423,7 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 	conflicts := &conflictCounts{}
 	options.Notify = conflicts.add
 	updated, err := cmd.client.SwitchAt(ctx, target, flags.Arg(0), rev, options)
-	if err == nil || errors.Is(err, svn.ErrCLErrorProcessingExternals) {
+	if updated.IsValid() && (err == nil || errors.Is(err, svn.ErrCLErrorProcessingExternals)) {
 		cmd.printUpdatedRevision(updated)
 	}
 	if err != nil {

@@ -432,7 +432,7 @@ func workingInfo(ctx context.Context, db *wc.Database, w *wc.Info) (*Info, error
 
 // locateDeletion fills in where a node below a moved directory went.
 func locateDeletion(ctx context.Context, db *wc.Database, w *wc.Info) error {
-	if w.Schedule != wc.ScheduleDelete {
+	if w == nil || db == nil || w.Schedule != wc.ScheduleDelete {
 		return nil
 	}
 	w.LastModified = time.Time{} // it belongs to the deleted BASE file
@@ -444,7 +444,7 @@ func locateDeletion(ctx context.Context, db *wc.Database, w *wc.Info) error {
 	if err != nil {
 		return err
 	}
-	if root.MovedTo != "" && root.OperationDepth == w.OperationDepth {
+	if root != nil && root.MovedTo != "" && root.OperationDepth == w.OperationDepth {
 		w.MovedTo = filepath.Join(append([]string{root.MovedTo}, parts[w.OperationDepth:]...)...)
 	}
 	return nil

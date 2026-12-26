@@ -785,15 +785,15 @@ func makeExportDirectory(destination string, force bool) error {
 		if st, err := os.Lstat(destination); err == nil && !st.IsDir() {
 			return svn.ErrWCObstructedUpdate
 		}
-		if err := os.MkdirAll(destination, 0o755); err != nil { //nolint:gosec // exported directory respects user umask
+		if err := os.MkdirAll(destination, exportDirMode); err != nil {
 			return fmt.Errorf("create export directory: %w", err)
 		}
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil { //nolint:gosec // exported directory respects user umask
+	if err := os.MkdirAll(filepath.Dir(destination), exportDirMode); err != nil {
 		return fmt.Errorf("create export parent directory: %w", err)
 	}
-	err := os.Mkdir(destination, 0o755) //nolint:gosec // exported directory respects user umask
+	err := os.Mkdir(destination, exportDirMode)
 	if errors.Is(err, os.ErrExist) {
 		return svn.Wrap(svn.ErrAPRExist, "Destination directory exists, and will not be overwritten unless forced", svn.NewError(svn.ErrAPRExist, fmt.Sprintf("Can't create directory '%s': File exists", destination)))
 	}
@@ -856,6 +856,9 @@ func (e *workingExporter) externals(ctx context.Context) error {
 		return err
 	}
 	for _, ext := range externals {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := e.external(ctx, ext); err != nil {
 			return err
 		}
@@ -968,7 +971,7 @@ func (e *workingExporter) external(ctx context.Context, ext wc.External) error {
 func (e *workingExporter) exportExternal(ctx context.Context, db *wc.Database, info *wc.Info, rel string) error {
 	destination := filepath.Join(e.destination, rel)
 	// The depth of the export can leave out the parent.
-	if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil { //nolint:gosec // exported directory respects user umask
+	if err := os.MkdirAll(filepath.Dir(destination), exportDirMode); err != nil {
 		return fmt.Errorf("create export directory: %w", err)
 	}
 	return e.client.exportWorkingTree(ctx, db, info, destination, e.options)

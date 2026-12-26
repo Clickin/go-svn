@@ -69,7 +69,12 @@ type flushingWriter struct {
 }
 
 func (w flushingWriter) Write(data []byte) (int, error) {
-	_ = w.before.Flush() // run reports the error
+	if w.before != nil {
+		_ = w.before.Flush() // run reports the error
+	}
+	if w.Writer == nil {
+		return len(data), nil
+	}
 	return w.Writer.Write(data)
 }
 
@@ -96,7 +101,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	} else if stdout != nil {
 		bufferedStdout = bufio.NewWriterSize(stdout, stdoutBufBytes)
 		cmdStdout = bufferedStdout
-		stderr = flushingWriter{Writer: stderr, before: bufferedStdout}
+		if stderr != nil {
+			stderr = flushingWriter{Writer: stderr, before: bufferedStdout}
+		}
 	}
 	cwd, _ := os.Getwd()
 	cmd := &command{stdin: stdin, stdout: cmdStdout, stderr: stderr, global: options, cwd: cwd}

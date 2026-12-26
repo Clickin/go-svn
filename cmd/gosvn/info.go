@@ -700,6 +700,9 @@ func conflictWord(s string) string {
 }
 
 func victimKind(c *wc.Conflict, name string, kind svn.NodeKind) svn.NodeKind {
+	if c == nil {
+		return kind
+	}
 	switch c.TreeReason {
 	case "missing":
 		return svn.NodeNone

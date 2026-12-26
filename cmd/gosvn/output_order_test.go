@@ -22,4 +22,8 @@ func TestOutputOrder(t *testing.T) {
 	if last := strings.LastIndex(out.String(), "dir "); first < 0 || warning < first || last < warning {
 		t.Errorf("wrong order:\n%s", out.String())
 	}
+	// Verify flushingWriter handles nil fields without panicking.
+	if n, err := (flushingWriter{}).Write([]byte("ok")); err != nil || n != 2 {
+		t.Errorf("flushingWriter{}.Write = (%d, %v), want (2, nil)", n, err)
+	}
 }

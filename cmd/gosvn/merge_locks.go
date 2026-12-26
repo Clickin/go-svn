@@ -170,6 +170,7 @@ func (cmd *command) export(ctx context.Context, args []string) error {
 		return err
 	}
 	cmd.exporting = true
+	defer func() { cmd.exporting = false }()
 	_, err = cmd.client.Export(ctx, flags.Arg(0), destination, client.ExportOptions{
 		Depth:           depth,
 		InfoOptions:     client.InfoOptions{Revision: parsed},
