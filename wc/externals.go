@@ -525,6 +525,8 @@ func (database *Database) RemoveExternal(ctx context.Context, external External,
 	}
 	if errors.Is(left, svn.ErrWCLocked) {
 		// The update that dropped the definition dropped the registration too.
+		// If the defining directory was also deleted, collectExternals clears
+		// this row on the next update before remainingExternals is computed.
 		if err = database.registerExternal(ctx, external); err != nil {
 			return err
 		}

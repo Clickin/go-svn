@@ -52,9 +52,10 @@ func TestDroppedExternals(t *testing.T) {
 	check("Checked out revision 2.\n", "co", url+"/a", "outer/gone")
 
 	// A locked external stays registered until an update can remove it.
-	lock := func() {
+	lock := func(rel ...string) {
 		t.Helper()
-		db, err := sql.Open("sqlite", filepath.Join("w", "l", "ext", ".svn", "wc.db"))
+		parts := append(append([]string(nil), rel...), ".svn", "wc.db")
+		db, err := sql.Open("sqlite", filepath.Join(parts...))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -63,7 +64,7 @@ func TestDroppedExternals(t *testing.T) {
 			t.Fatal(err, closeErr)
 		}
 	}
-	lock()
+	lock("w", "l", "ext")
 	var stdout, stderr bytes.Buffer
 	if code := run(t.Context(), []string{"--non-interactive", "up", "-r1", "w"}, strings.NewReader(""), &stdout, &stderr); code != 1 ||
 		!strings.HasSuffix(stdout.String(), " locked.\nUpdated to revision 1.\n") || !strings.Contains(stderr.String(), "warning: W205011: Error handling externals definition for '"+filepath.FromSlash("w/l/ext")+"':\n") {
@@ -77,7 +78,7 @@ func TestDroppedExternals(t *testing.T) {
 	// The same if the directory with the definition is gone.
 	runCLI(t, "up", "w")
 	runCLI(t, "rm", "-mx", url+"/l")
-	lock()
+	lock("w", "l", "ext")
 	if code := run(t.Context(), []string{"--non-interactive", "up", "w"}, strings.NewReader(""), &stdout, &stderr); code != 1 {
 		t.Errorf("up: %d", code)
 	}
@@ -96,4 +97,35 @@ func TestDroppedExternals(t *testing.T) {
 	runCLI(t, "pd", "svn:externals", "b")
 	runCLI(t, "ci", "-mx", "b")
 	check("Updating 'c':\n\nFetching external item into 'c/ext':\n U   c/ext\nRemoved external 'c/ext/in'\nUpdated external to revision 6.\n\nAt revision 6.\n", "up", "c")
+
+	// A locked nested external survives both a direct external update and a
+	// subsequent parent update when its defining directory is deleted, and is
+	// removed once unlocked. Per svn 1.15.0, direct update prints W205011 for
+	// the child while parent update suppresses W205011 for the child.
+	runCLI(t, "mkdir", "-mx", url+"/b/d")
+	runCLI(t, "up", "b")
+	runCLI(t, "ps", "svn:externals", "^/a in", "b/d")
+	runCLI(t, "ci", "-mx", "b")
+	runCLI(t, "up", "c")
+	runCLI(t, "rm", "-mx", url+"/b/d")
+	lock("c", "ext", "d", "in")
+
+	childWarn := "warning: W205011: Error handling externals definition for '" + filepath.FromSlash("c/ext/d/in") + "':\n"
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"--non-interactive", "up", "c/ext"}, strings.NewReader(""), &stdout, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), childWarn) || !strings.Contains(stderr.String(), "warning: W155004:") {
+		t.Errorf("direct up c/ext: %d\n%s\n%s", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"--non-interactive", "up", "c"}, strings.NewReader(""), &stdout, &stderr); code != 1 ||
+		strings.Contains(stderr.String(), childWarn) || !strings.Contains(stderr.String(), "warning: W155004:") {
+		t.Errorf("parent up c: %d\n%s\n%s", code, stdout.String(), stderr.String())
+	}
+
+	runCLI(t, "cleanup", "c/ext/d/in")
+	check("Updating 'c':\n\nFetching external item into 'c/ext':\nRemoved external 'c/ext/d/in'\nUpdated external to revision 9.\n\nAt revision 9.\n", "up", "c")
+	check("", "st", "c/ext")
 }

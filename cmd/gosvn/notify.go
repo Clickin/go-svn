@@ -165,6 +165,10 @@ func (cmd *command) notifyPath(path string) string {
 	return cmd.displayPath(path)
 }
 
+// warnExternal matches svn 1.15.0 (subversion/svn/notify.c): inExternal stays
+// true across a nested locked ActionExternalRemoved, so a locked child external
+// dropped during a parent update omits W205011 for the child (printing only
+// W155004), whereas a direct update of the outer external prints W205011.
 func (cmd *command) warnExternal(event notify.Notify) {
 	code := errorCode(event.Error)
 	fetching := cmd.inExternal
