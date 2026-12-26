@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"maps"
 	"os"
 	"path"
@@ -213,6 +214,7 @@ type statusWalkCache struct {
 	locks           []wcLockRow
 	pendingFileInfo []pendingFileInfoUpdate
 	precomputedFS   map[string]precomputedFSStatus
+	missingByCase   map[string]bool // relpaths that only a name in other case makes accessible
 }
 
 type leanStatusRow struct {
@@ -224,6 +226,16 @@ type leanStatusRow struct {
 	translatedSize int64
 	lastModTime    int64
 	fileExternal   bool
+}
+
+func leanRelpaths(rows []leanStatusRow) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for i := range rows {
+			if !yield(rows[i].relpath) {
+				return
+			}
+		}
+	}
 }
 
 // tryPureBaseStatus handles non-verbose Status/diff/commit on pure-BASE working
@@ -241,6 +253,12 @@ func (database *Database) tryPureBaseStatus(ctx context.Context, targetRelpath s
 	rows, rootReposPath, ok, err := database.scanLeanStatusRows(ctx, targetRelpath, options.Depth)
 	if err != nil || !ok {
 		return false, err
+	}
+	if !options.skipUnversioned {
+		missing, caseErr := database.missingByCase(ctx, leanRelpaths(rows))
+		if caseErr != nil || len(missing) != 0 {
+			return false, caseErr
+		}
 	}
 	dirty, versionedSet, dirs := database.probeLeanStatusRows(ctx, rows, rootReposPath, targetRelpath, options)
 	// If many rows have stale/mismatched mtimes (e.g. after touch or an Apache
@@ -474,7 +492,8 @@ func (database *Database) recordLeanUnversionedEntries(ctx context.Context, targ
 			continue
 		}
 		localPath := filepath.Join(dir.Path, entry.Name())
-		if err := database.visitStatusPath(ctx, target, localPath, entry, options, statuses, cache); err != nil {
+		// SkipDir only tells a directory walk not to descend.
+		if err := database.visitStatusPath(ctx, target, localPath, entry, options, statuses, cache); err != nil && !errors.Is(err, filepath.SkipDir) {
 			return err
 		}
 	}
@@ -510,6 +529,13 @@ func (database *Database) prepareStatusWalk(ctx context.Context, targetRelpath s
 	}
 	for _, info := range versionedInfos {
 		cache.infos[info.RelativePath] = info
+	}
+	if !options.skipUnversioned {
+		var caseErr error
+		cache.missingByCase, caseErr = database.missingByCase(ctx, maps.Keys(cache.infos))
+		if caseErr != nil {
+			return nil, nil, caseErr
+		}
 	}
 	return versionedInfos, cache, nil
 }
@@ -1136,6 +1162,9 @@ func (database *Database) filesystemStatus(ctx context.Context, info *Info) (Sta
 }
 
 func (database *Database) filesystemStatusCached(ctx context.Context, info *Info, cache *statusWalkCache) (StatusKind, error) {
+	if cache != nil && cache.missingByCase[info.RelativePath] {
+		return StatusMissing, nil
+	}
 	if pre, ok := lookupPrecomputedFS(cache, info.RelativePath); ok {
 		if pre.err != nil {
 			return StatusNone, pre.err
