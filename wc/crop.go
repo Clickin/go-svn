@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -37,6 +38,11 @@ type cropper struct {
 // CropDepth removes the nodes below targetPath that a sticky depth leaves out. It needs no server. Local
 // modifications stay, together with the directories above them.
 func (database *Database) CropDepth(ctx context.Context, targetPath string, depth svn.Depth, receive notify.Func) error {
+	return database.cropDepth(ctx, targetPath, depth, receive, nil)
+}
+
+// cropDepth does not count the files that removed externals left behind as modifications.
+func (database *Database) cropDepth(ctx context.Context, targetPath string, depth svn.Depth, receive notify.Func, left []string) error {
 	if database == nil {
 		return svn.ErrIncorrectParams
 	}
@@ -64,7 +70,7 @@ func (database *Database) CropDepth(ctx context.Context, targetPath string, dept
 	if top.kind != svn.NodeDir.String() && depth != svn.DepthExclude || top.presence != string(PresenceNormal) && top.presence != string(PresenceIncomplete) {
 		return nil
 	}
-	if err = c.findModifications(ctx, target); err != nil {
+	if err = c.findModifications(ctx, target, left); err != nil {
 		return err
 	}
 	switch {
@@ -158,10 +164,15 @@ func (c *cropper) load(ctx context.Context, target string) error {
 }
 
 // findModifications fills kept. As in svn_wc__node_has_local_mods, a deletion alone keeps nothing.
-func (c *cropper) findModifications(ctx context.Context, target string) error {
+func (c *cropper) findModifications(ctx context.Context, target string, left []string) error {
 	return c.database.Status(ctx, c.database.absolutePath(target), StatusOptions{Depth: svn.DepthInfinity}, func(status *Status) error {
 		if !cropKeeps(status) {
 			return nil
+		}
+		if status.NodeStatus == StatusUnversioned && len(left) != 0 {
+			if only, err := c.database.holdsOnly(ctx, status.RelativePath, left); only || err != nil {
+				return err
+			}
 		}
 		for name := status.RelativePath; !c.kept[name]; name = svnpath.RelpathDirname(name) {
 			c.kept[name] = true
@@ -171,6 +182,34 @@ func (c *cropper) findModifications(ctx context.Context, target string) error {
 		}
 		return nil
 	})
+}
+
+// holdsOnly reports whether everything at relpath belongs to one of the given paths.
+func (database *Database) holdsOnly(ctx context.Context, relpath string, paths []string) (bool, error) {
+	only := true
+	err := filepath.WalkDir(database.absolutePath(relpath), func(name string, entry fs.DirEntry, err error) error {
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+		current, err := database.localRelpath(name)
+		if err != nil {
+			return err
+		}
+		switch {
+		case slices.ContainsFunc(paths, func(p string) bool { return svnpath.RelpathIsAncestor(p, current) }):
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+		case !slices.ContainsFunc(paths, func(p string) bool { return svnpath.RelpathIsAncestor(current, p) }):
+			only = false
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return only, sqlTargetError("inspect files left by externals in", relpath, err)
 }
 
 func cropKeeps(status *Status) bool {
