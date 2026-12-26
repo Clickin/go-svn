@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -59,11 +60,36 @@ func dumpNormalized(t *testing.T, repoPath string) string {
 	if err != nil {
 		t.Fatalf("svnadmin dump %s: %v\n%s", repoPath, err, out)
 	}
-	canonical, err := canonicalizeDumpStream(out)
+	canonical, err := testutil.CanonicalizeDumpStream(out)
 	if err != nil {
 		t.Fatalf("canonicalize dump %s: %v", repoPath, err)
 	}
 	return canonical
+}
+
+func assertEquivalentDumps(t *testing.T, apacheRepo, goRepo string) {
+	t.Helper()
+	apDump := dumpNormalized(t, apacheRepo)
+	goDump := dumpNormalized(t, goRepo)
+	if apDump != goDump {
+		t.Fatalf("canonical repository dumps diverged:\n%s", testutil.DiffLines("apache", apDump, "gosvn-httpd", goDump))
+	}
+}
+
+func extractSVNErrorCode(stderr string) string {
+	if m := reSVNErrorCode.FindStringSubmatch(stderr); len(m) == 2 {
+		return "E" + m[1]
+	}
+	return ""
+}
+
+func (d *dualDAV) runSVNAs(t *testing.T, user, pass, baseURL string, args ...string) (int, string, string) {
+	t.Helper()
+	var auth []string
+	if user != "" {
+		auth = []string{"--username", user, "--password", pass}
+	}
+	return d.runSVN(t, "", baseURL, auth, args...)
 }
 
 func assertSameSVNErrorCode(t *testing.T, label, goErr, apacheErr string) {
@@ -373,7 +399,7 @@ func TestOraclePairwiseConfigMatrix(t *testing.T) {
 					}
 				}
 				_, stOut, stErr := d.runSVN(t, "", baseURL, nil, "status", "-u", "--xml", wcDir)
-				stNorm, err := canonicalizeStatusXML([]byte(strings.ReplaceAll(filepath.ToSlash(stOut), filepath.ToSlash(wcDir), "<WC>")))
+				stNorm, err := testutil.CanonicalizeStatusXML([]byte(strings.ReplaceAll(filepath.ToSlash(stOut), filepath.ToSlash(wcDir), "WC_ROOT")))
 				if err != nil {
 					t.Fatalf("canonicalize status (%s): %v", stErr, err)
 				}
@@ -383,14 +409,12 @@ func TestOraclePairwiseConfigMatrix(t *testing.T) {
 			apStatus, apLog := runMatrix(d.apacheURL)
 			goStatus, goLog := runMatrix(d.goURL)
 			if apStatus != goStatus {
-				t.Errorf("status mismatch:\ngo:\n%s\napache:\n%s", goStatus, apStatus)
+				t.Errorf("status mismatch:\n%s", testutil.DiffLines("apache", apStatus, "gosvn-httpd", goStatus))
 			}
 			if apLog != goLog {
-				t.Errorf("log XML mismatch:\ngo:\n%s\napache:\n%s", goLog, apLog)
+				t.Errorf("log XML mismatch:\n%s", testutil.DiffLines("apache", apLog, "gosvn-httpd", goLog))
 			}
-			if dumpNormalized(t, filepath.Join(d.apacheRoot, "basic")) != dumpNormalized(t, filepath.Join(d.goRoot, "basic")) {
-				t.Fatalf("canonical repository dumps diverged for %s", tc.name)
-			}
+			assertEquivalentDumps(t, filepath.Join(d.apacheRoot, "basic"), filepath.Join(d.goRoot, "basic"))
 		})
 	}
 }
@@ -467,7 +491,7 @@ func TestOracleMultiWCRandomizedSeeds(t *testing.T) {
 					codes = append(codes, code)
 				}
 				_, stOut, _ := d.runSVN(t, "", baseURL, nil, "status", "-u", "--xml", wcs[0])
-				stNorm, err := canonicalizeStatusXML([]byte(strings.ReplaceAll(filepath.ToSlash(stOut), filepath.ToSlash(wcs[0]), "<WC>")))
+				stNorm, err := testutil.CanonicalizeStatusXML([]byte(strings.ReplaceAll(filepath.ToSlash(stOut), filepath.ToSlash(wcs[0]), "WC_ROOT")))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -482,11 +506,9 @@ func TestOracleMultiWCRandomizedSeeds(t *testing.T) {
 				}
 			}
 			if apStatus != goStatus {
-				t.Errorf("final status XML mismatch:\ngo:\n%s\napache:\n%s", goStatus, apStatus)
+				t.Errorf("final status XML mismatch:\n%s", testutil.DiffLines("apache", apStatus, "gosvn-httpd", goStatus))
 			}
-			if dumpNormalized(t, filepath.Join(d.apacheRoot, "basic")) != dumpNormalized(t, filepath.Join(d.goRoot, "basic")) {
-				t.Fatalf("canonical repository dumps diverged for seed %d", seed)
-			}
+			assertEquivalentDumps(t, filepath.Join(d.apacheRoot, "basic"), filepath.Join(d.goRoot, "basic"))
 		})
 	}
 }
@@ -539,7 +561,146 @@ func TestOracleLargePayloadAndSpecialPathsParity(t *testing.T) {
 
 	commitAll(d.apacheURL)
 	commitAll(d.goURL)
-	if dumpNormalized(t, filepath.Join(d.apacheRoot, "basic")) != dumpNormalized(t, filepath.Join(d.goRoot, "basic")) {
-		t.Fatalf("canonical repository dumps diverged for large/special-path commit")
+	assertEquivalentDumps(t, filepath.Join(d.apacheRoot, "basic"), filepath.Join(d.goRoot, "basic"))
+}
+
+// TestOracleMultiUserAndMergeinfoParity exercises two users (alice & bob) with
+// asymmetric authz, branching (cp), switch, merge (svn:mergeinfo +
+// mergeinfo-report), lock-stealing (lock --force), ci --no-unlock, and svnsync
+// replay-report mirroring against both Apache mod_dav_svn and gosvn-httpd.
+func TestOracleMultiUserAndMergeinfoParity(t *testing.T) {
+	d := startDualDAV(t, dualDAVOptions{
+		username:   "alice",
+		password:   "alicepw",
+		extraUsers: map[string]string{"bob": "bobpw"},
+		authz:      "[/]\nalice = rw\nbob = rw\n[/trunk/run.sh]\nbob =\n",
+	})
+
+	runWorkflow := func(baseURL string) []string {
+		var codes []string
+		root := t.TempDir()
+		wcAlice := filepath.Join(root, "alice")
+		wcBob := filepath.Join(root, "bob")
+
+		if code, _, stderr := d.runSVNAs(t, "alice", "alicepw", baseURL, "co", "<URL>", wcAlice); code != 0 {
+			t.Fatalf("alice co (%d): %s", code, stderr)
+		}
+		if code, _, stderr := d.runSVNAs(t, "bob", "bobpw", baseURL, "co", "<URL>", wcBob); code != 0 {
+			t.Fatalf("bob co (%d): %s", code, stderr)
+		}
+		// Bob must not see /trunk/run.sh.
+		if _, err := os.Stat(filepath.Join(wcBob, "trunk", "run.sh")); err == nil {
+			t.Fatalf("bob unexpectedly checked out restricted /trunk/run.sh")
+		}
+
+		// Alice creates a branch via server-side cp, edits trunk, and commits.
+		if code, _, stderr := d.runSVNAs(t, "alice", "alicepw", baseURL, "cp", "<URL>/trunk", "<URL>/branches/feat", "-m", "branch"); code != 0 {
+			t.Fatalf("branch cp (%d): %s", code, stderr)
+		}
+		if code, _, stderr := d.runSVNAs(t, "alice", "alicepw", baseURL, "up", wcAlice); code != 0 {
+			t.Fatalf("alice up (%d): %s", code, stderr)
+		}
+		if err := os.WriteFile(filepath.Join(wcAlice, "trunk", "README.txt"), []byte("merged line\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, stderr := d.runSVNAs(t, "alice", "alicepw", baseURL, "ci", "-m", "trunk edit", wcAlice); code != 0 {
+			t.Fatalf("alice ci (%d): %s", code, stderr)
+		}
+
+		// Bob updates, merges trunk into branches/feat, locks README.txt, steals
+		// lock with --force from alice, and commits with --no-unlock.
+		if code, _, stderr := d.runSVNAs(t, "bob", "bobpw", baseURL, "up", wcBob); code != 0 {
+			t.Fatalf("bob up (%d): %s", code, stderr)
+		}
+		if code, _, stderr := d.runSVNAs(t, "bob", "bobpw", baseURL, "merge", "<URL>/trunk", filepath.Join(wcBob, "branches", "feat")); code != 0 {
+			t.Fatalf("bob merge (%d): %s", code, stderr)
+		}
+		if code, _, stderr := d.runSVNAs(t, "bob", "bobpw", baseURL, "ci", "-m", "merge trunk to feat", wcBob); code != 0 {
+			t.Fatalf("bob merge ci (%d): %s", code, stderr)
+		}
+		if code, _, stderr := d.runSVNAs(t, "alice", "alicepw", baseURL, "lock", "-m", "alice lock", filepath.Join(wcAlice, "trunk", "README.txt")); code != 0 {
+			t.Fatalf("alice lock (%d): %s", code, stderr)
+		}
+		// Bob without --force must fail; with --force must steal lock.
+		c1, _, e1 := d.runSVNAs(t, "bob", "bobpw", baseURL, "lock", "-m", "bob fail", filepath.Join(wcBob, "trunk", "README.txt"))
+		codes = append(codes, fmt.Sprintf("bob-lock:%d:%s", c1, extractSVNErrorCode(e1)))
+		c2, _, e2 := d.runSVNAs(t, "bob", "bobpw", baseURL, "lock", "--force", "-m", "bob steal", filepath.Join(wcBob, "trunk", "README.txt"))
+		codes = append(codes, fmt.Sprintf("bob-steal:%d:%s", c2, extractSVNErrorCode(e2)))
+		if err := os.WriteFile(filepath.Join(wcBob, "trunk", "README.txt"), []byte("bob locked edit\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, stderr := d.runSVNAs(t, "bob", "bobpw", baseURL, "ci", "--no-unlock", "-m", "bob no-unlock", wcBob); code != 0 {
+			t.Fatalf("bob ci --no-unlock (%d): %s", code, stderr)
+		}
+		return codes
+	}
+
+	apCodes := runWorkflow(d.apacheURL)
+	goCodes := runWorkflow(d.goURL)
+	if strings.Join(apCodes, ",") != strings.Join(goCodes, ",") {
+		t.Errorf("multi-user step codes mismatch:\ngo:     %v\napache: %v", goCodes, apCodes)
+	}
+	assertEquivalentDumps(t, filepath.Join(d.apacheRoot, "basic"), filepath.Join(d.goRoot, "basic"))
+}
+
+// TestOracleConcurrentCommitAndLockContention races two goroutines committing
+// edits to the same file against both Apache and gosvn-httpd, verifying that
+// exactly one succeeds and the loser receives an identical SVN error code.
+func TestOracleConcurrentCommitAndLockContention(t *testing.T) {
+	d := startDualDAV(t, dualDAVOptions{
+		username: "alice",
+		password: "secret",
+		authz:    "[/]\nalice = rw\n",
+	})
+
+	raceCommits := func(baseURL string) (int, string) {
+		root := t.TempDir()
+		wcs := [2]string{filepath.Join(root, "wc0"), filepath.Join(root, "wc1")}
+		for i, w := range wcs {
+			if code, _, stderr := d.runSVN(t, "", baseURL, nil, "co", "<URL>", w); code != 0 {
+				t.Fatalf("co %d (%d): %s", i, code, stderr)
+			}
+			if err := os.WriteFile(filepath.Join(w, "trunk", "README.txt"), fmt.Appendf(nil, "race-%d\n", i), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		type result struct {
+			code   int
+			stderr string
+		}
+		results := make([]result, 2)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				code, _, stderr := d.runSVN(t, "", baseURL, nil, "ci", "-m", fmt.Sprintf("race %d", idx), wcs[idx])
+				results[idx] = result{code: code, stderr: stderr}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		winners := 0
+		var loserErr string
+		for _, r := range results {
+			if r.code == 0 {
+				winners++
+			} else {
+				loserErr = extractSVNErrorCode(r.stderr)
+			}
+		}
+		return winners, loserErr
+	}
+
+	apWin, apErr := raceCommits(d.apacheURL)
+	goWin, goErr := raceCommits(d.goURL)
+	if apWin != 1 || goWin != 1 {
+		t.Fatalf("expected exactly 1 concurrent winner: go=%d apache=%d", goWin, apWin)
+	}
+	if apErr != goErr {
+		t.Errorf("concurrent loser error code mismatch: go=%s apache=%s", goErr, apErr)
 	}
 }

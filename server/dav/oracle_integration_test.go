@@ -6,13 +6,17 @@ import (
 	"bytes"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -24,9 +28,45 @@ type dualDAVOptions struct {
 	disableV2   bool
 	username    string
 	password    string
+	extraUsers  map[string]string
 	authz       string
 	bulkUpdates servers.BulkUpdates
 	satisfyAny  bool
+}
+
+type davCoverageRecorder struct {
+	next   http.Handler
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (r *davCoverageRecorder) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	r.next.ServeHTTP(cw, req)
+	key := fmt.Sprintf("%s:%d", req.Method, cw.status)
+	r.mu.Lock()
+	r.counts[key]++
+	r.mu.Unlock()
+}
+
+func (r *davCoverageRecorder) summary() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	parts := make([]string, 0, len(r.counts))
+	for _, k := range slices.Sorted(maps.Keys(r.counts)) {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, r.counts[k]))
+	}
+	return strings.Join(parts, " ")
 }
 
 type dualDAV struct {
@@ -41,7 +81,7 @@ type dualDAV struct {
 
 // startDualDAV spins up two identical repositories: one served by Apache httpd +
 // mod_dav_svn (the oracle) and one served by gosvn-httpd's dav.Handler.
-func startDualDAV(t *testing.T, opts dualDAVOptions) *dualDAV {
+func startDualDAV(t testing.TB, opts dualDAVOptions) *dualDAV {
 	t.Helper()
 	apacheRoot := loadSingleBasicDump(t)
 	goRoot := loadSingleBasicDump(t)
@@ -58,6 +98,7 @@ func startDualDAV(t *testing.T, opts dualDAVOptions) *dualDAV {
 		DisableV2:   opts.disableV2,
 		Username:    opts.username,
 		Password:    opts.password,
+		ExtraUsers:  opts.extraUsers,
 		AuthzFile:   authzPath,
 		BulkUpdates: opts.bulkUpdates,
 	}
@@ -72,14 +113,21 @@ func startDualDAV(t *testing.T, opts dualDAVOptions) *dualDAV {
 		AuthzFile:  authzPath,
 	}
 	if opts.username != "" {
-		wantUser, wantPass := opts.username, opts.password
+		users := map[string]string{opts.username: opts.password}
+		maps.Copy(users, opts.extraUsers)
 		h.Access = &AccessPolicy{
-			Verify:     func(u, p string) bool { return u == wantUser && p == wantPass },
+			Verify:     func(u, p string) bool { want, ok := users[u]; return ok && want == p },
 			SatisfyAny: opts.satisfyAny,
 		}
 	}
-	goSrv := httptest.NewServer(h)
-	t.Cleanup(goSrv.Close)
+	rec := &davCoverageRecorder{next: h, counts: make(map[string]int)}
+	goSrv := httptest.NewServer(rec)
+	t.Cleanup(func() {
+		goSrv.Close()
+		if summary := rec.summary(); summary != "" {
+			t.Logf("dav endpoint coverage: %s", summary)
+		}
+	})
 
 	return &dualDAV{
 		apacheRoot: apacheRoot,
@@ -92,7 +140,7 @@ func startDualDAV(t *testing.T, opts dualDAVOptions) *dualDAV {
 	}
 }
 
-func loadSingleBasicDump(t *testing.T) string {
+func loadSingleBasicDump(t testing.TB) string {
 	t.Helper()
 	root := t.TempDir()
 	if err := os.Chmod(root, 0o755); err != nil {
@@ -121,7 +169,7 @@ type rawDAVResponse struct {
 	body   []byte
 }
 
-func (d *dualDAV) do(t *testing.T, baseURL, method, pathSuffix string, headers http.Header, body []byte, sendAuth bool) rawDAVResponse {
+func (d *dualDAV) do(t testing.TB, baseURL, method, pathSuffix string, headers http.Header, body []byte, sendAuth bool) rawDAVResponse {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, baseURL+pathSuffix, bytes.NewReader(body))
 	if err != nil {
@@ -456,4 +504,46 @@ func replaceURL(args []string, baseURL string) []string {
 		out[i] = strings.ReplaceAll(a, "<URL>", baseURL)
 	}
 	return out
+}
+
+// FuzzDAVOracleWire sends the same mutated read-only WebDAV method, path,
+// Depth header, and XML body to both Apache mod_dav_svn and gosvn-httpd,
+// asserting that neither returns 5xx and that HTTP status classes (and exact
+// status on 2xx/401/403/404) agree.
+func FuzzDAVOracleWire(f *testing.F) {
+	f.Add(uint8(0), "/trunk/README.txt", "0", `<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`)
+	f.Add(uint8(1), "/!svn/me", "0", `<S:get-locations xmlns:S="svn:"><S:path>/trunk/README.txt</S:path><S:peg-revision>4</S:peg-revision><S:location-revision>4</S:location-revision></S:get-locations>`)
+	f.Add(uint8(2), "/trunk/missing", "0", ``)
+	f.Add(uint8(3), "", "0", `<D:options xmlns:D="DAV:"><D:activity-collection-set/></D:options>`)
+
+	d := startDualDAV(f, dualDAVOptions{
+		username: "alice",
+		password: "secret",
+		authz:    "[/]\nalice = r\n[/trunk/secret]\nalice =\n",
+	})
+	methods := [...]string{"PROPFIND", "REPORT", http.MethodGet, http.MethodOptions, http.MethodHead}
+	f.Fuzz(func(t *testing.T, mIdx uint8, rawPath, depth, body string) {
+		if strings.ContainsAny(rawPath, "\r\n\x00?# ") || strings.Contains(rawPath, "..") {
+			return
+		}
+		if rawPath != "" && !strings.HasPrefix(rawPath, "/") {
+			rawPath = "/" + rawPath
+		}
+		if len(rawPath) > 128 || len(body) > 4096 {
+			return
+		}
+		method := methods[int(mIdx)%len(methods)]
+		hdr := http.Header{"Content-Type": {xmlType}}
+		if depth == "0" || depth == "1" || depth == "infinity" {
+			hdr.Set(davxml.Depth, depth)
+		}
+		ap := d.do(t, d.apacheURL, method, rawPath, hdr, []byte(body), true)
+		got := d.do(t, d.goURL, method, rawPath, hdr, []byte(body), true)
+		if got.status >= 500 && ap.status < 500 {
+			t.Fatalf("%s %s: gosvn-httpd returned %d while apache returned %d\ngo: %s", method, rawPath, got.status, ap.status, got.body)
+		}
+		if (ap.status == http.StatusOK || ap.status == http.StatusMultiStatus || ap.status == http.StatusForbidden || ap.status == http.StatusNotFound) && ap.status != got.status {
+			t.Fatalf("%s %s: status mismatch go=%d apache=%d", method, rawPath, got.status, ap.status)
+		}
+	})
 }

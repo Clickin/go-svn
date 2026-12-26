@@ -35,22 +35,29 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Install Subversion CLI and Python
+      - name: Install Subversion CLI, Python, and C dev headers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends subversion python3
+          sudo apt-get install -y --no-install-recommends subversion python3 gcc libsvn-dev libapr1-dev
 
       - name: Build gosvn-httpd
         run: |
           CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvn-httpd" ./cmd/gosvn-httpd
 
-      - name: Fetch Apache Subversion cmdline tests
+      - name: Fetch Apache Subversion cmdline tests and build test helpers
         env:
           SVN_TAG: ${{ inputs.svn_tag || '1.14.5' }}
         run: |
           git clone --depth 1 --branch "$SVN_TAG" --filter=blob:none --sparse \
             https://github.com/apache/subversion.git "$RUNNER_TEMP/subversion"
-          git -C "$RUNNER_TEMP/subversion" sparse-checkout set subversion/tests/cmdline
+          git -C "$RUNNER_TEMP/subversion" sparse-checkout set subversion/tests/cmdline subversion/include
+          CMDLINE_DIR="$RUNNER_TEMP/subversion/subversion/tests/cmdline"
+          gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 -I"$RUNNER_TEMP/subversion/subversion/include" \
+            "$CMDLINE_DIR/entries-dump.c" -o "$CMDLINE_DIR/entries-dump" \
+            -lsvn_wc-1 -lsvn_subr-1 -lapr-1
+          gcc -O2 -I/usr/include/subversion-1 -I/usr/include/apr-1.0 -I"$RUNNER_TEMP/subversion/subversion/include" \
+            "$CMDLINE_DIR/atomic-ra-revprop-change.c" -o "$CMDLINE_DIR/atomic-ra-revprop-change" \
+            -lsvn_ra-1 -lsvn_subr-1 -lapr-1
 
       - name: Run Apache cmdline tests against gosvn-httpd
         env:

@@ -12,12 +12,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -46,6 +48,7 @@ type HTTPDOptions struct {
 	Host           string
 	Username       string
 	Password       string
+	ExtraUsers     map[string]string
 	Realm          string
 	Auth           HTTPAuth
 	TLS            bool
@@ -370,15 +373,25 @@ func davDirectives(disableV2 bool, authzFile string) string {
 
 func writeHTTPPasswordFile(t testing.TB, path string, options HTTPDOptions) {
 	t.Helper()
-	var line string
-	if options.Auth == HTTPAuthDigest {
-		digest := md5.Sum([]byte(options.Username + ":" + options.Realm + ":" + options.Password))
-		line = options.Username + ":" + options.Realm + ":" + hex.EncodeToString(digest[:]) + "\n"
-	} else {
-		digest := sha1.Sum([]byte(options.Password))
-		line = options.Username + ":{SHA}" + base64.StdEncoding.EncodeToString(digest[:]) + "\n"
+	users := map[string]string{options.Username: options.Password}
+	for u, p := range options.ExtraUsers {
+		if strings.ContainsAny(u+p, "\r\n") {
+			t.Fatalf("HTTP extra credentials must not contain newlines")
+		}
+		users[u] = p
 	}
-	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+	var lines strings.Builder
+	for _, u := range slices.Sorted(maps.Keys(users)) {
+		p := users[u]
+		if options.Auth == HTTPAuthDigest {
+			digest := md5.Sum([]byte(u + ":" + options.Realm + ":" + p))
+			lines.WriteString(u + ":" + options.Realm + ":" + hex.EncodeToString(digest[:]) + "\n")
+		} else {
+			digest := sha1.Sum([]byte(p))
+			lines.WriteString(u + ":{SHA}" + base64.StdEncoding.EncodeToString(digest[:]) + "\n")
+		}
+	}
+	if err := os.WriteFile(path, []byte(lines.String()), 0o600); err != nil {
 		t.Fatalf("write HTTP password file: %v", err)
 	}
 }

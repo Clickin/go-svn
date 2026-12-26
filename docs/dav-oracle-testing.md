@@ -47,17 +47,20 @@ prefix-agnostic canonicalized XML across:
 - **`TestOracleAuthzPartialAccessParity`**: partial-access `log -v --xml`
   redaction parity.
 
-## 4. Combinatorial, Multi-WC Randomized & Semantic Equivalence Testing
+## 4. Combinatorial, Multi-User, Concurrent & Semantic Equivalence Testing
 
-All stateful oracle tests compare **semantic, order-insensitive equivalence**
-via `server/dav/oracle_equiv_test.go`:
+All stateful oracle tests share the semantic, order-insensitive comparators and
+line-diff diagnostics in `internal/testutil/equiv.go`:
 
-- **`canonicalizeDumpStream`**: normalizes volatile `svn:date` timestamps, sorts
-  revision/node property keys, and sorts independent node records within each
-  revision by `(Node-path, Node-action)` while preserving exact file payloads,
-  MD5/SHA-1 checksums, and copyfrom ancestry.
-- **`canonicalizeStatusXML`**: strips volatile lock tokens/dates and sorts
-  `<entry>` nodes by path.
+- **`testutil.CanonicalizeDumpStream`**: normalizes volatile `svn:date`
+  timestamps, sorts revision/node property keys, and stably sorts independent
+  node records within each revision by `(Node-path, Node-action)` while
+  preserving exact file payloads, MD5/SHA-1 checksums, and copyfrom ancestry.
+- **`testutil.CanonicalizeStatusXML`**: strips volatile lock tokens/dates and
+  sorts `<entry>` nodes by path.
+- **`testutil.DiffLines`**: emits a capped line-by-line diff on divergence.
+- **`davCoverageRecorder`**: records `(method, status)` hits in `startDualDAV`
+  and logs endpoint coverage when running with `-v`.
 
 Tests using these comparators:
 
@@ -71,16 +74,26 @@ Tests using these comparators:
 - **`TestOracleLargePayloadAndSpecialPathsParity`**: >300 KiB binary payloads
   (exceeding `delta.MaxWindowSize` and `spillbuf.MaxInMemoryBytes`) and
   URL-encoded paths (spaces, `#`, `+`, `&`, UTF-8).
+- **`TestOracleMultiUserAndMergeinfoParity`**: two users (`alice` + `bob`)
+  with asymmetric authz, branching (`cp`), `merge` (`svn:mergeinfo` +
+  `mergeinfo-report`), lock-stealing (`lock --force`), and `ci --no-unlock`.
+- **`TestOracleConcurrentCommitAndLockContention`**: concurrent goroutines
+  racing commits against both servers, asserting 1 winner and identical loser
+  SVN error codes.
+- **`server/svnproto/oracle_integration_test.go` (`TestOracleSvnserveParity`)**:
+  reuses the same canonical equivalence engine to compare `gosvnserve` (`svn://`)
+  against Apache `svnserve`.
 
 ```sh
 # Run all differential oracle tests (requires httpd + mod_dav_svn.so or GOSVN_DOCKER=1)
-GOSVN_ORACLE_SEEDS=10 go test -tags integration -v -run 'TestOracle' ./server/dav
+GOSVN_ORACLE_SEEDS=10 go test -tags integration -v -run 'TestOracle' ./server/dav ./server/svnproto
 ```
 
 ## 5. Apache Subversion's Official `cmdline` Suite (`.github/workflows/apache-cmdline.yml`)
 
 Manual (`workflow_dispatch`) and weekly scheduled GitHub Actions workflow that
-runs Apache Subversion's own `subversion/tests/cmdline/*_tests.py` across a
-`disable-v2: [false, true]` (`HTTPv2` + `HTTPv1`) matrix against a live
-`gosvn-httpd` instance mounted at `/svn-test-work/repositories` and
-`/svn-test-work/local_tmp/repos`.
+compiles Apache's `entries-dump` and `atomic-ra-revprop-change` test helpers
+and runs `subversion/tests/cmdline/*_tests.py` across a `disable-v2: [false, true]`
+(`HTTPv2` + `HTTPv1`) matrix against a live `gosvn-httpd` instance mounted at
+`/svn-test-work/repositories`, `/svn-test-work/local_tmp/repos`, and
+`/svn-test-work/local_tmp/trojan`.
