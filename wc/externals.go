@@ -594,7 +594,7 @@ func (database *Database) removeEmptyParents(ctx context.Context, external Exter
 		top = dir
 		break
 	}
-	for dir := parent; dir != "" && dir != top; dir = svnpath.RelpathDirname(dir) {
+	for dir := parent; dir != ""; dir = svnpath.RelpathDirname(dir) {
 		name := database.absolutePath(dir)
 		relpath, err := owner.localRelpath(name)
 		if err != nil {
@@ -605,6 +605,9 @@ func (database *Database) removeEmptyParents(ctx context.Context, external Exter
 		}
 		if err = os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil // Not empty: the directory stays.
+		}
+		if dir == top { // Unversioned too if the update removed it.
+			return nil
 		}
 	}
 	return nil

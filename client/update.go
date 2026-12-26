@@ -62,9 +62,12 @@ func (client *Client) checkout(ctx context.Context, session ra.Session, destinat
 		options.Format = format
 	}
 	options.Callbacks = client.Callbacks
-	previous, err := checkedOutExternals(ctx, destination)
-	if err != nil {
-		return svn.InvalidRevnum, err
+	var previous []wc.External
+	if !options.IgnoreExternals {
+		var err error
+		if previous, err = checkedOutExternals(ctx, destination); err != nil {
+			return svn.InvalidRevnum, err
+		}
 	}
 	database, err := wc.Checkout(ctx, session, destination, revision, options)
 	if err != nil {
@@ -99,6 +102,13 @@ func checkedOutExternals(ctx context.Context, destination string) ([]wc.External
 		return nil, err
 	}
 	defer func() { _ = database.Close() }()
+	// An unversioned directory gets a working copy of its own. These externals are of the one around it.
+	if _, err = database.Info(ctx, destination); errors.Is(err, svn.ErrWCPathNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 	return database.Externals(ctx)
 }
 

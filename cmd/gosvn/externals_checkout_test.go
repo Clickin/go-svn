@@ -36,15 +36,27 @@ func TestDroppedExternals(t *testing.T) {
 	check("Removed external 'w/l/ext'\nChecked out revision 2.\n", "co", "--depth", "immediates", url, "w")
 	runCLI(t, "up", "--set-depth", "infinity", "w")
 
+	// A new working copy inside another one does not take over its externals.
+	runCLI(t, "co", url, "outer")
+	runCLI(t, "ps", "svn:externals", "^/a ext", "outer")
+	runCLI(t, "up", "outer")
+	runCLI(t, "co", url+"/a", "outer/new/ext")
+	check("Checked out revision 2.\n", "co", url+"/a", "outer/new")
+	check("?       outer/new/ext\n", "st", "outer/new")
+
 	// A locked external stays registered until an update can remove it.
-	db, err := sql.Open("sqlite", filepath.Join("w", "l", "ext", ".svn", "wc.db"))
-	if err != nil {
-		t.Fatal(err)
+	lock := func() {
+		t.Helper()
+		db, err := sql.Open("sqlite", filepath.Join("w", "l", "ext", ".svn", "wc.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = db.ExecContext(t.Context(), "INSERT INTO WC_LOCK VALUES(1,'',-1)")
+		if closeErr := db.Close(); err != nil || closeErr != nil {
+			t.Fatal(err, closeErr)
+		}
 	}
-	_, err = db.ExecContext(t.Context(), "INSERT INTO WC_LOCK VALUES(1,'',-1)")
-	if closeErr := db.Close(); err != nil || closeErr != nil {
-		t.Fatal(err, closeErr)
-	}
+	lock()
 	var stdout, stderr bytes.Buffer
 	if code := run(t.Context(), []string{"--non-interactive", "up", "-r1", "w"}, strings.NewReader(""), &stdout, &stderr); code != 1 ||
 		!strings.HasSuffix(stdout.String(), " locked.\nUpdated to revision 1.\n") || !strings.Contains(stderr.String(), "warning: W205011: Error handling externals definition for '"+filepath.FromSlash("w/l/ext")+"':\n") {
@@ -53,5 +65,16 @@ func TestDroppedExternals(t *testing.T) {
 	check("X       w/l/ext\n\nPerforming status on external item at 'w/l/ext':\n  L     w/l/ext\n", "st", "w")
 	runCLI(t, "cleanup", "w/l/ext")
 	check("Updating 'w':\nRemoved external 'w/l/ext'\nUpdated to revision 1.\n", "up", "-r1", "w")
+	check("", "st", "w")
+
+	// The same if the directory with the definition is gone.
+	runCLI(t, "up", "w")
+	runCLI(t, "rm", "-mx", url+"/l")
+	lock()
+	if code := run(t.Context(), []string{"--non-interactive", "up", "w"}, strings.NewReader(""), &stdout, &stderr); code != 1 {
+		t.Errorf("up: %d", code)
+	}
+	runCLI(t, "cleanup", "w/l/ext")
+	check("Updating 'w':\nRemoved external 'w/l/ext'\nUpdated to revision 3.\n", "up", "w")
 	check("", "st", "w")
 }
