@@ -20,7 +20,7 @@ import (
 	"github.com/otuschhoff/go-svn/repos"
 )
 
-func fixture(t *testing.T) string {
+func fixture(t testing.TB) string {
 	t.Helper()
 	root := t.TempDir()
 	repo, err := repos.Create(t.Context(), filepath.Join(root, "basic"), repos.CreateOptions{})
