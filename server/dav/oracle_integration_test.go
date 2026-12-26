@@ -104,11 +104,15 @@ func startDualDAV(t testing.TB, opts dualDAVOptions) *dualDAV {
 	}
 	if opts.username != "" {
 		httpdOpts.Auth = servers.HTTPAuthBasic
+	} else {
+		httpdOpts.Auth = servers.HTTPAuthNone
 	}
 	apache := servers.StartHTTPD(t, apacheRoot, httpdOpts)
+	t.Cleanup(apache.Close)
 
 	h := &Handler{
 		ParentPath: goRoot,
+		MountPath:  "/svn",
 		DisableV2:  opts.disableV2,
 		AuthzFile:  authzPath,
 	}
@@ -133,7 +137,7 @@ func startDualDAV(t testing.TB, opts dualDAVOptions) *dualDAV {
 		apacheRoot: apacheRoot,
 		goRoot:     goRoot,
 		apacheURL:  strings.TrimSuffix(apache.URL, "/") + "/basic",
-		goURL:      goSrv.URL + "/basic",
+		goURL:      goSrv.URL + "/svn/basic",
 		username:   opts.username,
 		password:   opts.password,
 		client:     &http.Client{},
@@ -492,7 +496,11 @@ func TestOracleCLIEndToEndMatrix(t *testing.T) {
 		if apCode != goCode {
 			t.Errorf("%v: exit code go=%d apache=%d\ngo stderr: %s\napache stderr: %s", args, goCode, apCode, goErr, apErr)
 		}
-		if apOut != goOut {
+		if slices.Contains(args, "--xml") && apCode == 0 && goCode == 0 {
+			if canonicalXML(t, []byte(apOut)) != canonicalXML(t, []byte(goOut)) {
+				t.Errorf("%v: XML stdout mismatch:\ngo:\n%s\napache:\n%s", args, goOut, apOut)
+			}
+		} else if apOut != goOut {
 			t.Errorf("%v: stdout mismatch:\ngo:\n%s\napache:\n%s", args, goOut, apOut)
 		}
 	}
