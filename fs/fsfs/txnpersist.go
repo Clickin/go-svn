@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
-	"strings"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
 	svnprops "github.com/otuschhoff/go-svn/props"
@@ -170,9 +169,11 @@ func (t *Transaction) txnNodeID(node *txnNode) string {
 }
 
 func (t *Transaction) nodePath(node *txnNode) string {
-	nodeID, rest, _ := strings.Cut(t.txnNodeID(node), ".")
-	copyID, _, _ := strings.Cut(rest, ".")
-	return t.path("node." + nodeID + "." + copyID)
+	nodeID := node.baseNode.ID.Node
+	if node.newNode {
+		nodeID = node.temporaryID
+	}
+	return t.path("node." + nodeID + "." + node.copyID())
 }
 
 func (t *Transaction) nodeRecord(node *txnNode, text, properties *Representation) []byte {
@@ -214,17 +215,17 @@ func (t *Transaction) appendIndexes(e p2lEntry) error {
 	if e.offset < 0 || e.size < 0 || e.item < 0 {
 		return svn.ErrFSCorrupt
 	}
-	var l2p [16]byte
+	var l2p [protoL2PEntrySize]byte
 	put := binary.LittleEndian.PutUint64
 	put(l2p[:], uint64(e.offset)+1)
-	put(l2p[8:], uint64(e.item))
+	put(l2p[protoL2PItemOffset:], uint64(e.item))
 	// index.c:1836-1872 writes six uint64s; revision + 1 at byte 32 stays zero.
-	var p2l [48]byte
+	var p2l [protoP2LEntrySize]byte
 	put(p2l[:], uint64(e.offset))
-	put(p2l[8:], uint64(e.size))
-	put(p2l[16:], e.kind)
-	put(p2l[24:], uint64(e.checksum))
-	put(p2l[40:], uint64(e.item))
+	put(p2l[protoP2LSizeOffset:], uint64(e.size))
+	put(p2l[protoP2LKindOffset:], e.kind)
+	put(p2l[protoP2LChecksumOffset:], uint64(e.checksum))
+	put(p2l[protoP2LItemOffset:], uint64(e.item))
 	if err := t.appendTxnFile(&t.l2pFile, txnL2PFile, l2p[:]); err != nil {
 		return err
 	}

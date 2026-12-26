@@ -7,14 +7,24 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
+)
+
+const (
+	defaultFSFSFormat = 8
+	defaultShardSize  = 1000
+	repoDirMode       = 0o755
+	publishedRevMode  = 0o444
+	hookTmplMode      = 0o755
 )
 
 // CreateOptions selects the FSFS format, shard size, and compression for a new repository.
@@ -25,19 +35,39 @@ type CreateOptions struct {
 	Compression Compression
 }
 
+func validateCreateCompression(format int, compression Compression) error {
+	switch compression {
+	case "", CompressionNone, CompressionZlib:
+		return nil
+	case CompressionLZ4:
+		if format < defaultFSFSFormat {
+			return svn.NewError(svn.ErrFSUnsupportedFormat, "lz4 compression requires FSFS format 8")
+		}
+		return nil
+	default:
+		return svn.NewError(svn.ErrIncorrectParams, fmt.Sprintf("invalid compression %q", compression))
+	}
+}
+
 // Create initializes a new repository directory with an empty revision zero.
 func Create(ctx context.Context, repositoryPath string, options CreateOptions) (*FS, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if options.Format == 0 {
-		options.Format = 8
+		options.Format = defaultFSFSFormat
 	}
-	if options.Format < 1 || options.Format == 5 || options.Format > 8 {
+	if options.Format < 1 || options.Format == 5 || options.Format > defaultFSFSFormat {
 		return nil, svn.NewError(svn.ErrFSUnsupportedFormat, fmt.Sprintf("writable FSFS format %d", options.Format))
 	}
+	if err := validateCreateCompression(options.Format, options.Compression); err != nil {
+		return nil, err
+	}
 	if options.ShardSize == 0 {
-		options.ShardSize = 1000
+		options.ShardSize = defaultShardSize
 	}
 	if options.ShardSize < 1 {
 		return nil, svn.NewError(svn.ErrIncorrectParams, "invalid shard size")
@@ -46,7 +76,7 @@ func Create(ctx context.Context, repositoryPath string, options CreateOptions) (
 	if err != nil {
 		return nil, fmt.Errorf("resolve new repository path %q: %w", repositoryPath, err)
 	}
-	if err = os.Mkdir(absolute, 0o755); err != nil { //nolint:gosec // Repository directories allow shared traversal subject to umask.
+	if err = os.Mkdir(absolute, repoDirMode); err != nil {
 		return nil, err //nolint:wrapcheck // Preserve *os.PathError for callers using os.IsExist on an existing destination.
 	}
 	cleanup := true
@@ -74,7 +104,7 @@ func initializeRepository(absolute string, options CreateOptions) error {
 	}
 	directories = append(directories, revs, revprops)
 	for _, directory := range directories {
-		if err := os.MkdirAll(filepath.Join(absolute, directory), 0o755); err != nil { //nolint:gosec // Match the repository directory mode subject to umask.
+		if err := os.MkdirAll(filepath.Join(absolute, directory), repoDirMode); err != nil {
 			return fmt.Errorf("create repository subdirectory: %w", err)
 		}
 	}
@@ -92,14 +122,14 @@ func initializeRepository(absolute string, options CreateOptions) error {
 	if err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(absolute, revs, "0"), revisionData, 0o444); err != nil { //nolint:gosec // Published FSFS revisions are shared read-only files.
+	if err = os.WriteFile(filepath.Join(absolute, revs, "0"), revisionData, publishedRevMode); err != nil {
 		return fmt.Errorf("write revision zero: %w", err)
 	}
 	var props bytes.Buffer
 	if err = writeInitialRevprops(&props); err != nil {
 		return err
 	}
-	if err = os.WriteFile(filepath.Join(absolute, revprops, "0"), props.Bytes(), 0o444); err != nil { //nolint:gosec // Revision properties are shared read-only files replaced atomically.
+	if err = os.WriteFile(filepath.Join(absolute, revprops, "0"), props.Bytes(), publishedRevMode); err != nil {
 		return fmt.Errorf("write revision zero properties: %w", err)
 	}
 	return nil
@@ -148,12 +178,12 @@ func writeRepositoryMetadata(absolute string, options CreateOptions, formatData 
 		files["db/min-unpacked-rev"] = "0\n"
 		files["db/fsfs.conf"] = createFSFSConfig(options)
 	}
-	for name, data := range files {
-		mode := os.FileMode(0o666)
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		mode := os.FileMode(txnFileMode)
 		if strings.HasPrefix(name, "hooks/") && strings.HasSuffix(name, ".tmpl") {
-			mode = 0o755
+			mode = hookTmplMode
 		}
-		if err := os.WriteFile(filepath.Join(absolute, name), []byte(data), mode); err != nil {
+		if err := os.WriteFile(filepath.Join(absolute, name), []byte(files[name]), mode); err != nil {
 			return fmt.Errorf("write repository metadata: %w", err)
 		}
 	}

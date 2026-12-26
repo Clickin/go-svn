@@ -17,6 +17,13 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
+const (
+	// Delta-chain selection thresholds matching libsvn_fs_fs/transaction.c.
+	minDeltaBaseExpandedSize = 64
+	maxDeltaChainShards      = 56
+	deltaChainShardSizeBase  = 128
+)
+
 // libsvn_fs_fs/transaction.c:1971-2127 (shards_spanned, choose_delta_base).
 func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) (*Representation, error) {
 	fs := t.filesystem
@@ -37,7 +44,7 @@ func (t *Transaction) deltaBase(ctx context.Context, node *txnNode, props bool) 
 	if props {
 		rep = base.Properties
 	}
-	if rep == nil || rep.ExpandedSize < 64 {
+	if rep == nil || rep.ExpandedSize < minDeltaBaseExpandedSize {
 		return nil, nil
 	}
 	return fs.checkDeltaChain(ctx, rep, shardSize)
@@ -82,7 +89,7 @@ func (fs *FS) checkDeltaChain(ctx context.Context, rep *Representation, shardSiz
 		if shard := r.Revision / shardSize; shard != last {
 			last = shard
 			shards++
-			if shards >= 56 || 128<<shards >= rep.ExpandedSize {
+			if shards >= maxDeltaChainShards || deltaChainShardSizeBase<<shards >= rep.ExpandedSize {
 				return nil, nil
 			}
 		}
@@ -125,7 +132,7 @@ func (t *Transaction) encodeRep(ctx context.Context, node *txnNode, kind uint64,
 	if err != nil {
 		return nil, err
 	}
-	if _, err = io.WriteString(out, "ENDREP\n"); err != nil {
+	if _, err = io.WriteString(out, repTrailer); err != nil {
 		return nil, err
 	}
 	rep := &Representation{Revision: svn.InvalidRevnum, Length: data.count, ExpandedSize: expanded.count, MD5: digest}
@@ -226,7 +233,7 @@ func (t *Transaction) writeText(ctx context.Context, f *os.File, node *txnNode, 
 func (t *Transaction) recordText(f *os.File, node *txnNode, fresh repCandidate) error {
 	fresh.rep.Item = fresh.offset
 	if t.filesystem.format.Addressing == AddressingLogical {
-		fresh.rep.Item = int64(len(t.entries)) + 3
+		fresh.rep.Item = int64(len(t.entries)) + protoFirstDynamicItem
 		size := fresh.end - fresh.offset
 		checksum, err := fnv1a32x4Reader(f, fresh.offset, size)
 		if err != nil {

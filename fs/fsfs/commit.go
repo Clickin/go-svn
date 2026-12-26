@@ -67,6 +67,12 @@ type commitBuilder struct {
 // Commit publishes the transaction as a new revision. A valid revision means
 // publication succeeded even if a later sync or cleanup returned an error.
 func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[string]string, keepLocks bool) (_ svn.Revnum, resultErr error) {
+	if transaction == nil || transaction.filesystem == nil {
+		return svn.InvalidRevnum, svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	defer func() {
 		if closeErr := transaction.filesystem.Close(); resultErr == nil {
 			resultErr = closeErr
@@ -132,14 +138,18 @@ func (transaction *Transaction) commitLocked(ctx context.Context, lockTokens map
 		return transaction.finishCommit(currentPath, locked, keepLocks)
 	})
 	if err == nil && transaction.filesystem.config.EnableRepSharing {
-		err = transaction.cacheReps(context.WithoutCancel(ctx), reps)
+		err = transaction.cacheReps(withoutCancel(ctx), reps)
 	}
 	return committed, err
 }
 
 func (transaction *Transaction) commitLocks(ctx context.Context, lockTokens map[string]string) (map[string]*svn.Lock, error) {
 	locked := make(map[string]*svn.Lock)
-	for nodePath, change := range transaction.changes {
+	for _, nodePath := range slices.Sorted(maps.Keys(transaction.changes)) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		change := transaction.changes[nodePath]
 		if change.Kind == fsapi.ChangeReplace || change.Kind == fsapi.ChangeDelete && change.NodeKind == svn.NodeDir {
 			// Removing a directory also touches locked descendants.
 			locks, err := transaction.filesystem.GetLocks(ctx, nodePath, svn.DepthInfinity)
@@ -161,7 +171,8 @@ func (transaction *Transaction) commitLocks(ctx context.Context, lockTokens map[
 }
 
 func validateCommitLocks(ctx context.Context, locked map[string]*svn.Lock, lockTokens map[string]string) error {
-	for nodePath, lock := range locked {
+	for _, nodePath := range slices.Sorted(maps.Keys(locked)) {
+		lock := locked[nodePath]
 		if err := fsaccess.CheckOwner(ctx, lock); err != nil {
 			return err
 		}
@@ -250,7 +261,7 @@ func (transaction *Transaction) finishCommit(currentPath string, locked map[stri
 		// Post-commit lock release is best-effort (libsvn_fs_fs/transaction.c):
 		// current has already been published, so failing here would misreport
 		// a committed revision as failed.
-		for nodePath := range locked {
+		for _, nodePath := range slices.Sorted(maps.Keys(locked)) {
 			digest := lockDigest(nodePath)
 			_ = os.Remove(transaction.filesystem.lockPath(digest))
 			_ = transaction.filesystem.updateLockParents(nodePath, digest, false)

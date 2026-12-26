@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
@@ -219,5 +220,74 @@ func TestFSFSSlice3HardeningAndConformity(t *testing.T) {
 	}
 	if _, err = f.BeginTxn(ctx, rev); !errors.Is(err, svn.ErrFSCorrupt) {
 		t.Fatalf("BeginTxn(MaxInt64 seq) = %v, want ErrFSCorrupt", err)
+	}
+}
+
+func TestFSFSSlice4HardeningAndConformity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	var nilCtx context.Context
+
+	// Nil *Transaction Commit and nil *FS OpenTxn never panic.
+	var nilTxn *Transaction
+	if _, err := nilTxn.Commit(nilCtx, nil, false); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Commit = %v, want ErrIncorrectParams", err)
+	}
+	var nilFS *FS
+	if _, err := nilFS.OpenTxn(nilCtx, "0-0"); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil OpenTxn = %v, want ErrIncorrectParams", err)
+	}
+
+	// Create validates Compression upfront before creating the directory.
+	badDir := filepath.Join(t.TempDir(), "bad-comp")
+	if _, err := Create(ctx, badDir, CreateOptions{Format: 3, Compression: CompressionLZ4}); !errors.Is(err, svn.ErrFSUnsupportedFormat) {
+		t.Fatalf("Create(format 3, lz4) = %v, want ErrFSUnsupportedFormat", err)
+	}
+	if _, err := os.Stat(badDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s not to be created on invalid compression, stat err = %v", badDir, err)
+	}
+	if _, err := Create(ctx, badDir, CreateOptions{Format: 8, Compression: Compression("bogus")}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Create(bogus compression) = %v, want ErrIncorrectParams", err)
+	}
+
+	// Create, OpenTxn, and Commit tolerate nil ctx cleanly.
+	dir := filepath.Join(t.TempDir(), "repo")
+	f, err := Create(nilCtx, dir, CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatalf("Create(nil ctx) = %v", err)
+	}
+	defer testutil.Close(t, f)
+
+	txn, err := f.BeginTxn(ctx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txnRoot, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = txnRoot.MakeFile(ctx, "/hello.txt"); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := f.OpenTxn(nilCtx, txn.Name())
+	if err != nil {
+		t.Fatalf("OpenTxn(nil ctx) = %v", err)
+	}
+	rev, err := resumed.Commit(nilCtx, nil, false)
+	if err != nil || rev != 1 {
+		t.Fatalf("Commit(nil ctx) = (%d, %v), want (1, nil)", rev, err)
+	}
+
+	// validateCommitLocks reports missing lock tokens in deterministic sorted path order.
+	locked := map[string]*svn.Lock{
+		"/z.txt": {Path: "/z.txt", Token: "tok-z", Owner: "alice"},
+		"/a.txt": {Path: "/a.txt", Token: "tok-a", Owner: "alice"},
+		"/m.txt": {Path: "/m.txt", Token: "tok-m", Owner: "alice"},
+	}
+	for range 10 {
+		err = validateCommitLocks(ctx, locked, nil)
+		if !errors.Is(err, svn.ErrFSBadLockToken) || !strings.Contains(err.Error(), "'/a.txt'") {
+			t.Fatalf("validateCommitLocks = %v, want ErrFSBadLockToken for /a.txt first", err)
+		}
 	}
 }

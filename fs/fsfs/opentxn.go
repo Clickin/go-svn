@@ -1,6 +1,7 @@
 package fsfs
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -19,21 +20,23 @@ import (
 )
 
 const (
-	maxTxnSmallFileBytes  int64 = 64 << 10
-	maxTxnNodeFileBytes   int64 = 16 << 20
-	maxTxnChangesBytes    int64 = 256 << 20
-	maxTxnIndexBytes      int64 = 256 << 20
-	maxTxnTreeDepth             = 4096
-	protoFirstDynamicItem       = 3
-	protoL2PEntrySize           = 16
-	protoP2LEntrySize           = 48
-	protoLegacyP2LSize          = 44
-	protoLegacySizeDelta        = protoP2LEntrySize - protoLegacyP2LSize
-	protoP2LChecksumBack        = 24
-	protoP2LItemBack            = 8
-	protoP2LSizeOffset          = 8
-	protoP2LKindOffset          = 16
-	protoL2PItemOffset          = 8
+	maxTxnSmallFileBytes   int64 = 64 << 10
+	maxTxnNodeFileBytes    int64 = 16 << 20
+	maxTxnChangesBytes     int64 = 256 << 20
+	maxTxnIndexBytes       int64 = 256 << 20
+	maxTxnTreeDepth              = 4096
+	protoFirstDynamicItem        = 3
+	protoL2PEntrySize            = 16
+	protoP2LEntrySize            = 48
+	protoLegacyP2LSize           = 44
+	protoLegacySizeDelta         = protoP2LEntrySize - protoLegacyP2LSize
+	protoP2LChecksumBack         = 24
+	protoP2LItemBack             = 8
+	protoP2LSizeOffset           = 8
+	protoP2LKindOffset           = 16
+	protoP2LChecksumOffset       = 24
+	protoP2LItemOffset           = 40
+	protoL2PItemOffset           = 8
 )
 
 var (
@@ -55,6 +58,12 @@ func readTxnFile(op, filePath string, limit int64) ([]byte, error) {
 // OpenTxn resumes a transaction from its FSFS files, not from a process cache.
 // libsvn_fs_fs/transaction.c:4065-4104,1295-1315; tree.c:538-557.
 func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
+	if f == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -128,7 +137,7 @@ func (t *Transaction) load(ctx context.Context) error {
 	if len(ids) != 2 {
 		return svn.ErrFSCorrupt
 	}
-	for i, num := range []*int64{&t.nextNode, &t.nextCopy} {
+	for i, num := range [...]*int64{&t.nextNode, &t.nextCopy} {
 		*num, err = strconv.ParseInt(ids[i], 36, 64)
 		if err != nil || *num < 0 {
 			return svn.ErrFSCorrupt
@@ -245,12 +254,11 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 		n.properties = make(svn.Props)
 	}
 	if r.Properties != nil && !r.Properties.Revision.IsValid() {
-		f, err := os.Open(t.nodePath(n) + ".props")
+		rawProps, err := readTxnFile("read transaction node properties", t.nodePath(n)+".props", maxTxnNodeFileBytes)
 		if err != nil {
-			return fmt.Errorf("open transaction node properties: %w", err)
+			return err
 		}
-		n.properties, err = hashfile.Read(f)
-		_ = f.Close()
+		n.properties, err = hashfile.Read(bytes.NewReader(rawProps))
 		if err != nil {
 			return err
 		}
