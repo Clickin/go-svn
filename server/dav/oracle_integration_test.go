@@ -21,18 +21,22 @@ import (
 )
 
 type dualDAVOptions struct {
-	disableV2 bool
-	username  string
-	password  string
-	authz     string
+	disableV2   bool
+	username    string
+	password    string
+	authz       string
+	bulkUpdates servers.BulkUpdates
+	satisfyAny  bool
 }
 
 type dualDAV struct {
-	apacheURL string
-	goURL     string
-	username  string
-	password  string
-	client    *http.Client
+	apacheRoot string
+	goRoot     string
+	apacheURL  string
+	goURL      string
+	username   string
+	password   string
+	client     *http.Client
 }
 
 // startDualDAV spins up two identical repositories: one served by Apache httpd +
@@ -51,10 +55,11 @@ func startDualDAV(t *testing.T, opts dualDAVOptions) *dualDAV {
 	}
 
 	httpdOpts := servers.HTTPDOptions{
-		DisableV2: opts.disableV2,
-		Username:  opts.username,
-		Password:  opts.password,
-		AuthzFile: authzPath,
+		DisableV2:   opts.disableV2,
+		Username:    opts.username,
+		Password:    opts.password,
+		AuthzFile:   authzPath,
+		BulkUpdates: opts.bulkUpdates,
 	}
 	if opts.username != "" {
 		httpdOpts.Auth = servers.HTTPAuthBasic
@@ -69,18 +74,21 @@ func startDualDAV(t *testing.T, opts dualDAVOptions) *dualDAV {
 	if opts.username != "" {
 		wantUser, wantPass := opts.username, opts.password
 		h.Access = &AccessPolicy{
-			Verify: func(u, p string) bool { return u == wantUser && p == wantPass },
+			Verify:     func(u, p string) bool { return u == wantUser && p == wantPass },
+			SatisfyAny: opts.satisfyAny,
 		}
 	}
 	goSrv := httptest.NewServer(h)
 	t.Cleanup(goSrv.Close)
 
 	return &dualDAV{
-		apacheURL: strings.TrimSuffix(apache.URL, "/") + "/basic",
-		goURL:     goSrv.URL + "/basic",
-		username:  opts.username,
-		password:  opts.password,
-		client:    &http.Client{},
+		apacheRoot: apacheRoot,
+		goRoot:     goRoot,
+		apacheURL:  strings.TrimSuffix(apache.URL, "/") + "/basic",
+		goURL:      goSrv.URL + "/basic",
+		username:   opts.username,
+		password:   opts.password,
+		client:     &http.Client{},
 	}
 }
 
@@ -203,6 +211,103 @@ func TestOracleVariantMatrix(t *testing.T) {
 			}
 			if canonicalXML(t, goPF.body) != canonicalXML(t, apPF.body) {
 				t.Errorf("PROPFIND XML mismatch:\ngo:\n%s\napache:\n%s", goPF.body, apPF.body)
+			}
+
+			// 4. GET with SVN-Delta-Base + Accept-Encoding: svndiff parity.
+			if !tc.disableV2 {
+				deltaHdr := http.Header{
+					"SVN-Delta-Base":  {"/basic/!svn/rvr/1/trunk/README.txt"},
+					"Accept-Encoding": {"svndiff"},
+				}
+				apDelta := d.do(t, d.apacheURL, http.MethodGet, "/!svn/rvr/4/trunk/README.txt", deltaHdr, nil, true)
+				goDelta := d.do(t, d.goURL, http.MethodGet, "/!svn/rvr/4/trunk/README.txt", deltaHdr, nil, true)
+				if apDelta.status != goDelta.status {
+					t.Fatalf("delta GET status: go=%d apache=%d", goDelta.status, apDelta.status)
+				}
+				if apDelta.header.Get("Content-Type") != goDelta.header.Get("Content-Type") {
+					t.Errorf("delta GET Content-Type: go=%q apache=%q", goDelta.header.Get("Content-Type"), apDelta.header.Get("Content-Type"))
+				}
+			}
+		})
+	}
+}
+
+// TestOracleAllReportsParity compares canonical XML and HTTP status codes for
+// every major mod_dav_svn REPORT type across both HTTPv2 and HTTPv1.
+func TestOracleAllReportsParity(t *testing.T) {
+	reports := []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "dated-rev-report",
+			path: "/!svn/me",
+			body: `<S:dated-rev-report xmlns:S="svn:" xmlns:D="DAV:"><D:creationdate>2020-01-05T00:00:00.000000Z</D:creationdate></S:dated-rev-report>`,
+		},
+		{
+			name: "get-locations",
+			path: "/!svn/rvr/4",
+			body: `<S:get-locations xmlns:S="svn:"><S:path>trunk/README.txt</S:path><S:peg-revision>4</S:peg-revision><S:location-revision>2</S:location-revision><S:location-revision>4</S:location-revision></S:get-locations>`,
+		},
+		{
+			name: "get-location-segments",
+			path: "/!svn/rvr/4",
+			body: `<S:get-location-segments xmlns:S="svn:"><S:path>trunk/README.txt</S:path><S:peg-revision>4</S:peg-revision><S:start-revision>4</S:start-revision><S:end-revision>1</S:end-revision></S:get-location-segments>`,
+		},
+		{
+			name: "get-deleted-rev-report",
+			path: "/!svn/rvr/3",
+			body: `<S:get-deleted-rev-report xmlns:S="svn:"><S:path>trunk/run.sh</S:path><S:peg-revision>3</S:peg-revision><S:end-revision>4</S:end-revision></S:get-deleted-rev-report>`,
+		},
+		{
+			name: "mergeinfo-report-explicit",
+			path: "/!svn/rvr/4",
+			body: `<S:mergeinfo-report xmlns:S="svn:"><S:revision>4</S:revision><S:inherit>explicit</S:inherit><S:path>trunk</S:path></S:mergeinfo-report>`,
+		},
+		{
+			name: "inherited-props-report",
+			path: "/!svn/rvr/4",
+			body: `<S:inherited-props-report xmlns:S="svn:"><S:path>trunk/README.txt</S:path><S:revision>4</S:revision></S:inherited-props-report>`,
+		},
+		{
+			name: "list-report-immediates",
+			path: "/!svn/rvr/4",
+			body: `<S:list-report xmlns:S="svn:"><S:revision>4</S:revision><S:path>trunk</S:path><S:depth>immediates</S:depth><S:dirent-fields>kind</S:dirent-fields><S:dirent-fields>size</S:dirent-fields></S:list-report>`,
+		},
+		{
+			name: "get-locks-report",
+			path: "",
+			body: `<S:get-locks-report xmlns:S="svn:" depth="infinity"/>`,
+		},
+		{
+			name: "log-report-all-revprops",
+			path: "/!svn/rvr/4",
+			body: `<S:log-report xmlns:S="svn:" xmlns:D="DAV:"><S:start-revision>4</S:start-revision><S:end-revision>1</S:end-revision><S:discover-changed-paths/><S:all-revprops/><S:path>trunk</S:path></S:log-report>`,
+		},
+		{
+			name: "log-report-no-revprops",
+			path: "/!svn/rvr/4",
+			body: `<S:log-report xmlns:S="svn:" xmlns:D="DAV:"><S:start-revision>4</S:start-revision><S:end-revision>1</S:end-revision><S:no-revprops/><S:path>trunk</S:path></S:log-report>`,
+		},
+		{
+			name: "file-revs-report",
+			path: "/!svn/rvr/4",
+			body: `<S:file-revs-report xmlns:S="svn:"><S:start-revision>1</S:start-revision><S:end-revision>4</S:end-revision><S:path>trunk/README.txt</S:path></S:file-revs-report>`,
+		},
+	}
+
+	d := startDualDAV(t, dualDAVOptions{})
+	hdr := http.Header{"Content-Type": {xmlType}}
+	for _, tc := range reports {
+		t.Run(tc.name, func(t *testing.T) {
+			ap := d.do(t, d.apacheURL, "REPORT", tc.path, hdr, []byte(tc.body), true)
+			got := d.do(t, d.goURL, "REPORT", tc.path, hdr, []byte(tc.body), true)
+			if ap.status != got.status {
+				t.Fatalf("REPORT %s status: go=%d apache=%d\ngo: %s\napache: %s", tc.name, got.status, ap.status, got.body, ap.body)
+			}
+			if canonicalXML(t, got.body) != canonicalXML(t, ap.body) {
+				t.Errorf("REPORT %s XML mismatch:\ngo:\n%s\napache:\n%s", tc.name, got.body, ap.body)
 			}
 		})
 	}

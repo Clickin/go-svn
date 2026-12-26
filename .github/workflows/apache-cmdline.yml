@@ -1,0 +1,90 @@
+name: Apache cmdline suite (gosvn-httpd)
+
+on:
+  workflow_dispatch:
+    inputs:
+      svn_tag:
+        description: Apache Subversion tag to pull cmdline tests from
+        default: 1.14.5
+        required: true
+      suites:
+        description: Space-separated cmdline *_tests.py files to run
+        default: basic_tests.py commit_tests.py update_tests.py lock_tests.py prop_tests.py log_tests.py copy_tests.py
+        required: true
+  schedule:
+    # Weekly Sunday 03:00 UTC parity check against Apache's official cmdline suite.
+    - cron: '0 3 * * 0'
+
+permissions:
+  contents: read
+
+jobs:
+  apache-cmdline:
+    name: Apache cmdline vs gosvn-httpd
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install Subversion CLI and Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends subversion python3
+
+      - name: Build gosvn-httpd
+        run: |
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/gosvn-httpd" ./cmd/gosvn-httpd
+
+      - name: Fetch Apache Subversion cmdline tests
+        env:
+          SVN_TAG: ${{ inputs.svn_tag || '1.14.5' }}
+        run: |
+          git clone --depth 1 --branch "$SVN_TAG" --filter=blob:none --sparse \
+            https://github.com/apache/subversion.git "$RUNNER_TEMP/subversion"
+          git -C "$RUNNER_TEMP/subversion" sparse-checkout set subversion/tests/cmdline
+
+      - name: Run Apache cmdline tests against gosvn-httpd
+        env:
+          SUITES: ${{ inputs.suites || 'basic_tests.py commit_tests.py update_tests.py lock_tests.py prop_tests.py log_tests.py copy_tests.py' }}
+        run: |
+          set -euo pipefail
+          WORKDIR="$RUNNER_TEMP/work"
+          mkdir -p "$WORKDIR/repos"
+          cat > "$WORKDIR/passwd" <<'EOF'
+          jrandom:{PLAIN}rayjandom
+          jconstant:{PLAIN}rayjandom
+          EOF
+          cat > "$WORKDIR/authz" <<'EOF'
+          [/]
+          * = rw
+          EOF
+          "$RUNNER_TEMP/gosvn-httpd" \
+            --listen 127.0.0.1:18080 \
+            --parent-path "$WORKDIR/repos" \
+            --password-file "$WORKDIR/passwd" \
+            --authz-file "$WORKDIR/authz" \
+            > "$WORKDIR/gosvn-httpd.log" 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if curl -fsS -o /dev/null http://127.0.0.1:18080/ 2>/dev/null || [ $? -eq 22 ]; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          cd "$RUNNER_TEMP/subversion/subversion/tests/cmdline"
+          for suite in $SUITES; do
+            echo "=== Running $suite against gosvn-httpd ==="
+            python3 "./$suite" \
+              --url=http://127.0.0.1:18080 \
+              --fs-type=fsfs \
+              --bin=/usr/bin \
+              --parallel
+          done
