@@ -8,6 +8,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
 	"github.com/otuschhoff/go-svn/ra"
@@ -198,5 +199,88 @@ func TestWCSlice1HardeningAndPooling(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("lockCovers allocs/op = %v, want 0", allocs)
+	}
+}
+
+func TestWCSlice2HardeningDeterminismAndZeroAlloc(t *testing.T) {
+	var nilCtx context.Context
+	var nilDB *Database
+
+	// ApplyAutoProps handles nil dest cleanly and applies overlapping config
+	// patterns in deterministic sorted order ("*" before "*.sh").
+	if err := ApplyAutoProps("script.sh", nil, map[string]string{"*": "svn:eol-style=native"}, nil); err != nil {
+		t.Fatalf("ApplyAutoProps(nil dest) = %v", err)
+	}
+	cfg := map[string]string{
+		"*":    "svn:eol-style=native",
+		"*.sh": "svn:eol-style=LF",
+	}
+	for range 20 {
+		dest := make(svn.Props)
+		if err := ApplyAutoProps("dir/script.sh", dest, cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := string(dest["svn:eol-style"]); got != "LF" {
+			t.Fatalf("ApplyAutoProps eol-style = %q, want LF deterministically", got)
+		}
+	}
+
+	// Nil *Database and nil reporter guards across Slice 2 entry points.
+	if err := nilDB.Status(nilCtx, ".", StatusOptions{}, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Status = %v", err)
+	}
+	if err := nilDB.Crawl(nilCtx, ".", svn.DepthInfinity, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Crawl = %v", err)
+	}
+	if err := nilDB.Diff(nilCtx, ".", svn.DepthInfinity, func(context.Context, *Difference) error { return nil }); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Diff = %v", err)
+	}
+	if err := nilDB.Cleanup(nilCtx); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Cleanup = %v", err)
+	}
+	if err := nilDB.Revert(nilCtx, ".", RevertOptions{}); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil Revert = %v", err)
+	}
+	if err := nilDB.InstallFileExternalReader(nilCtx, ".", "", "", "", 1, nil, nil, 1, time.Time{}, "", false); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("nil InstallFileExternalReader = %v", err)
+	}
+
+	// Valid DB: nil reporter in Crawl, read-only InstallFileExternalReader, and nil ctx in Status/Diff/Cleanup.
+	rw := createTestWorkingCopy(t)
+	defer testutil.Close(t, rw)
+	if err := rw.Crawl(nilCtx, rw.RootPath(), svn.DepthEmpty, nil); !errors.Is(err, svn.ErrIncorrectParams) {
+		t.Fatalf("Crawl(nil reporter) = %v, want ErrIncorrectParams", err)
+	}
+	if err := rw.Status(nilCtx, rw.RootPath(), StatusOptions{}, func(*Status) error { return nil }); err != nil {
+		t.Fatalf("Status(nil ctx) = %v", err)
+	}
+	if err := rw.Diff(nilCtx, rw.RootPath(), svn.DepthEmpty, func(context.Context, *Difference) error { return nil }); err != nil {
+		t.Fatalf("Diff(nil ctx) = %v", err)
+	}
+	if err := rw.Cleanup(nilCtx); err != nil {
+		t.Fatalf("Cleanup(nil ctx) = %v", err)
+	}
+
+	ro, err := Open(t.Context(), rw.RootPath(), Options{Writable: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Close(t, ro)
+	if err = ro.InstallFileExternalReader(nilCtx, filepath.Join(rw.RootPath(), "ext"), "file:///r", "u", "p", 1, nil, nil, 1, time.Time{}, "", false); !errors.Is(err, svn.ErrWCNotLocked) {
+		t.Fatalf("ro InstallFileExternalReader = %v, want ErrWCNotLocked", err)
+	}
+
+	// hasPrefixDir matches accurately with 0 heap allocations.
+	roots := []string{"dir/sub", "other"}
+	if !hasPrefixDir(roots, "dir/sub/file") || hasPrefixDir(roots, "dir/sub2/file") || hasPrefixDir(roots, "dir/sub") {
+		t.Fatal("hasPrefixDir returned unexpected result")
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if !hasPrefixDir(roots, "dir/sub/file") {
+			t.Fatal("expected match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("hasPrefixDir allocs/op = %v, want 0", allocs)
 	}
 }

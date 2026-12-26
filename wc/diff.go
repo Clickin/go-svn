@@ -37,8 +37,11 @@ var emptyDiffReader = bytes.NewReader(nil)
 
 // Diff reports local changes under targetPath in working copy path order.
 func (database *Database) Diff(ctx context.Context, targetPath string, depth svn.Depth, callback DiffCallback) error {
-	if database == nil || callback == nil {
+	if database == nil || database.sql == nil || callback == nil {
 		return svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	return database.diff(ctx, targetPath, depth, nil, callback)
 }
@@ -67,7 +70,7 @@ func (database *Database) diff(ctx context.Context, targetPath string, depth svn
 func (database *Database) diffBaseChecksum(ctx context.Context, info *Info) (*svn.Checksum, error) {
 	var replacedChecksum string
 	if info.Schedule == ScheduleReplace && !info.Copied {
-		base, err := database.readNode(ctx, "NODES_BASE", info.RelativePath)
+		base, err := database.readNode(ctx, nodesBaseView, info.RelativePath)
 		if err != nil {
 			return nil, err
 		}

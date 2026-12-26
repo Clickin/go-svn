@@ -37,6 +37,18 @@ func (database *Database) InstallFileExternal(ctx context.Context, targetPath, r
 // InstallFileExternalReader installs or updates a file external by streaming contents directly
 // to pristine storage, avoiding full-file buffering unless a 3-way local text merge is needed.
 func (database *Database) InstallFileExternalReader(ctx context.Context, targetPath, repositoryRoot, repositoryUUID, repositoryPath string, revision svn.Revnum, properties svn.Props, contents io.Reader, changedRevision svn.Revnum, changedDate time.Time, changedAuthor string, _ bool) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	if !database.writable {
+		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if contents == nil {
+		contents = bytes.NewReader(nil)
+	}
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err

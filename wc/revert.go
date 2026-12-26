@@ -21,13 +21,20 @@ import (
 )
 
 const (
-	revertClearSavepoint = "SAVEPOINT revert_clear"
-	revertClearRollback  = "ROLLBACK TO SAVEPOINT revert_clear"
-	revertClearRelease   = "RELEASE SAVEPOINT revert_clear"
+	revertClearSavepoint             = "SAVEPOINT revert_clear"
+	revertClearRollback              = "ROLLBACK TO SAVEPOINT revert_clear"
+	revertClearRelease               = "RELEASE SAVEPOINT revert_clear"
+	execPermissionBits   os.FileMode = 0o111
 )
 
 // Revert restores local working-copy modifications at targetPath to their base state.
 func (database *Database) Revert(ctx context.Context, targetPath string, options RevertOptions) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if !database.writable {
 		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
 	}
@@ -127,7 +134,7 @@ func (database *Database) evaluateRevertPath(ctx context.Context, relpath, curre
 
 func hasPrefixDir(roots []string, current string) bool {
 	return slices.ContainsFunc(roots, func(root string) bool {
-		return strings.HasPrefix(current, root+"/")
+		return len(current) > len(root) && current[len(root)] == '/' && strings.HasPrefix(current, root)
 	})
 }
 
@@ -192,7 +199,7 @@ func checkRevertFileMode(p string, info *Info) (bool, bool) {
 		return false, false
 	}
 	readonly := len(info.WorkingProperties[props.NeedsLock]) != 0 && info.Lock == nil && !info.Copied
-	modeChanged := (stat.Mode()&0o222 == 0) != readonly || (stat.Mode()&0o111 != 0) != (len(info.WorkingProperties[props.Executable]) != 0)
+	modeChanged := (stat.Mode()&writePermissionBits == 0) != readonly || (stat.Mode()&execPermissionBits != 0) != (len(info.WorkingProperties[props.Executable]) != 0)
 	if modeChanged {
 		return false, true
 	}

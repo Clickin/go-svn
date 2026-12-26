@@ -49,6 +49,12 @@ func (database *Database) cleanupTarget(ctx context.Context, target string) (str
 
 // CleanupWithOptions recovers the working copy or removes selected paths under a write lock.
 func (database *Database) CleanupWithOptions(ctx context.Context, options CleanupOptions) (result error) {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	target, err := database.cleanupTarget(ctx, options.Target)
 	if err != nil {
 		return err
@@ -60,7 +66,7 @@ func (database *Database) CleanupWithOptions(ctx context.Context, options Cleanu
 			return err
 		}
 		defer func() {
-			if err := lock.Release(context.WithoutCancel(ctx)); err != nil {
+			if err := lock.Release(withoutCancel(ctx)); err != nil {
 				result = errors.Join(result, err)
 			}
 		}()
@@ -221,7 +227,7 @@ func (database *Database) deleteVacuumedPristineRows(ctx context.Context, remove
 	if len(removed) == 0 {
 		return nil
 	}
-	noCancel := context.WithoutCancel(ctx)
+	noCancel := withoutCancel(ctx)
 	if _, err := database.sql.ExecContext(noCancel, vacuumPristinesSavepoint); err != nil {
 		return sqlError("begin pristine vacuum", err)
 	}

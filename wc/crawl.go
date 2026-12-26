@@ -58,6 +58,12 @@ func (database *Database) Crawl(ctx context.Context, targetPath string, depth sv
 }
 
 func (database *Database) crawl(ctx context.Context, targetPath string, depth svn.Depth, reporter ra.Reporter, update *UpdateOptions) (resultErr error) {
+	if database == nil || database.sql == nil || reporter == nil {
+		return svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	target, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err

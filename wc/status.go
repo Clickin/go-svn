@@ -126,6 +126,12 @@ var errShowUpdatesRequiresSession = errors.New("show updates requires an RA sess
 
 // Status visits matching paths in relative path order until callback returns an error.
 func (database *Database) Status(ctx context.Context, targetPath string, options StatusOptions, callback func(*Status) error) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	reportDepth := options.Depth
 	if options.Depth == svn.DepthUnknown {
 		options.Depth = svn.DepthInfinity

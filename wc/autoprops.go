@@ -2,6 +2,7 @@ package wc
 
 import (
 	"context"
+	"maps"
 	"path"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,9 @@ import (
 func (db *Database) inheritedAutoProps(ctx context.Context, rel string, dest svn.Props, config map[string]string) error {
 	var sources [][]byte
 	for p := svnpath.RelpathDirname(rel); ; p = svnpath.RelpathDirname(p) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		info, err := db.Info(ctx, filepath.Join(db.wcRoot, filepath.FromSlash(p)))
 		if err != nil {
 			return err
@@ -38,9 +42,12 @@ func (db *Database) inheritedAutoProps(ctx context.Context, rel string, dest svn
 
 // ApplyAutoProps applies config rules then svn:auto-props values, root first.
 func ApplyAutoProps(rel string, dest svn.Props, config map[string]string, sources [][]byte) error {
+	if dest == nil {
+		return nil
+	}
 	base := strings.ToLower(path.Base(rel))
-	for pattern, rules := range config {
-		if err := applyAutoPropRules(dest, base, pattern, rules); err != nil {
+	for _, pattern := range slices.Sorted(maps.Keys(config)) {
+		if err := applyAutoPropRules(dest, base, pattern, config[pattern]); err != nil {
 			return err
 		}
 	}
