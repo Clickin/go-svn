@@ -37,8 +37,8 @@ func (database *Database) PropList(ctx context.Context, targetPath string, layer
 	if layer == PropertiesBase {
 		return info.BaseProperties.Clone(), nil
 	}
-	if info.Schedule == ScheduleDelete || info.Presence == PresenceNotPresent {
-		return nil, svn.ErrUnversionedResource
+	if info.Schedule == ScheduleDelete || info.absent() {
+		return nil, svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", info.Path))
 	}
 	return info.WorkingProperties.Clone(), nil
 }
