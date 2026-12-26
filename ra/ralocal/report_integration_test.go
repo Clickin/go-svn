@@ -24,26 +24,11 @@ import (
 	"github.com/otuschhoff/go-svn/svn"
 )
 
-// normalizeSiblingDeletes sorts runs of consecutive DeleteEntry calls within
-// the same directory. SVN's delta.Editor treats sibling delete order as
-// unordered, and Apache svnserve 1.14 (Ubuntu) vs 1.15.0 differ in hash order.
-func normalizeSiblingDeletes(calls []string) []string {
-	out := slices.Clone(calls)
-	for i := 0; i < len(out); {
-		if !strings.HasPrefix(out[i], "delete ") {
-			i++
-			continue
-		}
-		j := i + 1
-		for j < len(out) && strings.HasPrefix(out[j], "delete ") {
-			j++
-		}
-		slices.Sort(out[i:j])
-		i = j
-	}
-	return out
-}
-
+// TestReportsSvnserve compares ra_local's report/replay delta.Editor callbacks
+// against Apache svnserve across fixture dumps and authz rules. Callback order
+// is canonicalized via canonicalizeReportTrace because APR hash iteration on
+// Ubuntu (svnserve 1.14) vs macOS (svnserve 1.15) emits properties and sibling
+// entries in different valid delta.Editor orders.
 func TestReportsSvnserve(t *testing.T) {
 	admin := testutil.RequireTool(t, "svnadmin", "GOSVN_SVNADMIN")
 	serve := testutil.RequireTool(t, "svnserve", "GOSVN_SVNSERVE")
@@ -177,16 +162,11 @@ func compareReports(t *testing.T, apache, local ra.Session, fixture string, pris
 			}
 			return e.calls
 		}
-		want, got := normalizeSiblingDeletes(run(apache)), normalizeSiblingDeletes(run(local))
+		want, got := canonicalizeReportTrace(run(apache)), canonicalizeReportTrace(run(local))
 		if slices.Equal(want, got) {
 			return
 		}
-		i := 0
-		for i < min(len(want), len(got)) && want[i] == got[i] {
-			i++
-		}
-		excerpt := func(calls []string) []string { return calls[i:min(len(calls), i+4)] }
-		t.Errorf("%s %s call=%d Apache=%q Go=%q", filepath.Base(fixture), args, i+1, excerpt(want), excerpt(got))
+		t.Errorf("%s %s diverged:\n%s", filepath.Base(fixture), args, testutil.DiffLines("apache", strings.Join(want, "\n"), "ralocal", strings.Join(got, "\n")))
 	}
 	branch := "/branches"
 	if fixture == "history" || fixture == "tree" {

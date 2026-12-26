@@ -269,7 +269,7 @@ func TestMergeAndDeleteLockEdgeCases(t *testing.T) {
 }
 
 func TestPutEdgeCases(t *testing.T) {
-	t.Run("mismatched result MD5 does not mutate txn", func(t *testing.T) {
+	t.Run("mismatched result MD5 matches Apache finalize-time check order", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "repo")
 		repo, err := repos.Create(t.Context(), dir, repos.CreateOptions{})
 		if err != nil {
@@ -287,29 +287,26 @@ func TestPutEdgeCases(t *testing.T) {
 		}
 		txnName := pw.Header().Get("SVN-Txn-Name")
 
+		const wrongMD5 = "900150983cd24fb0d6963f7d28e17f72" // md5("abc")
+		const helloMD5 = "5d41402abc4b2a76b9719d911017c592" // md5("hello")
+
 		putReq := httptest.NewRequest("PUT", "/repo/!svn/txr/"+txnName+"/corrupt.txt", strings.NewReader("hello"))
-		putReq.Header.Set(headerSVNResultMD5, "00000000000000000000000000000000")
+		putReq.Header.Set(headerSVNResultMD5, wrongMD5)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, putReq)
 		if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `errcode="200014"`) {
 			t.Fatalf("PUT checksum mismatch = %d %s", w.Code, w.Body.String())
 		}
 
-		// Verify the file was NOT created in the transaction.
-		txn, err := repo.OpenTxn(t.Context(), txnName)
-		if err != nil {
-			t.Fatal(err)
-		}
-		root, err := txn.Root(t.Context())
-		if err != nil {
-			t.Fatal(err)
-		}
-		kind, err := root.CheckPath(t.Context(), "/corrupt.txt")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if kind != svn.NodeNone {
-			t.Fatalf("expected /corrupt.txt to remain absent after checksum failure, got %v", kind)
+		// Like Apache mod_dav_svn (libsvn_fs_fs/dag.c:1085-1110), a follow-up
+		// PUT in the same txn with X-SVN-Base-Fulltext-MD5 observes the MD5 of
+		// the previously written bytes ("hello"), not an empty file.
+		followUp := httptest.NewRequest("PUT", "/repo/!svn/txr/"+txnName+"/corrupt.txt", strings.NewReader("hello"))
+		followUp.Header.Set(headerSVNBaseMD5, wrongMD5)
+		fw := httptest.NewRecorder()
+		h.ServeHTTP(fw, followUp)
+		if fw.Code != http.StatusInternalServerError || !strings.Contains(fw.Body.String(), `errcode="200014"`) || !strings.Contains(fw.Body.String(), helloMD5) {
+			t.Fatalf("follow-up base MD5 mismatch = %d %s (want 500 with errcode 200014 and actual %s)", fw.Code, fw.Body.String(), helloMD5)
 		}
 	})
 

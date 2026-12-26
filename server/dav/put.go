@@ -25,8 +25,7 @@ const (
 )
 
 // repos.c:2935-3025,3047-3086. Stage the fulltext before editing the
-// transaction so a truncated or checksum-mismatched request cannot install
-// partial or corrupt data.
+// transaction so a truncated request cannot install partial data.
 func (q *request) put(p string, kind svn.NodeKind) error {
 	if kind == svn.NodeDir {
 		q.w.WriteHeader(http.StatusMethodNotAllowed)
@@ -58,11 +57,6 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 	if err != nil {
 		return err
 	}
-	// Verify result checksum before mutating the transaction so a corrupted
-	// upload never writes bad content into FSFS (libsvn_fs_fs/dag.c:1085-1110).
-	if err = checkMD5(p, resultChecksumMismatchMsg, resultMD5, sum); err != nil {
-		return err
-	}
 	if err = q.ctx.Err(); err != nil {
 		return err
 	}
@@ -76,6 +70,15 @@ func (q *request) put(p string, kind svn.NodeKind) error {
 		}
 	}
 	if err = q.tree.ApplyText(q.ctx, p, reader); err != nil {
+		return err
+	}
+	// Apache mod_dav_svn (libsvn_fs_fs/dag.c:1085-1110) checks
+	// X-SVN-Result-Fulltext-MD5 when finalizing the edit, after the node and
+	// its text have been written to the transaction. Preserving this order is
+	// required for wire parity (e.g. a subsequent PUT with
+	// X-SVN-Base-Fulltext-MD5 against the same txn observes the written bytes'
+	// MD5 as "actual"); real SVN clients abort the transaction on error.
+	if err = checkMD5(p, resultChecksumMismatchMsg, resultMD5, sum); err != nil {
 		return err
 	}
 	q.w.Header().Set(headerSVNResultMD5, sum)
