@@ -60,4 +60,16 @@ func TestCopyAndMoveKeepChangelists(t *testing.T) {
 		check("A       w/new\n", "st", "w/new")
 		runCLI(t, "revert", "w/new")
 	}
+
+	// A copy over a deleted directory keeps the link of a file that was moved out of it before.
+	runCLI(t, "revert", "-R", "w")
+	runCLI(t, "changelist", "--remove", "w/m/s/f")
+	runCLI(t, "cp", "w/m", "w/e")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "up", "w")
+	runCLI(t, "mv", "w/m/g", "w/x")
+	runCLI(t, "rm", "w/m", "w/e/g")
+	runCLI(t, "cp", "w/e", "w/m")
+	runCLI(t, "revert", "w/m/g")
+	check("D       w/e/g\nR  +    w/m\n   +    w/m/g\n        > moved to w/x\n?       w/new\nA  +    w/x\n        > moved from w/m/g\n", "st", "w")
 }

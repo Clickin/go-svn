@@ -646,10 +646,13 @@ func (op *copyMetadata) prepareCopyDepth(ctx context.Context, transaction *sql.T
 		// Preserve the copied pristine under a local deletion (wc_db.c).
 		copyDepth := relpathDepth(op.destinationRelpath)
 		if op.dst == op.src {
-			// The delete marker of a tree moved away earlier may be in this layer.
-			_, err := transaction.ExecContext(ctx, `INSERT OR REPLACE INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
+			// The delete marker of an earlier deletion or move may be in this layer. A move from here keeps its link.
+			_, err := transaction.ExecContext(ctx, `INSERT INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author)
             SELECT wc_id,?,?,?,repos_id,repos_path,revision,presence,kind,properties,depth,checksum,changed_revision,changed_date,changed_author FROM NODES
-            WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, relpath, copyDepth, parent, op.src.wcID, node.relpath, node.opDepth)
+            WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1
+            ON CONFLICT(wc_id,local_relpath,op_depth) DO UPDATE SET repos_id=excluded.repos_id,repos_path=excluded.repos_path,revision=excluded.revision,
+            presence=excluded.presence,kind=excluded.kind,properties=excluded.properties,depth=excluded.depth,checksum=excluded.checksum,
+            changed_revision=excluded.changed_revision,changed_date=excluded.changed_date,changed_author=excluded.changed_author`, relpath, copyDepth, parent, op.src.wcID, node.relpath, node.opDepth)
 			if err != nil {
 				return 0, sqlTargetError("copy layer below deletion", relpath, err)
 			}
