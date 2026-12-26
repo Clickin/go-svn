@@ -950,7 +950,9 @@ VALUES (?,?,0,?,?,?,?,'not-present',?)`, db.wcID, relpath, svnpath.RelpathDirnam
 			return sqlTargetError("record deleted update target", relpath, err)
 		}
 	}
-	_, err := db.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')`, db.wcID, relpath, descendantPattern(relpath))
+	// A local copy that covers BASE keeps its definitions.
+	_, err := db.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')
+ AND NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.op_depth>0 AND n.presence='normal')`, db.wcID, relpath, descendantPattern(relpath))
 	return sqlTargetError("delete external definitions under", relpath, err)
 }
 
@@ -991,8 +993,8 @@ func (directory *updateDirectory) addShadowDepth(ctx context.Context, name strin
 	if depth <= 0 {
 		return depth, nil
 	}
-	// An added parent has no node yet, but got its layer here.
-	err := db.sql.QueryRowContext(ctx, `SELECT COALESCE(MIN(op_depth),?) FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0`, depth, db.wcID, svnpath.RelpathDirname(rel)).Scan(&depth)
+	// An added parent has no node of this layer yet, but got its depth here. It can have a deeper local copy.
+	err := db.sql.QueryRowContext(ctx, `SELECT MIN(?,COALESCE(MIN(op_depth),?)) FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth>0`, depth, depth, db.wcID, svnpath.RelpathDirname(rel)).Scan(&depth)
 	return depth, sqlTargetError("read layer above parent of", rel, err)
 }
 
