@@ -151,6 +151,9 @@ func (c *conflictCounts) close(resolved func(string) (bool, error)) error {
 }
 
 func (c *conflictCounts) add(n notify.Notify) {
+	if n.Action == notify.ActionTreeConflict && slices.ContainsFunc(c.open, func(o notify.Notify) bool { return o.Action == n.Action && o.Path == n.Path }) {
+		return // The conflict of a moved directory can be reported twice.
+	}
 	if n.Action == notify.ActionTreeConflict || n.Action == notify.ActionUpdateUpdate && (n.ContentState == 'C' || n.PropertyState == 'C') {
 		c.open = append(c.open, n)
 	}
