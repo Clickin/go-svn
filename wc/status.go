@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,6 +40,9 @@ const (
 	statusParallelThreshold   = 256
 	maxStatusWorkers          = maxWCWorkers
 	maxLeanStatusDirtyDivisor = 4
+	statusFileInfoSavepoint   = "SAVEPOINT status_fileinfo"
+	statusFileInfoRollback    = "ROLLBACK TO SAVEPOINT status_fileinfo"
+	statusFileInfoRelease     = "RELEASE SAVEPOINT status_fileinfo"
 )
 
 // defaultGlobalIgnores parses the built-in global-ignores list once so Status
@@ -406,14 +409,8 @@ func isLeanRowClean(wcRoot, rootReposPath string, r *leanStatusRow) bool {
 	if r.presence != string(PresenceNormal) || r.fileExternal {
 		return false
 	}
-	if r.relpath != "" {
-		expected := r.relpath
-		if rootReposPath != "" {
-			expected = rootReposPath + "/" + r.relpath
-		}
-		if r.reposPath != expected {
-			return false
-		}
+	if r.relpath != "" && !matchesExpectedReposPath(r.reposPath, rootReposPath, r.relpath) {
+		return false
 	}
 	if r.properties != "" && r.properties != "()" && strings.Contains(r.properties, props.Special) {
 		return false
@@ -430,6 +427,16 @@ func isLeanRowClean(wcRoot, rootReposPath string, r *leanStatusRow) bool {
 	}
 	return r.translatedSize >= 0 && r.lastModTime != 0 &&
 		st.Size() == r.translatedSize && st.ModTime().UnixMicro() == r.lastModTime
+}
+
+func matchesExpectedReposPath(reposPath, rootReposPath, relpath string) bool {
+	if rootReposPath == "" {
+		return reposPath == relpath
+	}
+	return len(reposPath) == len(rootReposPath)+1+len(relpath) &&
+		reposPath[len(rootReposPath)] == '/' &&
+		strings.HasPrefix(reposPath, rootReposPath) &&
+		strings.HasSuffix(reposPath, relpath)
 }
 
 func (database *Database) addUnversionedFromDirs(ctx context.Context, target string, dirs []*Status, versionedSet map[string]bool, options *StatusOptions, statuses map[string]*Status, cache *statusWalkCache) error {
@@ -548,19 +555,18 @@ func (database *Database) versionedStatus(ctx context.Context, targetRelpath str
 // Workers never touch database.sql; legacy non-SHA1 checksums fall back to the
 // sequential loop.
 func (database *Database) precomputeFilesystemStatus(ctx context.Context, infos []*Info) map[string]precomputedFSStatus {
-	workers := min(runtime.GOMAXPROCS(0), maxStatusWorkers)
-	if workers <= 1 {
+	if min(runtime.GOMAXPROCS(0), maxStatusWorkers) <= 1 {
 		return nil
 	}
 	results := make([]precomputedFSStatus, len(infos))
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			database.precomputeStatusWorker(ctx, infos, results, &next)
-		})
-	}
-	wg.Wait()
+	runParallel(ctx, len(infos), func(idx int) {
+		info := infos[idx]
+		if !needsFilesystemStatus(info) || (info.Checksum != nil && info.Checksum.Kind != svn.ChecksumSHA1) {
+			return
+		}
+		kind, pending, err := probeFilesystemStatus(info, database.writable)
+		results[idx] = precomputedFSStatus{ready: true, kind: kind, pending: pending, err: err}
+	})
 	byPath := make(map[string]precomputedFSStatus, len(infos))
 	for i, info := range infos {
 		if results[i].ready {
@@ -568,21 +574,6 @@ func (database *Database) precomputeFilesystemStatus(ctx context.Context, infos 
 		}
 	}
 	return byPath
-}
-
-func (database *Database) precomputeStatusWorker(ctx context.Context, infos []*Info, results []precomputedFSStatus, next *atomic.Int64) {
-	for ctx.Err() == nil {
-		idx := int(next.Add(1) - 1)
-		if idx >= len(infos) {
-			return
-		}
-		info := infos[idx]
-		if !needsFilesystemStatus(info) || (info.Checksum != nil && info.Checksum.Kind != svn.ChecksumSHA1) {
-			continue
-		}
-		kind, pending, err := probeFilesystemStatus(info, database.writable)
-		results[idx] = precomputedFSStatus{ready: true, kind: kind, pending: pending, err: err}
-	}
 }
 
 func needsFilesystemStatus(info *Info) bool {
@@ -598,21 +589,21 @@ func (database *Database) flushStatusFileInfo(ctx context.Context, updates []pen
 	if len(updates) == 0 {
 		return nil
 	}
-	if _, err := database.sql.ExecContext(ctx, "SAVEPOINT status_fileinfo"); err != nil {
+	if _, err := database.sql.ExecContext(ctx, statusFileInfoSavepoint); err != nil {
 		return fmt.Errorf("begin status file info batch: %w", err)
 	}
 	for _, u := range updates {
 		if err := database.saveFileInfo(ctx, u.relpath, u.stat); err != nil {
-			noCancel := context.WithoutCancel(ctx)
-			_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT status_fileinfo")
-			_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT status_fileinfo")
+			noCancel := withoutCancel(ctx)
+			_, _ = database.sql.ExecContext(noCancel, statusFileInfoRollback)
+			_, _ = database.sql.ExecContext(noCancel, statusFileInfoRelease)
 			return err
 		}
 	}
-	if _, err := database.sql.ExecContext(ctx, "RELEASE SAVEPOINT status_fileinfo"); err != nil {
-		noCancel := context.WithoutCancel(ctx)
-		_, _ = database.sql.ExecContext(noCancel, "ROLLBACK TO SAVEPOINT status_fileinfo")
-		_, _ = database.sql.ExecContext(noCancel, "RELEASE SAVEPOINT status_fileinfo")
+	if _, err := database.sql.ExecContext(ctx, statusFileInfoRelease); err != nil {
+		noCancel := withoutCancel(ctx)
+		_, _ = database.sql.ExecContext(noCancel, statusFileInfoRollback)
+		_, _ = database.sql.ExecContext(noCancel, statusFileInfoRelease)
 		return fmt.Errorf("commit status file info batch: %w", err)
 	}
 	return nil
@@ -635,12 +626,10 @@ func (options *StatusOptions) handleAbsent(info *Info, statuses map[string]*Stat
 }
 
 func reportStatuses(ctx context.Context, statuses map[string]*Status, targetRelpath string, options *StatusOptions, callback func(*Status) error) error {
-	paths := make([]string, 0, len(statuses))
-	for relpath := range statuses {
-		paths = append(paths, relpath)
+	if callback == nil {
+		return nil
 	}
-	slices.Sort(paths)
-	for _, relpath := range paths {
+	for _, relpath := range slices.Sorted(maps.Keys(statuses)) {
 		status := statuses[relpath]
 		if skipReportedStatus(status, targetRelpath, options) {
 			continue
@@ -748,7 +737,11 @@ func (editor *statusEditor) committedPath(status *Status) string {
 	case status.Lock != nil:
 		return strings.TrimPrefix(status.Lock.Path, "/")
 	case status.RelativePath != "" && (status.Copied || status.NodeStatus == StatusAdded || status.NodeStatus == StatusReplaced):
-		return svnpath.RelpathJoin(editor.committedPath(editor.statuses[svnpath.RelpathDirname(status.RelativePath)]), svnpath.RelpathBasename(status.RelativePath))
+		parent := svnpath.RelpathDirname(status.RelativePath)
+		if parent == status.RelativePath {
+			return status.RepositoryPath
+		}
+		return svnpath.RelpathJoin(editor.committedPath(editor.statuses[parent]), svnpath.RelpathBasename(status.RelativePath))
 	default:
 		return status.RepositoryPath
 	}
@@ -1191,7 +1184,9 @@ func probeFilesystemStatus(info *Info, writable bool) (StatusKind, *pendingFileI
 	}
 	wantSymlink := len(info.WorkingProperties[props.Special]) != 0
 	isSymlink := stat.Mode()&os.ModeSymlink != 0
-	if isSymlink != wantSymlink {
+	// Reject FIFOs, sockets, and devices as obstructed before matchesWorkingFile
+	// can call os.Open and block indefinitely in the kernel (libsvn_wc/status.c).
+	if isSymlink != wantSymlink || (!wantSymlink && !stat.Mode().IsRegular()) {
 		return StatusObstructed, nil, nil
 	}
 	if info.Schedule == ScheduleAdd && !info.Copied {
@@ -1237,7 +1232,7 @@ func (database *Database) filesystemStatusLegacy(ctx context.Context, info *Info
 		return StatusNormal, nil
 	}
 	wantSymlink := len(info.WorkingProperties[props.Special]) != 0
-	if (stat.Mode()&os.ModeSymlink != 0) != wantSymlink {
+	if (stat.Mode()&os.ModeSymlink != 0) != wantSymlink || (!wantSymlink && !stat.Mode().IsRegular()) {
 		return StatusObstructed, nil
 	}
 	if info.Schedule == ScheduleAdd && !info.Copied {
@@ -1298,18 +1293,21 @@ func matchesWorkingFile(info *Info, expected []byte) (bool, error) {
 	}
 	defer func() { _ = file.Close() }()
 	actual := sha1.New()
+	var sumBuf [sha1.Size]byte
 	keywordSpec := string(info.WorkingProperties[props.Keywords])
 	eolStyle := string(info.WorkingProperties[props.EOLStyle])
 	if keywordSpec == "" && eolStyle == "" {
-		_, err = io.Copy(actual, file)
-		return err == nil && bytes.Equal(expected, actual.Sum(nil)), err
+		bufPtr := acquireCopyBuf()
+		_, err = io.CopyBuffer(actual, file, *bufPtr)
+		releaseCopyBuf(bufPtr)
+		return err == nil && bytes.Equal(expected, actual.Sum(sumBuf[:0])), err
 	}
 	keywords := props.ParseKeywords(keywordSpec, props.KeywordContext{})
 	if err := props.DetranslateFile(file, actual, eolStyle, keywords, true); err != nil {
 		return false, err
 	}
 	// A fixed EOL property can be applied to an LF repository text without a delta.
-	if (eolStyle == eolStyleCRLF || eolStyle == eolStyleCR) && !bytes.Equal(expected, actual.Sum(nil)) {
+	if (eolStyle == eolStyleCRLF || eolStyle == eolStyleCR) && !bytes.Equal(expected, actual.Sum(sumBuf[:0])) {
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return false, fmt.Errorf("rewind working file: %w", err)
 		}
@@ -1318,7 +1316,7 @@ func matchesWorkingFile(info *Info, expected []byte) (bool, error) {
 			return false, err
 		}
 	}
-	return bytes.Equal(expected, actual.Sum(nil)), nil
+	return bytes.Equal(expected, actual.Sum(sumBuf[:0])), nil
 }
 
 func propertyStatus(base, working svn.Props) StatusKind {
@@ -1418,22 +1416,10 @@ func collectVersionedDirs(target string, depth svn.Depth, statuses map[string]*S
 
 func readDirsParallel(ctx context.Context, dirs []*Status) []dirReadResult {
 	results := make([]dirReadResult, len(dirs))
-	workers := min(runtime.GOMAXPROCS(0), maxStatusWorkers, len(dirs))
-	var next atomic.Int64
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for ctx.Err() == nil {
-				idx := int(next.Add(1) - 1)
-				if idx >= len(dirs) {
-					return
-				}
-				entries, err := os.ReadDir(dirs[idx].Path)
-				results[idx] = dirReadResult{dir: dirs[idx], entries: entries, err: err}
-			}
-		})
-	}
-	wg.Wait()
+	runParallel(ctx, len(dirs), func(idx int) {
+		entries, err := os.ReadDir(dirs[idx].Path)
+		results[idx] = dirReadResult{dir: dirs[idx], entries: entries, err: err}
+	})
 	return results
 }
 
@@ -1457,13 +1443,14 @@ func (database *Database) recordUnversionedEntries(ctx context.Context, target s
 }
 
 func (database *Database) statusRelpath(localPath string) (string, error) {
-	if localPath == database.wcRoot {
+	root := database.wcRoot
+	if localPath == root {
 		return "", nil
 	}
-	if trimmed, ok := strings.CutPrefix(localPath, database.wcRoot+string(filepath.Separator)); ok {
-		return filepath.ToSlash(trimmed), nil
+	if len(localPath) > len(root) && localPath[len(root)] == filepath.Separator && strings.HasPrefix(localPath, root) {
+		return filepath.ToSlash(localPath[len(root)+1:]), nil
 	}
-	relative, err := filepath.Rel(database.wcRoot, localPath)
+	relative, err := filepath.Rel(root, localPath)
 	if err != nil {
 		return "", fmt.Errorf("make status path relative: %w", err)
 	}
@@ -1635,15 +1622,15 @@ func (database *Database) readWCLocks(ctx context.Context, target string) ([]wcL
 }
 
 func (database *Database) hasWCLock(ctx context.Context, relpath string, cache *statusWalkCache) (bool, error) {
-	locks := func() ([]wcLockRow, error) {
-		if cache != nil {
-			return cache.locks, nil
+	var entries []wcLockRow
+	if cache != nil {
+		entries = cache.locks
+	} else {
+		var err error
+		entries, err = database.readWCLocks(ctx, relpath)
+		if err != nil {
+			return false, err
 		}
-		return database.readWCLocks(ctx, relpath)
-	}
-	entries, err := locks()
-	if err != nil {
-		return false, err
 	}
 	for _, lock := range entries {
 		if lockCovers(lock.relpath, lock.levels, relpath) {
@@ -1657,14 +1644,13 @@ func withinDepth(target, candidate string, depth svn.Depth, file bool) bool {
 	if candidate == target {
 		return true
 	}
-	prefix := target
-	if prefix != "" {
-		prefix += "/"
+	remainder := candidate
+	if target != "" {
+		if len(candidate) <= len(target) || candidate[len(target)] != '/' || !strings.HasPrefix(candidate, target) {
+			return false
+		}
+		remainder = candidate[len(target)+1:]
 	}
-	if !strings.HasPrefix(candidate, prefix) {
-		return false
-	}
-	remainder := strings.TrimPrefix(candidate, prefix)
 	level := strings.Count(remainder, "/") + 1
 	switch depth {
 	case svn.DepthEmpty, svn.DepthExclude:
