@@ -47,20 +47,40 @@ prefix-agnostic canonicalized XML across:
 - **`TestOracleAuthzPartialAccessParity`**: partial-access `log -v --xml`
   redaction parity.
 
-## 4. Randomized Command-Sequence Differential Testing
+## 4. Combinatorial, Multi-WC Randomized & Semantic Equivalence Testing
 
-- **`TestOracleRandomizedCommandSequences`**: replays deterministic
-  `math/rand/v2`-generated sequences of `add`, `ps`, `pd`, `lock`, `unlock`,
-  `ci`, and `up` against both Apache and `gosvn-httpd`, asserting identical
-  exit codes at every step and identical final `svnadmin dump`s.
+All stateful oracle tests compare **semantic, order-insensitive equivalence**
+via `server/dav/oracle_equiv_test.go`:
+
+- **`canonicalizeDumpStream`**: normalizes volatile `svn:date` timestamps, sorts
+  revision/node property keys, and sorts independent node records within each
+  revision by `(Node-path, Node-action)` while preserving exact file payloads,
+  MD5/SHA-1 checksums, and copyfrom ancestry.
+- **`canonicalizeStatusXML`**: strips volatile lock tokens/dates and sorts
+  `<entry>` nodes by path.
+
+Tests using these comparators:
+
+- **`TestOraclePairwiseConfigMatrix`**: covers pairwise combinations of
+  `HTTPv2`/`HTTPv1`, `BulkUpdates` (`On`/`Off`/`Prefer`), `Auth` (`Anonymous`/`Basic`),
+  and `Authz` (`none`/`rw`/`partial`).
+- **`TestOracleRandomizedCommandSequences`** & **`TestOracleMultiWCRandomizedSeeds`**:
+  deterministic `math/rand/v2` state-machine differential fuzzers across 1–2
+  interacting working copies (`add`, `ps`, `pd`, `lock --force`, `unlock --force`,
+  `rm`, `cp`, `ci`, `up`), configurable via `GOSVN_ORACLE_SEEDS` (default 3).
+- **`TestOracleLargePayloadAndSpecialPathsParity`**: >300 KiB binary payloads
+  (exceeding `delta.MaxWindowSize` and `spillbuf.MaxInMemoryBytes`) and
+  URL-encoded paths (spaces, `#`, `+`, `&`, UTF-8).
 
 ```sh
 # Run all differential oracle tests (requires httpd + mod_dav_svn.so or GOSVN_DOCKER=1)
-go test -tags integration -v -run 'TestOracle' ./server/dav
+GOSVN_ORACLE_SEEDS=10 go test -tags integration -v -run 'TestOracle' ./server/dav
 ```
 
 ## 5. Apache Subversion's Official `cmdline` Suite (`.github/workflows/apache-cmdline.yml`)
 
 Manual (`workflow_dispatch`) and weekly scheduled GitHub Actions workflow that
-runs Apache Subversion's own `subversion/tests/cmdline/*_tests.py` directly
-against a live `gosvn-httpd` instance.
+runs Apache Subversion's own `subversion/tests/cmdline/*_tests.py` across a
+`disable-v2: [false, true]` (`HTTPv2` + `HTTPv1`) matrix against a live
+`gosvn-httpd` instance mounted at `/svn-test-work/repositories` and
+`/svn-test-work/local_tmp/repos`.

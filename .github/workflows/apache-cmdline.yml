@@ -9,7 +9,7 @@ on:
         required: true
       suites:
         description: Space-separated cmdline *_tests.py files to run
-        default: basic_tests.py commit_tests.py update_tests.py lock_tests.py prop_tests.py log_tests.py copy_tests.py
+        default: basic_tests.py commit_tests.py update_tests.py lock_tests.py prop_tests.py log_tests.py copy_tests.py stat_tests.py diff_tests.py switch_tests.py authz_tests.py
         required: true
   schedule:
     # Weekly Sunday 03:00 UTC parity check against Apache's official cmdline suite.
@@ -20,9 +20,13 @@ permissions:
 
 jobs:
   apache-cmdline:
-    name: Apache cmdline vs gosvn-httpd
+    name: Apache cmdline vs gosvn-httpd (disable-v2=${{ matrix.disable_v2 }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        disable_v2: [false, true]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -50,14 +54,17 @@ jobs:
 
       - name: Run Apache cmdline tests against gosvn-httpd
         env:
-          SUITES: ${{ inputs.suites || 'basic_tests.py commit_tests.py update_tests.py lock_tests.py prop_tests.py log_tests.py copy_tests.py' }}
+          SUITES: ${{ inputs.suites || 'basic_tests.py commit_tests.py update_tests.py lock_tests.py prop_tests.py log_tests.py copy_tests.py stat_tests.py diff_tests.py switch_tests.py authz_tests.py' }}
+          DISABLE_V2: ${{ matrix.disable_v2 }}
         run: |
           set -euo pipefail
+          CMDLINE_DIR="$RUNNER_TEMP/subversion/subversion/tests/cmdline"
           WORKDIR="$RUNNER_TEMP/work"
-          mkdir -p "$WORKDIR/repos"
-          cat > "$WORKDIR/passwd" <<'EOF'
-          jrandom:{PLAIN}rayjandom
-          jconstant:{PLAIN}rayjandom
+          mkdir -p "$WORKDIR" "$CMDLINE_DIR/svn-test-work/repositories" "$CMDLINE_DIR/svn-test-work/local_tmp"
+          HASH=$(python3 -c 'import hashlib,base64; print("{SHA}"+base64.b64encode(hashlib.sha1(b"rayjandom").digest()).decode())')
+          cat > "$WORKDIR/passwd" <<EOF
+          jrandom:$HASH
+          jconstant:$HASH
           EOF
           cat > "$WORKDIR/authz" <<'EOF'
           [/]
@@ -65,9 +72,12 @@ jobs:
           EOF
           "$RUNNER_TEMP/gosvn-httpd" \
             --listen 127.0.0.1:18080 \
-            --parent-path "$WORKDIR/repos" \
+            --location "/svn-test-work/repositories=parent:$CMDLINE_DIR/svn-test-work/repositories" \
+            --location "/svn-test-work/local_tmp/repos=repo:$CMDLINE_DIR/svn-test-work/local_tmp/repos" \
+            --location "/svn-test-work/local_tmp/trojan=repo:$CMDLINE_DIR/svn-test-work/local_tmp/trojan" \
             --password-file "$WORKDIR/passwd" \
             --authz-file "$WORKDIR/authz" \
+            --disable-v2="$DISABLE_V2" \
             > "$WORKDIR/gosvn-httpd.log" 2>&1 &
           SERVER_PID=$!
           trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
@@ -79,9 +89,9 @@ jobs:
             sleep 0.2
           done
 
-          cd "$RUNNER_TEMP/subversion/subversion/tests/cmdline"
+          cd "$CMDLINE_DIR"
           for suite in $SUITES; do
-            echo "=== Running $suite against gosvn-httpd ==="
+            echo "=== Running $suite against gosvn-httpd (disable-v2=$DISABLE_V2) ==="
             python3 "./$suite" \
               --url=http://127.0.0.1:18080 \
               --fs-type=fsfs \

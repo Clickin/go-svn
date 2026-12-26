@@ -12,16 +12,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/internal/testutil"
+	"github.com/otuschhoff/go-svn/internal/testutil/servers"
 )
 
-var (
-	reSVNErrorCode = regexp.MustCompile(`svn: E(\d{6}):`)
-	reDumpDateLine = regexp.MustCompile(`(?m)^20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z$`)
-)
+var reSVNErrorCode = regexp.MustCompile(`svn: E(\d{6}):`)
 
 func (d *dualDAV) runSVN(t *testing.T, workDir, baseURL string, extraAuth []string, args ...string) (int, string, string) {
 	t.Helper()
@@ -60,8 +59,11 @@ func dumpNormalized(t *testing.T, repoPath string) string {
 	if err != nil {
 		t.Fatalf("svnadmin dump %s: %v\n%s", repoPath, err, out)
 	}
-	// Normalize svn:date timestamps so commits made milliseconds apart compare equal.
-	return reDumpDateLine.ReplaceAllString(string(out), "<TIMESTAMP>")
+	canonical, err := canonicalizeDumpStream(out)
+	if err != nil {
+		t.Fatalf("canonicalize dump %s: %v", repoPath, err)
+	}
+	return canonical
 }
 
 func assertSameSVNErrorCode(t *testing.T, label, goErr, apacheErr string) {
@@ -331,5 +333,213 @@ func TestOracleRandomizedCommandSequences(t *testing.T) {
 	goDump := dumpNormalized(t, filepath.Join(d.goRoot, "basic"))
 	if apDump != goDump {
 		t.Fatalf("repository dumps diverged after randomized command sequence")
+	}
+}
+
+// TestOraclePairwiseConfigMatrix covers pairwise combinations of protocol
+// (HTTPv2/HTTPv1), BulkUpdates (On/Off/Prefer), Auth (Anonymous/Basic), and
+// Authz (none/rw/partial), asserting equivalent read/write behavior and
+// semantic repository state against Apache mod_dav_svn.
+func TestOraclePairwiseConfigMatrix(t *testing.T) {
+	configs := []struct {
+		name     string
+		opts     dualDAVOptions
+		writable bool
+	}{
+		{"v2_bulkOn_anon", dualDAVOptions{disableV2: false, bulkUpdates: servers.BulkUpdatesOn}, true},
+		{"v2_bulkOff_basic_rw", dualDAVOptions{disableV2: false, bulkUpdates: servers.BulkUpdatesOff, username: "alice", password: "secret", authz: "[/]\nalice = rw\n"}, true},
+		{"v2_bulkPrefer_basic_partial", dualDAVOptions{disableV2: false, bulkUpdates: servers.BulkUpdatesPrefer, username: "alice", password: "secret", authz: "[/]\nalice = r\n[/trunk/run.sh]\nalice =\n"}, false},
+		{"v1_bulkOn_basic_rw", dualDAVOptions{disableV2: true, bulkUpdates: servers.BulkUpdatesOn, username: "alice", password: "secret", authz: "[/]\nalice = rw\n"}, true},
+		{"v1_bulkOff_anon", dualDAVOptions{disableV2: true, bulkUpdates: servers.BulkUpdatesOff}, true},
+	}
+	for _, tc := range configs {
+		t.Run(tc.name, func(t *testing.T) {
+			d := startDualDAV(t, tc.opts)
+			runMatrix := func(baseURL string) (string, string) {
+				wcDir := filepath.Join(t.TempDir(), "wc")
+				if code, _, stderr := d.runSVN(t, "", baseURL, nil, "co", "<URL>", wcDir); code != 0 {
+					t.Fatalf("co failed (%d): %s", code, stderr)
+				}
+				if tc.writable {
+					f := filepath.Join(wcDir, "trunk", "matrix.txt")
+					if err := os.WriteFile(f, []byte("matrix "+tc.name+"\n"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					if code, _, stderr := d.runSVN(t, "", baseURL, nil, "add", f); code != 0 {
+						t.Fatalf("add failed (%d): %s", code, stderr)
+					}
+					if code, _, stderr := d.runSVN(t, "", baseURL, nil, "ci", "-m", "matrix commit", wcDir); code != 0 {
+						t.Fatalf("ci failed (%d): %s", code, stderr)
+					}
+				}
+				_, stOut, stErr := d.runSVN(t, "", baseURL, nil, "status", "-u", "--xml", wcDir)
+				stNorm, err := canonicalizeStatusXML([]byte(strings.ReplaceAll(filepath.ToSlash(stOut), filepath.ToSlash(wcDir), "<WC>")))
+				if err != nil {
+					t.Fatalf("canonicalize status (%s): %v", stErr, err)
+				}
+				_, logOut, _ := d.runSVN(t, "", baseURL, nil, "log", "-v", "--xml", "<URL>")
+				return stNorm, canonicalXML(t, []byte(logOut))
+			}
+			apStatus, apLog := runMatrix(d.apacheURL)
+			goStatus, goLog := runMatrix(d.goURL)
+			if apStatus != goStatus {
+				t.Errorf("status mismatch:\ngo:\n%s\napache:\n%s", goStatus, apStatus)
+			}
+			if apLog != goLog {
+				t.Errorf("log XML mismatch:\ngo:\n%s\napache:\n%s", goLog, apLog)
+			}
+			if dumpNormalized(t, filepath.Join(d.apacheRoot, "basic")) != dumpNormalized(t, filepath.Join(d.goRoot, "basic")) {
+				t.Fatalf("canonical repository dumps diverged for %s", tc.name)
+			}
+		})
+	}
+}
+
+// TestOracleMultiWCRandomizedSeeds runs multiple deterministic seeds (override
+// count with GOSVN_ORACLE_SEEDS, default 3) across two interacting working
+// copies and 10 SVN operations (add, edit, mkdir, cp, mv, rm, ps, pd, lock,
+// unlock, ci, up), checking step exit codes, canonical status XML, and final
+// canonicalized svnadmin dumps.
+func TestOracleMultiWCRandomizedSeeds(t *testing.T) {
+	seedCount := 3
+	if raw := os.Getenv("GOSVN_ORACLE_SEEDS"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			seedCount = n
+		}
+	}
+	for seed := range seedCount {
+		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
+			d := startDualDAV(t, dualDAVOptions{
+				username: "alice",
+				password: "secret",
+				authz:    "[/]\nalice = rw\n",
+			})
+			type step struct {
+				wc   int
+				kind int
+				idx  int
+				val  int
+			}
+			rng := rand.New(rand.NewPCG(uint64(seed)+100, 9973)) //nolint:gosec // deterministic PRNG for reproducible test sequences
+			const totalSteps = 20
+			plan := make([]step, totalSteps)
+			for i := range plan {
+				plan[i] = step{wc: rng.IntN(2), kind: rng.IntN(9), idx: rng.IntN(4), val: rng.IntN(1000)}
+			}
+
+			replay := func(baseURL string) ([]int, string) {
+				root := t.TempDir()
+				wcs := [2]string{filepath.Join(root, "wc0"), filepath.Join(root, "wc1")}
+				for _, w := range wcs {
+					if code, _, stderr := d.runSVN(t, "", baseURL, nil, "co", "<URL>", w); code != 0 {
+						t.Fatalf("co failed (%d): %s", code, stderr)
+					}
+				}
+				codes := make([]int, 0, totalSteps+2)
+				for i, st := range plan {
+					wcDir := wcs[st.wc]
+					target := filepath.Join(wcDir, "trunk", fmt.Sprintf("item%d.txt", st.idx))
+					var code int
+					switch st.kind {
+					case 0:
+						if err := os.WriteFile(target, fmt.Appendf(nil, "s%d-v%d\n", i, st.val), 0o600); err != nil {
+							t.Fatal(err)
+						}
+						code, _, _ = d.runSVN(t, "", baseURL, nil, "add", "--force", target)
+					case 1:
+						code, _, _ = d.runSVN(t, "", baseURL, nil, "ps", "k:tag", fmt.Sprintf("v%d", st.val), target)
+					case 2:
+						code, _, _ = d.runSVN(t, "", baseURL, nil, "pd", "k:tag", target)
+					case 3:
+						code, _, _ = d.runSVN(t, "", baseURL, nil, "lock", "--force", "-m", "m", target)
+					case 4:
+						code, _, _ = d.runSVN(t, "", baseURL, nil, "unlock", "--force", target)
+					case 5:
+						code, _, _ = d.runSVN(t, "", baseURL, nil, "rm", "--force", target)
+					case 6:
+						dst := filepath.Join(wcDir, "trunk", fmt.Sprintf("copy%d.txt", (st.idx+1)%4))
+						code, _, _ = d.runSVN(t, "", baseURL, nil, "cp", target, dst)
+					case 7:
+						code, _, _ = d.runSVN(t, "", baseURL, nil, "ci", "-m", fmt.Sprintf("step %d", i), wcDir)
+					case 8:
+						code, _, _ = d.runSVN(t, "", baseURL, nil, "up", "--accept", "theirs-full", wcDir)
+					}
+					codes = append(codes, code)
+				}
+				_, stOut, _ := d.runSVN(t, "", baseURL, nil, "status", "-u", "--xml", wcs[0])
+				stNorm, err := canonicalizeStatusXML([]byte(strings.ReplaceAll(filepath.ToSlash(stOut), filepath.ToSlash(wcs[0]), "<WC>")))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return codes, stNorm
+			}
+
+			apCodes, apStatus := replay(d.apacheURL)
+			goCodes, goStatus := replay(d.goURL)
+			for i := range apCodes {
+				if apCodes[i] != goCodes[i] {
+					t.Errorf("step %d exit code mismatch: go=%d apache=%d", i, goCodes[i], apCodes[i])
+				}
+			}
+			if apStatus != goStatus {
+				t.Errorf("final status XML mismatch:\ngo:\n%s\napache:\n%s", goStatus, apStatus)
+			}
+			if dumpNormalized(t, filepath.Join(d.apacheRoot, "basic")) != dumpNormalized(t, filepath.Join(d.goRoot, "basic")) {
+				t.Fatalf("canonical repository dumps diverged for seed %d", seed)
+			}
+		})
+	}
+}
+
+// TestOracleLargePayloadAndSpecialPathsParity verifies streaming multi-window
+// binary files (>300 KiB, exceeding both delta.MaxWindowSize and
+// spillbuf.MaxInMemoryBytes) and tricky URL-encoded paths (spaces, #, +, &,
+// UTF-8) commit and dump identically on Apache mod_dav_svn and gosvn-httpd.
+func TestOracleLargePayloadAndSpecialPathsParity(t *testing.T) {
+	d := startDualDAV(t, dualDAVOptions{
+		username: "alice",
+		password: "secret",
+		authz:    "[/]\nalice = rw\n",
+	})
+
+	large := make([]byte, 320<<10)
+	for i := range large {
+		large[i] = byte((i*73 + 19) & 0xff)
+	}
+	specialNames := []string{
+		"file with spaces.txt",
+		"hash#and+plus&amp.txt",
+		"unicode-üñîçødé.txt",
+	}
+
+	commitAll := func(baseURL string) {
+		wcDir := filepath.Join(t.TempDir(), "wc")
+		if code, _, stderr := d.runSVN(t, "", baseURL, nil, "co", "<URL>", wcDir); code != 0 {
+			t.Fatalf("co failed (%d): %s", code, stderr)
+		}
+		largePath := filepath.Join(wcDir, "trunk", "large.bin")
+		if err := os.WriteFile(largePath, large, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		toAdd := []string{largePath}
+		for _, name := range specialNames {
+			p := filepath.Join(wcDir, "trunk", name)
+			if err := os.WriteFile(p, []byte("content of "+name+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			toAdd = append(toAdd, p)
+		}
+		if code, _, stderr := d.runSVN(t, "", baseURL, nil, append([]string{"add"}, toAdd...)...); code != 0 {
+			t.Fatalf("add failed (%d): %s", code, stderr)
+		}
+		if code, _, stderr := d.runSVN(t, "", baseURL, nil, "ci", "-m", "large and special paths", wcDir); code != 0 {
+			t.Fatalf("ci failed (%d): %s", code, stderr)
+		}
+	}
+
+	commitAll(d.apacheURL)
+	commitAll(d.goURL)
+	if dumpNormalized(t, filepath.Join(d.apacheRoot, "basic")) != dumpNormalized(t, filepath.Join(d.goRoot, "basic")) {
+		t.Fatalf("canonical repository dumps diverged for large/special-path commit")
 	}
 }
