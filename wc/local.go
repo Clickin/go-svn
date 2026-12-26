@@ -434,7 +434,15 @@ func (database *Database) copyLayers(ctx context.Context, dst *Database, nodes [
 			if err != nil {
 				return nil, nil, sqlTargetError("read layer below deletion", node.relpath, err)
 			}
-			layers = append(layers, lower)
+			// Do not import ACTUAL_NODE for locally deleted children. writeNode
+			// writes lower (presence='normal') before the base-deleted overlay so
+			// the destination retains a pristine underneath the deletion; caching
+			// ACTUAL_NODE here would cause copyActual to attach the deleted child's
+			// changelist when writing lower. In svn 1.15.0, neither same-WC nor
+			// cross-WC copies transfer changelists for deleted children (and
+			// reverting the deletion at the destination does not restore one).
+			layers = append(layers, lower, node)
+			continue
 		}
 		layers = append(layers, node)
 		row, err := database.readActual(ctx, node.relpath)

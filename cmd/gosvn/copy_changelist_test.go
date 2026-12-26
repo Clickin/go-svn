@@ -122,6 +122,58 @@ func TestChangelistSVN115Quirks(t *testing.T) {
 		check(t, "D       w/d\n        > moved to w/m\nA  +    w/m\n        > moved from w/d\n\n--- Changelist 'cl':\nD       w/d/f\n", "st", "w")
 	})
 
+	t.Run("cross_wc_copy_drops_deleted_child_changelists", func(t *testing.T) {
+		repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = repo.Close() })
+		t.Chdir(t.TempDir())
+		runCLI(t, "co", repo.URL(), "w")
+		runCLI(t, "mkdir", "w/d", "w/d/sub")
+		for _, name := range []string{"w/d/live", "w/d/f", "w/d/rep", "w/d/sub/g"} {
+			if err = os.WriteFile(filepath.FromSlash(name), []byte("a\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runCLI(t, "add", name)
+		}
+		runCLI(t, "ci", "-mx", "w")
+		runCLI(t, "up", "w")
+		runCLI(t, "co", repo.URL(), "v")
+
+		// Live child with changelist + working prop; deleted file and deleted subdir
+		// child with changelists; replaced file with a new changelist.
+		runCLI(t, "changelist", "keep", "w/d/live")
+		runCLI(t, "ps", "custom", "val", "w/d/live")
+		runCLI(t, "changelist", "drop", "w/d/f", "w/d/sub/g")
+		runCLI(t, "rm", "w/d/f", "w/d/sub", "w/d/rep")
+		if err = os.WriteFile(filepath.FromSlash("w/d/rep"), []byte("replaced\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", "w/d/rep")
+		runCLI(t, "changelist", "repl", "w/d/rep")
+
+		runCLI(t, "cp", "w/d", "v/e")
+
+		// Destination keeps live (with working prop) and replaced changelists, but must NOT
+		// inherit changelists from locally deleted file or deleted-subdir children.
+		check(t, "A  +    v/e\nD  +    v/e/f\nD  +    v/e/sub\n\n--- Changelist 'keep':\n M +    v/e/live\n\n--- Changelist 'repl':\nA       v/e/rep\n", "st", "v")
+		check(t, "val\n", "pg", "custom", "v/e/live")
+
+		// Reverting the copied deletions in v restores v/e/f and v/e/sub/g on disk and must
+		// not reveal any hidden changelist leaked through the lower layer.
+		runCLI(t, "revert", "-R", "v/e/f", "v/e/sub")
+		for _, restored := range []string{"v/e/f", "v/e/sub/g"} {
+			if _, statErr := os.Stat(filepath.FromSlash(restored)); statErr != nil {
+				t.Fatalf("expected %s to exist after revert: %v", restored, statErr)
+			}
+		}
+		check(t, "A  +    v/e\n\n--- Changelist 'keep':\n M +    v/e/live\n\n--- Changelist 'repl':\nA       v/e/rep\n", "st", "v")
+
+		// Source WC retains its own deleted-child changelists untouched.
+		check(t, "D       w/d/sub\n\n--- Changelist 'drop':\nD       w/d/f\nD       w/d/sub/g\n\n--- Changelist 'keep':\n M      w/d/live\n\n--- Changelist 'repl':\nR       w/d/rep\n", "st", "w")
+	})
+
 	t.Run("move_back_changelist_depends_on_prop_edit", func(t *testing.T) {
 		setup(t)
 		runCLI(t, "changelist", "cl", "w/f")
