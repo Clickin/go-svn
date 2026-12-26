@@ -338,11 +338,12 @@ func (op *updateDrive) anchor(ctx context.Context, db *Database) (string, string
 // isSwitchedBaseDirectory looks below local deletions and replacements.
 func (database *Database) isSwitchedBaseDirectory(ctx context.Context, relpath string) bool {
 	node, err := database.readNode(ctx, "NODES_BASE", relpath)
-	if err != nil || node.kind != svn.NodeDir.String() {
-		return false
-	}
+	return err == nil && node.kind == svn.NodeDir.String() && database.isSwitchedBase(ctx, relpath, node.reposPath)
+}
+
+func (database *Database) isSwitchedBase(ctx context.Context, relpath, reposPath string) bool {
 	parent, err := database.readNode(ctx, "NODES_BASE", svnpath.RelpathDirname(relpath))
-	return err == nil && node.reposPath != path.Join(parent.reposPath, path.Base(relpath))
+	return err == nil && reposPath != path.Join(parent.reposPath, path.Base(relpath))
 }
 
 func (op *updateDrive) checkAncestors(ctx context.Context, db *Database) (bool, error) {
@@ -377,7 +378,8 @@ func (op *updateDrive) anchorInfo(ctx context.Context, db *Database, editorAncho
 			anchor, err = db.Info(ctx, editorAnchor)
 		}
 	}
-	if err == nil && anchor.Schedule == ScheduleAdd {
+	base, baseErr := db.BaseInfo(ctx, editorAnchor) // Below a local addition there can still be a versioned parent.
+	if err == nil && anchor.Schedule == ScheduleAdd && (errors.Is(baseErr, svn.ErrWCPathNotFound) || baseErr == nil && base.Presence != PresenceNormal && base.Presence != PresenceIncomplete) {
 		op.notifySkip("Has no versioned parent", 0)
 		return nil, nil
 	}
@@ -387,7 +389,7 @@ func (op *updateDrive) anchorInfo(ctx context.Context, db *Database, editorAncho
 	if err != nil {
 		return nil, err
 	}
-	return db.BaseInfo(ctx, editorAnchor) // A local replacement may come from another URL.
+	return base, baseErr
 }
 
 func (op *updateDrive) notifySkip(reason string, state byte) {

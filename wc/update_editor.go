@@ -776,7 +776,7 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 	if err != nil {
 		return err
 	}
-	info, infoErr := editor.database.Info(ctx, editor.localPath(name))
+	info, infoErr := directory.childInfo(ctx, name)
 	if infoErr != nil {
 		// Without a current node, drop BASE but leave the working tree alone.
 		info, removals = nil, nil
@@ -788,8 +788,8 @@ func (directory *updateDirectory) DeleteEntry(ctx context.Context, name string, 
 	if err = editor.deleteBase(ctx, name, relpath, info); err != nil {
 		return err
 	}
-	if info != nil && directory.shadowDepth == obstructedAncestor {
-		return editor.closeShadow(ctx, name, info.Kind, 'D', obstructedAncestor)
+	if depth := directory.deletedAncestor(); info != nil && depth != 0 {
+		return editor.deleteShadowed(ctx, name, relpath, info.Kind)
 	}
 	if info != nil && info.Schedule == ScheduleDelete {
 		return directory.deleteLocallyDeleted(ctx, name, relpath, info)
@@ -824,6 +824,36 @@ func (editor *updateEditor) queueDelete(ctx context.Context, name string, remova
 	return nil
 }
 
+// childInfo reads the BASE node below a local deletion or replacement. The update leaves the nodes above it alone.
+func (directory *updateDirectory) childInfo(ctx context.Context, name string) (*Info, error) {
+	if directory.deletedAncestor() > 0 {
+		return directory.editor.database.BaseInfo(ctx, directory.editor.localPath(name))
+	}
+	return directory.editor.database.Info(ctx, directory.editor.localPath(name))
+}
+
+// deleteShadowed removes the delete markers that hid a BASE node, but not those that hide a copy.
+//
+// Ported from subversion/libsvn_wc/wc_db.c (1.15.0): db_retract_parent_delete.
+func (editor *updateEditor) deleteShadowed(ctx context.Context, name, relpath string, kind svn.NodeKind) error {
+	db := editor.database
+	const lowest = `s.wc_id=? AND (s.local_relpath=? OR s.local_relpath LIKE ? ESCAPE '#')
+ AND s.op_depth=(SELECT MIN(w.op_depth) FROM NODES w WHERE w.wc_id=s.wc_id AND w.local_relpath=s.local_relpath AND w.op_depth>0)`
+	// A move from here becomes a copy.
+	if _, err := db.sql.ExecContext(ctx, `UPDATE NODES SET moved_here=NULL WHERE moved_here=1 AND EXISTS (SELECT 1 FROM NODES s WHERE `+lowest+`
+ AND s.wc_id=NODES.wc_id AND NODES.op_depth=length(s.moved_to)-length(replace(s.moved_to,'/',''))+1
+ AND substr(NODES.local_relpath||'/',1,length(s.moved_to)+1)=s.moved_to||'/')`, db.wcID, relpath, descendantPattern(relpath)); err != nil {
+		return sqlTargetError("clear moves from", relpath, err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `UPDATE NODES AS s SET moved_to=NULL WHERE s.moved_to IS NOT NULL AND `+lowest, db.wcID, relpath, descendantPattern(relpath)); err != nil {
+		return sqlTargetError("clear moves from", relpath, err)
+	}
+	if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES AS s WHERE s.presence='base-deleted' AND `+lowest, db.wcID, relpath, descendantPattern(relpath)); err != nil {
+		return sqlTargetError("clear local delete markers under", relpath, err)
+	}
+	return editor.closeShadow(ctx, name, kind, 'D', 0)
+}
+
 func (directory *updateDirectory) prepareDelete(ctx context.Context, name, relpath string, info *Info) (string, error) {
 	if info == nil {
 		return "", nil
@@ -849,7 +879,7 @@ func (directory *updateDirectory) prepareDelete(ctx context.Context, name, relpa
 		return "replaced", nil // The replacement stays without a copy of BASE.
 	}
 	var reason string
-	if info.Schedule != ScheduleDelete && directory.shadowDepth != obstructedAncestor {
+	if info.Schedule != ScheduleDelete && directory.deletedAncestor() == 0 {
 		var err error
 		reason, err = db.deleteConflictReason(ctx, info)
 		if err != nil {
@@ -906,7 +936,7 @@ func (editor *updateEditor) deleteBase(ctx context.Context, name, relpath string
 		}
 	}
 	// The unchanged parent must report a deleted update target on its next crawl.
-	if info != nil && (name == editor.repositoryTarget || db.isSwitched(ctx, info)) {
+	if info != nil && (name == editor.repositoryTarget || info.Schedule == ScheduleNormal && !info.FileExternal && db.isSwitchedBase(ctx, relpath, info.RepositoryPath)) {
 		if _, err := db.sql.ExecContext(ctx, `INSERT INTO NODES
 (wc_id,local_relpath,op_depth,parent_relpath,repos_id,repos_path,revision,presence,kind)
 VALUES (?,?,0,?,?,?,?,'not-present',?)`, db.wcID, relpath, svnpath.RelpathDirname(relpath), db.repository.ID, info.RepositoryPath, editor.target, info.Kind.String()); err != nil {
@@ -921,9 +951,6 @@ func (directory *updateDirectory) deleteLocallyDeleted(ctx context.Context, name
 	db := directory.editor.database
 	if _, err := db.sql.ExecContext(ctx, `DELETE FROM NODES WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') AND presence='base-deleted'`, db.wcID, relpath, descendantPattern(relpath)); err != nil {
 		return sqlTargetError("clear local delete markers under", relpath, err)
-	}
-	if depth := directory.deletedAncestor(); depth != 0 {
-		return directory.editor.closeShadow(ctx, name, info.Kind, 'D', depth)
 	}
 	reason := "deleted"
 	if info.MovedTo != "" {
@@ -977,8 +1004,10 @@ func (editor *updateEditor) closeShadow(ctx context.Context, name string, kind s
 	} else if action == 'A' && depth > 0 {
 		db := editor.database
 		rel := editor.relpath(name)
+		// wc_db.c:db_extend_parent_delete uses the layer that covers BASE of the parent.
 		if _, err := db.sql.ExecContext(ctx, `INSERT OR IGNORE INTO NODES(wc_id,local_relpath,op_depth,parent_relpath,presence,kind)
- SELECT wc_id,local_relpath,?,parent_relpath,'base-deleted',kind FROM NODES_BASE WHERE wc_id=? AND local_relpath=?`, depth, db.wcID, rel); err != nil {
+ SELECT wc_id,local_relpath,COALESCE((SELECT MIN(p.op_depth) FROM NODES p WHERE p.wc_id=b.wc_id AND p.local_relpath=b.parent_relpath AND p.op_depth>0),?),parent_relpath,'base-deleted',kind
+ FROM NODES_BASE b WHERE wc_id=? AND local_relpath=?`, depth, db.wcID, rel); err != nil {
 			return sqlTargetError("insert shadow delete layer for", rel, err)
 		}
 	}
@@ -1208,7 +1237,7 @@ func (directory *updateDirectory) OpenDirectory(ctx context.Context, name string
 	if directory.obstructed {
 		return noopUpdateDirectory(ctx)
 	}
-	info, err := directory.editor.database.Info(ctx, directory.editor.localPath(name))
+	info, err := directory.childInfo(ctx, name)
 	if err != nil {
 		return directory.AddDirectory(ctx, name, nil)
 	}
@@ -1362,15 +1391,15 @@ func (directory *updateDirectory) OpenFile(ctx context.Context, name string, _ s
 	if directory.obstructed {
 		return noopUpdateFile(ctx)
 	}
-	info, err := directory.editor.database.Info(ctx, directory.editor.localPath(name))
+	info, err := directory.childInfo(ctx, name)
 	if err != nil {
 		return directory.AddFile(ctx, name, nil)
 	}
 	if err = directory.editor.rememberLink(ctx, name, info); err != nil {
 		return nil, err
 	}
-	if directory.shadowDepth == obstructedAncestor {
-		return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties, baseChecksum: info.Checksum, baseRevision: info.Revision, parent: directory, shadowDepth: obstructedAncestor}, nil
+	if depth := directory.deletedAncestor(); depth != 0 {
+		return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties, baseChecksum: info.Checksum, baseRevision: info.Revision, parent: directory, shadowDepth: depth}, nil
 	}
 	status, err := directory.editor.database.statusForInfo(ctx, info)
 	if err != nil {
@@ -1389,7 +1418,7 @@ func (directory *updateDirectory) OpenFile(ctx context.Context, name string, _ s
 	if info.Schedule == ScheduleReplace || info.Conflict != nil && info.Conflict.Tree && info.OperationDepth > 0 {
 		return directory.editor.openReplacedFile(ctx, name, info)
 	}
-	return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), baseChecksum: info.Checksum, baseRevision: info.Revision, parent: directory, localModified: status.TextStatus == StatusModified, localDeleted: info.Schedule == ScheduleDelete, shadowDepth: directory.deletedAncestor()}, nil
+	return &updateFile{editor: directory.editor, path: name, props: info.BaseProperties.Clone(), baseProps: info.BaseProperties.Clone(), workingProps: info.WorkingProperties.Clone(), baseChecksum: info.Checksum, baseRevision: info.Revision, parent: directory, localModified: status.TextStatus == StatusModified, localDeleted: info.Schedule == ScheduleDelete}, nil
 }
 
 func (editor *updateEditor) openReplacedFile(ctx context.Context, name string, info *Info) (delta.FileEditor, error) {

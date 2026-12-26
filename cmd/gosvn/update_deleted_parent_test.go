@@ -68,4 +68,50 @@ func TestUpdateBelowDeletedDirectory(t *testing.T) {
 	runCLI(t, "up", "w")
 	runCLI(t, "revert", "-R", "w")
 	check("    S   w/k\n", "st", "w")
+	runCLI(t, "revert", "-R", "w")
+	runCLI(t, "switch", url+"/k", "w/k")
+
+	// Below a replacement only BASE changes: neither its files nor its properties are those of the copy.
+	runCLI(t, "up", "o")
+	runCLI(t, "ps", "p", "h", "o/h/i", "o/h/i/f")
+	runCLI(t, "ps", "p", "k", "o/k/i", "o/k/i/f")
+	write("o/k/i/n", "copy\n")
+	runCLI(t, "add", "o/k/i/n")
+	runCLI(t, "ci", "-mx", "o")
+	write("o/h/i/f", "b\nc\n")
+	runCLI(t, "rm", "o/h/i/n")
+	runCLI(t, "ci", "-mx", "o")
+	runCLI(t, "up", "-r4", "w")
+	runCLI(t, "rm", "w/h")
+	runCLI(t, "cp", "w/k", "w/h")
+	write("w/h/i/f", "local\n")
+	check("Updating 'w/h/i':\n   D w/h/i/n\n   U w/h/i/f\n   U w/h/i\n   U w/h\nUpdated to revision 5.\n", "up", "w/h/i")
+	check("R  +    w/h\nM  +    w/h/i/f\n", "st", "w")
+	if text, readErr := os.ReadFile(filepath.Join("w", "h", "i", "n")); readErr != nil || string(text) != "copy\n" {
+		t.Errorf("copied file: %q, %v", text, readErr)
+	}
+	runCLI(t, "revert", "-R", "w")
+	runCLI(t, "up", "w")
+	check("", "st", "w")
+	check("b\nc\n", "cat", "w/h/i/f")
+	check("h\n", "pg", "p", "w/h/i")
+	check("h\n", "pg", "p", "w/h/i/f")
+
+	// The delete markers of a copy inside the replacement stay.
+	runCLI(t, "up", "-r4", "w")
+	runCLI(t, "rm", "w/h")
+	runCLI(t, "cp", "w/k", "w/h")
+	runCLI(t, "rm", "w/h/i")
+	runCLI(t, "up", "w/h/i")
+	check("R  +    w/h\nD  +    w/h/i\n", "st", "w")
+	runCLI(t, "revert", "-R", "w/h/i")
+	check("R  +    w/h\n", "st", "w")
+	runCLI(t, "revert", "-R", "w")
+
+	// Conflicts are counted for each target of the update.
+	runCLI(t, "up", "-r4", "w")
+	runCLI(t, "rm", "w/h/i", "w/k/i")
+	write("o/k/i/f", "k\n")
+	runCLI(t, "ci", "-mx", "o")
+	check("Updating 'w':\n   C w/h/i\n   D w/h/i/n\n   U w/h/i/f\n   C w/k/i\n   U w/k/i/f\nUpdated to revision 6.\nSummary of conflicts:\n  Tree conflicts: 2\n", "up", "w")
 }
