@@ -57,6 +57,11 @@ func (client *Client) Patch(ctx context.Context, patchFile, wcPath string, optio
 	}()
 	r := patchRun{options, db, root, map[string]bool{}, map[string]bool{}}
 	return db.WithLock(ctx, root, false, func() error {
+		if !options.DryRun {
+			if err := db.VerifyNoWork(ctx); err != nil {
+				return err
+			}
+		}
 		for _, p := range patches {
 			if err := ctx.Err(); err != nil {
 				return err

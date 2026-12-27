@@ -92,7 +92,12 @@ func withMergeLock(ctx context.Context, db *wc.Database, target string, options 
 	if options.DryRun {
 		return operation()
 	}
-	return db.WithLock(ctx, target, false, operation)
+	return db.WithLock(ctx, target, false, func() error {
+		if err := db.VerifyNoWork(ctx); err != nil {
+			return err
+		}
+		return operation()
+	})
 }
 
 func (client *Client) reintegrateLocked(ctx context.Context, db *wc.Database, target, right string, plan automaticMerge, options MergeOptions) error {

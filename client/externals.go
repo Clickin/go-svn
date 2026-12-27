@@ -55,7 +55,7 @@ func (client *Client) processExternals(ctx context.Context, database *wc.Databas
 
 // externalsFailure adds err to failed, the result of the externals before it, and keeps every cause.
 func externalsFailure(failed, err error) error {
-	return &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: "Failure occurred processing one or more externals definitions", Child: errors.Join(externalsCause(failed), externalsCause(err))}
+	return &svn.Error{Code: svn.ErrCLErrorProcessingExternals, Message: svn.ErrExternalsProcessingMessage, Child: errors.Join(externalsCause(failed), externalsCause(err))}
 }
 
 func externalsCause(err error) error {
@@ -116,18 +116,19 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 	}
 	present, err := remainingExternals(ctx, database, targetPath, options)
 	if err != nil {
-		return err
+		return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
 	}
 	failed := client.processExternals(ctx, database, targetPath, options, visited, false)
 	if failed != nil && !errors.Is(failed, svn.ErrCLErrorProcessingExternals) {
-		return failed
+		return joinRestoreError(failed, restorePendingExternalRemovals(ctx, database, previous, present))
 	}
-	for _, external := range previous {
+	enclosing := dirExternalPaths(previous)
+	for i, external := range previous {
 		if present[external.LocalPath] {
 			continue
 		}
-		err := removeExternal(ctx, database, external, options)
-		if errors.Is(err, svn.ErrWCLocked) {
+		err := client.removeDroppedExternal(ctx, database, external, options, enclosing)
+		if errors.Is(err, svn.ErrWCLocked) && !errors.Is(err, wc.ErrExternalRestore) {
 			if options.Notify != nil {
 				options.Notify(notify.Notify{Action: notify.ActionFailedExternal, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
 			}
@@ -135,10 +136,83 @@ func (client *Client) reconcileExternals(ctx context.Context, database *wc.Datab
 			continue
 		}
 		if err != nil {
-			return err
+			start := i
+			if errors.Is(err, wc.ErrExternalParentCleanup) || errors.Is(err, wc.ErrExternalDetached) {
+				start = i + 1
+			}
+			return joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous[start:], present))
 		}
 	}
 	return failed
+}
+
+// restorePendingExternalRemovals re-registers dropped externals that were not
+// yet removed when an update or reconciliation aborted early (e.g. context
+// cancellation), using RestoreExternal so retired/detached file externals and
+// paths occupied by normal versioned nodes are never resurrected. It attempts
+// every entry and joins any errors.
+func restorePendingExternalRemovals(ctx context.Context, database *wc.Database, pending []wc.External, present map[string]bool) error {
+	if len(pending) == 0 {
+		return nil
+	}
+	restoreCtx := context.WithoutCancel(ctx)
+	var restoreErr error
+	for _, external := range pending {
+		if present[external.LocalPath] {
+			continue
+		}
+		if err := database.RestoreExternal(restoreCtx, external); err != nil {
+			restoreErr = errors.Join(restoreErr, err)
+		}
+	}
+	return restoreErr
+}
+
+// externalsUnderTarget returns only the registered externals defined at or
+// below targetPath so snapshots and abort-recovery writes stay strictly within
+// the operation's locked subtree and never touch sibling working-copy scopes.
+func externalsUnderTarget(ctx context.Context, database *wc.Database, targetPath string) ([]wc.External, error) {
+	target, err := filepath.Abs(targetPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve externals target: %w", err)
+	}
+	all, err := database.Externals(ctx)
+	if err != nil {
+		return nil, err
+	}
+	scoped := make([]wc.External, 0, len(all))
+	for _, external := range all {
+		below, belowErr := externalDefinedBelow(database, target, external)
+		if belowErr != nil {
+			return nil, belowErr
+		}
+		if below {
+			scoped = append(scoped, external)
+		}
+	}
+	return scoped, nil
+}
+
+// shouldRestoreExternals reports whether an aborted update/switch/checkout
+// should restore its pre-operation EXTERNALS snapshot. Exclusions manage their
+// own registrations (detaching edited file externals while retaining locked
+// ones), and ErrWCLocked means another holder owns the working copy lock.
+func shouldRestoreExternals(options wc.UpdateOptions, err error) bool {
+	if options.IgnoreExternals || err == nil {
+		return false
+	}
+	if options.Depth == svn.DepthExclude || (options.SetDepth != nil && *options.SetDepth == svn.DepthExclude) {
+		return false
+	}
+	return !errors.Is(err, svn.ErrWCLocked)
+}
+
+// joinRestoreError keeps origErr unchanged when restoreErr is nil.
+func joinRestoreError(origErr, restoreErr error) error {
+	if restoreErr == nil {
+		return origErr
+	}
+	return errors.Join(origErr, restoreErr)
 }
 
 // remainingExternals returns the paths of the defined externals that the update keeps.
@@ -168,12 +242,59 @@ func remainingExternals(ctx context.Context, database *wc.Database, targetPath s
 	return present, nil
 }
 
-func removeExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions) error {
-	err := database.RemoveExternal(ctx, external, options.Force)
+func dirExternalPaths(externals []wc.External) map[string]wc.External {
+	paths := make(map[string]wc.External, len(externals))
+	for _, ext := range externals {
+		if ext.Kind == svn.NodeDir {
+			paths[ext.LocalPath] = ext
+		}
+	}
+	return paths
+}
+
+func (client *Client) removeDroppedExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, enclosing map[string]wc.External) error {
+	client.resolveEnclosingPegURLs(ctx, database, external.LocalPath, enclosing)
+	if external.Kind == svn.NodeDir {
+		external.OperativeURL = client.resolvePegExternalOperativeURL(ctx, database, external)
+	}
+	return removeExternal(ctx, database, external, options, enclosing)
+}
+
+func (client *Client) resolveEnclosingPegURLs(ctx context.Context, database *wc.Database, targetRel string, enclosing map[string]wc.External) {
+	for dir, enc := range enclosing {
+		if dir == targetRel || !svnpath.RelpathIsAncestor(dir, targetRel) || enc.OperativeURL != "" {
+			continue
+		}
+		if resolved := client.resolvePegExternalOperativeURL(ctx, database, enc); resolved != "" {
+			enc.OperativeURL = resolved
+			enclosing[dir] = enc
+		}
+	}
+}
+
+func (client *Client) resolvePegExternalOperativeURL(ctx context.Context, database *wc.Database, ext wc.External) string {
+	if ext.OperativeURL != "" || ext.Operative.Kind == svn.RevisionUnspecified || ext.Operative == ext.Peg {
+		return ext.OperativeURL
+	}
+	repositoryURL, err := resolveExternalURL(database.RepositoryRoot(), ext.DefinitionReposPath)
+	if err != nil {
+		return ""
+	}
+	target, err := client.resolveTarget(ctx, repositoryURL+"@", InfoOptions{PegRevision: ext.Peg, Revision: ext.Operative})
+	if err != nil {
+		return ""
+	}
+	defer target.close()
+	return target.url
+}
+
+func removeExternal(ctx context.Context, database *wc.Database, external wc.External, options wc.UpdateOptions, enclosing map[string]wc.External) error {
+	err := database.RemoveExternalWithEnclosing(ctx, external, options.Force, enclosing)
 	if options.Notify != nil {
 		options.Notify(notify.Notify{Action: notify.ActionExternalRemoved, Path: filepath.Join(database.RootPath(), filepath.FromSlash(external.LocalPath)), Error: err})
 	}
-	if errors.Is(err, svn.ErrClientModified) || errors.Is(err, svn.ErrWCLeftLocalMod) || errors.Is(err, svn.ErrWCObstructedUpdate) {
+	if !errors.Is(err, wc.ErrExternalParentCleanup) && !errors.Is(err, wc.ErrExternalDetached) && !errors.Is(err, wc.ErrExternalRestore) &&
+		(errors.Is(err, svn.ErrClientModified) || errors.Is(err, svn.ErrWCLeftLocalMod) || errors.Is(err, svn.ErrWCObstructedUpdate)) {
 		return nil
 	}
 	return err
@@ -398,12 +519,17 @@ func (client *Client) updateDirectoryExternal(ctx context.Context, repositoryURL
 	if !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("stat external: %w", statErr)
 	}
-	database, err := wc.Checkout(ctx, session, destination, revision, options)
+	database, resolvedRev, opts, err := wc.PrepareCheckout(ctx, session, destination, revision, options)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = database.Close() }()
+	// Keep PrepareCheckout's AddsAsModification=true scoped to the checkout
+	// update itself; nested external updates preserve the caller's options.
 	return database.WithLock(ctx, destination, false, func() error {
+		if _, updateErr := database.Update(ctx, session, destination, resolvedRev, opts); updateErr != nil {
+			return updateErr
+		}
 		return client.processExternals(ctx, database, destination, options, visited, false)
 	})
 }
@@ -436,7 +562,7 @@ func (client *Client) updateExternalWC(ctx context.Context, session ra.Session, 
 		}
 	}
 	return database.WithLock(ctx, destination, false, func() error {
-		previous, err := database.Externals(ctx)
+		previous, err := externalsUnderTarget(ctx, database, destination)
 		if err != nil {
 			return err
 		}
@@ -446,6 +572,9 @@ func (client *Client) updateExternalWC(ctx context.Context, session ra.Session, 
 			_, err = database.Switch(ctx, session, destination, repositoryURL, revision, options)
 		}
 		if err != nil {
+			if shouldRestoreExternals(options, err) {
+				err = joinRestoreError(err, restorePendingExternalRemovals(ctx, database, previous, nil))
+			}
 			return err
 		}
 		return client.reconcileExternals(ctx, database, destination, previous, options, visited)

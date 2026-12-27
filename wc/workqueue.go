@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/svn/skel"
 )
 
@@ -50,8 +52,17 @@ const (
 	workQueueBatchSize      = 256
 	workQueueBatchInitCap   = 32
 	workQueueBatchSavepoint = "SAVEPOINT workqueue_batch"
+	// Always-false DELETE acquires SQLite's RESERVED write lock via
+	// OP_Transaction(write=1) before reading WORK_QUEUE without touching or
+	// deleting any row (even explicit negative IDs), honoring busy_timeout
+	// and nesting cleanly inside outer transactions like updateEditor's
+	// BEGIN IMMEDIATE.
+	workQueueBatchWriteLock = "DELETE FROM WORK_QUEUE WHERE 0"
 	workQueueBatchRollback  = "ROLLBACK TO SAVEPOINT workqueue_batch"
 	workQueueBatchRelease   = "RELEASE SAVEPOINT workqueue_batch"
+	workQueueEntrySavepoint = "SAVEPOINT workqueue_entry"
+	workQueueEntryRollback  = "ROLLBACK TO SAVEPOINT workqueue_entry"
+	workQueueEntryRelease   = "RELEASE SAVEPOINT workqueue_entry"
 
 	adminTmpDirName          = "tmp"
 	installTempPrefix        = "install-"
@@ -123,7 +134,20 @@ func withoutCancel(ctx context.Context) context.Context {
 }
 
 // Enqueue stores a work item for replay and returns its queue ID.
+// Standalone callers serialize with database's transaction gate so the insert
+// cannot enter and be rolled back by a concurrent same-handle transaction.
 func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, error) {
+	return database.enqueueWithLock(ctx, item, true)
+}
+
+// enqueueInTx stores a work item inside an owning transaction that already
+// holds database's transaction gate (e.g. updateEditor, repositoryCopy,
+// applyMovedUpdate, or InstallFileExternal).
+func (database *Database) enqueueInTx(ctx context.Context, item *skel.Node) (int64, error) {
+	return database.enqueueWithLock(ctx, item, false)
+}
+
+func (database *Database) enqueueWithLock(ctx context.Context, item *skel.Node, lockTx bool) (int64, error) {
 	if database == nil || database.sql == nil {
 		return 0, svn.ErrIncorrectParams
 	}
@@ -142,6 +166,14 @@ func (database *Database) Enqueue(ctx context.Context, item *skel.Node) (int64, 
 	if err != nil {
 		return 0, err
 	}
+	if lockTx {
+		if err = database.acquireTxGate(ctx); err != nil {
+			return 0, err
+		}
+		defer database.releaseTxGate()
+	}
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
 	result, err := prepared.ExecContext(ctx, data)
 	if err != nil {
 		return 0, fmt.Errorf("enqueue work item: %w", err)
@@ -193,10 +225,11 @@ func (database *Database) nextWorkQueueBatch(ctx context.Context) ([]workQueueEn
 	return batch, nil
 }
 
-// runWorkQueue replays WORK_QUEUE items in batches inside SQLite transactions so
-// large checkouts/commits avoid two autocommitted journal fsyncs per file.
-// Completed items in a batch are committed even if a later item fails so the
-// failing item stays at the head of WORK_QUEUE for crash-safe replay.
+// runWorkQueue replays WORK_QUEUE items in batches inside write-locked SQLite
+// savepoints so large checkouts/commits avoid two autocommitted journal fsyncs
+// per file and concurrent handles/processes cannot prefetch or execute the same
+// items twice. Completed items in a batch are committed even if a later item
+// fails so the failing item stays at the head of WORK_QUEUE for crash-safe replay.
 func (database *Database) runWorkQueue(ctx context.Context) error {
 	if database == nil || database.sql == nil {
 		return svn.ErrIncorrectParams
@@ -213,33 +246,145 @@ func (database *Database) runWorkQueue(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		batch, err := database.nextWorkQueueBatch(ctx)
-		if err != nil || len(batch) == 0 {
-			return err
-		}
-		if err := database.runWorkQueueBatch(ctx, deleteStmt, batch); err != nil {
+		more, err := database.runNextWorkQueueBatch(ctx, deleteStmt)
+		if err != nil || !more {
 			return err
 		}
 	}
 }
 
-func (database *Database) runWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt, batch []workQueueEntry) error {
+func (database *Database) beginWorkQueueBatch(ctx context.Context) error {
 	// SAVEPOINT starts a transaction when called standalone and nests safely
 	// when a caller already holds an outer transaction on the single connection.
 	if _, err := database.sql.ExecContext(ctx, workQueueBatchSavepoint); err != nil {
 		return fmt.Errorf("begin work queue batch: %w", err)
 	}
-	completed, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
-	return database.finishWorkQueueBatch(ctx, completed, runErr)
-}
-
-func (database *Database) finishWorkQueueBatch(ctx context.Context, completed int, runErr error) error {
-	noCancel := withoutCancel(ctx)
-	if completed == 0 && runErr != nil {
+	if _, err := database.sql.ExecContext(ctx, workQueueBatchWriteLock); err != nil {
+		noCancel := withoutCancel(ctx)
 		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRollback)
 		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRelease)
-		return runErr
+		return fmt.Errorf("lock work queue batch: %w", err)
 	}
+	return nil
+}
+
+func (database *Database) runNextWorkQueueBatch(ctx context.Context, deleteStmt *sql.Stmt) (bool, error) {
+	if err := database.acquireTxGate(ctx); err != nil {
+		return false, err
+	}
+	defer database.releaseTxGate()
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
+	if err := database.beginWorkQueueBatch(ctx); err != nil {
+		return false, err
+	}
+	batch, err := database.nextWorkQueueBatch(ctx)
+	if err != nil || len(batch) == 0 {
+		return false, database.finishWorkQueueBatch(ctx, err)
+	}
+	_, runErr := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
+	return true, database.finishWorkQueueBatch(ctx, runErr)
+}
+
+// runWorkEntries replays only the caller-owned WORK_QUEUE row IDs inside a
+// write-locked savepoint, avoiding draining or racing with WORK_QUEUE items
+// belonging to disjoint subtree locks in the same working copy.
+func (database *Database) runWorkEntries(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if !database.writable {
+		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
+	}
+	deleteStmt, err := database.prepare(ctx, stmtWorkQueueDelete)
+	if err != nil {
+		return err
+	}
+	if err = database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
+	_, err = database.runWorkEntriesLocked(ctx, deleteStmt, ids)
+	return err
+}
+
+// runWorkEntriesInTx replays only the caller-owned WORK_QUEUE row IDs inside
+// an owning BEGIN IMMEDIATE transaction that already holds database's txGate
+// (e.g. updateEditor.commitUpdate), avoiding draining sibling subtree items.
+func (database *Database) runWorkEntriesInTx(ctx context.Context, ids []int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if !database.writable {
+		return svn.NewError(svn.ErrWCNotLocked, "database is read-only")
+	}
+	deleteStmt, err := database.prepare(ctx, stmtWorkQueueDelete)
+	if err != nil {
+		return err
+	}
+	database.workQueueMu.Lock()
+	defer database.workQueueMu.Unlock()
+	_, err = database.runWorkEntriesLocked(ctx, deleteStmt, ids)
+	return err
+}
+
+func (database *Database) runWorkEntriesLocked(ctx context.Context, deleteStmt *sql.Stmt, ids []int64) (int, error) {
+	if err := database.beginWorkQueueBatch(ctx); err != nil {
+		return 0, err
+	}
+	completed := 0
+	var runErr error
+	for chunk := range slices.Chunk(ids, workQueueBatchSize) {
+		batch, err := database.loadWorkQueueEntries(ctx, chunk)
+		if err != nil {
+			runErr = err
+			break
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		n, err := database.executeWorkQueueBatch(ctx, deleteStmt, batch)
+		completed += n
+		if err != nil {
+			runErr = err
+			break
+		}
+	}
+	return completed, database.finishWorkQueueBatch(ctx, runErr)
+}
+
+func (database *Database) loadWorkQueueEntries(ctx context.Context, ids []int64) ([]workQueueEntry, error) {
+	batch := make([]workQueueEntry, 0, len(ids))
+	for _, id := range ids {
+		var data []byte
+		err := database.sql.QueryRowContext(ctx, `SELECT work FROM WORK_QUEUE WHERE id = ?`, id).Scan(&data)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read work item %d: %w", id, err)
+		}
+		batch = append(batch, workQueueEntry{id: id, data: data})
+	}
+	return batch, nil
+}
+
+func (database *Database) finishWorkQueueBatch(ctx context.Context, runErr error) error {
+	noCancel := withoutCancel(ctx)
+	// Release rather than roll back when completed == 0: no work item has
+	// committed SQLite writes before failing, so releasing avoids rolling back
+	// any unrelated write on the same connection while keeping the failing item
+	// at the head of WORK_QUEUE.
 	if _, releaseErr := database.sql.ExecContext(noCancel, workQueueBatchRelease); releaseErr != nil {
 		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRollback)
 		_, _ = database.sql.ExecContext(noCancel, workQueueBatchRelease)
@@ -451,16 +596,19 @@ func (database *Database) finishPreparedCommits(ctx context.Context, deleteStmt 
 			return completed, ctxErr
 		}
 		item := &items[i]
-		if item.err == nil && item.needsInstall {
-			item.err = database.installFile(ctx, item.pending.relpath, "", false, true)
-		} else if item.err == nil && item.recordStat {
-			item.err = database.saveFileInfo(ctx, item.pending.relpath, item.stat)
-		}
 		if item.err != nil {
 			return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, item.err)
 		}
-		if _, err := deleteStmt.ExecContext(ctx, item.pending.entryID); err != nil {
-			return completed, fmt.Errorf("delete completed work item %d: %w", item.pending.entryID, err)
+		if err := database.runWorkEntrySavepoint(ctx, deleteStmt, item.pending.entryID, func() error {
+			if item.needsInstall {
+				return database.installFile(ctx, item.pending.relpath, "", false, true)
+			}
+			if item.recordStat {
+				return database.saveFileInfo(ctx, item.pending.relpath, item.stat)
+			}
+			return nil
+		}); err != nil {
+			return completed, err
 		}
 		completed++
 	}
@@ -468,16 +616,39 @@ func (database *Database) finishPreparedCommits(ctx context.Context, deleteStmt 
 }
 
 func (database *Database) runSingleWorkEntry(ctx context.Context, deleteStmt *sql.Stmt, entryID int64, item *skel.Node, parseErr error) error {
-	err := parseErr
-	if err == nil {
-		err = database.runWorkItem(ctx, item)
+	if parseErr != nil {
+		return fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), entryID, parseErr)
 	}
-	if err != nil {
+	return database.runWorkEntrySavepoint(ctx, deleteStmt, entryID, func() error {
+		return database.runWorkItem(ctx, item)
+	})
+}
+
+// runWorkEntrySavepoint wraps one work item's SQLite writes and WORK_QUEUE
+// deletion in a nested savepoint so a failing operation or WORK_QUEUE delete
+// rolls back that entry's partial metadata changes without undoing previously
+// completed rows in workqueue_batch.
+func (database *Database) runWorkEntrySavepoint(ctx context.Context, deleteStmt *sql.Stmt, entryID int64, fn func() error) error {
+	if _, err := database.sql.ExecContext(ctx, workQueueEntrySavepoint); err != nil {
+		return fmt.Errorf("begin work item %d: %w", entryID, err)
+	}
+	rollbackEntry := func() {
+		noCancel := withoutCancel(ctx)
+		_, _ = database.sql.ExecContext(noCancel, workQueueEntryRollback)
+		_, _ = database.sql.ExecContext(noCancel, workQueueEntryRelease)
+	}
+	if err := fn(); err != nil {
+		rollbackEntry()
 		// Keep the work queue code primary even when the cause is an *svn.Error.
 		return fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), entryID, err)
 	}
 	if _, err := deleteStmt.ExecContext(ctx, entryID); err != nil {
+		rollbackEntry()
 		return fmt.Errorf("delete completed work item %d: %w", entryID, err)
+	}
+	if _, err := database.sql.ExecContext(withoutCancel(ctx), workQueueEntryRelease); err != nil {
+		rollbackEntry()
+		return fmt.Errorf("commit work item %d: %w", entryID, err)
 	}
 	return nil
 }
@@ -573,13 +744,13 @@ func (database *Database) commitPreparedInstalls(ctx context.Context, deleteStmt
 		if item.err != nil {
 			return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, item.err)
 		}
-		if item.pending.record {
-			if err := database.saveFileInfo(ctx, item.pending.relpath, item.stat); err != nil {
-				return completed, fmt.Errorf("%w: work item %d: %w", svn.NewError(svn.ErrWCBadAdmLog, ""), item.pending.entryID, err)
+		if err := database.runWorkEntrySavepoint(ctx, deleteStmt, item.pending.entryID, func() error {
+			if item.pending.record {
+				return database.saveFileInfo(ctx, item.pending.relpath, item.stat)
 			}
-		}
-		if _, err := deleteStmt.ExecContext(ctx, item.pending.entryID); err != nil {
-			return completed, fmt.Errorf("delete completed work item %d: %w", item.pending.entryID, err)
+			return nil
+		}); err != nil {
+			return completed, err
 		}
 		completed++
 	}
@@ -826,13 +997,9 @@ func (database *Database) runWorkOperation(ctx context.Context, operation string
 	case workFileInstall:
 		return database.runFileInstall(ctx, arguments)
 	case workFileRemove:
-		target, err := database.workPath(arguments, 1, 0)
-		if err != nil {
-			return err
-		}
-		return removeFile(target)
+		return database.runFileRemove(ctx, arguments)
 	case workDirRemove:
-		return database.runDirectoryRemove(arguments)
+		return database.runDirectoryRemove(ctx, arguments)
 	case workFileMove:
 		return database.runFileMove(arguments)
 	case workDirInstall:
@@ -921,7 +1088,255 @@ func (database *Database) runFileInstall(ctx context.Context, arguments []*skel.
 	return database.installFile(ctx, relpath, source, useCommitTimes, record)
 }
 
-func (database *Database) runDirectoryRemove(arguments []*skel.Node) error {
+func (database *Database) runFileRemove(ctx context.Context, arguments []*skel.Node) error {
+	relpath, ok := singleWorkAtom(arguments)
+	if !ok {
+		return fmt.Errorf("%w: expected 1 path argument", errInvalidWorkItem)
+	}
+	target, absent, err := database.resolveWorkRemovePath(relpath)
+	if err != nil || absent {
+		return err
+	}
+	canonicalRel, relErr := database.localRelpath(target)
+	if relErr != nil {
+		return relErr
+	}
+	// Never remove a file inside an independent or nested working copy
+	// (including replacement WCs rooted above an old external's defining dir),
+	// while still allowing .svn/tmp temp-file removals in this WC.
+	if canonicalRel != adminDirName && !strings.HasPrefix(canonicalRel, adminDirName+"/") {
+		inNested, nestedErr := database.hasNestedWCBoundary(svnpath.RelpathDirname(canonicalRel))
+		if nestedErr != nil || inNested {
+			return nestedErr
+		}
+	}
+	// Revalidate at replay time using the normalized WC-relative path so a
+	// stale queued file-remove cannot delete a normal or incomplete
+	// working-layer node (op_depth>0), while still allowing base-layer
+	// (op_depth=0) remove/install sequences and .svn/tmp temp-file removals.
+	node, nodeErr := database.readNode(ctx, "NODES_CURRENT", canonicalRel)
+	if nodeErr != nil && !errors.Is(nodeErr, svn.ErrWCPathNotFound) {
+		return nodeErr
+	}
+	if nodeErr == nil && node.opDepth > 0 && (node.presence == string(PresenceNormal) || node.presence == string(PresenceIncomplete)) {
+		return nil
+	}
+	// Match Apache svn_io_remove_file2: never let Go's os.Remove fall back to
+	// rmdir and silently delete an empty directory that replaced the file.
+	stat, statErr := os.Lstat(target)
+	if errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, syscall.ENOTDIR) {
+		return nil
+	}
+	if statErr != nil {
+		return fmt.Errorf("inspect file before removal: %w", statErr)
+	}
+	if stat.IsDir() {
+		return nil
+	}
+	return removeFile(target)
+}
+
+func (database *Database) hasNestedWCBoundary(relpath string) (bool, error) {
+	for dir := relpath; dir != ""; dir = svnpath.RelpathDirname(dir) {
+		_, err := os.Lstat(filepath.Join(database.wcRoot, filepath.FromSlash(dir), adminDirName))
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			continue
+		}
+		return false, fmt.Errorf("inspect ancestor working-copy boundary %q: %w", dir, err)
+	}
+	return false, nil
+}
+
+// VerifyNoWork rejects mutating operations such as Add, Mkdir, and Commit when
+// WORK_QUEUE still has pending items from an interrupted operation, matching
+// Apache Subversion's libsvn_wc/wc_db.c:verify_no_work (E155037). Standalone
+// callers serialize with txGate so uncommitted work rows from another
+// goroutine's active transaction on the same handle are not mistaken for
+// interrupted work.
+func (database *Database) VerifyNoWork(ctx context.Context) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	return database.verifyNoWorkLocked(ctx)
+}
+
+func (database *Database) verifyNoWorkLocked(ctx context.Context) error {
+	var pending bool
+	if err := database.sql.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)`).Scan(&pending); err != nil {
+		return sqlError("check pending work queue", err)
+	}
+	if pending {
+		return svn.NewError(svn.ErrWCCleanupRequired, "Previous operation has not finished; run 'cleanup' if it was interrupted")
+	}
+	return nil
+}
+
+// verifyNoWorkForPath rejects a subtree mutation when WORK_QUEUE already has
+// pending work overlapping targetRel (same path, ancestor, descendant, global,
+// or malformed), while leaving strictly disjoint sibling subtrees untouched.
+func (database *Database) verifyNoWorkForPath(ctx context.Context, targetRel string) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	return database.verifyNoWorkForPathLocked(ctx, targetRel)
+}
+
+func (database *Database) verifyNoWorkForPathLocked(ctx context.Context, targetRel string) error {
+	return verifyNoWorkForPathQuery(ctx, database.sql, targetRel)
+}
+
+type workQueueQuerier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func verifyNoWorkForPathQuery(ctx context.Context, q workQueueQuerier, targetRel string) error {
+	targetRel = svnpath.RelpathCanonicalize(targetRel)
+	if targetRel == "" {
+		var pending bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM WORK_QUEUE)`).Scan(&pending); err != nil {
+			return sqlError("check pending work queue", err)
+		}
+		if pending {
+			return svn.NewError(svn.ErrWCCleanupRequired, "Previous operation has not finished; run 'cleanup' if it was interrupted")
+		}
+		return nil
+	}
+	rows, err := q.QueryContext(ctx, `SELECT work FROM WORK_QUEUE ORDER BY id`)
+	if err != nil {
+		return sqlError("check pending work queue", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var data []byte
+		if err = rows.Scan(&data); err != nil {
+			return sqlError("scan pending work queue", err)
+		}
+		if workItemOverlapsPath(data, targetRel) {
+			return svn.NewError(svn.ErrWCCleanupRequired, "Previous operation has not finished; run 'cleanup' if it was interrupted")
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return sqlError("iterate pending work queue", err)
+	}
+	return nil
+}
+
+func workItemOverlapsPath(data []byte, target string) bool {
+	node, err := skel.Parse(data)
+	if err != nil || node == nil {
+		return true
+	}
+	return workItemOverlapsNode(node, target, 0)
+}
+
+func workItemOverlapsNode(node *skel.Node, target string, depth int) bool {
+	if depth > maxWorkItemDepth || node.IsAtom() || len(node.Children) == 0 {
+		return true
+	}
+	if !node.Children[0].IsAtom() {
+		for _, child := range node.Children {
+			if workItemOverlapsNode(child, target, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	op, ok := workAtom(node.Children[0])
+	if !ok {
+		return true
+	}
+	return workOpOverlapsPath(op, node.Children[1:], target)
+}
+
+func workOpOverlapsPath(op string, args []*skel.Node, target string) bool {
+	switch op {
+	case workFileCommit, workFileRemove, workDirRemove, workDirInstall, workSyncFlags, workRecordFileInfo:
+		return len(args) < 1 || workArgOverlapsPath(args[0], target)
+	case workFileMove:
+		return len(args) < 2 || workArgOverlapsPath(args[0], target) || workArgOverlapsPath(args[1], target)
+	case workFileInstall:
+		if len(args) < 1 || workArgOverlapsPath(args[0], target) {
+			return true
+		}
+		if len(args) == 4 {
+			return workOptionalSourceOverlaps(args, 3, target)
+		}
+		return workOptionalSourceOverlaps(args, 5, target)
+	case workPrejInstall:
+		return len(args) < 1 || workArgOverlapsPath(args[0], target) || workOptionalSourceOverlaps(args, 1, target)
+	default:
+		// Global operations (e.g. postupgrade) and unknown opcodes conservatively
+		// overlap every target so cleanup must run first.
+		return true
+	}
+}
+
+func workOptionalSourceOverlaps(args []*skel.Node, idx int, target string) bool {
+	if len(args) <= idx {
+		return false
+	}
+	src, ok := workAtom(args[idx])
+	if !ok {
+		return true
+	}
+	return src != "" && !isAdminTempWorkPath(src) && workRawPathOverlaps(src, target)
+}
+
+func workArgOverlapsPath(node *skel.Node, target string) bool {
+	raw, ok := workAtom(node)
+	if !ok {
+		return true
+	}
+	return workRawPathOverlaps(raw, target)
+}
+
+func hasUnsafeWorkPath(raw string) bool {
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.ContainsRune(raw, '\\') || !filepath.IsLocal(filepath.FromSlash(raw)) {
+		return true
+	}
+	rel := svnpath.RelpathCanonicalize(raw)
+	if rel == "" || !filepath.IsLocal(filepath.FromSlash(rel)) {
+		return true
+	}
+	for part := range strings.SplitSeq(rel, "/") {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func workRawPathOverlaps(raw, target string) bool {
+	if hasUnsafeWorkPath(raw) {
+		return true
+	}
+	rel := svnpath.RelpathCanonicalize(raw)
+	return svnpath.RelpathIsAncestor(target, rel) || svnpath.RelpathIsAncestor(rel, target)
+}
+
+func isAdminTempWorkPath(raw string) bool {
+	if hasUnsafeWorkPath(raw) {
+		return false
+	}
+	rel := svnpath.RelpathCanonicalize(raw)
+	return rel == adminDirName || strings.HasPrefix(rel, adminDirName+"/")
+}
+
+func (database *Database) runDirectoryRemove(ctx context.Context, arguments []*skel.Node) error {
 	if len(arguments) < 1 || len(arguments) > 2 {
 		return errInvalidDirRemove
 	}
@@ -936,11 +1351,48 @@ func (database *Database) runDirectoryRemove(arguments []*skel.Node) error {
 			return err
 		}
 	}
-	name, err := database.resolveWorkPath(relpath)
-	if err != nil {
+	name, absent, err := database.resolveWorkRemovePath(relpath)
+	if err != nil || absent {
 		return err
 	}
+	if !recursive {
+		protected, checkErr := database.shouldPreserveDirectoryOnRemove(ctx, name)
+		if checkErr != nil || protected {
+			return checkErr
+		}
+	}
 	return removeDirectory(name, recursive)
+}
+
+// shouldPreserveDirectoryOnRemove revalidates a non-recursive dir-remove at
+// replay time using the normalized WC-relative path so equivalent spellings
+// like "./readded" cannot bypass protection of:
+//   - any directory owned by a nested/replacement WC (including ancestors),
+//   - any normal or incomplete versioned directory (base or working layer), or
+//   - any normal or incomplete working-layer node regardless of kind (e.g. a
+//     locally re-added file obstructed by an empty directory).
+//
+// Incoming base-layer directory-to-file replacements (op_depth=0, kind='file')
+// remain allowed so a subsequent file-install can place the incoming file.
+func (database *Database) shouldPreserveDirectoryOnRemove(ctx context.Context, name string) (bool, error) {
+	canonicalRel, err := database.localRelpath(name)
+	if err != nil {
+		return false, err
+	}
+	if inNested, nestedErr := database.hasNestedWCBoundary(canonicalRel); nestedErr != nil || inNested {
+		return inNested, nestedErr
+	}
+	node, err := database.readNode(ctx, "NODES_CURRENT", canonicalRel)
+	if errors.Is(err, svn.ErrWCPathNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if node.presence != string(PresenceNormal) && node.presence != string(PresenceIncomplete) {
+		return false, nil
+	}
+	return node.kind == svn.NodeDir.String() || node.opDepth > 0, nil
 }
 
 func (database *Database) runRecordFileInfo(ctx context.Context, arguments []*skel.Node) error {
@@ -1025,6 +1477,43 @@ func workBool(node *skel.Node) (bool, error) {
 	return value != 0, nil
 }
 
+// resolveWorkRemovePath resolves relpath for file-remove and dir-remove work
+// items. Like resolveWorkPath it rejects escapes and symlink traversal, but
+// treats a missing or regular-file-blocked ancestor as an already-absent target
+// (matching libsvn_wc/workqueue.c) so replay does not get stuck on ENOTDIR.
+func (database *Database) resolveWorkRemovePath(relpath string) (string, bool, error) {
+	clean := filepath.Clean(filepath.FromSlash(relpath))
+	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", false, fmt.Errorf("work path %q escapes working copy", relpath)
+	}
+	resolved := filepath.Join(database.wcRoot, clean)
+	current := database.wcRoot
+	parent, err := filepath.Rel(database.wcRoot, filepath.Dir(resolved))
+	if err != nil {
+		return "", false, fmt.Errorf("resolve parent of work path %q: %w", relpath, err)
+	}
+	if parent == "." {
+		return resolved, false, nil
+	}
+	for component := range strings.SplitSeq(parent, string(filepath.Separator)) {
+		current = filepath.Join(current, component)
+		info, statErr := os.Lstat(current)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", true, nil
+		}
+		if statErr != nil {
+			return "", false, fmt.Errorf("check parent of work path %q: %w", relpath, statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", false, fmt.Errorf("work path %q traverses symlink %s", relpath, current)
+		}
+		if !info.IsDir() {
+			return "", true, nil
+		}
+	}
+	return resolved, false, nil
+}
+
 func removeFile(name string) error {
 	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove working file: %w", err)
@@ -1033,13 +1522,26 @@ func removeFile(name string) error {
 }
 
 func removeDirectory(name string, recursive bool) error {
+	if !recursive {
+		stat, err := os.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("inspect working directory: %w", err)
+		}
+		if !stat.IsDir() {
+			return nil
+		}
+	}
 	remove := os.Remove
 	if recursive {
 		remove = os.RemoveAll
 	}
 	err := remove(name)
-	// Leave nonempty working directories and local obstructions in place.
-	if !recursive && (errors.Is(err, os.ErrExist) || errors.Is(err, syscall.ENOTDIR)) {
+	// Leave nonempty working directories and local obstructions in place
+	// (matching libsvn_wc/workqueue.c: run_dir_remove).
+	if !recursive && (errors.Is(err, os.ErrExist) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.ENOTDIR)) {
 		return nil
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

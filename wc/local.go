@@ -55,6 +55,21 @@ type RevertOptions struct {
 
 // Add schedules a working path and selected descendants for addition.
 func (database *Database) Add(ctx context.Context, targetPath string, options AddOptions) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	if err := database.verifyNoWorkLocked(ctx); err != nil {
+		return err
+	}
+	return database.addInTx(ctx, targetPath, options)
+}
+
+func (database *Database) addInTx(ctx context.Context, targetPath string, options AddOptions) error {
 	relpath, err := database.localRelpath(targetPath)
 	if err != nil {
 		return err
@@ -287,8 +302,19 @@ func (database *Database) Mkdir(ctx context.Context, targetPath string, parents 
 
 // MkdirWithNotify also reports additions, including newly versioned parents.
 func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string, parents bool, fn notify.Func) error {
+	if database == nil || database.sql == nil {
+		return svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer database.releaseTxGate()
+	if err := database.verifyNoWorkLocked(ctx); err != nil {
+		return err
+	}
 	if info, infoErr := database.InfoIncludingConflicts(ctx, targetPath); infoErr == nil && info.Conflict != nil && info.Conflict.Tree {
-		return database.Add(ctx, targetPath, AddOptions{})
+		return database.addInTx(ctx, targetPath, AddOptions{})
 	}
 	var err error
 	message := "Can't create directory '%s'"
@@ -308,7 +334,7 @@ func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string
 		}
 		return fmt.Errorf("create working directory %q: %w", targetPath, err)
 	}
-	return database.Add(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})
+	return database.addInTx(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})
 }
 
 func (database *Database) copyExclusions(ctx context.Context, sourceRelpath string, kind svn.NodeKind, victims []string, markers map[string]bool) error {
@@ -549,6 +575,14 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 	if dst != database {
 		defer func() { _ = dst.Close() }()
 	}
+	if err = dst.VerifyNoWork(ctx); err != nil {
+		return err
+	}
+	if moving && dst != database {
+		if err = database.VerifyNoWork(ctx); err != nil {
+			return err
+		}
+	}
 	destinationRelpath, err := dst.localRelpath(destinationPath)
 	if err != nil {
 		return err
@@ -597,11 +631,11 @@ type copyMetadata struct {
 }
 
 func (op *copyMetadata) write(ctx context.Context, nodes []nodeRow) error {
-	transaction, err := op.dst.sql.BeginTx(ctx, nil)
+	transaction, finishTx, err := op.dst.beginTx(ctx)
 	if err != nil {
 		return sqlTargetError("begin local copy to", op.destinationRelpath, err)
 	}
-	defer func() { _ = transaction.Rollback() }()
+	defer finishTx()
 	// Mixed revisions and switches start their own copy operations.
 	op.origins = make(map[string]nodeRow, len(nodes))
 	for _, node := range nodes {
@@ -757,8 +791,16 @@ func (database *Database) copySource(ctx context.Context, sourcePath, sourceRelp
 }
 
 func (database *Database) prepareLocalCopy(ctx context.Context, destinationRelpath string, parents bool, fn notify.Func) error {
+	if err := database.acquireTxGate(ctx); err != nil {
+		return err
+	}
 	var events []notify.Notify
-	if err := database.prepareCopyDestination(ctx, destinationRelpath, parents, &events); err != nil {
+	err := database.verifyNoWorkLocked(ctx)
+	if err == nil {
+		err = database.prepareCopyDestination(ctx, destinationRelpath, parents, &events)
+	}
+	database.releaseTxGate()
+	if err != nil {
 		return err
 	}
 	if fn != nil {
@@ -1155,6 +1197,10 @@ func (database *Database) deleteVersioned(ctx context.Context, targetPath, relpa
 
 // deleteNodes hides a node and forgets the externals below it, or does neither. With list it returns the nodes that were present.
 func (database *Database) deleteNodes(ctx context.Context, relpath string, list, keepLocal bool) ([]string, error) {
+	if err := database.acquireTxGate(ctx); err != nil {
+		return nil, err
+	}
+	defer database.releaseTxGate()
 	if _, err := database.sql.ExecContext(ctx, `SAVEPOINT delete_nodes`); err != nil {
 		return nil, sqlTargetError("create savepoint to delete", relpath, err)
 	}

@@ -23,6 +23,9 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 	if !db.writable {
 		return svn.ErrWCNotLocked
 	}
+	if err := db.VerifyNoWork(ctx); err != nil {
+		return err
+	}
 	if session == nil || !revision.IsValid() {
 		return svn.ErrIncorrectParams
 	}
@@ -59,7 +62,7 @@ func (db *Database) CopyFromRepository(ctx context.Context, session ra.Session, 
 	if err = op.queue(ctx, db, *entry, parents); err != nil {
 		return err
 	}
-	if err = db.RunWorkQueue(ctx); err != nil {
+	if err = db.runWorkEntries(ctx, op.workIDs); err != nil {
 		return err
 	}
 	if fn != nil {
@@ -77,18 +80,22 @@ type repositoryCopy struct {
 	foreign                 bool
 	destination, dstRelpath string
 	events                  []notify.Notify
+	workIDs                 []int64
 }
 
 func (op *repositoryCopy) queue(ctx context.Context, db *Database, entry svn.Dirent, parents bool) error {
-	if _, err := db.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err := db.beginImmediate(ctx); err != nil {
 		return sqlTargetError("begin repository copy to", op.dstRelpath, err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = db.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			db.rollbackImmediate(ctx)
 		}
 	}()
+	if err := db.verifyNoWorkLocked(ctx); err != nil {
+		return err
+	}
 	if err := db.prepareCopyDestination(ctx, op.dstRelpath, parents, &op.events); err != nil {
 		return err
 	}
@@ -101,7 +108,7 @@ func (op *repositoryCopy) queue(ctx context.Context, db *Database, entry svn.Dir
 	if _, statErr := os.Lstat(op.destination); !errors.Is(statErr, os.ErrNotExist) {
 		return svn.NewError(svn.ErrEntryExists, op.destination)
 	}
-	if _, err := db.sql.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := db.commitImmediate(ctx); err != nil {
 		return sqlTargetError("commit repository copy to", op.dstRelpath, err)
 	}
 	committed = true
@@ -149,9 +156,11 @@ func (op *repositoryCopy) visit(ctx context.Context, db *Database, name string, 
 	if err = db.insertCopyNode(ctx, local, opDepth, reposID, reposPath, rev, item, properties, depth, checksum); err != nil {
 		return err
 	}
-	if _, err = db.Enqueue(ctx, work); err != nil {
+	workID, err := db.enqueueInTx(ctx, work)
+	if err != nil {
 		return err
 	}
+	op.workIDs = append(op.workIDs, workID)
 	op.events = append(op.events, notify.Notify{Action: notify.ActionCommitAdded, Path: filepath.Join(op.destination, filepath.FromSlash(name)), Kind: item.Kind})
 	for _, child := range children {
 		if !validCopyName(child.Path) {
@@ -190,6 +199,9 @@ func (db *Database) insertCopyNode(ctx context.Context, local string, opDepth in
 func (db *Database) AddMergeCopy(ctx context.Context, destination string, source ConflictVersion, entry svn.Dirent, properties svn.Props, contents []byte) error {
 	if !db.writable {
 		return svn.ErrWCNotLocked
+	}
+	if err := db.VerifyNoWork(ctx); err != nil {
+		return err
 	}
 	if source.Kind != svn.NodeFile && source.Kind != svn.NodeDir || source.Kind != entry.Kind ||
 		source.UUID != db.repository.UUID || source.Root != db.repository.Root ||
@@ -239,6 +251,13 @@ func (db *Database) mergeCopyDepth(ctx context.Context, destination, local strin
 }
 
 func (db *Database) recordMergeCopy(ctx context.Context, destination, local string, opDepth int, source ConflictVersion, entry svn.Dirent, properties svn.Props, depth, checksum any) error {
+	if err := db.acquireTxGate(ctx); err != nil {
+		return err
+	}
+	defer db.releaseTxGate()
+	if err := db.verifyNoWorkLocked(ctx); err != nil {
+		return err
+	}
 	if _, err := db.sql.ExecContext(ctx, "SAVEPOINT merge_copy"); err != nil {
 		return sqlTargetError("begin merge copy to", local, err)
 	}
@@ -348,7 +367,7 @@ func (db *Database) prepareCopyParent(ctx context.Context, file string, stat os.
 			return fmt.Errorf("create copy parent: %w", err)
 		}
 	}
-	if err := db.Add(ctx, file, AddOptions{Depth: svn.DepthEmpty, NoIgnore: true}); err != nil {
+	if err := db.addInTx(ctx, file, AddOptions{Depth: svn.DepthEmpty, NoIgnore: true}); err != nil {
 		return err
 	}
 	*events = append(*events, notify.Notify{Action: notify.ActionCommitAdded, Path: file, Kind: svn.NodeDir})

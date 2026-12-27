@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -57,6 +58,20 @@ func (client *Client) CommitTargets(ctx context.Context, targets []string, optio
 			resultErr = releaseErr
 		}
 	}()
+	return client.commitTargetsLocked(ctx, database, connect, targets, options)
+}
+
+func (client *Client) commitTargetsLocked(ctx context.Context, database *wc.Database, connect func(context.Context) (ra.Session, error), targets []string, options wc.CommitOptions) (_ *ra.CommitInfo, resultErr error) {
+	targetLocks, err := database.LockCommitTargets(ctx, targets)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := targetLocks.Close(context.WithoutCancel(ctx)); closeErr != nil && resultErr == nil {
+			resultErr = closeErr
+		}
+	}()
+	options.TargetLocks = targetLocks
 	var externalCommit *ra.CommitInfo
 	if options.IncludeExternals && options.Depth != svn.DepthEmpty && options.Depth != svn.DepthFiles {
 		externals, collectErr := client.commitExternals(ctx, database, connect, targets, options)
@@ -91,17 +106,26 @@ func commitAnchor(ctx context.Context, database *wc.Database, targets []string) 
 
 // externalCommits finds the external working copies below the targets of a commit.
 type externalCommits struct {
-	client  *Client
-	root    *wc.Database
-	connect func(context.Context) (ra.Session, error)
-	targets []string // absolute
-	options wc.CommitOptions
-	nested  []string       // externals to commit together with the targets
-	last    *ra.CommitInfo // of the externals that needed their own commit
+	client   *Client
+	root     *wc.Database
+	connect  func(context.Context) (ra.Session, error)
+	targets  []string // absolute
+	options  wc.CommitOptions
+	separate []string // externals committed separately via their own WC
+	nested   []string // externals to commit together with the targets
+	seen     map[string]bool
+	last     *ra.CommitInfo // of the externals that needed their own commit
 }
 
 func (client *Client) commitExternals(ctx context.Context, database *wc.Database, connect func(context.Context) (ra.Session, error), targets []string, options wc.CommitOptions) (*externalCommits, error) {
-	e := &externalCommits{client: client, root: database, connect: connect, targets: make([]string, len(targets)), options: options}
+	e := &externalCommits{
+		client:  client,
+		root:    database,
+		connect: connect,
+		targets: make([]string, len(targets)),
+		options: options,
+		seen:    map[string]bool{database.RootPath(): true},
+	}
 	for i, target := range targets {
 		absolute, err := filepath.Abs(target)
 		if err != nil {
@@ -109,7 +133,28 @@ func (client *Client) commitExternals(ctx context.Context, database *wc.Database
 		}
 		e.targets[i] = absolute
 	}
-	return e, e.collect(ctx, database)
+	if err := e.collect(ctx, database); err != nil {
+		return nil, err
+	}
+	// Lock and preflight every discovered external WC before sending the first
+	// separate commit so pending WORK_QUEUE or lock conflicts in any later
+	// external abort before any repository revision is created.
+	for _, path := range e.nested {
+		if _, err := options.TargetLocks.LockRoot(ctx, path, client.Callbacks); err != nil {
+			return nil, err
+		}
+	}
+	for _, path := range e.separate {
+		if _, err := options.TargetLocks.LockRoot(ctx, path, client.Callbacks); err != nil {
+			return nil, err
+		}
+	}
+	for _, path := range e.separate {
+		if err := e.commitSeparate(ctx, path); err != nil {
+			return nil, err
+		}
+	}
+	return e, nil
 }
 
 func (e *externalCommits) collect(ctx context.Context, db *wc.Database) error {
@@ -131,7 +176,7 @@ func (e *externalCommits) collect(ctx context.Context, db *wc.Database) error {
 		if !e.selected(externalPath) {
 			continue
 		}
-		if err = e.commit(ctx, externalPath); err != nil {
+		if err = e.discover(ctx, externalPath); err != nil {
 			return err
 		}
 	}
@@ -146,8 +191,11 @@ func (e *externalCommits) selected(path string) bool {
 	})
 }
 
-func (e *externalCommits) commit(ctx context.Context, path string) error {
-	if _, err := os.Stat(filepath.Join(path, ".svn", "wc.db")); errors.Is(err, os.ErrNotExist) {
+func (e *externalCommits) discover(ctx context.Context, path string) error {
+	if e.seen[path] {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(path, ".svn", "wc.db")); errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("check external working copy: %w", err)
@@ -159,19 +207,45 @@ func (e *externalCommits) commit(ctx context.Context, path string) error {
 	if info.RepositoryUUID != e.root.RepositoryUUID() || info.WorkingCopyRoot != path {
 		return nil
 	}
-	options := e.options
+	e.seen[path] = true
 	session, err := e.connect(ctx)
 	if err != nil {
 		return err
 	}
-	if options.Depth != svn.DepthImmediates && svnpath.URIIsAncestor(session.URL(), info.URL) {
+	if e.options.Depth != svn.DepthImmediates && svnpath.URIIsAncestor(session.URL(), info.URL) {
 		return e.nest(ctx, path)
 	}
+	e.separate = append(e.separate, path)
+	return nil
+}
+
+func (e *externalCommits) commitSeparate(ctx context.Context, path string) error {
+	db := e.options.TargetLocks.Database(path)
+	options := e.options
 	options.IncludeExternals = false
+	options.TargetLocks = nil
 	if options.Depth == svn.DepthImmediates {
 		options.Depth = svn.DepthEmpty
 	}
-	committed, err := e.client.Commit(ctx, path, options)
+	options.Notify = e.client.combineNotify(options.Notify)
+	var session ra.Session
+	defer func() {
+		if session != nil {
+			_ = session.Close()
+		}
+	}()
+	connect := func(ctx context.Context) (ra.Session, error) {
+		if session != nil {
+			return session, nil
+		}
+		opened, openErr := e.client.openRootSession(ctx, db, path)
+		if openErr != nil {
+			return nil, openErr
+		}
+		session = opened
+		return session, nil
+	}
+	committed, err := db.CommitTargetsWith(ctx, connect, []string{path}, options)
 	if errors.Is(err, svn.ErrClientNoVersionedParent) {
 		return nil
 	}

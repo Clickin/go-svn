@@ -167,13 +167,13 @@ func (db *Database) resolveMovedUpdate(ctx context.Context, victim *Info, breakM
 
 // wc_db_update_move.c: roll back the whole replay if a local change cannot be merged.
 func (db *Database) applyMovedUpdate(ctx context.Context, victim *Info, breakMove bool) ([]notify.Notify, error) {
-	if _, err := db.sql.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	if err := db.beginImmediate(ctx); err != nil {
 		return nil, sqlError("begin move resolution", err)
 	}
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = db.sql.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			db.rollbackImmediate(ctx)
 		}
 	}()
 	src := victim.RelativePath
@@ -196,7 +196,7 @@ func (db *Database) applyMovedUpdate(ctx context.Context, victim *Info, breakMov
 	if err := db.clearConflict(ctx, src); err != nil {
 		return nil, err
 	}
-	if _, err := db.sql.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := db.commitImmediate(ctx); err != nil {
 		return nil, sqlError("commit move resolution", err)
 	}
 	committed = true
@@ -370,11 +370,11 @@ func (r *moveReplay) installNode(ctx context.Context, source, target string, lay
 	if text {
 		work = FileInstallWork(target, false, merged == "", merged)
 	}
-	if _, err = r.db.Enqueue(ctx, work); err != nil {
+	if _, err = r.db.enqueueInTx(ctx, work); err != nil {
 		return err
 	}
 	if merged != "" {
-		_, err = r.db.Enqueue(ctx, FileRemoveWork(merged))
+		_, err = r.db.enqueueInTx(ctx, FileRemoveWork(merged))
 	}
 	return err
 }
@@ -470,7 +470,7 @@ func (r *moveReplay) deleteNode(ctx context.Context, target string) error {
 	if _, err = db.sql.ExecContext(ctx, "DELETE FROM NODES WHERE wc_id=? AND local_relpath=? AND op_depth=?", db.wcID, target, r.depth); err != nil {
 		return sqlTargetError("delete move destination", target, err)
 	}
-	_, err = db.Enqueue(ctx, FileRemoveWork(target))
+	_, err = db.enqueueInTx(ctx, FileRemoveWork(target))
 	return err
 }
 
@@ -510,7 +510,7 @@ func (editor *updateEditor) replayMovedAdds(ctx context.Context, name string) er
 	if len(plan.adds) == 0 {
 		return nil
 	}
-	return plan.apply(ctx, db, src, editor.options.Notify)
+	return plan.apply(ctx, editor, src)
 }
 
 type movedAdd struct {
@@ -557,7 +557,9 @@ func (plan *movedAddPlan) followMoves(ctx context.Context, db *Database, target 
 	}
 }
 
-func (plan *movedAddPlan) apply(ctx context.Context, db *Database, src string, fn notify.Func) error {
+func (plan *movedAddPlan) apply(ctx context.Context, editor *updateEditor, src string) error {
+	db := editor.database
+	fn := editor.options.Notify
 	for _, a := range plan.adds {
 		if err := db.copyMovedBase(ctx, a.source, a.target, a.depth, false); err != nil {
 			return err
@@ -572,7 +574,7 @@ func (plan *movedAddPlan) apply(ctx context.Context, db *Database, src string, f
 		if a.kind == svn.NodeFile {
 			work = FileInstallWork(a.target, false, true, "")
 		}
-		if _, err := db.Enqueue(ctx, work); err != nil {
+		if err := editor.enqueueWork(ctx, work); err != nil {
 			return err
 		}
 	}

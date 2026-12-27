@@ -134,15 +134,35 @@ func (database *Database) collectExternals(ctx context.Context, target, base, an
 	if !hasExternals {
 		return nil
 	}
-	// A locked external can outlive the directory that defined it.
+	// A locked or interrupted external can outlive a defining directory that was
+	// deleted, excluded, or replaced by a file; keep this predicate symmetric
+	// with the NODES_CURRENT dir/(normal|incomplete) query below (matching
+	// Apache Subversion's STMT_SELECT_EXTERNAL_PROPERTIES in wc-queries.sql so
+	// an incomplete defining directory after an interrupted update retains its
+	// external registrations).
+	//
+	// Apache svn 1.15.0 parity note (libsvn_wc/wc_db.c:delete_node and
+	// libsvn_client/externals.c):
+	//  1. On `svn delete --keep-local`, delete_node immediately unregisters
+	//     file externals (leaving the working files unversioned on disk) while
+	//     retaining directory-external registrations. A subsequent `svn up`
+	//     reconciles remaining EXTERNALS against active normal/incomplete
+	//     directories — clearing registrations for locally deleted defining
+	//     dirs (`presence='base-deleted'`), removing clean directory externals
+	//     (and pruning now-empty parents), and preserving locally modified
+	//     directory externals as unversioned ("Left local modifications").
+	//  2. WC-NG format 31/32 has no separate pending-removal table; like Apache
+	//     svn, previous registrations are snapshotted in memory under the WC
+	//     lock across update and reconciliation (and restored on in-process
+	//     abort/cancellation).
 	if _, err := database.sql.ExecContext(ctx, `DELETE FROM EXTERNALS WHERE wc_id=? AND (def_local_relpath=? OR def_local_relpath LIKE ? ESCAPE '#')
- AND NOT EXISTS (SELECT 1 FROM NODES n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.presence!='not-present')`,
+ AND NOT EXISTS (SELECT 1 FROM NODES_CURRENT n WHERE n.wc_id=EXTERNALS.wc_id AND n.local_relpath=EXTERNALS.def_local_relpath AND n.kind='dir' AND n.presence IN ('normal','incomplete'))`,
 		database.wcID, target, descendantPattern(target)); err != nil {
 		return sqlTargetError("clear externals of missing directories under", target, err)
 	}
-	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),COALESCE(a.properties,n.properties)
+	rows, err := database.sql.QueryContext(ctx, `SELECT n.local_relpath,COALESCE(n.repos_path,''),n.presence,COALESCE(a.properties,n.properties)
  FROM NODES_CURRENT n LEFT JOIN ACTUAL_NODE a ON n.wc_id=a.wc_id AND n.local_relpath=a.local_relpath
- WHERE n.wc_id=? AND n.kind='dir' AND n.presence='normal'
+ WHERE n.wc_id=? AND n.kind='dir' AND n.presence IN ('normal','incomplete')
  AND (n.local_relpath=? OR n.local_relpath LIKE ? ESCAPE '#')
  AND (instr(COALESCE(a.properties,n.properties),'svn:externals')>0 OR n.local_relpath IN
  (SELECT def_local_relpath FROM EXTERNALS WHERE wc_id=?))`, database.wcID, target, descendantPattern(target), database.wcID)
@@ -157,9 +177,18 @@ func (database *Database) collectExternals(ctx context.Context, target, base, an
 	var dirs []definition
 	for rows.Next() {
 		var d definition
+		var presence string
 		var data []byte
-		if err := rows.Scan(&d.local, &d.repos, &data); err != nil {
+		if err := rows.Scan(&d.local, &d.repos, &presence, &data); err != nil {
 			return sqlTargetError("scan external definition under", target, err)
+		}
+		// An incomplete defining directory whose property list has not been
+		// stored yet (NULL or zero-length; an explicitly empty property list
+		// is stored as the 2-byte skel "()") may have been selected solely via
+		// existing EXTERNALS rows. Retain those registrations until properties
+		// arrive rather than dropping them as an empty definition.
+		if presence == string(PresenceIncomplete) && len(data) == 0 {
+			continue
 		}
 		properties, err := parseProperties(data)
 		if err != nil {
@@ -197,9 +226,14 @@ func (database *Database) recordUpdateExternals(ctx context.Context, definitionP
 		if parent == "." {
 			parent = ""
 		}
+		// Preserve kind='file' when a tracked file_external=1 node already exists
+		// so an unchanged file external is not clobbered to 'dir' if the update
+		// is cancelled before processExternals runs.
 		_, err := database.sql.ExecContext(ctx, `INSERT INTO EXTERNALS
 			(wc_id, local_relpath, parent_relpath, repos_id, presence, kind, def_local_relpath, def_repos_relpath,
-			def_operational_revision, def_revision) VALUES (?, ?, ?, ?, 'normal', 'dir', ?, ?, NULLIF(?, ''), NULLIF(?, ''))
+			def_operational_revision, def_revision) VALUES (?1, ?2, ?3, ?4, 'normal',
+			CASE WHEN EXISTS (SELECT 1 FROM NODES WHERE wc_id=?1 AND local_relpath=?2 AND file_external=1) THEN 'file' ELSE 'dir' END,
+			?5, ?6, NULLIF(?7, ''), NULLIF(?8, ''))
 			ON CONFLICT(wc_id, local_relpath) DO UPDATE SET parent_relpath=excluded.parent_relpath, repos_id=excluded.repos_id,
 			presence=excluded.presence, kind=excluded.kind, def_local_relpath=excluded.def_local_relpath,
 			def_repos_relpath=excluded.def_repos_relpath, def_operational_revision=excluded.def_operational_revision,
