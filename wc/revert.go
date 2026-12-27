@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
@@ -59,6 +60,12 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if err != nil {
 		return err
 	}
+	if err = database.rejectSymlinkParents(selected); err != nil {
+		return err
+	}
+	if err = database.fetchTextBases(ctx, relpath, selected, options); err != nil {
+		return err
+	}
 	raised, err := database.resolveRevertConflicts(ctx, conflicts, options.Depth)
 	if err != nil {
 		return err
@@ -70,13 +77,27 @@ func (database *Database) Revert(ctx context.Context, targetPath string, options
 	if err = database.removeRevertedAdditions(ctx, addedPaths, copiedDirs); err != nil {
 		return err
 	}
-	if err = database.restoreRevertedNodes(ctx, selected); err != nil {
+	if err = database.restoreRevertedNodes(ctx, selected, options); err != nil {
 		return err
 	}
 	if err = database.RunWorkQueue(ctx); err != nil {
 		return err
 	}
 	database.emitRevertNotifications(changed, raised, options)
+	return nil
+}
+
+// rejectSymlinkParents fails before any change. svn follows a symlink in the place of a directory,
+// and so changes files elsewhere.
+func (database *Database) rejectSymlinkParents(paths []string) error {
+	for _, current := range paths {
+		if current == "" { // The working copy itself may be reached through a symlink.
+			continue
+		}
+		if _, err := database.resolveWorkPath(current); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -119,7 +140,15 @@ func (database *Database) evaluateRevertPath(ctx context.Context, relpath, curre
 	if err != nil {
 		return false, false, false, false, err
 	}
-	if isNestedWorkingCopy(current, p, info) {
+	// Nested working copies must be checked before matchesRevertFilter:
+	// directories are excluded from changelists, so filtering first would
+	// allow a --cl revert to descend into an obstructing checkout. Checking
+	// every directory first also matches svn 1.15.0 on unreadable directories.
+	nested, err := isNestedWorkingCopy(current, p, info)
+	if err != nil {
+		return false, false, false, false, err
+	}
+	if nested {
 		if options.Skip != nil {
 			options.Skip(p)
 		}
@@ -174,12 +203,37 @@ func hasPrefixDir(roots []string, current string) bool {
 	})
 }
 
-func isNestedWorkingCopy(current, p string, info *Info) bool {
-	if current == "" || (info.Kind != svn.NodeDir && info.Presence != PresenceNotPresent) {
-		return false
+func isNestedWorkingCopy(current, p string, info *Info) (bool, error) {
+	if current == "" {
+		return false, nil
 	}
-	stat, err := os.Lstat(filepath.Join(p, adminDirName, wcDBFileName))
-	return err == nil && stat.Mode().IsRegular()
+	stat, err := os.Lstat(p)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", p, err)
+	}
+	if !stat.IsDir() {
+		return false, nil
+	}
+	nested, err := containsWorkingCopy(p)
+	// svn reverts the metadata of a deleted or replaced file even if a working copy is in its place.
+	return nested && (info.Kind == svn.NodeDir || info.Presence == PresenceNotPresent || info.Schedule == ScheduleNormal), err
+}
+
+// containsWorkingCopy reports whether a directory is the root of a working copy of any format.
+func containsWorkingCopy(directory string) (bool, error) {
+	for _, name := range []string{wcDBFileName, "entries"} {
+		stat, err := os.Lstat(filepath.Join(directory, adminDirName, name))
+		if err == nil && stat.Mode().IsRegular() {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return false, fmt.Errorf("inspect directory %s: %w", directory, err)
+		}
+	}
+	return false, nil
 }
 
 func matchesRevertFilter(current, relpath string, info *Info, options RevertOptions) bool {
@@ -404,17 +458,21 @@ func (database *Database) removeRevertedAdditions(ctx context.Context, addedPath
 		if err == nil && stat.IsDir() == copiedDirs[added] {
 			err = root.Remove(name)
 		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) && (!copiedDirs[added] || !errors.Is(err, os.ErrExist)) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) && (!copiedDirs[added] || !errors.Is(err, os.ErrExist)) {
 			return fmt.Errorf("remove reverted addition %s: %w", added, err)
 		}
 	}
 	return nil
 }
 
-func (database *Database) restoreRevertedNodes(ctx context.Context, paths []string) error {
+func (database *Database) restoreRevertedNodes(ctx context.Context, paths []string, options RevertOptions) error {
+	var obstructions []string
 	for _, current := range paths {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if hasPrefixDir(obstructions, current) {
+			continue
 		}
 		var kind string
 		err := database.sql.QueryRowContext(ctx, `SELECT kind FROM NODES_CURRENT WHERE wc_id=? AND local_relpath=? AND presence='normal'`, database.wcID, current).Scan(&kind)
@@ -424,6 +482,14 @@ func (database *Database) restoreRevertedNodes(ctx context.Context, paths []stri
 		if err != nil {
 			return sqlTargetError("query restored node kind for", current, err)
 		}
+		blocked, err := database.clearRevertObstruction(ctx, current, kind == svn.NodeDir.String(), options.Skip)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			obstructions = append(obstructions, current)
+			continue
+		}
 		if kind == svn.NodeDir.String() {
 			if err = os.MkdirAll(filepath.Join(database.wcRoot, filepath.FromSlash(current)), workingDirectoryMode); err != nil {
 				return fmt.Errorf("restore directory %s: %w", current, err)
@@ -431,6 +497,109 @@ func (database *Database) restoreRevertedNodes(ctx context.Context, paths []stri
 		} else if _, err = database.Enqueue(ctx, WorkItem(workFileInstall, current, "0", "1")); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// clearRevertObstruction removes an item of the wrong kind from the place of a restored node, with all
+// its content. It reports whether an item stays: a symlink in the place of a directory, or a working copy.
+//
+// Ported from subversion/libsvn_wc/revert.c (1.15.0): revert_wc_data.
+func (database *Database) clearRevertObstruction(ctx context.Context, relpath string, wantDir bool, skip func(string)) (bool, error) {
+	name := database.absolutePath(relpath)
+	stat, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect reverted path %s: %w", relpath, err)
+	}
+	if stat.IsDir() && relpath != "" {
+		if blocked, inspectErr := containsWorkingCopy(name); blocked || inspectErr != nil {
+			if blocked && skip != nil {
+				skip(name)
+			}
+			return blocked, inspectErr
+		}
+	}
+	symlink := stat.Mode()&os.ModeSymlink != 0
+	if symlink && wantDir {
+		return true, nil
+	}
+	// Windows cannot rename a file over a symlink that was made for a directory, whatever it points to now.
+	if stat.IsDir() == wantDir && !symlink {
+		return false, nil
+	}
+	return false, database.removeObstruction(ctx, relpath, wantDir)
+}
+
+// fetchTextBases fetches the text bases that the reverted files will have and that are not stored locally.
+// It runs before any change, because nothing may be lost if it fails.
+func (database *Database) fetchTextBases(ctx context.Context, relpath string, paths []string, options RevertOptions) error {
+	if database.StorePristine() {
+		return nil
+	}
+	for _, current := range paths {
+		var serialized sql.NullString
+		err := database.sql.QueryRowContext(ctx, `SELECT CASE WHEN presence='normal' THEN checksum END FROM NODES
+ WHERE wc_id=? AND local_relpath=? AND op_depth<? ORDER BY op_depth DESC LIMIT 1`, database.wcID, current, revertDepth(relpath, current, options)).Scan(&serialized)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && !serialized.Valid {
+			continue
+		}
+		if err != nil {
+			return sqlTargetError("query restored text base of", current, err)
+		}
+		checksum, err := svn.ParseChecksum(serialized.String)
+		if err != nil {
+			return svn.Wrap(svn.ErrWCCorrupt, err.Error(), err)
+		}
+		if err = database.storeTextBase(ctx, checksum); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// storeTextBase also stores a text base that is read from a working file, which the revert may change or remove.
+func (database *Database) storeTextBase(ctx context.Context, checksum svn.Checksum) error {
+	base, err := database.OpenPristine(ctx, checksum)
+	if err != nil {
+		return err
+	}
+	if _, inMemory := base.(memoryBase); inMemory {
+		_, err = database.installPristineReader(ctx, base)
+	}
+	if closeErr := base.Close(); err == nil && closeErr != nil {
+		err = fmt.Errorf("close text base: %w", closeErr)
+	}
+	return err
+}
+
+// closeTextBase only checks that a text base can be opened, which fetches it if necessary.
+func closeTextBase(base io.ReadCloser, err error) error {
+	if err != nil {
+		return err
+	}
+	if err = base.Close(); err != nil {
+		return fmt.Errorf("close text base: %w", err)
+	}
+	return nil
+}
+
+// removeObstruction stays inside of the working copy, even if a directory above is replaced meanwhile.
+func (database *Database) removeObstruction(ctx context.Context, relpath string, wantDir bool) error {
+	if !wantDir {
+		if err := closeTextBase(database.OpenTextBase(ctx, database.absolutePath(relpath))); err != nil {
+			return err
+		}
+	}
+	root, err := os.OpenRoot(database.wcRoot)
+	if err != nil {
+		return fmt.Errorf("open wc root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+	if err = root.RemoveAll(filepath.FromSlash(relpath)); err != nil {
+		return fmt.Errorf("remove obstruction of %s: %w", relpath, err)
 	}
 	return nil
 }
@@ -500,8 +669,17 @@ func (database *Database) Resolve(ctx context.Context, targetPath string) error 
 // ResolveWithChoice resolves text, property, and tree conflicts at targetPath
 // according to choice.
 func (database *Database) ResolveWithChoice(ctx context.Context, targetPath string, choice ConflictChoice) error {
+	info, err := database.InfoIncludingConflicts(ctx, targetPath)
+	if err != nil {
+		return err
+	}
+	if info.Conflict != nil && (info.Conflict.Text || info.Conflict.Property) { // Their files are next to the item.
+		if err = database.rejectSymlinkParents([]string{info.RelativePath}); err != nil {
+			return err
+		}
+	}
 	if choice == ConflictWorking {
-		if err := database.breakHiddenMoves(ctx, targetPath); err != nil {
+		if err = database.breakHiddenMoves(ctx, targetPath); err != nil {
 			return err
 		}
 	}
@@ -534,7 +712,7 @@ func (database *Database) resolveWithChoice(ctx context.Context, targetPath stri
 	if err = installConflictMarker(selected, info.Path); err != nil {
 		return err
 	}
-	if err = removeConflictMarkers(markers); err != nil {
+	if err = removeConflictMarkers(slices.DeleteFunc(markers, database.behindSymlink)); err != nil {
 		return err
 	}
 	return database.clearConflict(ctx, info.RelativePath)
@@ -577,6 +755,19 @@ func (database *Database) validateConflictMarkers(info *Info, markers []string) 
 		}
 	}
 	return nil
+}
+
+// behindSymlink reports whether a conflict file would be found through a symlink in the place of a directory.
+// svn removes the file of that name in the target of the symlink.
+func (database *Database) behindSymlink(marker string) bool {
+	if marker == "" {
+		return false
+	}
+	relpath, err := filepath.Rel(database.wcRoot, marker)
+	if err == nil {
+		_, err = database.resolveWorkPath(relpath)
+	}
+	return errors.Is(err, errTraversesSymlink)
 }
 
 func dirConflictPrefix(dirPath, propPath string) string {
@@ -675,7 +866,7 @@ func removeConflictMarkers(markers []string) error {
 		if marker == "" {
 			continue
 		}
-		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
 			return fmt.Errorf("remove conflict marker %s: %w", marker, err)
 		}
 	}
@@ -750,6 +941,9 @@ func findLinePrefix(lines [][]byte, start int, prefix []byte) int {
 }
 
 func (database *Database) resolveTreeWithIncoming(ctx context.Context, info *Info) error {
+	if err := database.rejectSymlinkParents([]string{info.RelativePath}); err != nil {
+		return err
+	}
 	baseCount, err := database.clearTreeConflictLayers(ctx, info.RelativePath)
 	if err != nil {
 		return err

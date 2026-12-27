@@ -779,6 +779,7 @@ func writeWorkingFileContents(info *Info, source io.Reader, dst *os.File) error 
 var (
 	errInvalidWorkItem          = errors.New("invalid work item")
 	errInvalidWorkItemOperation = errors.New("invalid work item operation")
+	errTraversesSymlink         = errors.New("traverses symlink")
 	errInvalidFileCommit        = errors.New("invalid file-commit")
 	errInvalidFileInstall       = errors.New("invalid file-install")
 	errInvalidDirRemove         = errors.New("invalid dir-remove")
@@ -998,14 +999,14 @@ func (database *Database) resolveWorkPath(relpath string) (string, error) {
 		for component := range strings.SplitSeq(parent, string(filepath.Separator)) {
 			current = filepath.Join(current, component)
 			info, err := os.Lstat(current)
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 				break
 			}
 			if err != nil {
 				return "", fmt.Errorf("check parent of work path %q: %w", relpath, err)
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
-				return "", fmt.Errorf("work path %q traverses symlink %s", relpath, current)
+				return "", fmt.Errorf("work path %q %w %s", relpath, errTraversesSymlink, current)
 			}
 		}
 	}
