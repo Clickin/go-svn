@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,8 +17,11 @@ import (
 	"github.com/otuschhoff/go-svn/ra/inmem"
 	"github.com/otuschhoff/go-svn/ra/ralocal"
 	"github.com/otuschhoff/go-svn/radav"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/repos"
+	"github.com/otuschhoff/go-svn/server/dav"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 func TestDAVCommitRevprops(t *testing.T) {
@@ -359,4 +365,194 @@ func TestEditor(t *testing.T) {
 	if string(props["svn:mergeinfo"]) != "/a:1-2" {
 		t.Fatal(props)
 	}
+}
+
+func seedOversizedPropSourceRepo(ctx context.Context, t *testing.T, srcDir string, largeMergeinfo []byte, overlongRaw, overlongColon string) {
+	t.Helper()
+	srcRepo, err := repos.Create(ctx, srcDir, repos.CreateOptions{})
+	check(t, err)
+	defer testutil.Close(t, srcRepo)
+
+	// Revision 1: directory + file with >128 KiB svn:mergeinfo value and custom revprop.
+	txn1, err := srcRepo.BeginTxnForCommit(ctx, repos.CommitOptions{
+		Properties: svn.Props{
+			"svn:log":     []byte("rev1"),
+			"custom:rev1": []byte("v1"),
+		},
+	})
+	check(t, err)
+	root1, err := txn1.Root(ctx)
+	check(t, err)
+	check(t, root1.MakeDir(ctx, "/trunk"))
+	check(t, root1.MakeFile(ctx, "/trunk/file.txt"))
+	check(t, root1.ApplyText(ctx, "/trunk/file.txt", strings.NewReader("hello\n")))
+	check(t, root1.ChangeNodeProp(ctx, "/trunk/file.txt", "svn:mergeinfo", largeMergeinfo))
+	_, err = srcRepo.CommitTxn(ctx, txn1, repos.CommitOptions{})
+	check(t, err)
+
+	// Revision 2: second file + out-of-band >64 KiB raw, >5,040-colon, and non-XML
+	// revprop names alongside valid revprops.
+	txn2, err := srcRepo.BeginTxnForCommit(ctx, repos.CommitOptions{
+		Properties: svn.Props{
+			"svn:log":      []byte("rev2"),
+			"visible:rev2": []byte("v2"),
+			"odd name":     []byte("non-xml"),
+			overlongRaw:    []byte("raw-omit"),
+			overlongColon:  []byte("colon-omit"),
+		},
+	})
+	check(t, err)
+	root2, err := txn2.Root(ctx)
+	check(t, err)
+	check(t, root2.MakeFile(ctx, "/trunk/file2.txt"))
+	check(t, root2.ApplyText(ctx, "/trunk/file2.txt", strings.NewReader("world\n")))
+	_, err = srcRepo.CommitTxn(ctx, txn2, repos.CommitOptions{})
+	check(t, err)
+}
+
+func TestMirrorSyncWithOversizedRevPropNamesOverDAVAndFile(t *testing.T) {
+	ctx := t.Context()
+	var mergeBuf strings.Builder
+	for i := range 5000 {
+		fmt.Fprintf(&mergeBuf, "/branches/feature-%04d:1-10\n", i)
+	}
+	largeMergeinfo := []byte(mergeBuf.String())
+	colon7k := "a" + strings.Repeat(":a", 3500)                          // 7 KiB multi-colon (~49 KiB expanded; < 8 KiB Windows cmd.exe argv limit)
+	raw70k := strings.Repeat("a", 70000)                                 // 70 KiB raw (synced at commit via create-txn-with-props skel)
+	overCeilingRaw := strings.Repeat("a", davxml.MaxPropertyTagRawBytes) // >256 KiB DoS ceiling
+
+	srcDir := filepath.Join(t.TempDir(), "src")
+	seedOversizedPropSourceRepo(ctx, t, srcDir, largeMergeinfo, raw70k, colon7k)
+
+	t.Run("DAV source to DAV mirror preserves multi-colon and 70 KiB raw revprops losslessly", func(t *testing.T) {
+		dstDir := filepath.Join(t.TempDir(), "dav-dst")
+		dstRepo, err := repos.Create(ctx, dstDir, repos.CreateOptions{})
+		check(t, err)
+		defer testutil.Close(t, dstRepo)
+		testutil.InstallAcceptingHook(t, dstDir, "pre-revprop-change")
+
+		srcSrv := httptest.NewServer(&dav.Handler{RootPath: srcDir, MountPath: "/src", User: func(*http.Request) string { return "syncer" }})
+		defer srcSrv.Close()
+		dstSrv := httptest.NewServer(&dav.Handler{RootPath: dstDir, MountPath: "/dst", User: func(*http.Request) string { return "syncer" }})
+		defer dstSrv.Close()
+
+		davSrc, _, err := ra.Open(ctx, srcSrv.URL+"/src", nil)
+		check(t, err)
+		defer testutil.Close(t, davSrc)
+		davDst, _, err := ra.Open(ctx, dstSrv.URL+"/dst", nil)
+		check(t, err)
+		defer testutil.Close(t, davDst)
+
+		m := Mirror{Source: davSrc, Destination: davDst, SkipUnchanged: true}
+		check(t, m.Init(ctx, false))
+		check(t, m.Sync(ctx))
+		check(t, m.CopyRevProps(ctx, 0, svn.InvalidRevnum))
+
+		info, err := Info(ctx, davDst)
+		check(t, err)
+		if info.LastMerged != 2 {
+			t.Fatalf("DAV mirror LastMerged = %d, want 2", info.LastMerged)
+		}
+		var content bytes.Buffer
+		_, fileProps, err := davDst.GetFile(ctx, "trunk/file.txt", 2, &content, true)
+		check(t, err)
+		if content.String() != "hello\n" || !bytes.Equal(fileProps["svn:mergeinfo"], largeMergeinfo) {
+			t.Fatalf("DAV mirror file/mergeinfo mismatch: body=%q mergeinfoLen=%d", content.String(), len(fileProps["svn:mergeinfo"]))
+		}
+		rev2Props, err := davDst.RevProps(ctx, 2)
+		check(t, err)
+		if string(rev2Props["visible:rev2"]) != "v2" ||
+			string(rev2Props[raw70k]) != "raw-omit" ||
+			string(rev2Props[colon7k]) != "colon-omit" {
+			t.Fatalf("DAV mirror did not preserve 70 KiB raw / multi-colon revprops losslessly")
+		}
+		diskRev2, err := dstRepo.RevisionProps(ctx, 2)
+		check(t, err)
+		if _, exists := diskRev2["odd name"]; exists {
+			t.Fatal("DAV->DAV mirror unexpectedly stored non-XML key 'odd name'")
+		}
+
+		// Verify file:// -> HTTPv2 DAV Sync preserves non-XML skel revprops ("odd name")
+		// via create-txn-with-props, matching Apache svnsync 1.15.0.
+		fileToDAVDir := filepath.Join(t.TempDir(), "file-to-dav-dst")
+		fileToDAVRepo, err := repos.Create(ctx, fileToDAVDir, repos.CreateOptions{})
+		check(t, err)
+		defer testutil.Close(t, fileToDAVRepo)
+		testutil.InstallAcceptingHook(t, fileToDAVDir, "pre-revprop-change")
+		fileToDAVSrv := httptest.NewServer(&dav.Handler{RootPath: fileToDAVDir, MountPath: "/dst", User: func(*http.Request) string { return "syncer" }})
+		defer fileToDAVSrv.Close()
+
+		srcFileURL, err := svnpath.DirentToFileURL(srcDir)
+		check(t, err)
+		fileSrcSess, _, err := ra.Open(ctx, srcFileURL, nil)
+		check(t, err)
+		defer testutil.Close(t, fileSrcSess)
+		davDstSess, _, err := ra.Open(ctx, fileToDAVSrv.URL+"/dst", nil)
+		check(t, err)
+		defer testutil.Close(t, davDstSess)
+
+		fileToDAVMirror := Mirror{Source: fileSrcSess, Destination: davDstSess}
+		check(t, fileToDAVMirror.Init(ctx, false))
+		check(t, fileToDAVMirror.Sync(ctx))
+		fileToDAVDiskRev2, err := fileToDAVRepo.RevisionProps(ctx, 2)
+		check(t, err)
+		if string(fileToDAVDiskRev2["odd name"]) != "non-xml" {
+			t.Fatalf("file://->HTTPv2 DAV Sync did not preserve skel 'odd name' revprop: %v", fileToDAVDiskRev2)
+		}
+	})
+
+	t.Run("DAV CopyRevProps fails explicitly above 256 KiB ceiling instead of deleting mirror revprops", func(t *testing.T) {
+		overSrcDir := filepath.Join(t.TempDir(), "over-src")
+		seedOversizedPropSourceRepo(ctx, t, overSrcDir, largeMergeinfo, overCeilingRaw, colon7k)
+
+		dstDir := filepath.Join(t.TempDir(), "file-dst")
+		dstRepo, err := repos.Create(ctx, dstDir, repos.CreateOptions{})
+		check(t, err)
+		defer testutil.Close(t, dstRepo)
+
+		// Also verify single-slash file:/abs/path opens via ra.Open and returns canonical file:/// URL.
+		singleSlashSrcURL := "file:" + filepath.ToSlash(overSrcDir)
+		if !strings.HasPrefix(filepath.ToSlash(overSrcDir), "/") {
+			singleSlashSrcURL = "file:/" + filepath.ToSlash(overSrcDir)
+		}
+		fileSrc, corrected, err := ra.Open(ctx, singleSlashSrcURL, nil)
+		check(t, err)
+		defer testutil.Close(t, fileSrc)
+		if !strings.HasPrefix(corrected, "file:///") {
+			t.Fatalf("file:/ single-slash corrected URL = %q, want file:///...", corrected)
+		}
+		dstURL, err := svnpath.DirentToFileURL(dstDir)
+		check(t, err)
+		fileDst, err := ralocal.NewSession(dstRepo.WithRevpropHooks(false, false), dstURL, dstURL)
+		check(t, err)
+		defer testutil.Close(t, fileDst)
+
+		// 1) Initial file:// -> file:// sync replicates overCeilingRaw (>256 KiB) verbatim onto dst.
+		fileMirror := Mirror{Source: fileSrc, Destination: fileDst}
+		check(t, fileMirror.Init(ctx, false))
+		check(t, fileMirror.Sync(ctx))
+		rev2Before, err := fileDst.RevProps(ctx, 2)
+		check(t, err)
+		if string(rev2Before[overCeilingRaw]) != "raw-omit" {
+			t.Fatal("expected file:// mirror to hold >256 KiB revprop before DAV CopyRevProps")
+		}
+
+		// 2) Subsequent DAV -> file:// CopyRevProps MUST return an explicit error rather
+		//    than silently omitting overCeilingRaw and deleting it from fileDst!
+		overSrcSrv := httptest.NewServer(&dav.Handler{RootPath: overSrcDir, MountPath: "/src", User: func(*http.Request) string { return "syncer" }})
+		defer overSrcSrv.Close()
+		davOverSrc, _, err := ra.Open(ctx, overSrcSrv.URL+"/src", nil)
+		check(t, err)
+		defer testutil.Close(t, davOverSrc)
+
+		davToFile := Mirror{Source: davOverSrc, Destination: fileDst}
+		if copyErr := davToFile.CopyRevProps(ctx, 2, 2); copyErr == nil {
+			t.Fatal("DAV CopyRevProps on >256 KiB valid-XML revprop unexpectedly succeeded")
+		}
+		rev2After, err := fileDst.RevProps(ctx, 2)
+		check(t, err)
+		if string(rev2After[overCeilingRaw]) != "raw-omit" {
+			t.Fatal("DAV CopyRevProps silently deleted existing >256 KiB revprop on mirror")
+		}
+	})
 }

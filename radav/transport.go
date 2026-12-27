@@ -40,11 +40,12 @@ type transport struct {
 func (transport *transport) pinOrigin(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
-		return fmt.Errorf("parse session origin %q: %w", rawURL, err)
+		// Never wrap *url.Error with %w: url.Error.URL holds the unredacted rawURL.
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", sanitizeTransportURL(rawURL)))
 	}
 	origin := canonicalOrigin(parsed)
 	if origin == "" {
-		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", rawURL))
+		return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("invalid session origin %q", sanitizeTransportURL(rawURL)))
 	}
 	transport.pinnedOrigin.Store(&origin)
 	return nil
@@ -413,8 +414,31 @@ func proxyExcluded(host, patterns string) bool {
 	return false
 }
 
+func hasSafeDiscoveryRedirectTarget(rawLocation string, resolved *url.URL) bool {
+	if rawLocation == "" || strings.ContainsAny(rawLocation, "?#") || resolved.ForceQuery || resolved.RawQuery != "" || resolved.Fragment != "" {
+		return false
+	}
+	if _, ok := normalizeURLPath(resolved.EscapedPath()); !ok {
+		return false
+	}
+	// Inspect the raw Location header too because net/http's ResolveReference
+	// collapses unescaped '..' segments before invoking CheckRedirect.
+	locURL, err := url.Parse(rawLocation)
+	if err != nil || containsEncodedSlash(locURL.EscapedPath()) {
+		return false
+	}
+	decodedLoc, err := url.PathUnescape(locURL.EscapedPath())
+	if err != nil || strings.Contains(decodedLoc, "//") {
+		return false
+	}
+	return isSafeCanonicalRelpath(strings.Trim(decodedLoc, "/"))
+}
+
 func canFollowDiscoveryRedirect(request, previous *http.Request, viaCount int) bool {
 	if previous.Method != http.MethodOptions || request.Response.StatusCode != http.StatusMovedPermanently || viaCount >= maxDiscoveryRedirects || request.URL.User != nil {
+		return false
+	}
+	if !hasSafeDiscoveryRedirectTarget(request.Response.Header.Get("Location"), request.URL) {
 		return false
 	}
 	return !strings.EqualFold(previous.URL.Scheme, "https") || strings.EqualFold(request.URL.Scheme, "https")
@@ -434,7 +458,7 @@ func (transport *transport) installRedirectPolicy(client *http.Client) {
 		}
 		for _, prior := range via {
 			if prior.URL.String() == request.URL.String() {
-				return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("Redirect cycle detected for URL '%s'", request.URL))
+				return svn.NewError(svn.ErrClientCycleDetected, fmt.Sprintf("Redirect cycle detected for URL '%s'", sanitizeTransportURL(request.URL.String())))
 			}
 		}
 		request.Method = previous.Method
@@ -477,7 +501,14 @@ func splitAuthorityFilesForOS(value, goos string) []string {
 	})
 }
 
+const davClientCapabilitiesHeader = davxml.DAVSVN + "svn/depth, " + davxml.DAVSVN + "svn/mergeinfo"
+
+func noBodyGetter() (io.ReadCloser, error) { return http.NoBody, nil }
+
 func (transport *transport) request(ctx context.Context, method, rawURL string, body []byte, headers http.Header) (*http.Response, error) {
+	if len(body) == 0 {
+		return transport.requestBody(ctx, method, rawURL, noBodyGetter, 0, headers)
+	}
 	getBody := func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 	return transport.requestBody(ctx, method, rawURL, getBody, int64(len(body)), headers)
 }
@@ -487,6 +518,10 @@ func (transport *transport) requestSpill(ctx context.Context, method, rawURL str
 }
 
 func (transport *transport) requestBody(ctx context.Context, method, rawURL string, getBody func() (io.ReadCloser, error), length int64, headers http.Header) (*http.Response, error) {
+	if transport == nil || transport.client == nil {
+		return nil, svn.ErrIncorrectParams
+	}
+	ctx = nonNilContext(ctx)
 	body := io.ReadCloser(http.NoBody)
 	var err error
 	if length != 0 {
@@ -495,21 +530,21 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 			return nil, err
 		}
 	} else {
-		getBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+		getBody = noBodyGetter
 	}
 	request, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
 		_ = body.Close()
-		return nil, svn.Wrap(svn.ErrRADAVCreatingRequest, "", err)
+		return nil, svn.NewError(svn.ErrRADAVCreatingRequest, fmt.Sprintf("invalid DAV request URL %q", sanitizeTransportURL(rawURL)))
 	}
 	if pinned := transport.origin(); pinned != "" && canonicalOrigin(request.URL) != pinned {
 		_ = body.Close()
-		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV request %q (session pinned to %s)", rawURL, pinned))
+		return nil, svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("cross-origin DAV request %q (session pinned to %s)", sanitizeTransportURL(rawURL), pinned))
 	}
 	request.ContentLength = length
 	request.GetBody = getBody
 	request.Header.Set("User-Agent", userAgent)
-	request.Header.Set(davxml.DAVHeader, davxml.DAVSVN+"svn/depth, "+davxml.DAVSVN+"svn/mergeinfo")
+	request.Header.Set(davxml.DAVHeader, davClientCapabilitiesHeader)
 	for name, values := range headers {
 		for _, value := range values {
 			request.Header.Add(name, value)
@@ -517,18 +552,517 @@ func (transport *transport) requestBody(ctx context.Context, method, rawURL stri
 	}
 	response, err := transport.client.Do(request)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if redirect, ok := errors.AsType[*svn.Error](err); ok {
-			return nil, redirect
-		}
-		if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
-			return nil, dialErr
-		}
-		return nil, svn.Wrap(svn.ErrRADAVRequestFailed, "", err)
+		return nil, wrapClientDoError(ctx, err)
 	}
 	return response, nil
+}
+
+const (
+	maxSanitizedErrorDepth     = 8
+	maxSanitizedErrorNodes     = 64
+	maxSanitizedErrorTextBytes = 16 << 10
+	maxCleanOperationBytes     = 256
+	locationParseErrPrefix     = "failed to parse Location header "
+	invalidProxyAddrPrefix     = "invalid proxy address "
+	invalidPortErrSubstring    = "invalid port \""
+	urlErrorParseOp            = "parse"
+)
+
+var (
+	errTruncatedURLErrorChain  = errors.New("nested URL error chain truncated")
+	errSanitizedTransportCause = errors.New("HTTP transport error")
+)
+
+type multiUnwrapper interface {
+	Unwrap() []error
+}
+
+func topSVNError(err error) (*svn.Error, bool) {
+	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
+		if _, isMulti := cur.(multiUnwrapper); isMulti {
+			return nil, false
+		}
+		if svnErr, ok := cur.(*svn.Error); ok { //nolint:errorlint // walk single-parent chain before any multi-error fork
+			return svnErr, true
+		}
+	}
+	return nil, false
+}
+
+// wrapClientDoError sanitizes every reachable error node along immediate
+// single- and multi-unwrap edges before extracting *svn.Error or APR dial
+// codes, ensuring URL/proxy credentials, query tokens, and fragments never leak
+// while preserving joined sentinels, *svn.Error codes, and typed causes.
+func wrapClientDoError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	budget := maxSanitizedErrorNodes
+	_, err = sanitizeErrorNode(err, 0, &budget)
+	if svnErr, ok := topSVNError(err); ok {
+		return svnErr
+	}
+	if dialErr := ra.DialError(err, "Error running context", "nodename nor servname provided, or not known"); dialErr != nil {
+		return dialErr
+	}
+	return svn.Wrap(svn.ErrRADAVRequestFailed, "", err)
+}
+
+// sanitizeMultiError visits at most *budget child nodes and never calls
+// Error() on the original multi-error wrapper, preventing exponential formatting
+// on diamond DAGs such as repeated errors.Join(e, e) while discarding any outer
+// wrapper text by rebuilding from sanitized children.
+func sanitizeMultiError(children []error, depth int, budget *int) (bool, error) {
+	capHint := min(len(children), max(1, *budget))
+	rebuilt := make([]error, 0, capHint)
+	for _, child := range children {
+		if child == nil {
+			continue
+		}
+		if *budget <= 0 {
+			rebuilt = append(rebuilt, errTruncatedURLErrorChain)
+			break
+		}
+		_, sanChild := sanitizeErrorNode(child, depth+1, budget)
+		if sanChild != nil {
+			rebuilt = append(rebuilt, sanChild)
+		}
+	}
+	if len(rebuilt) == 0 {
+		return true, errTruncatedURLErrorChain
+	}
+	return true, errors.Join(rebuilt...)
+}
+
+func isCleanSanitizedURL(u string) bool {
+	if u == "" || len(u) > maxSanitizedErrorTextBytes || strings.IndexByte(u, ' ') >= 0 || hasControlOrKnownParseLeak(u) {
+		return false
+	}
+	if strings.HasPrefix(u, "/") && !strings.HasPrefix(u, "//") {
+		return !strings.ContainsAny(u, ":@?#")
+	}
+	return isAlreadySanitizedURLToken(u)
+}
+
+func sanitizeTransportURL(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if len(raw) > maxSanitizedErrorTextBytes {
+		return "<truncated>"
+	}
+	san := ra.SanitizeURL(raw)
+	if !isCleanSanitizedURL(san) {
+		return "<redacted>"
+	}
+	return san
+}
+
+func sanitizeURLNode(urlErr *url.Error, depth int, budget *int) (bool, error) {
+	if urlErr.Op == urlErrorParseOp {
+		return true, svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP transport URL")
+	}
+	if urlErr.Err == nil {
+		return true, errTruncatedURLErrorChain
+	}
+	childChanged, sanChild := sanitizeErrorNode(urlErr.Err, depth+1, budget)
+	if depth >= maxSanitizedErrorDepth {
+		return true, sanChild
+	}
+	sanOp := urlErr.Op
+	if !isCleanOperationName(sanOp) {
+		sanOp = "HTTP"
+	}
+	sanURL := sanitizeTransportURL(urlErr.URL)
+	if !childChanged && sanOp == urlErr.Op && sanURL == urlErr.URL {
+		return false, urlErr
+	}
+	cloned := *urlErr
+	cloned.Op = sanOp
+	cloned.URL = sanURL
+	cloned.Err = sanChild
+	return true, &cloned
+}
+
+// isCleanOperationName reports whether op contains only benign operation/method
+// characters ([A-Za-z0-9_. -]), rejecting ':', '/', '@', '?', '#', quotes, and
+// control characters so URLs or credentials placed in url.Error.Op,
+// net.OpError.Op/Net, or os.SyscallError.Syscall never survive in diagnostics.
+func isCleanOperationName(op string) bool {
+	if len(op) > maxCleanOperationBytes {
+		return false
+	}
+	for i := range len(op) {
+		b := op[i]
+		isAlphaNum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != ' ' && b != '-' && b != '_' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCleanEndpointString(s string) bool {
+	if len(s) > maxCleanOperationBytes {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		if b <= ' ' || b >= 0x7f || b == '/' || b == '@' || b == '?' || b == '#' || b == '\'' || b == '"' {
+			return false
+		}
+	}
+	return isCleanHostPort(s)
+}
+
+func isCleanNetAddr(addr net.Addr) bool {
+	if addr == nil {
+		return true
+	}
+	return isCleanOperationName(addr.Network()) && isCleanEndpointString(addr.String())
+}
+
+func isDecimalDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCleanHostPort(hostPort string) bool {
+	if hostPort == "" {
+		return false
+	}
+	if strings.HasPrefix(hostPort, "[") {
+		closeIdx := strings.IndexByte(hostPort, ']')
+		if closeIdx <= 1 {
+			return false
+		}
+		rest := hostPort[closeIdx+1:]
+		return rest == "" || (rest[0] == ':' && isDecimalDigits(rest[1:]))
+	}
+	host, port, hasColon := strings.Cut(hostPort, ":")
+	if host == "" {
+		return false
+	}
+	return !hasColon || isDecimalDigits(port)
+}
+
+func isValidSchemeToken(scheme string) bool {
+	if scheme == "" {
+		return false
+	}
+	for i := range len(scheme) {
+		b := scheme[i]
+		isAlpha := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && (b < '0' || b > '9') && b != '+' && b != '-' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlreadySanitizedURLToken(tok string) bool {
+	trimmed := strings.TrimRight(tok, ",;)")
+	if len(trimmed) >= 2 && (trimmed[0] == '\'' || trimmed[0] == '"') {
+		trimmed = strings.TrimSuffix(trimmed, ":")
+	}
+	u := strings.Trim(trimmed, "'\"")
+	if u == "" || strings.ContainsAny(u, "?#") || ra.SanitizeURL(u) != u {
+		return false
+	}
+	scheme, rest, hasSep := strings.Cut(u, "://")
+	if !hasSep || !isValidSchemeToken(scheme) || strings.HasPrefix(rest, "/") {
+		return false
+	}
+	authPart, _, _ := strings.Cut(rest, "/")
+	if at := strings.LastIndexByte(authPart, '@'); at >= 0 {
+		_, pass, hasColon := strings.Cut(authPart[:at], ":")
+		if !hasColon || pass != "xxxxx" {
+			return false
+		}
+		authPart = authPart[at+1:]
+	}
+	return isCleanHostPort(authPart)
+}
+
+func hasControlOrKnownParseLeak(s string) bool {
+	if strings.Contains(s, invalidProxyAddrPrefix) ||
+		strings.Contains(s, locationParseErrPrefix) ||
+		strings.Contains(s, invalidPortErrSubstring) {
+		return true
+	}
+	for i := range len(s) {
+		if s[i] < ' ' || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// isCleanDiagnosticMessage reports whether msg is within
+// maxSanitizedErrorTextBytes and contains no URL query/fragment tokens, control
+// bytes, known proxy/redirect/port parse leaks, schemeless userinfo, or
+// unmasked URL credentials. Already-sanitized URL tokens (such as "Repository
+// moved to 'https://alice:xxxxx@other.example/moved'") are kept.
+func isCleanDiagnosticMessage(msg string) bool {
+	if len(msg) > maxSanitizedErrorTextBytes || hasControlOrKnownParseLeak(msg) {
+		return false
+	}
+	if !strings.Contains(msg, ":/") && !strings.ContainsAny(msg, "@?#") {
+		return true
+	}
+	if strings.ContainsAny(msg, "?#") {
+		return false
+	}
+	for tok := range strings.SplitSeq(msg, " ") {
+		if tok == "" || (!strings.Contains(tok, ":/") && strings.IndexByte(tok, '@') < 0) {
+			continue
+		}
+		if !isAlreadySanitizedURLToken(tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func defaultSanitizedDNSErrText(isNotFound bool) string {
+	if isNotFound {
+		return "no such host"
+	}
+	return "DNS lookup failed"
+}
+
+func sanitizeDNSField(raw, fallback string) string {
+	if raw == "" {
+		return ""
+	}
+	if len(raw) > maxSanitizedErrorTextBytes {
+		return fallback
+	}
+	san := ra.SanitizeURL(raw)
+	if !isCleanDiagnosticMessage(san) {
+		return fallback
+	}
+	return san
+}
+
+func sanitizeDNSErrText(errText string, isNotFound bool) string {
+	if directErr := matchDirectMessageText(errText); directErr != nil {
+		return directErr.Message
+	}
+	if !isCleanDiagnosticMessage(errText) {
+		return defaultSanitizedDNSErrText(isNotFound)
+	}
+	return errText
+}
+
+// sanitizeDNSNode sanitizes net.DNSError's cached Err string alongside
+// UnwrapErr, Name, and Server (since net.DNSError.Error() formats Err rather
+// than UnwrapErr.Error(), and custom/DoH resolvers may cache URL-bearing error
+// strings or endpoint URLs there).
+func sanitizeDNSNode(dnsErr *net.DNSError, depth int, budget *int) (bool, error) {
+	sanName := sanitizeDNSField(dnsErr.Name, "<redacted>")
+	sanServer := sanitizeDNSField(dnsErr.Server, "")
+	if dnsErr.UnwrapErr == nil {
+		sanErr := sanitizeDNSErrText(dnsErr.Err, dnsErr.IsNotFound)
+		if sanErr == dnsErr.Err && sanName == dnsErr.Name && sanServer == dnsErr.Server {
+			return false, dnsErr
+		}
+		cloned := *dnsErr
+		cloned.Name = sanName
+		cloned.Server = sanServer
+		cloned.Err = sanErr
+		return true, &cloned
+	}
+	childChanged, sanChild := sanitizeErrorNode(dnsErr.UnwrapErr, depth+1, budget)
+	sanErr := errTruncatedURLErrorChain.Error()
+	if sanChild != nil {
+		sanErr = sanitizeDNSErrText(sanChild.Error(), dnsErr.IsNotFound)
+	}
+	if !childChanged && sanErr == dnsErr.Err && sanName == dnsErr.Name && sanServer == dnsErr.Server {
+		return false, dnsErr
+	}
+	cloned := *dnsErr
+	cloned.Name = sanName
+	cloned.Server = sanServer
+	cloned.UnwrapErr = sanChild
+	cloned.Err = sanErr
+	return true, &cloned
+}
+
+func sanitizeSVNMessage(msg string) (bool, string) {
+	if msg == "" {
+		return false, ""
+	}
+	if directErr := matchDirectMessageText(msg); directErr != nil {
+		return true, directErr.Message
+	}
+	if isCleanDiagnosticMessage(msg) {
+		return false, msg
+	}
+	return true, ""
+}
+
+func sanitizeSVNNode(svnErr *svn.Error, depth int, budget *int) (bool, error) {
+	msgChanged, sanMsg := sanitizeSVNMessage(svnErr.Message)
+	var (
+		childChanged bool
+		sanChild     error
+	)
+	if svnErr.Child != nil {
+		childChanged, sanChild = sanitizeErrorNode(svnErr.Child, depth+1, budget)
+	}
+	if !msgChanged && !childChanged {
+		return false, svnErr
+	}
+	cloned := *svnErr
+	cloned.Message = sanMsg
+	cloned.Child = sanChild
+	return true, &cloned
+}
+
+func hasCleanWrapperFields(err error) bool {
+	switch typed := err.(type) { //nolint:errorlint // inspecting concrete wrapper node on immediate unwrap walk
+	case *net.OpError:
+		return isCleanOperationName(typed.Op) &&
+			isCleanOperationName(typed.Net) &&
+			isCleanNetAddr(typed.Source) &&
+			isCleanNetAddr(typed.Addr)
+	case *os.SyscallError:
+		return isCleanOperationName(typed.Syscall)
+	case *tls.CertificateVerificationError, x509.SystemRootsError:
+		return true
+	case *certificateTrustError:
+		return typed.host == "" || isCleanEndpointString(typed.host)
+	default:
+		return false
+	}
+}
+
+func cloneKnownSingleWrapper(err, sanNext error) error {
+	switch typed := err.(type) { //nolint:errorlint // cloning concrete wrapper node on immediate unwrap walk
+	case *net.OpError:
+		cloned := *typed
+		cloned.Err = sanNext
+		return &cloned
+	case *os.SyscallError:
+		cloned := *typed
+		cloned.Err = sanNext
+		return &cloned
+	case *tls.CertificateVerificationError:
+		cloned := *typed
+		cloned.Err = sanNext
+		return &cloned
+	case x509.SystemRootsError:
+		typed.Err = sanNext
+		return typed
+	case *certificateTrustError:
+		cloned := *typed
+		cloned.cause = sanNext
+		return &cloned
+	default:
+		return sanNext
+	}
+}
+
+func sanitizeSingleWrapper(err, next error, depth int, budget *int) (bool, error) {
+	nextChanged, sanNext := sanitizeErrorNode(next, depth+1, budget)
+	// Never call err.Error() on a wrapper node (which would format arbitrary
+	// original subtrees outside *budget). Unknown wrapper types — or known
+	// stdlib/TLS wrappers whose own fields (Op, Net, Source, Addr, Syscall, host)
+	// carry unsafe text — are discarded in favor of the sanitized child sanNext.
+	if !hasCleanWrapperFields(err) {
+		return true, sanNext
+	}
+	if !nextChanged {
+		return false, err
+	}
+	return true, cloneKnownSingleWrapper(err, sanNext)
+}
+
+func sanitizeErrorNode(err error, depth int, budget *int) (bool, error) {
+	if err == nil {
+		return false, nil
+	}
+	if *budget <= 0 {
+		return true, errTruncatedURLErrorChain
+	}
+	*budget--
+	if multi, ok := err.(multiUnwrapper); ok {
+		return sanitizeMultiError(multi.Unwrap(), depth, budget)
+	}
+	if svnErr, ok := err.(*svn.Error); ok { //nolint:errorlint // inspecting current node on immediate unwrap walk
+		return sanitizeSVNNode(svnErr, depth, budget)
+	}
+	if urlErr, ok := err.(*url.Error); ok { //nolint:errorlint // inspecting current node on immediate unwrap walk
+		return sanitizeURLNode(urlErr, depth, budget)
+	}
+	if dnsErr, ok := err.(*net.DNSError); ok { //nolint:errorlint // inspecting concrete *net.DNSError node on immediate unwrap walk
+		return sanitizeDNSNode(dnsErr, depth, budget)
+	}
+	if next := errors.Unwrap(err); next != nil {
+		return sanitizeSingleWrapper(err, next, depth, budget)
+	}
+	msg := err.Error()
+	if directErr := matchDirectMessageText(msg); directErr != nil {
+		return true, directErr
+	}
+	if !isCleanDiagnosticMessage(msg) {
+		return true, errSanitizedTransportCause
+	}
+	return false, err
+}
+
+func relocatedFromLocationSuffix(after string) *svn.Error {
+	if len(after) > maxSanitizedErrorTextBytes {
+		return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
+	}
+	quotedPrefix, quoteErr := strconv.QuotedPrefix(after)
+	if quoteErr != nil {
+		return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
+	}
+	rawLoc, unqErr := strconv.Unquote(quotedPrefix)
+	if unqErr != nil {
+		return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
+	}
+	sanLoc := ra.SanitizeURL(rawLoc)
+	if !isCleanSanitizedURL(sanLoc) {
+		return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
+	}
+	return svn.NewError(svn.ErrRADAVRelocated, fmt.Sprintf("Repository moved to '%s'", sanLoc))
+}
+
+// matchDirectMessageText converts leaf/field transport parse messages from
+// httpproxy ("invalid proxy address ..."), pre-CheckRedirect Location header
+// failures ("failed to parse Location header ..."), or flattened url.Parse port
+// errors ("invalid port \"...") into sanitized domain errors without retaining
+// raw ":password" port errors or pre-fragment-truncated URLs.
+func matchDirectMessageText(msg string) *svn.Error {
+	if strings.HasPrefix(msg, invalidProxyAddrPrefix) {
+		return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP proxy URL")
+	}
+	if after, ok := strings.CutPrefix(msg, locationParseErrPrefix); ok {
+		return relocatedFromLocationSuffix(after)
+	}
+	if len(msg) > maxSanitizedErrorTextBytes {
+		return nil
+	}
+	if strings.Contains(msg, invalidProxyAddrPrefix) {
+		return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP proxy URL")
+	}
+	if strings.Contains(msg, locationParseErrPrefix) {
+		return svn.NewError(svn.ErrRADAVRelocated, "invalid HTTP redirect Location header")
+	}
+	if strings.Contains(msg, invalidPortErrSubstring) {
+		return svn.NewError(svn.ErrRADAVRequestFailed, "invalid HTTP transport URL")
+	}
+	return nil
 }
 
 const maxDrainBytes = 64 << 10

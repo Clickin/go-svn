@@ -7,18 +7,22 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/svn"
 )
 
 const (
+	svnScheme               = "svn"
 	svnTunnelSchemePrefix   = "svn+"
 	svnTunnelWildcardScheme = "svn+*"
 	fileScheme              = "file"
+	httpScheme              = "http"
+	httpsScheme             = "https"
 	urlSchemeSep            = "://"
 	urlAuthorityPrefix      = "//"
 	urlAuthorityDelims      = "/?#"
-	urlSchemeForbidden      = "/?#:"
 	urlQueryFragmentDelims  = "?#"
 	urlInvalidAuthorityByte = "\"<>[]\\^`{|}"
 	asciiDEL                = 0x7f
@@ -126,41 +130,68 @@ func isValidSimplePrefix(prefix string) bool {
 	return ok && isValidSimpleScheme(scheme)
 }
 
-func isValidOpaqueURL(raw string, sep int) bool {
-	if scheme, _, hasColon := strings.Cut(raw[:sep], ":"); hasColon && isValidSimpleScheme(scheme) && isSimpleTail(raw[len(scheme)+1:]) {
+func isNonFileAuthorityScheme(scheme string) bool {
+	if strings.EqualFold(scheme, httpScheme) || strings.EqualFold(scheme, httpsScheme) || strings.EqualFold(scheme, svnScheme) {
 		return true
 	}
-	parsed, err := url.Parse(raw)
-	return err == nil && parsed.Scheme != ""
+	return len(scheme) > len(svnTunnelSchemePrefix) &&
+		strings.EqualFold(scheme[:len(svnTunnelSchemePrefix)], svnTunnelSchemePrefix)
+}
+
+func isAuthorityScheme(scheme string) bool {
+	return isNonFileAuthorityScheme(scheme) || strings.EqualFold(scheme, fileScheme)
 }
 
 func isSimpleTail(tail string) bool {
 	for i := range len(tail) {
 		b := tail[i]
-		if b < ' ' || b == asciiDEL || b == '%' {
+		if b <= ' ' || b >= asciiDEL || b == '%' {
 			return false
 		}
 	}
 	return true
 }
 
+func splitValidSchemePrefix(raw string, colon int) (string, string, bool, bool) {
+	scheme := raw[:colon]
+	afterColon := raw[colon+1:]
+	if strings.HasPrefix(afterColon, urlAuthorityPrefix) {
+		rest := afterColon[len(urlAuthorityPrefix):]
+		if strings.HasPrefix(rest, "/") && isNonFileAuthorityScheme(scheme) {
+			slashes := len(rest) - len(strings.TrimLeft(rest, "/"))
+			return raw[:colon+1+len(urlAuthorityPrefix)+slashes], rest[slashes:], false, true
+		}
+		return raw[:colon+1+len(urlAuthorityPrefix)], rest, true, false
+	}
+	if strings.HasPrefix(afterColon, "/") {
+		return raw[:colon+2], afterColon[1:], false, true
+	}
+	if isAuthorityScheme(scheme) {
+		return raw[:colon+1], afterColon, false, true
+	}
+	return "", "", false, false
+}
+
+// splitURLPrefix recognizes authority syntax only at a leading "//" or at the
+// first ':' in raw so later "://" or ":/" substrings inside passwords or path
+// segments (such as "alice:secret@example.com/repo/next=https://other" or
+// "user_name:pw://tail@example.test/repo") are never mistaken for a scheme.
 func splitURLPrefix(raw string) (string, string, bool, bool) {
 	if strings.HasPrefix(raw, urlAuthorityPrefix) {
 		return raw[:len(urlAuthorityPrefix)], raw[len(urlAuthorityPrefix):], true, false
 	}
-	sep := strings.Index(raw, urlSchemeSep)
-	if sep < 0 {
+	colon := strings.IndexByte(raw, ':')
+	if colon < 0 {
 		return "", "", false, false
 	}
-	end := sep + len(urlSchemeSep)
-	prefix, rest := raw[:end], raw[end:]
-	if !strings.ContainsAny(raw[:sep], urlSchemeForbidden) {
-		return prefix, rest, true, false
+	if colon > 0 && isValidSimpleScheme(raw[:colon]) {
+		return splitValidSchemePrefix(raw, colon)
 	}
-	if isValidOpaqueURL(raw, sep) {
-		return "", "", false, false
+	if colon+1 < len(raw) && raw[colon+1] == '/' {
+		slashes := len(raw[colon+1:]) - len(strings.TrimLeft(raw[colon+1:], "/"))
+		return raw[:colon+1+slashes], raw[colon+1+slashes:], false, true
 	}
-	return prefix, rest, false, true
+	return "", "", false, false
 }
 
 // RedactURL masks any ":password@" userinfo in a raw URL string so credentials
@@ -171,9 +202,11 @@ func splitURLPrefix(raw string) (string, string, bool, bool) {
 // so query or fragment parameters containing ":" and "@" (such as
 // "http://example.com?x=a:b@c" or "http://[::1]?x=a:b@c") are preserved
 // unmodified with zero heap allocations when no password is present in
-// authority. Malformed URLs rejected by url.Parse (for example unencoded "/",
-// "?", "#", or whitespace inside userinfo before "@") conservatively mask from
-// the first ":" through the last "@".
+// authority. Malformed URLs rejected by url.Parse that contain "@" (for example
+// unencoded "/", "?", "#", or whitespace inside userinfo before "@")
+// conservatively mask from the first ":" through the last "@", while
+// untruncated URLs without "@" (such as invalid ports like
+// "http://127.0.0.1:abc/x") are preserved for Apache Subversion E170000 parity.
 func RedactURL(raw string) string {
 	prefix, rest, hasAuthority, malformedScheme := splitURLPrefix(raw)
 	if malformedScheme {
@@ -203,7 +236,7 @@ func RedactURL(raw string) string {
 			return raw
 		}
 	}
-	if _, err := url.Parse(raw); err != nil {
+	if _, err := url.Parse(raw); err != nil || hasInvalidPercentEscape(raw) || hasWhitespace(raw) {
 		return redactMalformedRest(prefix, rest, raw)
 	}
 	if !hasPass {
@@ -224,6 +257,242 @@ func redactMalformedRest(prefix, rest, raw string) string {
 	return prefix + user + redactedPasswordMask + rest[at+1:]
 }
 
+func redactSchemelessFirstColon(s string, suffixHasAt bool) (string, bool) {
+	colon := strings.IndexByte(s, ':')
+	if colon < 0 {
+		return "", false
+	}
+	if suffixHasAt {
+		return s[:colon] + ":xxxxx", true
+	}
+	if at := strings.LastIndexByte(s, '@'); at > colon {
+		return s[:colon] + redactedPasswordMask + s[at+1:], true
+	}
+	return "", false
+}
+
+func redactMalformedAt(prefix, rest, full string, hasAuth bool) (string, bool) {
+	at := strings.LastIndexByte(rest, '@')
+	if at < 0 {
+		return "", false
+	}
+	if strings.IndexByte(rest[:at], ':') >= 0 {
+		return redactMalformedRest(prefix, rest, full), true
+	}
+	if !hasAuth {
+		return redactSchemelessFirstColon(full, false)
+	}
+	return "", false
+}
+
+func redactSplitAuthority(subject, beforeTrunc string, malformed bool) (string, bool) {
+	suffix := subject[len(beforeTrunc):]
+	suffixHasAt := strings.IndexByte(suffix, '@') >= 0
+	prefix, rest, hasAuth, malformedScheme := splitURLPrefix(beforeTrunc)
+	if !hasAuth && !malformedScheme {
+		return redactSchemelessFirstColon(beforeTrunc, suffixHasAt)
+	}
+	malformed = malformed || malformedScheme
+	authPart, _, hasSlash := strings.Cut(rest, "/")
+	// When truncation occurs inside a valid URL's authority (!hasSlash) or
+	// anywhere in a malformed URL, and the discarded suffix contains '@', any
+	// ':...' or '@...' in the retained portion (including across '/' on
+	// malformed input such as "https://alice:p@s3cr3t/part%zz?tail@host/repo")
+	// may belong to userinfo split before the real '@host'.
+	if (!hasSlash || malformed) && suffixHasAt {
+		if delim := strings.IndexAny(rest, ":@"); delim >= 0 {
+			return prefix + rest[:delim+1] + "xxxxx", true
+		}
+		if !hasAuth {
+			return redactSchemelessFirstColon(beforeTrunc, true)
+		}
+	}
+	if malformed {
+		if masked, ok := redactMalformedAt(prefix, rest, beforeTrunc, hasAuth); ok {
+			return masked, true
+		}
+	}
+	user, _, hasColon := strings.Cut(authPart, ":")
+	if strings.IndexByte(authPart, '@') >= 0 || !hasColon {
+		return "", false
+	}
+	if malformedScheme || (malformed && (!hasSlash || !isSimpleASCIIHostPort(authPart))) {
+		return prefix + user + ":xxxxx", true
+	}
+	return "", false
+}
+
+func redactMalformedBeforeTrunc(beforeTrunc string) (string, bool) {
+	trimmed := trimSurroundingSpace(beforeTrunc)
+	prefix, rest, hasAuth, malformedScheme := splitURLPrefix(trimmed)
+	if !hasAuth && !malformedScheme {
+		return redactSchemelessFirstColon(trimmed, false)
+	}
+	if masked, ok := redactMalformedAt(prefix, rest, trimmed, hasAuth); ok {
+		return masked, true
+	}
+	authPart, _, hasSlash := strings.Cut(rest, "/")
+	user, _, hasColon := strings.Cut(authPart, ":")
+	if hasColon && (malformedScheme || !hasSlash || !isSimpleASCIIHostPort(authPart)) {
+		return prefix + user + ":xxxxx", true
+	}
+	return "", false
+}
+
+func hasWhitespace(s string) bool {
+	hasNonASCII := false
+	for i := range len(s) {
+		b := s[i]
+		if b == ' ' || (b >= '\t' && b <= '\r') {
+			return true
+		}
+		if b >= utf8.RuneSelf {
+			hasNonASCII = true
+		}
+	}
+	if !hasNonASCII {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func trimLeadingSpace(s string) string {
+	if s == "" || (s[0] > ' ' && s[0] < utf8.RuneSelf) {
+		return s
+	}
+	return strings.TrimLeftFunc(s, unicode.IsSpace)
+}
+
+func trimSurroundingSpace(s string) string {
+	if s == "" {
+		return s
+	}
+	last := s[len(s)-1]
+	if s[0] > ' ' && s[0] < utf8.RuneSelf && last > ' ' && last < utf8.RuneSelf {
+		return s
+	}
+	return strings.TrimSpace(s)
+}
+
+func isMalformedRawURL(raw string) bool {
+	if hasWhitespace(raw) || hasInvalidPercentEscape(raw) {
+		return true
+	}
+	_, err := url.Parse(raw)
+	return err != nil
+}
+
+func isHexDigit(b byte) bool {
+	return b >= '0' && b <= '9' || b >= 'A' && b <= 'F' || b >= 'a' && b <= 'f'
+}
+
+// hasInvalidPercentEscape reports whether s contains a '%' not followed by two
+// ASCII hexadecimal digits (RFC 3986 Section 2.1), catching malformed query
+// escapes that net/url.Parse leaves unvalidated in RawQuery.
+func hasInvalidPercentEscape(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' {
+			if i+2 >= len(s) || !isHexDigit(s[i+1]) || !isHexDigit(s[i+2]) {
+				return true
+			}
+			i += 2
+		}
+	}
+	return false
+}
+
+func indexSanitizeTrunc(s string) int {
+	for i := range len(s) {
+		b := s[i]
+		if b < ' ' || b == asciiDEL || b == '?' || b == '#' {
+			return i
+		}
+	}
+	return -1
+}
+
+// SanitizeURL masks any embedded userinfo password and strips query, fragment,
+// surrounding whitespace, and ASCII control characters so rejected repository,
+// redirect, or failed transport URLs never expose OAuth/presigned query tokens,
+// fragments, or passwords in diagnostics.
+//
+// Authority syntax ("scheme://" or leading "//") is recognized strictly at the
+// first colon so schemeless inputs with later "://" segments or passwords
+// containing "://" / ":/" (such as
+// "alice:secret@example.com/repo/next=https://other.example" or
+// "user_name:pw://tail@example.test/repo") still conservatively mask
+// "username:password@host". Trailing and leading whitespace/control bytes are
+// preserved through malformed-URL detection before trimming the sanitized
+// output so inputs such as "https://alice:p@s3cr3t/part@host/repo\n" mask
+// through the final '@host' instead of appearing valid prematurely. Untruncated
+// URLs containing no '@' anywhere (such as "https://host:badport" or
+// "http://127.0.0.1:abc/x") have invalid ':port' syntax rather than userinfo
+// per RFC 3986 Section 3.2 and are preserved verbatim for Apache Subversion CLI
+// E170000 diagnostic parity (see cmd/gosvn TestConnectErrors).
+func SanitizeURL(raw string) string {
+	subject := trimLeadingSpace(raw)
+	idx := indexSanitizeTrunc(subject)
+	hasSpace := len(subject) != len(raw) || hasWhitespace(subject)
+	if idx < 0 && !hasSpace {
+		return sanitizeUntruncatedURL(subject)
+	}
+	malformed := hasSpace || isMalformedRawURL(raw)
+	beforeTrunc := subject
+	if idx >= 0 {
+		beforeTrunc = subject[:idx]
+		if masked, ok := redactSplitAuthority(subject, beforeTrunc, malformed); ok {
+			return trimSurroundingSpace(masked)
+		}
+	} else if masked, ok := redactMalformedBeforeTrunc(beforeTrunc); ok {
+		return masked
+	}
+	return trimSurroundingSpace(RedactURL(beforeTrunc))
+}
+
+func sanitizeUntruncatedURL(subject string) string {
+	prefix, rest, hasAuth, malformedScheme := splitURLPrefix(subject)
+	if !hasAuth && !malformedScheme {
+		if masked, ok := redactSchemelessFirstColon(subject, false); ok {
+			return masked
+		}
+		return trimSurroundingSpace(subject)
+	}
+	if malformedScheme {
+		if masked, ok := redactMalformedAt(prefix, rest, subject, false); ok {
+			return trimSurroundingSpace(masked)
+		}
+		return trimSurroundingSpace(subject)
+	}
+	return trimSurroundingSpace(RedactURL(subject))
+}
+
+func isValidOpenRepositoryURL(rawURL string, parsed *url.URL) bool {
+	// Require "://" only for network authority schemes (http, https, svn, svn+*)
+	// and reject opaque file: URLs (which lack a leading '/' path), while still
+	// permitting file:/abs/repo and custom registered authority-less/opaque drivers.
+	if isNonFileAuthorityScheme(parsed.Scheme) {
+		if parsed.Opaque != "" || len(rawURL) <= len(parsed.Scheme) || !strings.HasPrefix(rawURL[len(parsed.Scheme)+1:], urlAuthorityPrefix) {
+			return false
+		}
+	}
+	if parsed.Scheme == fileScheme && parsed.Opaque != "" {
+		return false
+	}
+	// url.Parse drops an empty trailing '#' (unlike '?' which sets ForceQuery),
+	// so reject raw '?'/'#' delimiters on file/http/https repository URLs before dispatching.
+	if parsed.Scheme == fileScheme || parsed.Scheme == httpScheme || parsed.Scheme == httpsScheme {
+		if strings.ContainsAny(rawURL, urlQueryFragmentDelims) {
+			return false
+		}
+	}
+	return true
+}
+
 // Open selects a registered factory for rawURL and returns its session and
 // any corrected URL. The caller must close the session when finished.
 func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, string, error) {
@@ -233,15 +502,13 @@ func Open(ctx context.Context, rawURL string, callbacks *Callbacks) (Session, st
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	displayURL := RedactURL(rawURL)
+	displayURL := SanitizeURL(rawURL)
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme == "" {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
 	}
 	parsed.Scheme = strings.ToLower(parsed.Scheme)
-	// url.Parse drops an empty trailing '#' (unlike '?' which sets ForceQuery),
-	// so reject raw '?'/'#' delimiters on file:// URLs before dispatching.
-	if parsed.Scheme == fileScheme && strings.ContainsAny(rawURL, urlQueryFragmentDelims) {
+	if !isValidOpenRepositoryURL(rawURL, parsed) {
 		return nil, "", svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("Illegal repository URL '%s'", displayURL))
 	}
 	registry.RLock()

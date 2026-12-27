@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
+	"github.com/otuschhoff/go-svn/radav/davxml"
 	"github.com/otuschhoff/go-svn/svn"
 )
 
@@ -81,9 +82,11 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		t.Fatalf("unknown oversized REPORT status = %d, want 501", repResp.Code)
 	}
 
-	// Create a v2 transaction and verify PROPPATCH rejects smuggled __svn_colon__
-	// tags (<C:svn__svn_colon__1bad> -> "svn:1bad") with 400 instead of emitting
-	// malformed <S:1bad/> XML in a 207 Multi-Status response.
+	// Create a v2 transaction and verify:
+	// 1) Invalid multiply-qualified <C:svn:1bad> is rejected with 400 and valid XML.
+	// 2) Literal marker names (<C:svn__svn_colon__1bad>, <C:svn__svn_esc_c__1bad>)
+	//    are preserved as literal custom properties (never smuggled into <S:1bad/>)
+	//    and produce valid 207 Multi-Status XML.
 	postReq := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))
 	postReq.Header.Set("Content-Type", "application/vnd.svn-skel")
 	postResp := httptest.NewRecorder()
@@ -93,20 +96,208 @@ func TestUnknownOversizedReportAndInvalidProppatchXML(t *testing.T) {
 		t.Fatalf("POST !svn/me status = %d, txn = %q", postResp.Code, txnName)
 	}
 
-	patchBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:set><D:prop><C:svn__svn_colon__1bad>v</C:svn__svn_colon__1bad></D:prop></D:set></D:propertyupdate>`
-	patchReq := httptest.NewRequest("PROPPATCH", "/basic/!svn/txn/"+txnName, strings.NewReader(patchBody))
+	assertValidXML := func(label, body string, allowMultiplyQualified bool) {
+		t.Helper()
+		var dec *xml.Decoder
+		if allowMultiplyQualified {
+			dec = davxml.PropertyDecoder([]byte(body))
+		} else {
+			dec = xml.NewDecoder(strings.NewReader(body))
+		}
+		for {
+			if _, err := dec.Token(); err != nil {
+				if errors.Is(err, io.EOF) {
+					return
+				}
+				t.Fatalf("%s response is invalid XML: %v\nbody: %s", label, err, body)
+			}
+		}
+	}
+
+	badPatchBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/"><D:set><D:prop><C:svn:1bad>v</C:svn:1bad></D:prop></D:set></D:propertyupdate>`
+	badPatchReq := httptest.NewRequest("PROPPATCH", "/basic/!svn/txn/"+txnName, strings.NewReader(badPatchBody))
+	badPatchResp := httptest.NewRecorder()
+	h.ServeHTTP(badPatchResp, badPatchReq)
+	if badPatchResp.Code != http.StatusBadRequest {
+		t.Fatalf("PROPPATCH invalid <C:svn:1bad> status = %d, want 400", badPatchResp.Code)
+	}
+	assertValidXML("PROPPATCH 400", badPatchResp.Body.String(), false)
+
+	literalMarkerBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><D:set><D:prop>` +
+		`<C:svn__svn_colon__1bad>v</C:svn__svn_colon__1bad>` +
+		`<C:svn__svn_esc_c__1bad>v2</C:svn__svn_esc_c__1bad>` +
+		`<default__svn_esc_c__prop xmlns="http://subversion.tigris.org/xmlns/custom/">v3</default__svn_esc_c__prop>` +
+		`<:lead__svn_esc_c__prop xmlns="http://subversion.tigris.org/xmlns/custom/">lead-lit</:lead__svn_esc_c__prop>` +
+		`<:lead:prop xmlns="http://subversion.tigris.org/xmlns/custom/">lead-colon</:lead:prop>` +
+		`<C:x::>orig-double-colon</C:x::>` +
+		`<x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/">orig-trail-lit</x__svn_esc_c__:>` +
+		`<C:foo::bar>double-colon</C:foo::bar>` +
+		`<C:foo:1bar>colon-digit</C:foo:1bar>` +
+		`<S:foo__svn_esc_c__bar>svn-lit</S:foo__svn_esc_c__bar>` +
+		`<S:foo:bar>svn-colon</S:foo:bar>` +
+		`</D:prop></D:set></D:propertyupdate>`
+	patchReq := httptest.NewRequest("PROPPATCH", "/basic/!svn/txn/"+txnName, strings.NewReader(literalMarkerBody))
 	patchResp := httptest.NewRecorder()
 	h.ServeHTTP(patchResp, patchReq)
-	if patchResp.Code != http.StatusBadRequest {
-		t.Fatalf("PROPPATCH smuggled invalid tag status = %d, want 400", patchResp.Code)
+	if patchResp.Code != http.StatusMultiStatus {
+		t.Fatalf("PROPPATCH literal marker status = %d, want 207\nbody: %s", patchResp.Code, patchResp.Body.String())
 	}
-	dec := xml.NewDecoder(strings.NewReader(patchResp.Body.String()))
-	for {
-		if _, err := dec.Token(); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
+	if strings.Contains(patchResp.Body.String(), "<S:1bad") {
+		t.Fatalf("literal marker smuggled into S: namespace: %s", patchResp.Body.String())
+	}
+	assertValidXML("PROPPATCH 207", patchResp.Body.String(), true)
+
+	// Updating <x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/">
+	// must modify ONLY "x__svn_esc_c__:" and leave "x::" ("orig-double-colon") untouched.
+	updateTrailLitBody := `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop>` +
+		`<x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/">updated-trail-lit</x__svn_esc_c__:>` +
+		`</D:prop></D:set></D:propertyupdate>`
+	trailPatchReq := httptest.NewRequest("PROPPATCH", "/basic/!svn/txn/"+txnName, strings.NewReader(updateTrailLitBody))
+	trailPatchResp := httptest.NewRecorder()
+	h.ServeHTTP(trailPatchResp, trailPatchReq)
+	if trailPatchResp.Code != http.StatusMultiStatus {
+		t.Fatalf("PROPPATCH trailing-colon literal marker status = %d, want 207", trailPatchResp.Code)
+	}
+
+	// 3) Explicit PROPFIND <D:prop> requesting <S:foo__svn_esc_c__bar/>, <S:foo:bar/>,
+	//    <C:svn__svn_esc_c__1bad/>, and default-namespace <default__svn_esc_c__prop/>
+	//    must restore escaped SVN and Custom names and return 200 OK values without
+	//    collapsing or reporting 404.
+	explicitPropfindBody := `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:C="http://subversion.tigris.org/xmlns/custom/" xmlns:S="http://subversion.tigris.org/xmlns/svn/"><D:prop>` +
+		`<S:foo__svn_esc_c__bar/>` +
+		`<S:foo:bar/>` +
+		`<C:svn__svn_esc_c__1bad/>` +
+		`<default__svn_esc_c__prop xmlns="http://subversion.tigris.org/xmlns/custom/"/>` +
+		`<C:x::/>` +
+		`<x__svn_esc_c__: xmlns="http://subversion.tigris.org/xmlns/custom/"/>` +
+		`</D:prop></D:propfind>`
+	pfReq := httptest.NewRequest("PROPFIND", "/basic/!svn/txn/"+txnName, strings.NewReader(explicitPropfindBody))
+	pfReq.Header.Set("Depth", "0")
+	pfReq.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	pfResp := httptest.NewRecorder()
+	h.ServeHTTP(pfResp, pfReq)
+	if pfResp.Code != http.StatusMultiStatus {
+		t.Fatalf("explicit PROPFIND status = %d, want 207", pfResp.Code)
+	}
+	pfText := pfResp.Body.String()
+	assertValidXML("explicit PROPFIND 207", pfText, true)
+	if strings.Contains(pfText, "404 Not Found") {
+		t.Fatalf("explicit PROPFIND reported 404 for existing escaped property:\n%s", pfText)
+	}
+	var pfDoc struct {
+		Prop struct {
+			Items []struct {
+				XMLName xml.Name
+				Text    string `xml:",chardata"`
+			} `xml:",any"`
+		} `xml:"response>propstat>prop"`
+	}
+	if err := davxml.PropertyDecoder(pfResp.Body.Bytes()).Decode(&pfDoc); err != nil {
+		t.Fatalf("decode explicit PROPFIND response: %v", err)
+	}
+	gotProps := make(map[string]string, len(pfDoc.Prop.Items))
+	for _, item := range pfDoc.Prop.Items {
+		gotProps[davxml.PropertyName(item.XMLName)] = item.Text
+	}
+	wantProps := map[string]string{
+		"svn:foo__svn_esc_c__bar":  "svn-lit",
+		"svn:foo:bar":              "svn-colon",
+		"svn__svn_esc_c__1bad":     "v2",
+		"default__svn_esc_c__prop": "v3",
+		"x::":                      "orig-double-colon",
+		"x__svn_esc_c__:":          "updated-trail-lit",
+	}
+	for k, wantVal := range wantProps {
+		if gotProps[k] != wantVal {
+			t.Fatalf("explicit PROPFIND prop[%q] = %q, want %q (all=%v)", k, gotProps[k], wantVal, gotProps)
+		}
+	}
+
+	// Verify allprop PROPFIND also preserves stored Subversion property names
+	// such as "foo::bar" and "foo:1bar" without dropping them.
+	allpropReq := httptest.NewRequest("PROPFIND", "/basic/!svn/txn/"+txnName, strings.NewReader(`<D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`))
+	allpropReq.Header.Set("Depth", "0")
+	allpropReq.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	allpropResp := httptest.NewRecorder()
+	h.ServeHTTP(allpropResp, allpropReq)
+	if allpropResp.Code != http.StatusMultiStatus {
+		t.Fatalf("allprop PROPFIND status = %d, want 207", allpropResp.Code)
+	}
+	var allpropDoc struct {
+		Prop struct {
+			Items []struct {
+				XMLName xml.Name
+				Text    string `xml:",chardata"`
+			} `xml:",any"`
+		} `xml:"response>propstat>prop"`
+	}
+	if err := davxml.PropertyDecoder(allpropResp.Body.Bytes()).Decode(&allpropDoc); err != nil {
+		t.Fatalf("decode allprop PROPFIND response: %v\nbody:\n%s", err, allpropResp.Body.String())
+	}
+	allpropMap := make(map[string]string, len(allpropDoc.Prop.Items))
+	for _, item := range allpropDoc.Prop.Items {
+		if name := davxml.PropertyName(item.XMLName); name != "" {
+			allpropMap[name] = item.Text
+		}
+	}
+	if allpropMap["foo::bar"] != "double-colon" || allpropMap["foo:1bar"] != "colon-digit" ||
+		allpropMap[":lead__svn_esc_c__prop"] != "lead-lit" || allpropMap[":lead:prop"] != "lead-colon" ||
+		allpropMap["x::"] != "orig-double-colon" || allpropMap["x__svn_esc_c__:"] != "updated-trail-lit" {
+		t.Fatalf("allprop PROPFIND omitted or collided multi-colon/leading-colon/trailing-colon properties: %v", allpropMap)
+	}
+
+	// 4) Explicit PROPFIND requesting missing properties in non-SVN/non-Custom
+	//    namespaces (arbitrary URI "urn:example", "DAV:", and unqualified "")
+	//    with literal marker substrings or extra colons must echo the original
+	//    unescaped local names in the 404 propstat (never "__svn_esc_e__").
+	missingPropfindBody := `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:X="urn:example"><D:prop>` +
+		`<X:foo__svn_esc_c__bar/>` +
+		`<X:foo:bar/>` +
+		`<D:dav__svn_esc_c__missing/>` +
+		`<unqual__svn_esc_c__missing xmlns=""/>` +
+		`</D:prop></D:propfind>`
+	missReq := httptest.NewRequest("PROPFIND", "/basic/!svn/txn/"+txnName, strings.NewReader(missingPropfindBody))
+	missReq.Header.Set("Depth", "0")
+	missReq.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	missResp := httptest.NewRecorder()
+	h.ServeHTTP(missResp, missReq)
+	if missResp.Code != http.StatusMultiStatus {
+		t.Fatalf("missing-ns PROPFIND status = %d, want 207", missResp.Code)
+	}
+	missText := missResp.Body.String()
+	assertValidXML("missing-ns PROPFIND 207", missText, true)
+	if strings.Contains(missText, "__svn_esc_e__") {
+		t.Fatalf("missing-ns PROPFIND leaked internal escape marker in 404 propstat:\n%s", missText)
+	}
+	var missDoc struct {
+		Propstats []struct {
+			Status string `xml:"status"`
+			Prop   struct {
+				Items []struct {
+					XMLName xml.Name
+				} `xml:",any"`
+			} `xml:"prop"`
+		} `xml:"response>propstat"`
+	}
+	if err := davxml.PropertyDecoder(missResp.Body.Bytes()).Decode(&missDoc); err != nil {
+		t.Fatalf("decode missing-ns PROPFIND response: %v", err)
+	}
+	missingSet := make(map[xml.Name]bool)
+	for _, ps := range missDoc.Propstats {
+		if strings.Contains(ps.Status, "404") {
+			for _, item := range ps.Prop.Items {
+				missingSet[xml.Name{Space: item.XMLName.Space, Local: davxml.UnescapeLocal(item.XMLName.Local)}] = true
 			}
-			t.Fatalf("PROPPATCH error response is invalid XML: %v\nbody: %s", err, patchResp.Body.String())
+		}
+	}
+	for _, wantMissing := range []xml.Name{
+		{Space: "urn:example", Local: "foo__svn_esc_c__bar"},
+		{Space: "urn:example", Local: "foo:bar"},
+		{Space: davxml.DAV, Local: "dav__svn_esc_c__missing"},
+		{Space: "", Local: "unqual__svn_esc_c__missing"},
+	} {
+		if !missingSet[wantMissing] {
+			t.Fatalf("404 propstat missing %+v (got %+v)\nbody:\n%s", wantMissing, missingSet, missText)
 		}
 	}
 }
