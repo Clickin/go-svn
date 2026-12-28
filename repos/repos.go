@@ -332,6 +332,13 @@ func (repository *Repository) ResolveRevision(ctx context.Context, revision svn.
 }
 
 // DatedRevision finds the youngest revision at or before date, falling back to r0.
+// It performs a midpoint binary search over [0, youngest] reading svn:date
+// directly from the filesystem (ignoring history authz), stops immediately on
+// an exact timestamp match, and returns ErrFSGeneral (E160000) for an absent
+// svn:date or ErrBadDate (E125003) for a malformed svn:date on any probed
+// revision — including during non-exact searches that probe a corrupt midpoint.
+//
+// Ported from subversion/libsvn_repos/rev_hunt.c (1.15.0): svn_repos_dated_revision, get_time.
 func (repository *Repository) DatedRevision(ctx context.Context, date time.Time) (svn.Revnum, error) {
 	if repository == nil || repository.fs == nil {
 		return svn.InvalidRevnum, svn.ErrIncorrectParams
@@ -347,14 +354,17 @@ func (repository *Repository) DatedRevision(ctx context.Context, date time.Time)
 			return svn.InvalidRevnum, err
 		}
 		middle := low + (high-low)/2
-		props, err := repository.RevisionProps(ctx, middle)
+		stamp, err := repository.fsRevisionTime(ctx, middle)
 		if err != nil {
 			return svn.InvalidRevnum, err
 		}
-		stamp, err := revisionDate(props)
-		if err != nil || stamp.After(date) {
+		switch {
+		case stamp.Equal(date):
+			// rev_hunt.c:svn_repos_dated_revision stops immediately on an exact match.
+			return middle, nil
+		case stamp.After(date):
 			high = middle - 1
-		} else {
+		default:
 			low = middle + 1
 		}
 	}
@@ -362,6 +372,22 @@ func (repository *Repository) DatedRevision(ctx context.Context, date time.Time)
 		return 0, nil
 	}
 	return high, nil
+}
+
+func (repository *Repository) fsRevisionTime(ctx context.Context, rev svn.Revnum) (time.Time, error) {
+	// rev_hunt.c:get_time queries svn_fs_revision_prop directly so unreadable
+	// revisions under WithHistoryAuthz do not hide svn:date and corrupt the search.
+	// Only an absent property maps to ErrFSGeneral (E160000); a present empty or
+	// malformed value propagates svn.ParseDate's ErrBadDate (E125003) unchanged.
+	props, err := repository.fs.RevisionProps(ctx, rev)
+	if err != nil {
+		return time.Time{}, err
+	}
+	raw, ok := props[svnprops.Date]
+	if !ok {
+		return time.Time{}, svn.NewError(svn.ErrFSGeneral, fmt.Sprintf("Failed to find time on revision %d", rev))
+	}
+	return svn.ParseDate(strings.TrimSpace(string(raw)))
 }
 
 // Dirent returns the requested fields for nodePath, or nil for a missing node.
@@ -441,7 +467,7 @@ func filterProps(properties svn.Props, names []string) svn.Props {
 	if names == nil {
 		return properties.Clone()
 	}
-	result := make(svn.Props)
+	result := make(svn.Props, min(len(names), len(properties)))
 	for _, name := range names {
 		if value, ok := properties[name]; ok {
 			result[name] = bytes.Clone(value)
