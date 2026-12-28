@@ -23,6 +23,13 @@
 //     boundedSVNError (safe against cyclic wrappers and wide multi-errors) and
 //     emits only public SVN error codes/messages without leaking local paths or
 //     credentials.
+//   - Commit property validation follows Apache svnserve /
+//     libsvn_repos/fs-wrap.c:svn_repos_fs_change_node_prop precedence:
+//     non-nil svn:mergeinfo values are checked for NUL terminators and bounded
+//     O(N log M) syntax/inheritance validity (E200020) before generic
+//     repos.ValidateWriteProp UTF-8/LF/date validation (E125005/E125017), and
+//     get-file-revs closes delta streams deterministically on mid-stream errors
+//     or context cancellation.
 //   - Structured slog diagnostics check Logger.Enabled upfront, emit typed
 //     LogAttrs without interface boxing, and strip control characters from
 //     remote host, username, and repository attributes to prevent log injection.
