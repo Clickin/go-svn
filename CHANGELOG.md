@@ -8,14 +8,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
 ### Added
-- `ra.Callbacks.DialContext` opens the TCP connections of `svn://` sessions, so that an application can apply its own network policy to the address it connects to. Nil keeps `net.Dialer`.
-- `ra.SanitizeURL`, plus `davxml.UnescapeLocal`, `davxml.ValidPropertyTag`, `davxml.ValidPropertyTagSyntax`, `davxml.MaxPropertyDecoderOutputBytes`, `davxml.MaxPropertyTagRawBytes`, `davxml.MaxPropertyDecoderTagBytes`, `davxml.ErrPropertyXMLTooLarge`, and `davxml.ErrPropertyTagTooLarge` in `radav/davxml` for URL diagnostic secret stripping, bounded `O(1)`-memory streaming, raw (`256 KiB`) and expanded (`2 MiB`) per-tag length capping, and reversible decoding/validation of multiply-qualified and marker-bearing DAV XML property names across all namespaces.
+- **Networking & diagnostic URL helpers:**
+  - `ra.Callbacks.DialContext` for caller-supplied TCP dialers on `svn://` sessions (`#331`).
+  - `ra.RedactURL`, `ra.SanitizeURL`, and `server.HasAmbiguousUserinfo` for stripping credentials, queries, and fragments from URL diagnostics (`#333`, `#334`, `#340`).
+- **Working-copy & externals APIs:**
+  - `wc.PrepareCheckout` for resumable checkout setup and `wc.Database.LockCommitTargets` / `wc.CommitTargetLocks` for pre-locking multi-WC commits (`#300`, `#339`).
+  - `wc.RemoveDirectoryExternal` and sentinel errors `wc.ErrExternalDetached`, `wc.ErrExternalRestore`, and `wc.ErrExternalParentCleanup` (`#336`, `#339`).
+  - `wc.CleanupOptions.KeepLocks` to preserve other clients' locks during cleanup (`#292`).
+  - `svn/path.CanonicalizePegTarget` and `svn.ErrExternalsProcessingMessage` (`#339`).
+- **Bounded DAV XML property helpers (`radav/davxml`):**
+  - `UnescapeLocal`, `ValidPropertyTag`, and `ValidPropertyTagSyntax` for reversible escaping and validation of multi-colon and Unicode DAV property names (`#340`).
+  - Stream/tag limits `MaxPropertyDecoderOutputBytes` (`64 MiB`), `MaxPropertyTagRawBytes` (`256 KiB`), `MaxPropertyDecoderTagBytes` (`2 MiB`), `ErrPropertyXMLTooLarge`, and `ErrPropertyTagTooLarge` (`#340`).
+- **Oracle, fuzz & release-assurance tooling:**
+  - Differential Apache Subversion oracles (`mod_dav_svn`, `svnserve` authz/locks, TLS, `svnsync`, FSFS format/pack/verify, WC-NG hand-off) and multi-WC / DAV wire fuzzers (`#297`, `#298`).
+  - CI quality gates: full-tree integration lint, `deadcode`, `benchstat`, diff coverage, SBOM attestation, Cosign release signing, PR release dry-runs, and weekly NilAway audits (`#309`, `#312`, `#317`–`#319`).
+
+### Changed
+- **Storage & repository performance (`fs/fsfs`, `repos`):**
+  - `fs/fsfs`: cached directories exceeding a single cache shard (`#303`), coalesced `readNode` and canceled-leader cache retries (`#376`, `#377`), fast-pathed unpacked revprops, reduced `revfile` / `Verify` allocations (`#378`), and streamlined repository open paths.
+  - `repos`: added inline `reportStream` scratch buffers and right-sized `Replay`/`Report` maps (`#375`), pooled dump/load writers with fast-path checksums (`#368`), coalesced `hooks-env` caching (`#366`), bounded the report rev-info cache, and added zero-alloc prefix / `reportKeys` fast paths (`#367`).
+- **Server & protocol streaming (`server/dav`, `server/authz`, `server/svnproto`, `cmd/gosvn-httpd`):**
+  - Streamed `PROPFIND Depth:1` and directory `GET` responses in `O(1)` buffer memory (`#352`) and pooled `PROPFIND`/`PUT` buffers (`#361`).
+  - Eliminated suffix-glob allocations in `server/authz.Authz.Check` (`#360`).
+  - Pooled `svnproto` `get-file` chunks and removed avoidable wire slice copies (`#323`, `#362`).
+  - Deduplicated `gosvn-httpd` hot-reloaders and added zero-alloc HTTP `Host` validation (`#347`, `#348`).
+- **Core hot paths & internal cleanup:**
+  - Added rolling `xdelta` hashing and double-copy RLE in `delta`, zero-alloc hot paths in `wc`, `svnsync`, `props`, `mergeinfo`, and `ra.RedactURL`, bounded `ralocal` `entryRevProps` caching, and cached OS user / lock hostnames (`#328`, `#329`, `#332`, `#334`).
+  - Isolated legacy Apache `{SHA}` htpasswd verification in `server/userdb/htpasswd_legacy_sha.go` (`#341`) and consolidated typed-nil, context, and mode helpers across `fs/fsfs`, `repos`, `server`, and `cmd/gosvn-httpd` (`#350`, `#357`, `#372`, `#380`).
 
 ### Fixed
-- **DAV & RA security, URL/path confinement & wire parity (`ra`, `radav`, `radav/davxml`, `server/dav`):**
-  - Confined `radav` client relative paths and untrusted server update/replay/PROPFIND child entries against cross-origin hrefs, `..`, `.`, `//`, `%2f`, and NUL traversal; validated raw advertised `SVN-Repository-Root` and HTTPv2 DAV stubs before RFC 3986 resolution and anchored stubs to the immutable `OPTIONS` discovery URL; unified repository URL validation across session opening, discovery redirects, `Reparent`, `DoSwitch`, `DoDiff`, `Reporter.LinkPath`, and commit copy sources; rejected bare trailing `?` and `#` delimiters on `file://`/`http://`/`https://` URLs in `ra.Open`; and redacted userinfo/query/fragment/proxy secrets across schemeless inputs, `*url.Error` / joined multi-error chains, and HTTP `Location` relocation diagnostics without eager hot-path redaction overhead.
-  - Replaced `davxml.PropertyDecoder`'s 16-pass regex loop with a 64 MiB-bounded `O(N)` streaming reader using collision-free reversible escaping (`:` -> `__svn_esc_c__`, `__svn_esc` -> `__svn_esc_e__`) across UTF-8 prefixes/local names, multi-colon Subversion property names (`foo::bar`, `foo:1bar`, `:lead`, `trail:`), and default namespaces; restored escaped local names across all namespaces in `server/dav` explicit `PROPFIND` requests; aligned client/server DAV XML property-name validation (`ValidPropertyTag`) to accept valid Subversion and Unicode XML names while rejecting unparseable leading non-start characters (`1bad`, `svn:1bad`); guarded `(nil, nil)` `ApplyTextDelta` handlers in no-delta skelta reports; and capped upfront `GetDir` `Dirent` slice preallocation.
+- **Working copy & externals parity (`#273`–`#371`):**
+  - Hardened externals across `checkout`, `update`, `switch`, `export`, `status`, and `mv`: dropped/locked/moved/edited external recovery, atomic unregistration, `txGate` serialization, and scoped workqueue replay (`#276`, `#286`, `#290`, `#316`, `#335`, `#336`, `#339`, `#363`).
+  - Fixed BASE-node locking (`#275`, `#278`), `--set-depth` local cropping (`#274`), non-merging `import` (`#273`), directory-before-child `update` and edit-order `export` (`#279`, `#280`), cross-client WC lock respect (`#292`, `#300`), and `-r HEAD` moves (`#338`).
+  - Aligned status, diff, copy, move & revert edge cases: unversioned/case-folded/below-file status (`#307`, `#349`), changelist-filtered revert and copied/moved child changelists (`#325`, `#337`), move-deleted listing & copied-delete diffing (`#326`, `#327`), kind obstructions, missing-disk copies, missing-parent update restoration, symlink-parent guards, and `svn`-compatible diagnostics (`#281`–`#284`, `#287`, `#291`, `#293`, `#313`, `#342`, `#344`, `#353`, `#358`, `#371`).
+- **Client CLI & URLs (`#289`, `#343`, `#364`, `#369`, `#370`):**
+  - Fixed repository-path URL quoting (`#289`), percent-encoded peg separators (`#364`), target-before-source mergeinfo & peg preservation in `ResolveRevision` (`#343`), literal revprop read targets (`#369`), and `blame` on missing unmodified working files (`#370`).
+- **FSFS, repository & `svnsync` (`#285`–`#379`):**
+  - Honored `zlib` compression levels on create (`#285`), `CompressPackedRevProps` (`#378`), `VerifyBeforeCommit`, and linear delta-chain shards (`#379`); allowed literal backslashes in FSFS/report paths (`#294`).
+  - Aligned `GetInheritedProps` / `GetMergeinfo` and FSFS mergeinfo filtering (`#372`), dump/load v1 & concatenated streams (`#368`), `Text-copy-source-md5`, and wildcard all-zero checksums (`#373`, `#374`).
+  - Stripped non-leading `r0` mergeinfo and rejected self-sync in `svnsync` (`#329`); fixed `zlibcompat` `maxDist` boundary (`#322`) and `diff`/`diff3` conflict-marker newlines.
+- **Server & daemon conformity (`#294`–`#361`):**
+  - Added HTTPv1 VCC `CHECKOUT` support (`#294`), RFC 9110 `If-None-Match` and `Host` validation (`#361`), and `gosvnserve` on-request client limits / negative `MaxConnections` rejection (`#304`, `#356`).
+  - Aligned `gosvn-httpd` with Apache `httpd`: Basic auth `<LimitExcept>`, 401 HTML challenges, `Authorization` cardinality, `ServeMux` mount prefixes, `307`/`308` redirects, TLS 1.2+, graceful shutdown, and SHA-256 htpasswd reloads (`#305`, `#333`, `#345`, `#346`, `#348`, `#359`).
+
+### Security
+- **Path & URL confinement (`ra`, `radav`, `ra/ralocal`, `server/dav`):**
+  - Confined `radav` and `ralocal` relative paths and untrusted server update/replay/PROPFIND child entries against cross-origin hrefs, `..`, `.`, `//`, `%2f`, and NUL traversal (`#334`, `#340`).
+  - Validated advertised `SVN-Repository-Root` and HTTPv2 DAV stubs anchored to the immutable `OPTIONS` discovery URL, rejected bare `?` / `#` on `file://`/`http://`/`https://` URLs, and redacted credentials across malformed URLs, error chains, and HTTP `Location` redirects (`#333`, `#334`, `#340`).
+- **Bounded parsing, auth & injection hardening:**
+  - Replaced `davxml.PropertyDecoder`'s 16-pass regex loop with a 64 MiB-bounded `O(N)` streaming reader, guarded `(nil, nil)` skelta delta handlers, and capped `GetDir` preallocation (`#340`).
+  - Enforced fail-closed zero-value `server/authz.Authz` (`#324`), INI injection guards and context-aware Windows `svnio.RenameContext` (`#332`), UTF-8/NUL/external validation and 1024 B MIME sniff cap (`#328`), `rasvn` credential-buffer zeroing and SSH/SASL bounds (`#330`), and bounded `svnproto`/`dav`/`authz`/`userdb` streams (`#323`, `#324`, `#355`, `#360`).
+  - Eliminated 12 NilAway nil-dereference findings (`#320`), sanitized structured `slog` attributes against log injection (`#321`, `#362`), and added typed-nil `context.Context` / interface guards across core packages (`#351`, `#359`, `#365`, `#376`–`#380`).
 
 ## [0.2.4] - 2026-12-25
 
@@ -138,7 +184,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking for library embedders**: `ra.Open` sessions no longer load user configuration or register a disk auth provider automatically. Call `cfg, err := config.Load("")` and pass `&ra.Callbacks{Config: cfg, Auth: auth.NewCommandLineBaton(cfg, false)}` to opt into CLI defaults. `DisableDiskCache` is deprecated and ignored.
 - For `svn://`, auth providers now receive Apache's scoped `<svn://host:port> server realm` (including port 3690 when omitted).
 
-[Unreleased]: https://github.com/otuschhoff/go-svn/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/otuschhoff/go-svn/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/otuschhoff/go-svn/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/otuschhoff/go-svn/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/otuschhoff/go-svn/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/otuschhoff/go-svn/compare/v0.2.1...v0.2.2
