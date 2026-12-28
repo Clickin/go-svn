@@ -408,10 +408,12 @@ func (p *hooksEnvParser) flush() {
 	if !p.hasValue {
 		return
 	}
-	if p.sections[p.section] == nil {
-		p.sections[p.section] = make(map[string]string)
+	if p.key != "" {
+		if p.sections[p.section] == nil {
+			p.sections[p.section] = make(map[string]string)
+		}
+		p.sections[p.section][p.key] = string(p.valBuf)
 	}
-	p.sections[p.section][p.key] = string(p.valBuf)
 	p.valBuf = p.valBuf[:0]
 	p.key = ""
 	p.hasValue = false
@@ -424,12 +426,17 @@ func (p *hooksEnvParser) applyLine(rawLine string) error {
 		p.flush()
 		return nil
 	}
-	// Non-blank indented continuation lines take precedence over #/; comment
-	// prefixes, matching libsvn_subr/config_file.c's svn_ctype_isspace check
-	// (' ', '\t', '\v', '\f').
-	if (rawLine[0] == ' ' || rawLine[0] == '\t' || rawLine[0] == '\v' || rawLine[0] == '\f') && p.hasValue {
-		p.valBuf = append(p.valBuf, ' ')
-		p.valBuf = append(p.valBuf, line...)
+	// Non-blank lines starting with ASCII whitespace (' ', '\t', '\v', '\f') are
+	// only valid as continuations of an active option (libsvn_subr/config_file.c:
+	// orphaned indented options, comments, and section headers fail with E200002).
+	if rawLine[0] == ' ' || rawLine[0] == '\t' || rawLine[0] == '\v' || rawLine[0] == '\f' {
+		if !p.hasValue {
+			return svn.NewError(svn.ErrMalformedFile, "unexpected leading whitespace in hooks-env")
+		}
+		if p.key != "" {
+			p.valBuf = append(p.valBuf, ' ')
+			p.valBuf = append(p.valBuf, line...)
+		}
 		return nil
 	}
 	p.flush()
@@ -451,12 +458,13 @@ func (p *hooksEnvParser) applyLine(rawLine string) error {
 	if separator < 0 {
 		return svn.NewError(svn.ErrMalformedFile, "invalid hooks-env option")
 	}
-	key := strings.TrimSpace(line[:separator])
-	if key == "" {
-		return nil
+	// Empty-key options ("= val") are ignored, but retain continuation state
+	// until flushed so indented continuations match Apache parse_option.
+	p.key = strings.TrimSpace(line[:separator])
+	p.valBuf = p.valBuf[:0]
+	if p.key != "" {
+		p.valBuf = append(p.valBuf, strings.TrimSpace(line[separator+1:])...)
 	}
-	p.key = key
-	p.valBuf = append(p.valBuf[:0], strings.TrimSpace(line[separator+1:])...)
 	p.hasValue = true
 	return nil
 }

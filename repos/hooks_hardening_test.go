@@ -60,7 +60,7 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 		t.Fatalf("RunHook(canceled) = %v (called=%t), want context.Canceled and called=false", err, runnerCalled)
 	}
 
-	// hooks-env rejects NUL bytes, ignores empty keys ("  = val"), returns defensive copies,
+	// hooks-env rejects NUL bytes, ignores column-0 empty keys ("= val"), returns defensive copies,
 	// and invalidates immediately when file content changes.
 	envFile := filepath.Join(dir, "hooks-env")
 	if err := os.WriteFile(envFile, []byte("[default]\nBAD=val\x00ue\n"), 0o600); err != nil {
@@ -70,7 +70,7 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 		t.Fatalf("hooks-env NUL = %v, want ErrMalformedFile", err)
 	}
 
-	origContent := "[default]\n  = ignored\nSHARED = v1\n[pre-lock]\nLOCK_ONLY = yes\n"
+	origContent := "[default]\n= ignored\nSHARED = v1\n[pre-lock]\nLOCK_ONLY = yes\n"
 	if err := os.WriteFile(envFile, []byte(origContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	// lines and \v/\f ASCII whitespace (matching Apache config_file.c svn_ctype_isspace) —
 	// while blank lines terminate continuations and malformed headers, orphan options,
 	// and separatorless lines fail with ErrMalformedFile (E200002).
-	contDoc, err := parseHooksEnvDocument([]byte(hooksEnvUTF8BOM + "[default]\nMULTI = first\n  #second\n\t;third\n\vfourth\n\ffifth\n\n# real comment\n"))
+	contDoc, err := parseHooksEnvDocument([]byte(hooksEnvUTF8BOM + "[default]\n= ignored\n  = also ignored\n  plain continuation\nMULTI = first\n  #second\n\t;third\n\vfourth\n\ffifth\n\n# real comment\n"))
 	if err != nil || !slices.Equal(contDoc.sections["default"], []string{"MULTI=first #second ;third fourth fifth"}) {
 		t.Fatalf("parseHooksEnvDocument(BOM + continuation) = (%+v, %v)", contDoc, err)
 	}
@@ -156,7 +156,12 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	for _, malformed := range []string{
 		"ORPHAN = 1\n[default]\nA = 2\n",
 		"  indented_before_section\n[default]\nA = 2\n",
+		"  [default]\nA = 1\n",
+		"[default]\n  B = 2\n",
+		"[default]\nA = 1\n\n  B = 2\n",
+		"[default]\nA = 1\n\n  # indented comment\n",
 		"[default]\nA = 1\n\n  indented_after_blank\n",
+		"[default]\n= ignored\n\n  orphaned_after_empty_key\n",
 		"[unclosed\nA = 1\n",
 		"[]\nA = 1\n",
 		"[default]\nNO_SEPARATOR_HERE\n",
