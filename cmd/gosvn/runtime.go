@@ -23,6 +23,7 @@ import (
 	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type globalOptions struct {
@@ -471,6 +472,10 @@ func validateTargets(command string, targets, flags []string) error {
 		if targets[i], err = rules.trimPeg(t); err != nil {
 			return err
 		}
+		// Root discovery still needs the escape on literal URLs.
+		if rules.noPeg && isURL(t) {
+			targets[i] = svnpath.CanonicalizePegTarget(t)
+		}
 	}
 	return nil
 }
@@ -498,8 +503,19 @@ func targetOperands(args []string) []string {
 	return operands[min(skip, len(operands)):]
 }
 
+func literalURLCommand(command string) bool {
+	switch command {
+	case "delete", "mkdir", "lock", "unlock":
+		return true
+	}
+	return false
+}
+
 // commandTargets returns the operands to check, none if the command checks its own.
 func commandTargets(command string, targets, flags []string) (targetRules, []string, error) {
+	if literalURLCommand(command) {
+		return targetRules{homogeneous: true, noPeg: true}, targets, nil
+	}
 	switch command {
 	case "changelist":
 		if !slices.Contains(flags, "--remove") && len(targets) > 0 {
@@ -508,8 +524,6 @@ func commandTargets(command string, targets, flags []string) (targetRules, []str
 		return targetRules{local: true, noPeg: true}, targets, nil
 	case "add", "commit", "cleanup", "resolve", "resolved", "revert", "status", "update", "upgrade":
 		return targetRules{local: true, noPeg: true}, targets, nil
-	case "delete", "mkdir", "lock", "unlock":
-		return targetRules{homogeneous: true, noPeg: true}, targets, nil
 	case "cat", "blame", "list", "info", "log":
 		return targetRules{parsePeg: true}, targets, nil
 	case "diff":
@@ -584,6 +598,7 @@ func checkControlCharacters(command, target string) error {
 
 // trimPeg checks the peg revision. It removes an empty one if the command takes none.
 func (r targetRules) trimPeg(t string) (string, error) {
+	t = svnpath.CanonicalizePegTarget(t)
 	at := strings.LastIndexByte(t, '@')
 	if at < 0 || at < strings.LastIndexByte(filepath.ToSlash(t), '/') {
 		return t, nil
@@ -599,7 +614,7 @@ func (r targetRules) trimPeg(t string) (string, error) {
 		return t[:at], nil
 	}
 	if r.parsePeg && !empty {
-		if _, err := svn.ParseRevision(t[at+1:]); err != nil {
+		if _, peg, err := client.SplitPegTarget(t); err != nil || peg.Kind == svn.RevisionUnspecified {
 			return t, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error parsing peg revision '%s'", t[at+1:]))
 		}
 	}

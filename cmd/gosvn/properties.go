@@ -212,7 +212,7 @@ func (o *propReader) readTarget(ctx context.Context, target string) error {
 			return err
 		}
 	}
-	if operative.Kind == svn.RevisionUnspecified || operative.Kind == svn.RevisionWorking || operative.Kind == svn.RevisionBase {
+	if !isURL(plain) && (operative.Kind == svn.RevisionUnspecified || operative.Kind == svn.RevisionWorking || operative.Kind == svn.RevisionBase) {
 		target = plain
 	}
 	inherit := o.inherit

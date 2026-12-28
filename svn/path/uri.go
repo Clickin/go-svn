@@ -65,6 +65,21 @@ func URICanonicalize(value string) string {
 	return scheme + schemeSep + authority + canonicalPath
 }
 
+// CanonicalizePegTarget exposes encoded @ signs in URL paths for peg parsing.
+// An explicit peg (including a trailing @) takes precedence and is not URL-decoded.
+func CanonicalizePegTarget(value string) string {
+	if !strings.Contains(value, "%40") || strings.LastIndexByte(value, '@') > strings.LastIndexByte(value, '/') {
+		return value
+	}
+	if suffix, ok := strings.CutPrefix(value, "^/"); ok {
+		return "^/" + RelpathCanonicalize(normalizeURIEscapes(suffix))
+	}
+	if IsURL(value) && strings.Contains(value[len(uriRoot(value)):], "%40") {
+		return URICanonicalize(value)
+	}
+	return value
+}
+
 // URIIsCanonical reports whether value is a URL in canonical Subversion form.
 func URIIsCanonical(value string) bool { return IsURL(value) && value == URICanonicalize(value) }
 
