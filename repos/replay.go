@@ -48,7 +48,7 @@ func (r *Repository) Replay(ctx context.Context, root fs.Root, basePath string, 
 	if rev == 0 {
 		return editor.SetTargetRevision(ctx, 0)
 	}
-	b := replay{repo: r, root: root, base: strings.TrimPrefix(basePath, "/"), low: max(0, lowWaterMark), authz: authzRead, changes: make(map[string]fs.PathChange)}
+	b := replay{repo: r, root: root, base: strings.TrimPrefix(basePath, "/"), low: max(0, lowWaterMark), authz: authzRead}
 	paths, err := b.relevantChanges(ctx)
 	if err != nil {
 		return err
@@ -109,7 +109,14 @@ func (b *replay) relevantChanges(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	paths := make([]string, 0, len(changes))
+	// Reserve the full revision size only for unfiltered whole-repository
+	// replays; subtree or authz-filtered replays may retain few or no entries.
+	capHint := 0
+	if b.base == "" && b.authz == nil {
+		capHint = len(changes)
+	}
+	b.changes = make(map[string]fs.PathChange, capHint)
+	paths := make([]string, 0, capHint)
 	for name, change := range changes {
 		if err := ctx.Err(); err != nil {
 			return nil, err
