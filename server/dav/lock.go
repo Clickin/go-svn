@@ -132,13 +132,53 @@ func (q *request) lockRequest() error {
 	return q.lock(old)
 }
 
+const canonicalOptionsHeader = "X-Svn-Options"
+
+// isHTTPTokenChar reports whether b is an RFC 9110 §5.6.2 tchar, matching
+// Apache httpd's !T_HTTP_TOKEN_STOP table in server/gen_test_char.c used by
+// ap_find_token.
+func isHTTPTokenChar(b byte) bool {
+	if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
+}
+
+// hasDAVOption reports whether any X-SVN-Options header line contains want as an
+// RFC 9110 HTTP token (delimited by any non-tchar byte such as whitespace,
+// comma, or semicolon), matching Apache httpd ap_find_token. Using the
+// pre-canonicalized MIME header key avoids per-call string allocation inside
+// textproto.CanonicalMIMEHeaderKey.
+func hasDAVOption(h http.Header, want string) bool {
+	for _, line := range h.Values(canonicalOptionsHeader) {
+		for i := 0; i < len(line); {
+			for i < len(line) && !isHTTPTokenChar(line[i]) {
+				i++
+			}
+			start := i
+			for i < len(line) && isHTTPTokenChar(line[i]) {
+				i++
+			}
+			if start < i && strings.EqualFold(line[start:i], want) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (q *request) unlock(old *svn.Lock) error {
 	h := q.r.Header
 	if old == nil || h.Get(davxml.LockToken) != "<"+old.Token+">" {
 		return httpError(http.StatusBadRequest)
 	}
 	q.lockHeaders(old)
-	if err := q.repository.Unlock(q.ctx, "/"+q.name, old.Token, strings.Contains(h.Get(davxml.Options), davOptionLockBreak)); err != nil {
+	if err := q.repository.Unlock(q.ctx, "/"+q.name, old.Token, hasDAVOption(h, davOptionLockBreak)); err != nil {
 		if code, _ := svn.ErrorCode(err); code == svn.ErrFSLockOwnerMismatch {
 			return svn.NewError(code, fmt.Sprintf("User '%s' is trying to use a lock owned by '%s' in filesystem '%s'", q.repository.Username(), old.Owner, q.uuid))
 		}
@@ -171,7 +211,7 @@ func (q *request) lock(old *svn.Lock) error {
 		return err
 	}
 	target := fsaccess.LockTarget{Revision: svn.InvalidRevnum}
-	token, steal := fsaccess.NewLockToken(), strings.Contains(h.Get(davxml.Options), davOptionLockSteal)
+	token, steal := fsaccess.NewLockToken(), hasDAVOption(h, davOptionLockSteal)
 	var comment string
 	if refresh {
 		if old == nil {
