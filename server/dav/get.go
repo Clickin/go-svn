@@ -41,6 +41,7 @@ const (
 	headerCacheControl    = "Cache-Control"
 	headerLastModified    = "Last-Modified"
 	headerAcceptRanges    = "Accept-Ranges"
+	headerAccept          = "Accept"
 	headerLocation        = "Location"
 	weakETagPrefix        = "W/"
 	maxHostHeaderBytes    = 1024
@@ -50,34 +51,94 @@ const (
 	maxIPv6HexDigits      = 4
 	ipv4OctetCount        = 4
 	maxIPv4Octet          = 255
+	maxQValueMillis       = 1000
+	maxQValueFracDigits   = 3
+	qValueDecimalBase     = 10
 )
 
 var errDAVStreamPanic = errors.New("dav: stream panic")
 
 func (q *request) diffVersion() int {
-	best, quality := 0, 0.0
-	for token := range strings.SplitSeq(q.r.Header.Get("Accept-Encoding")+","+q.r.Header.Get("Accept"), ",") {
-		k, opt, _ := strings.Cut(strings.TrimSpace(token), ";")
-		var v int
-		switch k {
-		case "svndiff":
-			v = 0
-		case "svndiff1":
-			v = 1
-		case "svndiff2":
-			v = 2
-		default:
-			continue
-		}
-		weight := 1.0
-		if opt != "" {
-			weight, _ = strconv.ParseFloat(strings.TrimPrefix(strings.TrimSpace(opt), "q="), 64)
-		}
-		if weight > quality || weight == quality && weight > 0 && v > best {
-			best, quality = v, weight
+	best, quality := 0, 0
+	for _, headerName := range [2]string{httpEncodingAccept, headerAccept} {
+		for _, line := range q.r.Header.Values(headerName) {
+			for token := range strings.SplitSeq(line, ",") {
+				v, weight, ok := parseSvndiffMediaToken(token)
+				if !ok {
+					continue
+				}
+				if weight > quality || weight == quality && weight > 0 && v > best {
+					best, quality = v, weight
+				}
+			}
 		}
 	}
 	return best
+}
+
+func parseSvndiffMediaToken(token string) (int, int, bool) {
+	k, opt, hasParam := strings.Cut(trimHTTPOWS(token), ";")
+	var v int
+	switch trimHTTPOWS(k) {
+	case "svndiff":
+		v = 0
+	case "svndiff1":
+		v = 1
+	case "svndiff2":
+		v = 2
+	default:
+		return 0, 0, false
+	}
+	if !hasParam {
+		return v, maxQValueMillis, true
+	}
+	qVal, hasQ := strings.CutPrefix(trimHTTPOWS(opt), "q=")
+	if !hasQ {
+		return 0, 0, false
+	}
+	weight, ok := parseRFC9110QValue(qVal)
+	if !ok {
+		return 0, 0, false
+	}
+	return v, weight, true
+}
+
+// parseRFC9110QValue parses an RFC 9110 §12.4.2 qvalue:
+//
+//	qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+//
+// returning an exact weight in [0, 1000] without floating-point rounding.
+func parseRFC9110QValue(s string) (int, bool) {
+	if len(s) == 0 || (s[0] != '0' && s[0] != '1') {
+		return 0, false
+	}
+	if len(s) == 1 {
+		return int(s[0]-'0') * maxQValueMillis, true
+	}
+	if s[1] != '.' || len(s)-2 > maxQValueFracDigits {
+		return 0, false
+	}
+	frac := s[2:]
+	if s[0] == '1' {
+		for i := range len(frac) {
+			if frac[i] != '0' {
+				return 0, false
+			}
+		}
+		return maxQValueMillis, true
+	}
+	weight := 0
+	for i := range maxQValueFracDigits {
+		weight *= qValueDecimalBase
+		if i < len(frac) {
+			c := frac[i]
+			if c < '0' || c > '9' {
+				return 0, false
+			}
+			weight += int(c - '0')
+		}
+	}
+	return weight, true
 }
 
 func (q *request) relative(raw string) (string, error) {
@@ -741,13 +802,13 @@ func (q *request) getFile(d *svn.Dirent, props svn.Props, expand bool) error {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Content-Security-Policy", "sandbox")
 	}
+	if strings.HasPrefix(typ, "text/") {
+		h.Set(httpHeaderVary, httpEncodingAccept)
+	}
 	if spec := string(props[subst.Keywords]); spec != "" && expand {
 		return q.getExpanded(d, spec)
 	}
 	h.Set(httpHeaderContentLength, strconv.FormatInt(d.Size, 10))
-	if strings.HasPrefix(typ, "text/") {
-		h.Set(httpHeaderVary, httpEncodingAccept)
-	}
 	if q.r.Method == http.MethodHead {
 		q.w.WriteHeader(http.StatusOK)
 		return nil
