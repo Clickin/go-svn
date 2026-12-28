@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -337,8 +338,10 @@ func (database *Database) MkdirWithNotify(ctx context.Context, targetPath string
 	return database.addInTx(ctx, targetPath, AddOptions{Depth: svn.DepthEmpty, Parents: parents, Notify: fn})
 }
 
-func (database *Database) copyExclusions(ctx context.Context, sourceRelpath string, kind svn.NodeKind, victims []string, markers map[string]bool) error {
-	if kind == svn.NodeDir {
+func (database *Database) copyExclusions(ctx context.Context, sourceRelpath string, kind svn.NodeKind, victims []string, markers map[string]bool, move *localMove) error {
+	if move != nil {
+		maps.Copy(markers, move.dirs)
+	} else if kind == svn.NodeDir {
 		if err := database.excludeCopyExternals(ctx, sourceRelpath, markers); err != nil {
 			return err
 		}
@@ -377,8 +380,8 @@ func (database *Database) excludeCopyExternals(ctx context.Context, sourceRelpat
 	return nil
 }
 
-func (database *Database) copySourceNodes(ctx context.Context, sourceRelpath string, kind svn.NodeKind, victims []string, markers map[string]bool) ([]nodeRow, error) {
-	if err := database.copyExclusions(ctx, sourceRelpath, kind, victims, markers); err != nil {
+func (database *Database) copySourceNodes(ctx context.Context, sourceRelpath string, kind svn.NodeKind, victims []string, markers map[string]bool, move *localMove) ([]nodeRow, error) {
+	if err := database.copyExclusions(ctx, sourceRelpath, kind, victims, markers, move); err != nil {
 		return nil, err
 	}
 	rows, err := database.sql.QueryContext(ctx, `SELECT `+nodeColumns+` FROM NODES_CURRENT WHERE wc_id=? AND (local_relpath=? OR local_relpath LIKE ? ESCAPE '#') ORDER BY local_relpath`, database.wcID, sourceRelpath, descendantPattern(sourceRelpath))
@@ -396,7 +399,10 @@ func (database *Database) copySourceNodes(ctx context.Context, sourceRelpath str
 			return nil, svn.ErrWCCorrupt
 		}
 		if node.fileExternal && node.relpath != sourceRelpath {
-			markers[filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath))] = true
+			// A move carries the working file, but not its registration.
+			if move == nil {
+				markers[filepath.Join(database.wcRoot, filepath.FromSlash(node.relpath))] = true
+			}
 			continue
 		}
 		nodes = append(nodes, node)
@@ -560,10 +566,17 @@ func (database *Database) Copy(ctx context.Context, sourcePath, destinationPath 
 
 // CopyWithParents optionally creates and reports missing destination parents.
 func (database *Database) CopyWithParents(ctx context.Context, sourcePath, destinationPath string, parents bool, fn notify.Func) error {
-	return database.copyWithParents(ctx, sourcePath, destinationPath, parents, false, fn)
+	return database.copyWithParents(ctx, sourcePath, destinationPath, parents, nil, fn)
 }
 
-func (database *Database) copyWithParents(ctx context.Context, sourcePath, destinationPath string, parents, moving bool, fn notify.Func) error {
+// A mixed-revision or cross-WC move preserves working files even without a move link.
+type localMove struct {
+	record bool
+	dirs   map[string]bool
+}
+
+func (database *Database) copyWithParents(ctx context.Context, sourcePath, destinationPath string, parents bool, move *localMove, fn notify.Func) error {
+	moving := move != nil
 	sourceRelpath, err := database.localRelpath(sourcePath)
 	if err != nil {
 		return err
@@ -600,7 +613,7 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 		return err
 	}
 	markers := map[string]bool{}
-	nodes, err := database.copySourceNodes(ctx, sourceRelpath, source.Kind, victims, markers)
+	nodes, err := database.copySourceNodes(ctx, sourceRelpath, source.Kind, victims, markers, move)
 	if err != nil {
 		return err
 	}
@@ -615,11 +628,11 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 	if err := copySourceTree(source.Path, dstAbs, markers, moving); err != nil {
 		return err
 	}
-	op := copyMetadata{src: database, dst: dst, sourceRelpath: sourceRelpath, destinationRelpath: destinationRelpath, actual: actual, moving: moving}
+	op := copyMetadata{src: database, dst: dst, sourceRelpath: sourceRelpath, destinationRelpath: destinationRelpath, actual: actual, moving: moving && move.record}
 	if err := op.write(ctx, nodes); err != nil {
 		return err
 	}
-	return op.syncDestination(ctx, dstAbs, partial)
+	return op.syncDestination(ctx, source.Path, dstAbs, move, partial)
 }
 
 type copyMetadata struct {
@@ -831,7 +844,7 @@ func (database *Database) openCopyDestination(ctx context.Context, destinationPa
 	return dst, nil
 }
 
-func (op *copyMetadata) syncDestination(ctx context.Context, dstAbs string, partial error) error {
+func (op *copyMetadata) syncCopyFlags(ctx context.Context) error {
 	for rel, node := range op.origins {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -844,11 +857,23 @@ func (op *copyMetadata) syncDestination(ctx context.Context, dstAbs string, part
 			return err
 		}
 	}
+	return nil
+}
+
+func (op *copyMetadata) syncDestination(ctx context.Context, source, dstAbs string, move *localMove, partial error) error {
+	if move == nil {
+		if err := op.syncCopyFlags(ctx); err != nil {
+			return err
+		}
+	}
 	if err := op.dst.repairTimestamps(ctx, dstAbs); err != nil {
 		return err
 	}
 	if err := op.dst.syncPristines(ctx); err != nil {
 		return err
+	}
+	if move != nil {
+		return moveDirectoryExternals(source, dstAbs, move.dirs)
 	}
 	return partial
 }
@@ -889,7 +914,17 @@ func (database *Database) MoveWithRevisions(ctx context.Context, sourcePath, des
 	if err != nil {
 		return err
 	}
-	if err = database.copyWithParents(ctx, sourcePath, destinationPath, parents, recordMove, fn); err != nil {
+	move := localMove{record: recordMove}
+	if sourceInfo.Kind == svn.NodeDir {
+		move.dirs = make(map[string]bool)
+		if err = database.excludeCopyExternals(ctx, sourceRelpath, move.dirs); err != nil {
+			return err
+		}
+		if err = checkMoveObstructions(ctx, sourceInfo.Path, move.dirs); err != nil {
+			return err
+		}
+	}
+	if err = database.copyWithParents(ctx, sourcePath, destinationPath, parents, &move, fn); err != nil {
 		return err
 	}
 	if fn != nil {
@@ -945,14 +980,42 @@ AND presence IN ('normal','incomplete') AND file_external IS NULL`, database.wcI
 			return false, svn.NewError(svn.ErrWCMixedRevisions, fmt.Sprintf("Cannot move mixed-revision subtree '%s' [%d:%d]; try updating it first", sourceInfo.Path, lo.Int64, hi.Int64))
 		}
 	}
-	return recordMove, checkMoveObstructions(ctx, sourceInfo.Path)
+	return recordMove, nil
+}
+
+// Move whole external working copies, including their administrative data and local edits.
+func moveDirectoryExternals(source, destination string, dirs map[string]bool) error {
+	paths := slices.Sorted(maps.Keys(dirs))
+	for i, dir := range paths {
+		rel, err := filepath.Rel(source, dir)
+		if err != nil || !filepath.IsLocal(rel) || rel == "." {
+			return svn.ErrWCCorrupt
+		}
+		paths[i] = rel
+	}
+	for i, rel := range paths {
+		if err := os.Rename(filepath.Join(source, rel), filepath.Join(destination, rel)); err != nil {
+			err = fmt.Errorf("move directory external %q: %w", rel, err)
+			// Keep earlier externals at their registered paths if a later rename fails.
+			for _, moved := range slices.Backward(paths[:i]) {
+				if undo := os.Rename(filepath.Join(destination, moved), filepath.Join(source, moved)); undo != nil {
+					err = errors.Join(err, undo)
+				}
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // copyTree omits administrative data; never delete a nested working copy.
-func checkMoveObstructions(ctx context.Context, sourcePath string) error {
-	err := filepath.WalkDir(sourcePath, func(_ string, entry os.DirEntry, walkErr error) error {
+func checkMoveObstructions(ctx context.Context, sourcePath string, moveDirs map[string]bool) error {
+	err := filepath.WalkDir(sourcePath, func(name string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
+		}
+		if moveDirs[name] && entry.IsDir() {
+			return filepath.SkipDir
 		}
 		if strings.EqualFold(entry.Name(), ".svn") {
 			return svn.ErrWCObstructedUpdate
