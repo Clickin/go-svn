@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ const (
 	packedUintBits                              = 7
 	packedUintMask                              = 0x7f
 	packedUintContBit                           = 0x80
+	minCompressedRevpropBytes                   = 32 // MIN_COMPRESS_SIZE in libsvn_subr/compress_zlib.c
 )
 
 // emptyZlibStream is a valid 8-byte zlib stream (empty deflate block + Adler-32)
@@ -47,15 +49,34 @@ var emptyZlibStream = []byte{0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01}
 //nolint:gochecknoglobals // process-wide sync.Pool reusing zlib readers for packed revprops
 var revpropZlibReaderPool = sync.Pool{}
 
+//nolint:gochecknoglobals // process-wide sync.Pool reusing default-level zlib writers for packed revprops
+var revpropZlibWriterPool = sync.Pool{}
+
+func safeRevpropCtx(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	if v := reflect.ValueOf(ctx); v.Kind() == reflect.Pointer && v.IsNil() {
+		return context.Background()
+	}
+	return ctx
+}
+
 // ChangeRevisionProp sets or deletes a revision property under the write lock.
 // Unless dontCare is set, oldValue must match; nil means the property must be absent.
 func (filesystem *FS) ChangeRevisionProp(ctx context.Context, revision svn.Revnum, name string, value, oldValue []byte, dontCare bool) error {
 	if filesystem == nil {
 		return svn.ErrIncorrectParams
 	}
-	ctx = nonNilContext(ctx)
-	if name == "" {
-		return svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": empty revision property name")
+	ctx = safeRevpropCtx(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if revision < 0 {
+		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("%s: revision %d", svn.ErrFSNoSuchRevision, revision))
+	}
+	if name == "" || strings.ContainsAny(name, "\x00\r\n") {
+		return svn.NewError(svn.ErrIncorrectParams, svn.ErrIncorrectParams.Error()+": invalid revision property name")
 	}
 	return filesystem.withDBLock(ctx, "write-lock", func() error {
 		properties, err := filesystem.RevisionProps(ctx, revision)
@@ -116,9 +137,12 @@ func (filesystem *FS) revpropPath(revision svn.Revnum) (string, []string, error)
 	minimum := int64(0)
 	if filesystem.format.Number >= 6 {
 		var err error
-		minimum, err = readNumber(filepath.Join(filesystem.path, "db", "min-unpacked-rev"))
+		minimum, err = readMinUnpackedRev(filesystem.path, filesystem.format)
 		if err != nil {
 			return "", nil, err
+		}
+		if minimum > 0 {
+			filesystem.advanceMinUnpackedRev(minimum)
 		}
 	}
 	if revision == 0 || int64(revision) >= minimum {
@@ -205,9 +229,14 @@ func packEnds(values [][]byte, changed int, limit int64) []int {
 }
 
 func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int64, values [][]byte, changed int) error {
+	compress := filesystem.config.CompressPackedRevProps
 	ends := packEnds(values, changed, filesystem.config.RevPropPackSize)
 	if len(ends) == 1 {
-		return writeFileAtomic(name, encodeRevpropPack(start, values), revpropFileMode)
+		encoded, err := encodeRevpropPack(start, values, compress, maxPackedRevpropExpansionFactor)
+		if err != nil {
+			return err
+		}
+		return writeFileAtomic(name, encoded, revpropFileMode)
 	}
 	dir, old := filepath.Dir(name), filepath.Base(name)
 	_, suffix, _ := strings.Cut(old, ".")
@@ -229,7 +258,11 @@ func (filesystem *FS) writeRevpropPack(name string, manifest []string, start int
 		if slices.Contains(manifest, file) {
 			return svn.ErrFSCorruptRevpropManifest
 		}
-		if err := writeFileAtomic(filepath.Join(dir, file), encodeRevpropPack(first, values[from:end]), revpropFileMode); err != nil {
+		encoded, encodeErr := encodeRevpropPack(first, values[from:end], compress, maxPackedRevpropExpansionFactor)
+		if encodeErr != nil {
+			return encodeErr
+		}
+		if err := writeFileAtomic(filepath.Join(dir, file), encoded, revpropFileMode); err != nil {
 			return err
 		}
 		for i := from; i < end; i++ {
@@ -258,18 +291,69 @@ func (filesystem *FS) revpropManifestOffset(manifest []string, old string, start
 	return offset, nil
 }
 
-func encodeRevpropPack(start int64, values [][]byte) []byte {
+// encodeRevpropPack encodes a revprop pack container, optionally applying zlib
+// compression per libsvn_fs_fs/revprops.c and libsvn_subr/compress_zlib.c:
+// payloads shorter than minCompressedRevpropBytes, whose compressed representation
+// is not strictly smaller than the uncompressed container, or whose expansion
+// ratio would exceed maxExpansion (decodePackedString's limit) are stored
+// uncompressed so roundtrip reads never fail and len(payload) == origLen
+// remains unambiguous.
+func encodeRevpropPack(start int64, values [][]byte, compress bool, maxExpansion uint64) ([]byte, error) {
 	var result bytes.Buffer
-	fmt.Fprintf(&result, "%d\n%d\n", start, len(values))
+	result.Write(strconv.AppendInt(result.AvailableBuffer(), start, 10))
+	result.WriteByte('\n')
+	result.Write(strconv.AppendInt(result.AvailableBuffer(), int64(len(values)), 10))
+	result.WriteByte('\n')
 	for _, v := range values {
-		fmt.Fprintf(&result, "%d\n", len(v))
+		result.Write(strconv.AppendInt(result.AvailableBuffer(), int64(len(v)), 10))
+		result.WriteByte('\n')
 	}
 	result.WriteByte('\n')
 	for _, v := range values {
 		result.Write(v)
 	}
 	data := result.Bytes()
-	return append(encodePackedUint(uint64(len(data))), data...)
+	prefix := encodePackedUint(uint64(len(data)))
+	if compress && len(data) >= minCompressedRevpropBytes && maxExpansion > 0 {
+		compressed, err := deflatePackedRevprops(data)
+		if err != nil {
+			return nil, err
+		}
+		encodedLen := uint64(len(prefix)) + uint64(len(compressed))
+		if len(compressed) < len(data) && (uint64(len(data))-1)/maxExpansion < encodedLen {
+			out := make([]byte, 0, len(prefix)+len(compressed))
+			out = append(out, prefix...)
+			return append(out, compressed...), nil
+		}
+	}
+	out := make([]byte, 0, len(prefix)+len(data))
+	out = append(out, prefix...)
+	return append(out, data...), nil
+}
+
+func deflatePackedRevprops(data []byte) ([]byte, error) {
+	var compressed bytes.Buffer
+	zw, ok := revpropZlibWriterPool.Get().(*zlib.Writer)
+	if !ok || zw == nil {
+		var err error
+		zw, err = zlib.NewWriterLevel(&compressed, defaultZlibLevel)
+		if err != nil {
+			return nil, fmt.Errorf("create packed revprop compressor: %w", err)
+		}
+	} else {
+		zw.Reset(&compressed)
+	}
+	_, writeErr := zw.Write(data)
+	closeErr := zw.Close()
+	zw.Reset(io.Discard)
+	revpropZlibWriterPool.Put(zw)
+	if writeErr != nil {
+		return nil, fmt.Errorf("compress packed revprops: %w", writeErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("finish packed revprop compression: %w", closeErr)
+	}
+	return compressed.Bytes(), nil
 }
 
 func encodePackedUint(value uint64) []byte {
@@ -289,7 +373,7 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 	if filesystem == nil {
 		return nil, svn.ErrIncorrectParams
 	}
-	ctx = nonNilContext(ctx)
+	ctx = safeRevpropCtx(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -312,7 +396,10 @@ func (filesystem *FS) RevisionProps(ctx context.Context, revision svn.Revnum) (s
 }
 
 func (filesystem *FS) revisionPropData(ctx context.Context, revision svn.Revnum) ([]byte, error) {
-	// A concurrent split may unlink the file selected by the previous manifest.
+	// Always consult revpropPath (which refreshes db/min-unpacked-rev) before
+	// reading a loose file: Apache publishes min-unpacked-rev before deleting
+	// loose shards, so interrupted cleanup can leave obsolete loose files behind.
+	// A concurrent split may also unlink the file selected by a previous manifest.
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return nil, err
