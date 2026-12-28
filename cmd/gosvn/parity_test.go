@@ -93,6 +93,24 @@ func TestParityBranches(t *testing.T) {
 	}
 }
 
+func TestRevpropLiteralTarget(t *testing.T) {
+	t.Parallel()
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo@1"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	dir := repo.URL() + "/dir"
+	runCLI(t, "mkdir", "-mseed", dir)
+	runCLI(t, "rm", "-mremoved", dir)
+	if got := runCLI(t, "pg", "--revprop", "-r1", "svn:log", dir+"@1"); got != "seed\n" {
+		t.Fatal(got)
+	}
+	if got := runCLI(t, "pl", "--revprop", "-v", "-rHEAD", repo.URL()); !strings.Contains(got, "removed") {
+		t.Fatal(got)
+	}
+}
+
 func TestParityPropertyDepth(t *testing.T) {
 	t.Parallel()
 	repo, err := repos.Create(context.Background(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
