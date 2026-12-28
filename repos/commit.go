@@ -19,6 +19,7 @@ import (
 	"github.com/otuschhoff/go-svn/delta"
 	"github.com/otuschhoff/go-svn/fs"
 	"github.com/otuschhoff/go-svn/internal/fsaccess"
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -93,6 +94,23 @@ const (
 	hookLockEscapeExtra = 2 // "%XX" adds 2 bytes over the original ASCII byte
 	hookLockEntryDelim  = 2 // "|" + "\n"
 )
+
+// validateNodeWriteProp enforces libsvn_repos/fs-wrap.c:svn_repos_fs_change_node_prop
+// (validate_prop) on node property writes through GetCommitEditor: property
+// deletion (value == nil) is always allowed (including legacy svn:wc:*/svn:entry:*),
+// non-regular writes are rejected, svn:* values must be valid UTF-8 with LF-only
+// line endings (plus svn:date syntax), and svn:mergeinfo values must parse cleanly.
+func validateNodeWriteProp(name string, value []byte) error {
+	if err := ValidateWriteProp(name, value); err != nil {
+		return err
+	}
+	if value != nil && name == svnprops.Mergeinfo {
+		if _, err := mergeinfo.Parse(string(value)); err != nil {
+			return svn.Wrap(svn.ErrMergeinfoParseError, "Invalid svn:mergeinfo value", err)
+		}
+	}
+	return nil
+}
 
 // ValidateWriteProp checks client properties (libsvn_repos/fs-wrap.c:206-263).
 func ValidateWriteProp(name string, value []byte) error {
@@ -539,6 +557,9 @@ func (directory *commitDir) ChangeProp(ctx context.Context, name string, value [
 	if directory == nil || directory.editor == nil {
 		return svn.ErrIncorrectParams
 	}
+	if err := validateNodeWriteProp(name, value); err != nil {
+		return err
+	}
 	ctx = nonNilCoreCtx(ctx)
 	// Matches libsvn_repos/commit.c: open_directory permits mixed-revision
 	// parents; change_dir_prop checks the directory's own base revision.
@@ -655,6 +676,9 @@ func (file *commitFile) ApplyTextDelta(ctx context.Context, checksum *svn.Checks
 func (file *commitFile) ChangeProp(ctx context.Context, name string, value []byte) error {
 	if file == nil || file.editor == nil {
 		return svn.ErrIncorrectParams
+	}
+	if err := validateNodeWriteProp(name, value); err != nil {
+		return err
 	}
 	ctx = nonNilCoreCtx(ctx)
 	if err := file.checkWrite(ctx); err != nil {

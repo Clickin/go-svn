@@ -22,6 +22,7 @@ const (
 	nonInheritableSlot     = 0
 	inheritableSlot        = 1
 	maxPreallocRevs        = 1 << 20
+	mergeinfoLeadingSpace  = " \t\v\f"
 )
 
 // Inheritance selects where a mergeinfo lookup may take its value from.
@@ -55,24 +56,34 @@ type Catalog map[string]Mergeinfo
 // Parse decodes an svn:mergeinfo property value and merges repeated paths.
 func Parse(value string) (Mergeinfo, error) {
 	result := make(Mergeinfo)
+	if value == "" {
+		return result, nil
+	}
+	// Apache libsvn_subr/mergeinfo.c:parse_top permits a single optional terminal
+	// newline on a non-empty value while rejecting leading, interior, or extra
+	// trailing blank lines (including standalone "\n" or "\r\n").
+	if trimmed, hadLF := strings.CutSuffix(value, "\n"); hadLF && trimmed != "" && trimmed != "\r" {
+		value = trimmed
+	}
 	lineNumber := 0
 	for line := range strings.SplitSeq(value, "\n") {
 		lineNumber++
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
+		line = strings.TrimSuffix(line, "\r")
 		separator := strings.LastIndexByte(line, ':')
 		if separator < 0 {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, "Pathname not terminated by ':'")
 		}
 		path, ranges := line[:separator], line[separator+1:]
-		if strings.TrimSpace(ranges) == "" {
+		if strings.TrimLeft(ranges, mergeinfoLeadingSpace) == "" {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("Mergeinfo for '%s' maps to an empty revision range", path))
 		}
-		if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 || !svnpath.FspathIsCanonical(path) || hasDotSegment(path) {
+		if !utf8.ValidString(path) || strings.IndexByte(path, 0) >= 0 || hasDotSegment(path) {
 			return nil, svn.NewError(svn.ErrMergeinfoParseError, fmt.Sprintf("invalid mergeinfo line %d", lineNumber))
 		}
+		// Apache libsvn_subr/mergeinfo.c:parse_pathname canonicalizes source paths
+		// (converting relative paths, redundant slashes, and trailing slashes to
+		// canonical absolute fspaths).
+		path = svnpath.FspathCanonicalize(path)
 		parsed, err := ParseRangelist(ranges)
 		if err != nil {
 			return nil, err
@@ -85,12 +96,16 @@ func Parse(value string) (Mergeinfo, error) {
 // ParseRangelist decodes a comma-separated list such as "3,5-8*". A trailing "*" marks a
 // non-inheritable range.
 func ParseRangelist(value string) (Rangelist, error) {
-	if strings.TrimSpace(value) == "" {
+	// Apache libsvn_subr/mergeinfo.c:parse_revlist permits leading ASCII horizontal/
+	// vertical whitespace (' ', '\t', '\v', '\f') before the first range but rejects
+	// whitespace around commas, hyphens, '*', or after the final range.
+	value = strings.TrimLeft(value, mergeinfoLeadingSpace)
+	if value == "" {
 		return nil, svn.NewError(svn.ErrMergeinfoParseError, "empty rangelist")
 	}
 	ranges := make(Rangelist, 0, strings.Count(value, ",")+1)
 	for field := range strings.SplitSeq(value, ",") {
-		item, err := parseRange(strings.TrimSpace(field))
+		item, err := parseRange(field)
 		if err != nil {
 			return nil, err
 		}
