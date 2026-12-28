@@ -73,7 +73,8 @@ func TestCopyWithParentsCancellation(t *testing.T) {
 	if _, err = os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("canceled destination: %v", err)
 	}
-	if err = copyTree(dst, src, nil); !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "stat copy source ") {
+	op := copyMetadata{src: db, dst: db, sourceRelpath: "new/dst", destinationRelpath: "src"}
+	if err = op.copyTree(t.Context(), op.sourceRelpath, nil, nil); !errors.Is(err, os.ErrNotExist) || !strings.HasPrefix(err.Error(), "stat copy source ") {
 		t.Fatalf("copy source error: %v", err)
 	}
 }

@@ -58,6 +58,66 @@ func TestCopyMissingSource(t *testing.T) {
 	}
 }
 
+// svn 1.15.0 copies the pristine instead of a directory obstructing a file, but moves the directory itself.
+func TestCopyObstructedFile(t *testing.T) {
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	must(err)
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	runCLI(t, "co", repo.URL(), "w")
+	runCLI(t, "mkdir", "w/d")
+	must(os.WriteFile("w/d/f", []byte("base $URL$\n"), 0o600))
+	runCLI(t, "add", "w/d/f")
+	runCLI(t, "ps", "svn:keywords", "URL", "w/d/f")
+	runCLI(t, "ci", "-mx", "w")
+	runCLI(t, "ps", "p", "v", "w/d/f")
+
+	check := func(name, want string) {
+		t.Helper()
+		if data, err := os.ReadFile(filepath.FromSlash(name)); err != nil || string(data) != want {
+			t.Errorf("%s: %q, %v; want %q", name, data, err, want)
+		}
+	}
+	must(os.WriteFile("w/d/f", []byte("edited\n"), 0o600))
+	runCLI(t, "cp", "w/d/f", "w/edited")
+	check("w/edited", "edited\n")
+	must(os.Remove("w/d/f"))
+	must(os.Mkdir("w/d/f", 0o700))
+	must(os.WriteFile("w/d/f/mine", []byte("keep"), 0o600))
+	runCLI(t, "cp", "w/d/f", "w/n")
+	check("w/n", "base $URL: "+repo.URL()+"/n $\n")
+	if out := runCLI(t, "st", "w/n"); out != "A  +    "+filepath.FromSlash("w/n")+"\n" {
+		t.Errorf("status: %q", out)
+	}
+	if out := runCLI(t, "pg", "p", "w/n"); out != "v\n" {
+		t.Errorf("property: %q", out)
+	}
+	runCLI(t, "cp", "w/d", "w/tree")
+	check("w/tree/f", "base $URL: "+repo.URL()+"/tree/f $\n")
+	check("w/d/f/mine", "keep")
+	runCLI(t, "mv", "w/d/f", "w/moved")
+	check("w/moved/mine", "keep")
+
+	t.Run("symlink to directory", func(t *testing.T) {
+		if err := os.Remove("w/edited"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("d", "w/edited"); err != nil {
+			t.Skipf("no symlinks: %v", err)
+		}
+		runCLI(t, "cp", "w/edited", "w/link")
+		if target, err := os.Readlink("w/link"); err != nil || target != "d" {
+			t.Errorf("copied link: %q, %v", target, err)
+		}
+	})
+}
+
 // The flags of svn:needs-lock are not set on files that are missing, also in a directory that is only partly missing.
 func TestCopyMissingNeedsLock(t *testing.T) {
 	must := func(err error) {

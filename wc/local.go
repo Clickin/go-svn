@@ -621,15 +621,19 @@ func (database *Database) copyWithParents(ctx context.Context, sourcePath, desti
 	if partial != nil && moving {
 		return partial
 	}
-	nodes, actual, err := database.copyLayers(ctx, dst, nodes)
+	layers, actual, err := database.copyLayers(ctx, dst, nodes)
 	if err != nil {
 		return err
 	}
-	if err := copySourceTree(source.Path, dstAbs, markers, moving); err != nil {
+	op := copyMetadata{src: database, dst: dst, sourceRelpath: sourceRelpath, destinationRelpath: destinationRelpath, actual: actual, moving: moving && move.record}
+	if moving {
+		// A move must carry the obstruction itself before deleting the source.
+		nodes = nil
+	}
+	if err := op.copyTree(ctx, sourceRelpath, markers, nodes); err != nil {
 		return err
 	}
-	op := copyMetadata{src: database, dst: dst, sourceRelpath: sourceRelpath, destinationRelpath: destinationRelpath, actual: actual, moving: moving && move.record}
-	if err := op.write(ctx, nodes); err != nil {
+	if err := op.write(ctx, layers); err != nil {
 		return err
 	}
 	return op.syncDestination(ctx, source.Path, dstAbs, move, partial)
@@ -666,9 +670,12 @@ WHERE wc_id=? AND moved_to LIKE ? ESCAPE '#' AND local_relpath NOT LIKE ? ESCAPE
 	return sqlTargetError("commit local copy to", op.destinationRelpath, transaction.Commit())
 }
 
+func (op *copyMetadata) destinationFor(relpath string) string {
+	return path.Join(op.destinationRelpath, strings.TrimPrefix(relpath, op.sourceRelpath))
+}
+
 func (op *copyMetadata) writeNode(ctx context.Context, transaction *sql.Tx, node *nodeRow) error {
-	suffix := strings.TrimPrefix(node.relpath, op.sourceRelpath)
-	relpath := path.Join(op.destinationRelpath, suffix)
+	relpath := op.destinationFor(node.relpath)
 	parent := svnpath.RelpathDirname(relpath)
 	depth, err := op.prepareCopyDepth(ctx, transaction, node, relpath, parent)
 	if err != nil {
@@ -1590,27 +1597,33 @@ func scanNode(scanner nodeScanner, node *nodeRow) error {
 		&node.changedRevision, &node.changedDate, &node.changedAuthor, &node.translatedSize, &node.lastModified, &node.fileExternal)
 }
 
-// copySourceTree is copyTree, but as in svn a copy of an item that is missing on disk is missing too.
-func copySourceTree(source, destination string, markers map[string]bool, moving bool) error {
-	if _, err := os.Lstat(source); !moving && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
-		return nil
+func (op *copyMetadata) copyTree(ctx context.Context, rel string, markers map[string]bool, nodes []nodeRow) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return copyTree(source, destination, markers)
-}
-
-func copyTree(source, destination string, markers map[string]bool) error {
+	source := op.src.absolutePath(rel)
 	if markers[source] {
 		return nil
 	}
 	info, err := os.Lstat(source)
+	// As in svn, a copy of an item that is missing on disk is missing too.
+	if nodes != nil && (errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("stat copy source %q: %w", source, err)
 	}
+	destination := op.dst.absolutePath(op.destinationFor(rel))
 	if info.Mode()&os.ModeSymlink != 0 {
 		return copyTreeSymlink(source, destination)
 	}
 	if !info.IsDir() {
 		return copyFile(source, destination, info.Mode().Perm())
+	}
+	// copySourceNodes orders the current layer by local_relpath.
+	i, found := slices.BinarySearchFunc(nodes, rel, func(n nodeRow, key string) int { return strings.Compare(n.relpath, key) })
+	if found && nodes[i].kind == svn.NodeFile.String() && nodes[i].presence == string(PresenceNormal) && nodes[i].checksum != "" {
+		return op.copyObstructedFile(ctx, nodes[i])
 	}
 	if err = os.MkdirAll(destination, info.Mode().Perm()); err != nil {
 		return fmt.Errorf("create copy directory %q: %w", destination, err)
@@ -1623,11 +1636,36 @@ func copyTree(source, destination string, markers map[string]bool) error {
 		if entry.Name() == ".svn" {
 			continue
 		}
-		if err := copyTree(filepath.Join(source, entry.Name()), filepath.Join(destination, entry.Name()), markers); err != nil {
+		if err := op.copyTree(ctx, path.Join(rel, entry.Name()), markers, nodes); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// Install the pristine with its original properties; copyActual carries local property edits separately.
+func (op *copyMetadata) copyObstructedFile(ctx context.Context, node nodeRow) error {
+	node.relpath = op.destinationFor(node.relpath)
+	info, err := op.dst.buildBaseNodeInfo(&node, nil, &node, nil)
+	if err != nil {
+		return err
+	}
+	info.Schedule = ScheduleAdd
+	if len(info.WorkingProperties[props.Keywords]) != 0 {
+		parent := svnpath.RelpathDirname(op.destinationRelpath)
+		suffix, _ := svnpath.RelpathSkipAncestor(parent, info.RelativePath)
+		info.RepositoryPath = svnpath.RelpathJoin(op.dst.repositoryPathForAnchor(ctx, parent), suffix)
+		info.URL, err = op.dst.joinRepositoryURL(info.RepositoryPath)
+		if err != nil {
+			return err
+		}
+	}
+	base, err := op.dst.openTextBaseForInfo(ctx, info.Path, info)
+	if err != nil {
+		return err
+	}
+	_, err = op.dst.materializeWorkingFileAtomic(info, pendingFileInstall{relpath: info.RelativePath}, base, len(info.WorkingProperties[props.Special]) != 0)
+	return err
 }
 
 func copyTreeSymlink(source, destination string) error {
