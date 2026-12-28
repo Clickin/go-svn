@@ -209,14 +209,28 @@ func lockItem(lock *svn.Lock) rasvn.Item {
 	if lock == nil {
 		return rasvn.List()
 	}
-	comment, expires := rasvn.List(), rasvn.List()
-	if lock.Comment != "" {
-		comment = rasvn.List(str(lock.Comment))
+	var comment, expires []rasvn.Item
+	hasComment := lock.Comment != ""
+	hasExpiry := !lock.ExpirationDate.IsZero()
+	if hasComment || hasExpiry {
+		var opt [2]rasvn.Item
+		if hasComment {
+			opt[0] = str(lock.Comment)
+			comment = opt[0:1]
+		}
+		if hasExpiry {
+			opt[1] = str(svn.FormatDate(lock.ExpirationDate))
+			expires = opt[1:2]
+		}
 	}
-	if !lock.ExpirationDate.IsZero() {
-		expires = rasvn.List(str(svn.FormatDate(lock.ExpirationDate)))
-	}
-	return rasvn.List(str(lock.Path), str(lock.Token), str(lock.Owner), comment, str(svn.FormatDate(lock.CreationDate)), expires)
+	return rasvn.List(
+		str(lock.Path),
+		str(lock.Token),
+		str(lock.Owner),
+		rasvn.Item{Kind: rasvn.ListKind, List: comment},
+		str(svn.FormatDate(lock.CreationDate)),
+		rasvn.Item{Kind: rasvn.ListKind, List: expires},
+	)
 }
 
 func (c *connection) getLock(ctx context.Context, params []rasvn.Item) error {
