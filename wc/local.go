@@ -993,6 +993,15 @@ func moveDirectoryExternals(source, destination string, dirs map[string]bool) er
 		}
 		paths[i] = rel
 	}
+	// Renaming an outer external already carries any externals registered below it.
+	paths = slices.DeleteFunc(paths, func(rel string) bool {
+		for parent := filepath.Dir(rel); parent != "."; parent = filepath.Dir(parent) {
+			if dirs[filepath.Join(source, parent)] {
+				return true
+			}
+		}
+		return false
+	})
 	for i, rel := range paths {
 		if err := os.Rename(filepath.Join(source, rel), filepath.Join(destination, rel)); err != nil {
 			err = fmt.Errorf("move directory external %q: %w", rel, err)

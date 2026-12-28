@@ -23,10 +23,10 @@ func TestMoveWithExternals(t *testing.T) {
 		t.Fatal(err)
 	}
 	runCLI(t, "add", "w/ext/f")
-	runCLI(t, "ps", "svn:externals", "^/ext e\n^/ext/f fe", "w/p/h")
+	runCLI(t, "ps", "svn:externals", "^/ext e\n^/ext e/inner\n^/ext/f fe", "w/p/h")
 	runCLI(t, "ci", "-mx", "w")
 	runCLI(t, "up", "w")
-	for _, name := range []string{"w/p/h/e/f", "w/p/h/fe"} {
+	for _, name := range []string{"w/p/h/e/f", "w/p/h/e/inner/f", "w/p/h/fe"} {
 		if err := os.WriteFile(name, []byte("edited"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -34,12 +34,12 @@ func TestMoveWithExternals(t *testing.T) {
 	if got := filepath.ToSlash(runCLI(t, "mv", "w/p", "w/q")); got != "A         w/q\nD         w/p\nD         w/p/h\n" {
 		t.Errorf("move: %s", got)
 	}
-	for _, name := range []string{"w/q/h/e/f", "w/q/h/fe"} {
+	for _, name := range []string{"w/q/h/e/f", "w/q/h/e/inner/f", "w/q/h/fe"} {
 		if data := testutil.ReadFile(t, name); string(data) != "edited" {
 			t.Errorf("%s: %q", name, data)
 		}
 	}
-	if got := filepath.ToSlash(runCLI(t, "st", "w/q/h/e")); got != "M       w/q/h/e/f\n" {
+	if got := filepath.ToSlash(runCLI(t, "st", "w/q/h/e/inner")); got != "M       w/q/h/e/inner/f\n" {
 		t.Errorf("external working copy: %s", got)
 	}
 	if got := filepath.ToSlash(runCLI(t, "st", "w")); got != "D       w/p\n        > moved to w/q\nA  +    w/q\n        > moved from w/p\n?       w/q/h/e\n?       w/q/h/fe\n" {
