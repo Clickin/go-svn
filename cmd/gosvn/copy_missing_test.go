@@ -101,6 +101,24 @@ func TestCopyObstructedFile(t *testing.T) {
 	runCLI(t, "cp", "w/d", "w/tree")
 	check("w/tree/f", "base $URL: "+repo.URL()+"/tree/f $\n")
 	check("w/d/f/mine", "keep")
+
+	// svn renames the whole directory. Our copy-and-delete move would discard nested .svn data.
+	must(os.MkdirAll("w/d/f/sub/.svn", 0o700))
+	must(os.WriteFile("w/d/f/sub/.svn/data", []byte("admin"), 0o600))
+	before := runCLI(t, "st", "w")
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"mv", "w/d/f", "w/moved"}, nil, &stdout, &stderr); code == 0 || !bytes.Contains(stderr.Bytes(), []byte("E155000")) {
+		t.Errorf("move with nested administrative data: code=%d, %q", code, stderr.String())
+	}
+	if _, err := os.Lstat("w/moved"); !os.IsNotExist(err) {
+		t.Errorf("destination after rejection: %v", err)
+	}
+	if after := runCLI(t, "st", "w"); after != before {
+		t.Errorf("status after rejected move:\n%s\nwas:\n%s", after, before)
+	}
+	check("w/d/f/sub/.svn/data", "admin")
+	check("w/d/f/mine", "keep")
+	must(os.RemoveAll("w/d/f/sub"))
 	runCLI(t, "mv", "w/d/f", "w/moved")
 	check("w/moved/mine", "keep")
 

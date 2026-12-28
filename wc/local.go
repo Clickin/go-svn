@@ -963,8 +963,14 @@ func (database *Database) moveSource(ctx context.Context, sourcePath, destinatio
 	if sourceInfo.RepositoryPath == "" && sourceInfo.Schedule == ScheduleNormal {
 		return nil, svn.NewError(svn.ErrWCPathUnexpectedStatus, fmt.Sprintf("'%s' represents the repository root and cannot be moved", sourcePath))
 	}
-	if _, err = os.Lstat(absolutePath(sourcePath)); err != nil {
+	stat, err := os.Lstat(absolutePath(sourcePath))
+	if err != nil {
 		return nil, svn.Wrap(svn.ErrWCPathNotFound, fmt.Sprintf("Can't move '%s' to '%s': %v", sourcePath, destinationPath, err), err)
+	}
+	if sourceInfo.Kind == svn.NodeFile && stat.IsDir() {
+		if err = checkMoveObstructions(ctx, sourceInfo.Path, nil); err != nil {
+			return nil, err
+		}
 	}
 	return sourceInfo, nil
 }
