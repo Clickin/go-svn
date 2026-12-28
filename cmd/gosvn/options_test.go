@@ -1513,6 +1513,30 @@ func TestClientParity(t *testing.T) {
 			t.Fatal(got)
 		}
 	})
+	t.Run("blame-missing", func(t *testing.T) {
+		runCLI(t, "co", url, p("missing"))
+		clean, modified := p("missing/a"), p("missing/b")
+		runCLI(t, "ps", "p", "v", modified)
+		for _, file := range []string{clean, modified} {
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), []string{"blame", modified}, strings.NewReader(""), &stdout, &stderr)
+		errno := "E000002"
+		if runtime.GOOS == "windows" {
+			errno = "E720002"
+		}
+		want := "gosvn: " + errno + ": Can't open file '" + modified + "': "
+		if code != 1 || stdout.Len() != 0 || !strings.HasPrefix(stderr.String(), want) {
+			t.Errorf("blame: exit %d stdout=%q stderr=%q, want %q", code, stdout.String(), stderr.String(), want)
+		}
+		base := runCLI(t, "blame", "-rBASE", clean)
+		if got := runCLI(t, "blame", clean); got != base || got == "" {
+			t.Errorf("blame: got %q, want %q", got, base)
+		}
+	})
 	t.Run("blame-merged", func(t *testing.T) {
 		if got := runCLI(t, "blame", "-gv", "-r2:2", p("wc/a")); !strings.HasPrefix(got, "  "+fmt.Sprintf("%6s %10s %44s one\n", "-", "-", "-")) || strings.Contains(got, "/a") {
 			t.Fatal(got)

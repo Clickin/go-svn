@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/otuschhoff/go-svn/delta"
 	internaldiff "github.com/otuschhoff/go-svn/internal/diff"
+	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -239,6 +241,15 @@ func (b *blameRun) finish(ctx context.Context, working *wc.Info, callback func(B
 
 func (b *blameRun) addWorking(ctx context.Context, working *wc.Info) error {
 	next, err := canonicalDiffWorking(ctx, working)
+	if errors.Is(err, os.ErrNotExist) {
+		// A missing file has no local text edits, but property edits still require the working text.
+		if equalProps(working.BaseProperties, working.WorkingProperties) {
+			return nil
+		}
+		if systemErr := svnio.WrapErrno(err, fmt.Sprintf("Can't open file '%s'", working.Path)); systemErr != nil {
+			return systemErr
+		}
+	}
 	if err != nil {
 		return err
 	}
