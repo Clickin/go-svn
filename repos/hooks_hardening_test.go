@@ -1,6 +1,7 @@
 package repos
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -168,6 +169,66 @@ func TestHooksTypedNilCtxCanceledCtxNULAndCoalescedCache(t *testing.T) {
 	} {
 		if _, err = parseHooksEnvDocument([]byte(malformed)); !errors.Is(err, svn.ErrMalformedFile) {
 			t.Fatalf("parseHooksEnvDocument(%q) = %v, want ErrMalformedFile", malformed, err)
+		}
+	}
+
+	// Lines up to bufio.MaxScanTokenSize - 1 bytes (65535B) and > 16 variables in
+	// one section parse cleanly without Scanner buffer/per-line string allocations.
+	longComment := "# " + strings.Repeat("c", 32_000) + "\r\n"
+	longVal := strings.Repeat("x", 32_000)
+	var bigEnv strings.Builder
+	bigEnv.WriteString(hooksEnvUTF8BOM)
+	bigEnv.WriteString(longComment)
+	bigEnv.WriteString("[default]\r\nBIG = ")
+	bigEnv.WriteString(longVal)
+	bigEnv.WriteString("\r\n")
+	for i := range 20 {
+		bigEnv.WriteString("VAR_")
+		bigEnv.WriteByte(byte('A' + i))
+		bigEnv.WriteString(" = ok\r\n")
+	}
+	parsedBig, err := parseHooksEnvDocument([]byte(bigEnv.String()))
+	if err != nil {
+		t.Fatalf("parseHooksEnvDocument(32KiB CRLF lines + >16 vars): %v", err)
+	}
+	if !slices.Contains(parsedBig.sections["default"], "BIG="+longVal) || len(parsedBig.sections["default"]) != 21 {
+		t.Fatalf("unexpected parsed hooks-env entries (count=%d)", len(parsedBig.sections["default"]))
+	}
+
+	// Exact bufio.Scanner boundary parity: raw line lengths (bytes before '\n',
+	// including any '\r') of MaxScanTokenSize-1 are accepted and MaxScanTokenSize
+	// are rejected with both ErrMalformedFile and bufio.ErrTooLong across LF,
+	// CRLF, and unterminated final lines.
+	const keyPrefix = "K="
+	for _, tc := range []struct {
+		name     string
+		suffix   string
+		crLen    int
+		wantPass bool
+	}{
+		{"lf_max_minus_1", "\n", 0, true},
+		{"lf_max", "\n", 0, false},
+		{"crlf_max_minus_1", "\r\n", 1, true},
+		{"crlf_max", "\r\n", 1, false},
+		{"eof_max_minus_1", "", 0, true},
+		{"eof_max", "", 0, false},
+	} {
+		rawLen := bufio.MaxScanTokenSize - 1
+		if !tc.wantPass {
+			rawLen = bufio.MaxScanTokenSize
+		}
+		valLen := rawLen - len(keyPrefix) - tc.crLen
+		val := strings.Repeat("v", valLen)
+		input := "[default]\n" + keyPrefix + val + tc.suffix
+		doc, parseErr := parseHooksEnvDocument([]byte(input))
+		if tc.wantPass {
+			if parseErr != nil || !slices.Equal(doc.sections["default"], []string{keyPrefix + val}) {
+				t.Fatalf("parseHooksEnvDocument(%s, rawLen=%d) = (%v, %v), want exact value", tc.name, rawLen, doc, parseErr)
+			}
+			continue
+		}
+		if !errors.Is(parseErr, svn.ErrMalformedFile) || !errors.Is(parseErr, bufio.ErrTooLong) {
+			t.Fatalf("parseHooksEnvDocument(%s, rawLen=%d) = %v, want ErrMalformedFile wrapping bufio.ErrTooLong", tc.name, rawLen, parseErr)
 		}
 	}
 

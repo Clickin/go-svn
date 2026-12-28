@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/svn"
@@ -66,5 +67,60 @@ func TestLockManyRejectsInvalidBaseOnEmptyTargets(t *testing.T) {
 	got, err := repo.mergeinfoChanges(ctx, root0, nil, []string{"/"})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("r0 mergeinfoChanges = (%v, %v), want empty nil", got, err)
+	}
+
+	// > 16 targets in LockMany/UnlockMany exercise heap-fallback key sorting and sorted post-lock stdin.
+	txn, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := txn.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wantStdinBuilder strings.Builder
+	revs := make(map[string]svn.Revnum, 18)
+	for i := range 18 {
+		name := string([]byte{'f', '_', byte('a' + i)})
+		if err = root.MakeFile(ctx, "/"+name); err != nil {
+			t.Fatal(err)
+		}
+		revs[name] = 1
+		wantStdinBuilder.WriteByte('/')
+		wantStdinBuilder.WriteString(name)
+		wantStdinBuilder.WriteByte('\n')
+	}
+	wantStdin := wantStdinBuilder.String()
+	if _, err = repo.CommitTxn(ctx, txn, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var postLockStdin, postUnlockStdin string
+	hooked := repo.WithHookRunner(func(_ context.Context, name string, _ []string, stdin []byte) (string, error) {
+		switch name {
+		case "post-lock":
+			postLockStdin = string(stdin)
+		case "post-unlock":
+			postUnlockStdin = string(stdin)
+		}
+		return "", nil
+	})
+	tokens := make(map[string]string, 18)
+	if err = hooked.LockMany(ctx, "/", revs, "alice", "batch", false, func(name string, l *svn.Lock, lockErr error) error {
+		if lockErr != nil || l == nil {
+			t.Fatalf("LockMany(%s) = (%v, %v)", name, l, lockErr)
+		}
+		tokens[name] = l.Token
+		return nil
+	}); err != nil {
+		t.Fatalf("LockMany(18 files): %v", err)
+	}
+	if len(tokens) != 18 || postLockStdin != wantStdin {
+		t.Fatalf("LockMany(18 files) tokens=%d postLockStdin=%q, want %q", len(tokens), postLockStdin, wantStdin)
+	}
+	if err = hooked.UnlockMany(ctx, "/", tokens, false, nil); err != nil {
+		t.Fatalf("UnlockMany(18 files): %v", err)
+	}
+	if postUnlockStdin != wantStdin {
+		t.Fatalf("UnlockMany(18 files) postUnlockStdin=%q, want %q", postUnlockStdin, wantStdin)
 	}
 }
