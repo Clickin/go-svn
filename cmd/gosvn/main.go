@@ -193,8 +193,16 @@ func (cmd *command) execute(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	if err := cmd.client.ResolveRelativeTargets(ctx, targetOperands(args)); err != nil {
+	targets := targetOperands(args)
+	if err := cmd.client.ResolveRelativeTargets(ctx, targets); err != nil {
 		return err
+	}
+	if literalURLCommand(canonicalCommand(args[0])) {
+		for i, target := range targets {
+			if isURL(target) {
+				targets[i] = strings.TrimSuffix(target, "@")
+			}
+		}
 	}
 	switch args[0] {
 	case "help":

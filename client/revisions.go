@@ -612,6 +612,8 @@ func DiffSource(value, child string, revision svn.Revision, working bool) (DiffT
 	}
 	if peg.Kind != svn.RevisionUnspecified {
 		base += "@" + peg.String()
+	} else if remote && (strings.Contains(base, "@") || strings.Contains(base, "%40")) {
+		base += "@" // resolveDiffPair parses the assembled URL again.
 	}
 	return DiffTarget{Target: base, Revision: revision}, nil
 }

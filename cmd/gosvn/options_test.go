@@ -321,6 +321,36 @@ func TestCatEncodedPeg(t *testing.T) {
 	}
 }
 
+func TestLiteralURLPegForwarding(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	url := repo.URL() + "/"
+	runCLI(t, "co", repo.URL(), "w")
+	for _, name := range []string{"x", "x@1", "only@1", "y"} {
+		if err := os.WriteFile("w/"+name, []byte(name+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", "w/"+name+"@")
+		runCLI(t, "ps", "p", name, "w/"+name)
+	}
+	runCLI(t, "ci", "-mseed", "w")
+	if got := runCLI(t, "pg", "p", url+"x%401@"); got != "x@1\n" {
+		t.Errorf("property of literal x@1: %q", got)
+	}
+	if got := runCLI(t, "diff", "--old", url+"x%401@", "--new", url+"y"); !strings.Contains(got, "-x@1\n") {
+		t.Errorf("diff of literal x@1: %s", got)
+	}
+	// Outside a WC, only the escaped URL can supply the root for ^/y.
+	runCLI(t, "delete", url+"only%401@", "^/y", "-mdelete")
+	if got := runCLI(t, "ls", url); got != "x\nx@1\n" {
+		t.Errorf("remaining files: %q", got)
+	}
+}
+
 func TestTargetPreflight(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

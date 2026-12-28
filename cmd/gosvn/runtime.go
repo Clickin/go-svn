@@ -472,6 +472,10 @@ func validateTargets(command string, targets, flags []string) error {
 		if targets[i], err = rules.trimPeg(t); err != nil {
 			return err
 		}
+		// Root discovery still needs the escape on literal URLs.
+		if rules.noPeg && isURL(t) {
+			targets[i] = svnpath.CanonicalizePegTarget(t)
+		}
 	}
 	return nil
 }
@@ -499,8 +503,19 @@ func targetOperands(args []string) []string {
 	return operands[min(skip, len(operands)):]
 }
 
+func literalURLCommand(command string) bool {
+	switch command {
+	case "delete", "mkdir", "lock", "unlock":
+		return true
+	}
+	return false
+}
+
 // commandTargets returns the operands to check, none if the command checks its own.
 func commandTargets(command string, targets, flags []string) (targetRules, []string, error) {
+	if literalURLCommand(command) {
+		return targetRules{homogeneous: true, noPeg: true}, targets, nil
+	}
 	switch command {
 	case "changelist":
 		if !slices.Contains(flags, "--remove") && len(targets) > 0 {
@@ -509,8 +524,6 @@ func commandTargets(command string, targets, flags []string) (targetRules, []str
 		return targetRules{local: true, noPeg: true}, targets, nil
 	case "add", "commit", "cleanup", "resolve", "resolved", "revert", "status", "update", "upgrade":
 		return targetRules{local: true, noPeg: true}, targets, nil
-	case "delete", "mkdir", "lock", "unlock":
-		return targetRules{homogeneous: true, noPeg: true}, targets, nil
 	case "cat", "blame", "list", "info", "log":
 		return targetRules{parsePeg: true}, targets, nil
 	case "diff":
