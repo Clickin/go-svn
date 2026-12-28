@@ -853,7 +853,7 @@ func tryDirectCloneInstall(sourcePath string, info *Info, p pendingFileInstall) 
 	return stat, true, nil
 }
 
-func (database *Database) materializeWorkingFileAtomic(info *Info, p pendingFileInstall, source *os.File, special bool) (os.FileInfo, error) {
+func (database *Database) materializeWorkingFileAtomic(info *Info, p pendingFileInstall, source io.ReadCloser, special bool) (os.FileInfo, error) {
 	temporary, err := os.CreateTemp(filepath.Join(database.wcRoot, adminDirName, adminTmpDirName), installTempPrefix)
 	if err != nil {
 		_ = source.Close()
