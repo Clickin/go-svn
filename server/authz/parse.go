@@ -15,6 +15,7 @@ type parser struct {
 	rules   map[string]string
 	aliases map[string]string
 	groups  map[string]*group
+	merged  map[string]pendingACE
 	order   []string
 	pending []parsedACL
 	keyBuf  []byte
@@ -38,9 +39,11 @@ type pendingACE struct {
 }
 
 const (
-	tokenAnonymous     = "$anonymous"
-	tokenAuthenticated = "$authenticated"
-	reservedNameStarts = "@$&*~"
+	tokenAnonymous        = "$anonymous"
+	tokenAuthenticated    = "$authenticated"
+	reservedNameStarts    = "@$&*~"
+	stackACEKeySlots      = 16
+	maxReusableMergedACEs = 64
 )
 
 func isNilAuthzReader(r io.Reader) bool {
@@ -297,14 +300,38 @@ func (p *parser) mergeAlias(merged map[string]pendingACE, e pendingACE) error {
 
 // Ported from subversion/libsvn_repos/authz_parse.c (1.15.0): expand_acl_callback, array_insert_ace
 func (p *parser) expandACL(c *parsedACL) error {
-	merged := make(map[string]pendingACE, len(c.pending))
+	if len(c.pending) == 0 {
+		return nil
+	}
+	// Reuse p.merged only for typical-sized ACLs so a single large early ACL
+	// never leaves p.merged oversized for subsequent small ACLs.
+	var merged map[string]pendingACE
+	if len(c.pending) <= maxReusableMergedACEs {
+		if p.merged == nil {
+			p.merged = make(map[string]pendingACE, len(c.pending))
+		} else {
+			clear(p.merged)
+		}
+		merged = p.merged
+	} else {
+		merged = make(map[string]pendingACE, len(c.pending))
+	}
 	for _, e := range c.pending {
 		if err := p.mergeAlias(merged, e); err != nil {
 			return err
 		}
 	}
-	c.entries = make([]ace, 0, len(merged))
-	for _, key := range slices.Sorted(maps.Keys(merged)) {
+	var keyStack [stackACEKeySlots]string
+	keys := keyStack[:0]
+	if len(merged) > len(keyStack) {
+		keys = make([]string, 0, len(merged))
+	}
+	for key := range merged {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	c.entries = make([]ace, 0, len(keys))
+	for _, key := range keys {
 		e := merged[key]
 		if strings.HasPrefix(e.name, "@") {
 			g := p.groups[e.name]
