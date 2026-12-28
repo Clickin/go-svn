@@ -277,6 +277,50 @@ func TestWorkingCopyVersions(t *testing.T) {
 	})
 }
 
+// svn 1.15 canonicalizes URL paths before looking for a peg, but not WC paths.
+func TestCatEncodedPeg(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	url := repo.URL() + "/"
+	runCLI(t, "co", repo.URL(), "wc")
+	t.Chdir("wc")
+	runCLI(t, "mkdir", "d@1@")
+	for _, name := range []string{"x", "x@1", "x@", "x%401", "d@1/a #b"} {
+		if err := os.WriteFile(name, []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", name+"@")
+	}
+	runCLI(t, "ci", "-mseed")
+	if err := os.WriteFile("x", []byte("head"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "ci", "-mchange")
+	for target, want := range map[string]string{
+		url + "x%401":                "x",
+		url + "x%401@":               "x@1",
+		url + "x%401%40":             "x@1",
+		url + "x%40":                 "head",
+		url + "x%40@":                "x@",
+		url + "x%40%40":              "x@",
+		url + "x%25401":              "x%401",
+		url + "d%401/a%20%23b%401":   "d@1/a #b",
+		url + "x%40%7B2099-01-01%7D": "head",
+		url + "x%40%48EAD":           "head",
+		"^/x%401":                    "x",
+		"x%401":                      "x%401",
+		"x@1@":                       "x@1",
+	} {
+		if got := runCLI(t, "cat", target); got != want {
+			t.Errorf("cat %s = %q, want %q", target, got, want)
+		}
+	}
+}
+
 func TestTargetPreflight(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -285,6 +329,11 @@ func TestTargetPreflight(t *testing.T) {
 	}{
 		{[]string{"add", "@tau"}, "just a peg"},
 		{[]string{"mkdir", "a@x"}, "peg revision is not allowed"},
+		{[]string{"mkdir", "file:///repo/x%402"}, "peg revision is not allowed"},
+		{[]string{"cat", "file:///repo/x%40bad"}, "Syntax error parsing peg revision 'bad'"},
+		{[]string{"cat", "^/x%40bad"}, "Syntax error parsing peg revision 'bad'"},
+		{[]string{"cat", "file:///repo/x@2%40"}, "Syntax error parsing peg revision '2%40'"},
+		{[]string{"cat", "file:///repo/x@%32"}, "Syntax error parsing peg revision '%32'"},
 		{[]string{"rm", "iota", "^/"}, "Cannot mix"},
 		{[]string{"commit", "file:///"}, "not a local path"},
 		{[]string{"copy", "^/", "a", "b"}, "copy sources"},

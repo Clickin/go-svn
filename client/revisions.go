@@ -144,14 +144,24 @@ func noRepositoryRoot(err error) bool {
 
 // SplitPegTarget separates a trailing revision or the literal-at escape.
 func SplitPegTarget(value string) (string, svn.Revision, error) {
-	index := strings.LastIndex(value, "@")
+	value = svnpath.CanonicalizePegTarget(value)
+	index := strings.LastIndexByte(value, '@')
 	if index < 0 {
 		return value, svn.Revision{}, nil
 	}
 	if index == len(value)-1 {
 		return value[:index], svn.Revision{}, nil
 	}
-	peg, err := svn.ParseRevision(value[index+1:])
+	suffix := value[index+1:]
+	// Only URL date pegs may themselves be percent-encoded.
+	encodedDate := (strings.HasPrefix(suffix, "%7B") || strings.HasPrefix(suffix, "%7b")) &&
+		(strings.HasSuffix(suffix, "%7D") || strings.HasSuffix(suffix, "%7d"))
+	if encodedDate && (svnpath.IsURL(value) || strings.HasPrefix(value, "^/")) {
+		if date, err := svnpath.URIDecode(suffix); err == nil {
+			suffix = date
+		}
+	}
+	peg, err := svn.ParseRevision(suffix)
 	if err != nil {
 		return value, svn.Revision{}, nil //nolint:nilerr // unparseable suffix after '@' is treated as a literal path character
 	}

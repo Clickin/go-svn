@@ -23,6 +23,7 @@ import (
 	"github.com/otuschhoff/go-svn/config"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type globalOptions struct {
@@ -584,6 +585,7 @@ func checkControlCharacters(command, target string) error {
 
 // trimPeg checks the peg revision. It removes an empty one if the command takes none.
 func (r targetRules) trimPeg(t string) (string, error) {
+	t = svnpath.CanonicalizePegTarget(t)
 	at := strings.LastIndexByte(t, '@')
 	if at < 0 || at < strings.LastIndexByte(filepath.ToSlash(t), '/') {
 		return t, nil
@@ -599,7 +601,7 @@ func (r targetRules) trimPeg(t string) (string, error) {
 		return t[:at], nil
 	}
 	if r.parsePeg && !empty {
-		if _, err := svn.ParseRevision(t[at+1:]); err != nil {
+		if _, peg, err := client.SplitPegTarget(t); err != nil || peg.Kind == svn.RevisionUnspecified {
 			return t, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error parsing peg revision '%s'", t[at+1:]))
 		}
 	}

@@ -44,6 +44,7 @@ func TestCatPegRevision(t *testing.T) {
 	}
 	for target, want := range map[string]string{
 		file: "two\n", file + "@1": "one\n", repo.URL() + "/f@1": "one\n", repo.URL() + "/f": "two\n",
+		repo.URL() + "/f%401": "one\n", repo.URL() + "/f%40%31": "one\n",
 	} {
 		var out bytes.Buffer
 		if err = c.Cat(ctx, target, &out, client.CatOptions{}); err != nil {
