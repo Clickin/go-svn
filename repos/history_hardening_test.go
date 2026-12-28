@@ -6,9 +6,11 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/mergeinfo"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
@@ -210,6 +212,59 @@ func TestMergeinfoChangesHEADAndAuthzAndLogPathValidation(t *testing.T) {
 			t.Fatalf("Log(%q) = %v, want ErrFSPathSyntax", bad, err)
 		}
 	}
+
+	// 4. Deep GetInheritedProps and GetMergeinfo (Inherited & NearestAncestor) preserve
+	// exact relative ancestor paths while walking canonical /-prefixed fspaths, and
+	// ascending/descending multi-path Log preserves distinct revisions without aliasing.
+	txn3, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3, err := txn3.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r3.ChangeNodeProp(ctx, "/", "org:root", []byte("rval")); err != nil {
+		t.Fatal(err)
+	}
+	if err = r3.ChangeNodeProp(ctx, "/trunk", "org:trunk", []byte("tval")); err != nil {
+		t.Fatal(err)
+	}
+	if err = r3.MakeDir(ctx, "/trunk/pkg"); err != nil {
+		t.Fatal(err)
+	}
+	if err = r3.MakeFile(ctx, "/trunk/pkg/main.go"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.CommitTxn(ctx, txn3, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	iprops, err := restricted.GetInheritedProps(ctx, "trunk/pkg/main.go", 3)
+	if err != nil || len(iprops) != 2 || iprops[0].Path != "" || iprops[1].Path != "trunk" {
+		t.Fatalf("GetInheritedProps(trunk/pkg/main.go) = (%+v, %v), want ['', 'trunk']", iprops, err)
+	}
+	miNear, err := restricted.GetMergeinfo(ctx, []string{"trunk/pkg/main.go"}, 3, mergeinfo.InheritanceNearestAncestor, false)
+	if err != nil || len(miNear["trunk/pkg/main.go"]["/branches/pub/pkg/main.go"]) != 1 {
+		t.Fatalf("GetMergeinfo(NearestAncestor) = (%+v, %v)", miNear, err)
+	}
+
+	var ascRevs, descRevs []svn.Revnum
+	if err = restricted.Log(ctx, ra.LogOptions{Paths: []string{"trunk", "trunk/pkg/main.go"}, Start: 1, End: 3, Limit: 2}, func(e *svn.LogEntry) error {
+		ascRevs = append(ascRevs, e.Revision)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err = restricted.Log(ctx, ra.LogOptions{Paths: []string{"trunk", "trunk/pkg/main.go"}, Start: 3, End: 1, Limit: 2}, func(e *svn.LogEntry) error {
+		descRevs = append(descRevs, e.Revision)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ascRevs) != 2 || ascRevs[0] != 1 || ascRevs[1] != 2 || len(descRevs) != 2 || descRevs[0] != 3 || descRevs[1] != 2 {
+		t.Fatalf("Log revs asc=%v desc=%v", ascRevs, descRevs)
+	}
 }
 
 func TestReportKeysSmallMapStackScratchAlloc(t *testing.T) {
@@ -223,5 +278,118 @@ func TestReportKeysSmallMapStackScratchAlloc(t *testing.T) {
 	})
 	if allocs != 1 {
 		t.Fatalf("reportKeys(4 entries) allocs/op = %v, want 1", allocs)
+	}
+}
+
+func TestLogAscendingIncludeMergedPreservesCopiedTargetPaths(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	repo, err := Create(ctx, filepath.Join(t.TempDir(), "log-asc-merged"), CreateOptions{Format: 8})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+
+	// r1: create /trunk and /feature.
+	txn1, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1, err := txn1.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r1.MakeDir(ctx, "/trunk"); err != nil {
+		t.Fatal(err)
+	}
+	if err = r1.MakeDir(ctx, "/feature"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.CommitTxn(ctx, txn1, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// r2: add /feature/f.txt.
+	txn2, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := txn2.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r2.MakeFile(ctx, "/feature/f.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.CommitTxn(ctx, txn2, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// r3: copy /trunk@1 -> /branch so historical log targets shift from /branch to /trunk.
+	txn3, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3, err := txn3.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r3.Copy(ctx, 1, "/trunk", "/branch"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.CommitTxn(ctx, txn3, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// r4: record merge of /feature:2 onto /branch (not /trunk).
+	txn4, err := repo.BeginTxnForCommit(ctx, CommitOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r4, err := txn4.Root(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r4.MakeFile(ctx, "/branch/f.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = r4.ChangeNodeProp(ctx, "/branch", "svn:mergeinfo", []byte("/feature:2\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = repo.CommitTxn(ctx, txn4, CommitOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ascending Log with IncludeMerged buffers descending logHistory steps before
+	// calling sendLog. Without cloning targetScratch per buffered step, step r4's
+	// buffered target ["/branch"] would be overwritten by earlier step r1's ["/trunk"],
+	// dropping r4's merged child r2.
+	type logRec struct {
+		rev         svn.Revnum
+		hasChildren bool
+	}
+	var got []logRec
+	if err = repo.Log(ctx, ra.LogOptions{
+		Paths:         []string{"branch"},
+		Start:         1,
+		End:           4,
+		IncludeMerged: true,
+	}, func(e *svn.LogEntry) error {
+		got = append(got, logRec{rev: e.Revision, hasChildren: e.HasChildren})
+		return nil
+	}); err != nil {
+		t.Fatalf("Log(ascending IncludeMerged): %v", err)
+	}
+
+	want := []logRec{
+		{rev: 1, hasChildren: false},
+		{rev: 3, hasChildren: false},
+		{rev: 4, hasChildren: true},
+		{rev: 2, hasChildren: false},
+		{rev: svn.InvalidRevnum, hasChildren: false},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Log(ascending IncludeMerged) = %+v, want %+v", got, want)
 	}
 }
