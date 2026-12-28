@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/rasvn"
 	"github.com/otuschhoff/go-svn/svn"
 )
@@ -406,5 +407,88 @@ func TestLargeListHelpersHonorContextCancellation(t *testing.T) {
 	propItemList := []rasvn.Item{rasvn.List(str("svn:log"), str("msg"))}
 	if _, err := commitProps(canceled, "msg", propItemList); !errors.Is(err, context.Canceled) {
 		t.Fatalf("commitProps(canceled) = %v, want context.Canceled", err)
+	}
+
+	if _, err := stringsFrom(canceled, []rasvn.Item{str("trunk")}, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stringsFrom(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := parseRevisions(canceled, []rasvn.Item{rasvn.Number(1)}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parseRevisions(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := inheritedItems(canceled, []ra.InheritedProps{{Path: "/"}}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("inheritedItems(canceled) = %v, want context.Canceled", err)
+	}
+	c := &connection{output: &bytes.Buffer{}}
+	c.writer = rasvn.NewWriter(c)
+	if err := c.fileRev(canceled, ra.FileRevision{Path: "/a", Revision: 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("fileRev(canceled) = %v, want context.Canceled", err)
+	}
+	// Cancellation arriving mid-PropDiffs loop must abort before writing metadata or terminator.
+	var midOut bytes.Buffer
+	cMid := &connection{output: &midOut}
+	cMid.writer = rasvn.NewWriter(cMid)
+	midCtx := &cancelAfterNErrChecks{Context: t.Context(), remaining: 2}
+	err := cMid.fileRev(midCtx, ra.FileRevision{
+		Path:     "/a",
+		Revision: 1,
+		PropDiffs: svn.Props{
+			"k1": []byte("v1"),
+			"k2": []byte("v2"),
+			"k3": []byte("v3"),
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("fileRev(mid-PropDiffs cancel) = %v, want context.Canceled", err)
+	}
+	if flushErr := cMid.writer.Flush(); flushErr != nil {
+		t.Fatal(flushErr)
+	}
+	if midOut.Len() != 0 {
+		t.Fatalf("expected 0 bytes written after mid-PropDiffs cancellation, got %q", midOut.String())
+	}
+
+	// parseLockTargets preserves both canonical names and raw wire spellings.
+	targets, err := parseLockTargets(t.Context(), []rasvn.Item{rasvn.List(str("/trunk//a.txt"), rasvn.List(str("tok")))}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targets.names[0] != "trunk/a.txt" || targets.originals[0] != "/trunk//a.txt" {
+		t.Fatalf("parseLockTargets = (canonical=%q, original=%q)", targets.names[0], targets.originals[0])
+	}
+}
+
+type cancelAfterNErrChecks struct {
+	context.Context
+	remaining int
+}
+
+func (c *cancelAfterNErrChecks) Err() error {
+	if c.remaining <= 0 {
+		return context.Canceled
+	}
+	c.remaining--
+	return nil
+}
+
+func TestLogEventSanitizesControlCharacters(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	c := &connection{
+		logger:  logger,
+		host:    "10.0.0.1\r\nFAKE=1",
+		user:    "alice\x1b[31m\x00",
+		logRepo: "repo\t\u0085x",
+		ctx:     t.Context(),
+	}
+	c.logEvent(t.Context(), slog.LevelInfo, "open", 0)
+	logged := buf.String()
+	// Strip the single trailing newline written by slog.TextHandler itself.
+	trimmed := strings.TrimSuffix(logged, "\n")
+	if strings.ContainsAny(trimmed, "\r\n\x00\x1b\t") || strings.ContainsRune(trimmed, '\u0085') {
+		t.Fatalf("logEvent leaked control characters into log line: %q", logged)
+	}
+	if !strings.Contains(trimmed, `host="10.0.0.1??FAKE=1"`) || !strings.Contains(trimmed, "user=alice?[31m?") || !strings.Contains(trimmed, "repo=repo??x") {
+		t.Fatalf("unexpected sanitized log output: %q", trimmed)
 	}
 }
