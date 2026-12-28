@@ -134,9 +134,7 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 	read := o.readTarget
 	if o.revprop {
 		// Revprop reads take a literal repository locator, not a pegged node.
-		if len(targets) == 1 {
-			targets[0] += "@"
-		}
+		targets[0] += "@"
 		o.rev, err = cmd.revpropRevision(ctx, targets, o.rev)
 		if err != nil {
 			return err
