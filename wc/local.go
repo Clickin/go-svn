@@ -1658,9 +1658,19 @@ func (op *copyMetadata) copyObstructedFile(ctx context.Context, node nodeRow) er
 	}
 	info.Schedule = ScheduleAdd
 	if len(info.WorkingProperties[props.Keywords]) != 0 {
+		// Added and copied parents have no destination URL of their own yet.
 		parent := svnpath.RelpathDirname(op.destinationRelpath)
+		var ancestor *nodeRow
+		ancestor, err = op.dst.readNode(ctx, "NODES_BASE", parent)
+		for parent != "" && errors.Is(err, svn.ErrWCPathNotFound) {
+			parent = svnpath.RelpathDirname(parent)
+			ancestor, err = op.dst.readNode(ctx, "NODES_BASE", parent)
+		}
+		if err != nil {
+			return err
+		}
 		suffix, _ := svnpath.RelpathSkipAncestor(parent, info.RelativePath)
-		info.RepositoryPath = svnpath.RelpathJoin(op.dst.repositoryPathForAnchor(ctx, parent), suffix)
+		info.RepositoryPath = svnpath.RelpathJoin(ancestor.reposPath, suffix)
 		info.URL, err = op.dst.joinRepositoryURL(info.RepositoryPath)
 		if err != nil {
 			return err

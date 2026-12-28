@@ -70,7 +70,9 @@ func TestCopyObstructedFile(t *testing.T) {
 	must(err)
 	t.Cleanup(func() { _ = repo.Close() })
 	t.Chdir(t.TempDir())
-	runCLI(t, "co", repo.URL(), "w")
+	trunk := repo.URL() + "/trunk"
+	runCLI(t, "mkdir", "-mtrunk", trunk)
+	runCLI(t, "co", trunk, "w")
 	runCLI(t, "mkdir", "w/d")
 	must(os.WriteFile("w/d/f", []byte("base $URL$\n"), 0o600))
 	runCLI(t, "add", "w/d/f")
@@ -91,7 +93,7 @@ func TestCopyObstructedFile(t *testing.T) {
 	must(os.Mkdir("w/d/f", 0o700))
 	must(os.WriteFile("w/d/f/mine", []byte("keep"), 0o600))
 	runCLI(t, "cp", "w/d/f", "w/n")
-	check("w/n", "base $URL: "+repo.URL()+"/n $\n")
+	check("w/n", "base $URL: "+trunk+"/n $\n")
 	if out := runCLI(t, "st", "w/n"); out != "A  +    "+filepath.FromSlash("w/n")+"\n" {
 		t.Errorf("status: %q", out)
 	}
@@ -99,7 +101,11 @@ func TestCopyObstructedFile(t *testing.T) {
 		t.Errorf("property: %q", out)
 	}
 	runCLI(t, "cp", "w/d", "w/tree")
-	check("w/tree/f", "base $URL: "+repo.URL()+"/tree/f $\n")
+	check("w/tree/f", "base $URL: "+trunk+"/tree/f $\n")
+	runCLI(t, "cp", "--parents", "w/d/f", "w/new/sub/f")
+	check("w/new/sub/f", "base $URL: "+trunk+"/new/sub/f $\n")
+	runCLI(t, "cp", "w/d/f", "w/tree/another")
+	check("w/tree/another", "base $URL: "+trunk+"/tree/another $\n")
 	check("w/d/f/mine", "keep")
 
 	// svn renames the whole directory. Our copy-and-delete move would discard nested .svn data.
