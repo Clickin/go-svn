@@ -2,13 +2,46 @@ package main
 
 import (
 	"bytes"
+	"encoding/xml"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/otuschhoff/go-svn/repos"
 )
+
+func TestListXMLInvalidPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows forbids control characters in directory names")
+	}
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	t.Chdir(t.TempDir())
+	const wc = "wc\x01&"
+	runCLI(t, "co", repo.URL(), wc)
+	for _, tc := range []struct {
+		target, want string
+		code         int
+	}{
+		{wc, "wc\uFFFD&", 0},
+		{wc + "/missing\xff\ufffe\uffff", "wc\uFFFD&/missing\uFFFD\uFFFD\uFFFD", 1},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), []string{"ls", "--xml", tc.target}, nil, &stdout, &stderr)
+		if code != tc.code || code == 1 && !strings.Contains(stderr.String(), "W155010") {
+			t.Fatalf("%q: exit %d, stderr %q", tc.target, code, stderr.String())
+		}
+		var doc listXML
+		if err := xml.Unmarshal(stdout.Bytes(), &doc); err != nil || len(doc.Lists) != 1 || doc.Lists[0].Path != tc.want {
+			t.Errorf("%q: invalid list XML %q: %v", tc.target, stdout.String(), err)
+		}
+	}
+}
 
 // Like svn, keep the output of the other targets and the frame of the document when a target fails.
 func TestXMLOutputWithErrors(t *testing.T) {

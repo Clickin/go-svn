@@ -18,6 +18,10 @@ var (
 	xmlSelfCloseProp = strings.NewReplacer("></property>", "/>", "></inherited_property>", "/>")
 )
 
+func invalidXMLRune(r rune) bool {
+	return r < 32 && r != '\r' && r != '\n' && r != '\t' || r == 0xfffe || r == 0xffff
+}
+
 // writeXML writes a document in the layout of svn.
 func writeXML(output io.Writer, value any) error {
 	if _, err := io.WriteString(output, xml.Header); err != nil {

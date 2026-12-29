@@ -48,9 +48,7 @@ func invalidPropertyName(name string) error {
 }
 
 func xmlProperty(key string, value []byte) propertyXML {
-	if utf8.Valid(value) && bytes.IndexFunc(value, func(r rune) bool {
-		return r < 32 && r != '\r' && r != '\n' && r != '\t' || r == 0xfffe || r == 0xffff
-	}) < 0 {
+	if utf8.Valid(value) && bytes.IndexFunc(value, invalidXMLRune) < 0 {
 		s := string(value)
 		return propertyXML{Name: key, Value: &s}
 	}

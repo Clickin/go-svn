@@ -975,7 +975,14 @@ func (l *listXMLList) start(out io.Writer, target string) error {
 	} else {
 		l.Path = svnpath.DirentLocalStyle(raw)
 	}
-	_, err = fmt.Fprintf(out, "<list\n   path=\"%s\">\n", xmlAttribute.Replace(l.Path))
+	// Match xml.Marshal for forbidden characters and malformed UTF-8 in local paths.
+	path := strings.Map(func(r rune) rune {
+		if invalidXMLRune(r) {
+			return '\uFFFD'
+		}
+		return r
+	}, l.Path)
+	_, err = fmt.Fprintf(out, "<list\n   path=\"%s\">\n", xmlAttribute.Replace(path))
 	return err
 }
 
