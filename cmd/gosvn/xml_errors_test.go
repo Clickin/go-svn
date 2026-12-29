@@ -39,6 +39,9 @@ func TestXMLOutputWithErrors(t *testing.T) {
 	}{
 		{[]string{"ls", "--xml", u + "/none", u + "/x y@1"}, header + "<lists>\n<list\n   path=\"" + u + "/none\">\n</list>\n<list\n   path=\"" + u + "/x%20y\">\n</list>\n</lists>\n"},
 		{[]string{"log", "--xml", u + "/none"}, header + "<log>\n"},
+		{[]string{"pg", "--xml", "p", u + "/none"}, header + "<properties>\n"},
+		{[]string{"pl", "--xml", "wc/b", u + "/none"}, header + "<properties>\n<target\n   path=\"" + filepath.Join("wc", "b") + "\">\n<property\n   name=\"p\"/>\n</target>\n"},
+		{[]string{"pg", "--xml", "--revprop", "-r1", "none", u}, ""},
 		{[]string{"pg", "--xml", "p", "wc/a", "wc/b"}, header + "<properties>\n<target\n   path=\"" + filepath.Join(cwd, "wc", "b") + "\">\n<property\n   name=\"p\">v</property>\n</target>\n</properties>\n"},
 		{[]string{"pg", "p", "wc/a", "wc/b"}, filepath.Join("wc", "b") + " - v\n"},
 	} {
