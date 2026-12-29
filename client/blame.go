@@ -104,25 +104,32 @@ func (client *Client) Blame(ctx context.Context, targetValue string, options Bla
 			working = target.workingInfo
 		}
 	}
+	// svn skips the binary MIME check when both endpoints resolve to the same revision.
+	options.Force = options.Force || start == end
 	b := &blameRun{client: client, targetValue: targetValue, options: options, start: start, backward: start > end, metadata: []blameRevision{{revision: svn.InvalidRevnum}}, properties: make(svn.Props), curBuf: -1, mainBuf: -1}
-	// libsvn_client/blame.c: seed forward attribution with the preceding text.
-	first := max(0, start-1)
-	if b.backward {
-		first = start
+	if err = b.readRevisions(ctx, target, end); err != nil {
+		return err
 	}
-	err = target.session.GetFileRevs(ctx, target.path, first, end, options.IncludeMerged, func(_ context.Context, revision ra.FileRevision) error {
+	return b.finish(ctx, working, callback)
+}
+
+func (b *blameRun) readRevisions(ctx context.Context, target *resolvedTarget, end svn.Revnum) error {
+	// libsvn_client/blame.c: seed forward attribution with the preceding text.
+	first := max(0, b.start-1)
+	if b.backward {
+		first = b.start
+	}
+	err := target.session.GetFileRevs(ctx, target.path, first, end, b.options.IncludeMerged, func(_ context.Context, revision ra.FileRevision) error {
 		return b.addRevision(ctx, revision)
 	})
-	if errors.Is(err, svn.ErrFSNotFile) && target.workingInfo == nil && !options.Force && start < end {
-		// svn reads the properties of a URL first if start < end, which tells a missing path from a directory.
+	localEnd := target.workingInfo != nil && isWorkingRevision(b.options.End.Kind)
+	if errors.Is(err, svn.ErrFSNotFile) && !localEnd && !b.options.Force && b.start < end {
+		// svn reads repository properties first for forward ranges with a remote endpoint.
 		if _, _, fileErr := target.session.GetFile(ctx, target.path, end, nil, true); fileErr != nil {
 			err = fileErr
 		}
 	}
-	if err != nil {
-		return err
-	}
-	return b.finish(ctx, working, callback)
+	return err
 }
 
 func (options *BlameOptions) setDefaults(peg svn.Revision) {

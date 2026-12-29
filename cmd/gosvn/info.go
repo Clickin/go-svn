@@ -970,20 +970,24 @@ func (l *listXMLList) start(out io.Writer, target string) error {
 	if err != nil {
 		return err
 	}
+	l.Path = xmlTargetPath(raw)
+	_, err = fmt.Fprintf(out, "<list\n   path=\"%s\">\n", xmlAttribute.Replace(l.Path))
+	return err
+}
+
+func xmlTargetPath(raw string) string {
 	if isURL(raw) {
-		l.Path = svnpath.URICanonicalize(raw)
+		raw = svnpath.URICanonicalize(raw)
 	} else {
-		l.Path = svnpath.DirentLocalStyle(raw)
+		raw = svnpath.DirentLocalStyle(raw)
 	}
 	// Match xml.Marshal for forbidden characters and malformed UTF-8 in local paths.
-	path := strings.Map(func(r rune) rune {
+	return strings.Map(func(r rune) rune {
 		if invalidXMLRune(r) {
 			return '\uFFFD'
 		}
 		return r
-	}, l.Path)
-	_, err = fmt.Fprintf(out, "<list\n   path=\"%s\">\n", xmlAttribute.Replace(path))
-	return err
+	}, raw)
 }
 
 func (l *listXMLList) finish(out io.Writer, complete bool) error {

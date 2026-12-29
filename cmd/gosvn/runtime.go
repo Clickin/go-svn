@@ -479,8 +479,8 @@ func validateTargets(command string, targets, flags []string) error {
 	if err = checkLocalMessage(command, targets, flags); err != nil {
 		return err
 	}
-	// Cat and list parse pegs in output order unless ^/ needs the other roots first.
-	needRoot := (command == "cat" || command == "list") && slices.ContainsFunc(targets, func(t string) bool { return strings.HasPrefix(t, "^/") })
+	// Ordered reads parse pegs lazily unless ^/ needs the other roots first.
+	needRoot := (command == "cat" || command == "list" || command == "blame") && slices.ContainsFunc(targets, func(t string) bool { return strings.HasPrefix(t, "^/") })
 	for i, t := range targets {
 		if needRoot {
 			rules.parsePeg = !strings.HasPrefix(t, "^/")
@@ -557,9 +557,9 @@ func commandTargets(command string, targets, flags []string) (targetRules, []str
 		return targetRules{local: true, noPeg: true}, targets, nil
 	case "info": // Validate each peg only after the output options and preceding targets.
 		return targetRules{}, targets, nil
-	case "cat", "list":
+	case "cat", "list", "blame":
 		return targetRules{noWorking: true}, targets, nil
-	case "blame", "log":
+	case "log":
 		return targetRules{parsePeg: true}, targets, nil
 	case "diff":
 		return targetRules{homogeneous: len(targets) > 2}, targets, nil

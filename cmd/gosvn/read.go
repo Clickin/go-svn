@@ -413,14 +413,26 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if b.xml && b.verbose {
+		return svn.NewError(svn.ErrCLArgParsingError, "'verbose' option invalid in XML mode")
+	}
+	if !b.xml && *incremental {
+		return svn.NewError(svn.ErrCLArgParsingError, "'incremental' option only valid in XML mode")
+	}
 	opts := client.BlameOptions{Start: start, End: end, Force: *force, IncludeMerged: b.merged}
 	opts.DiffOptions.IgnoreAllSpace, opts.DiffOptions.IgnoreEOL, opts.DiffOptions.IgnoreSpaceChange = x.IgnoreAllSpace, x.IgnoreEOL, x.IgnoreSpaceChange
-	if b.xml && !*incremental {
-		fmt.Fprint(cmd.stdout, xml.Header, "<blame>\n")
+	return b.run(ctx, flags.Args(), opts, b.xml && !*incremental)
+}
+
+func (b blameOutput) run(ctx context.Context, targets []string, opts client.BlameOptions, wrapped bool) error {
+	if wrapped {
+		if _, err := io.WriteString(b.cmd.stdout, xml.Header+"<blame>\n"); err != nil {
+			return err
+		}
 	}
 	missing := false
-	for _, target := range flags.Args() {
-		if err = ctx.Err(); err != nil {
+	for _, target := range targets {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		found, err := b.target(ctx, target, opts)
@@ -429,8 +441,10 @@ func (cmd *command) blame(ctx context.Context, args []string) error {
 		}
 		missing = missing || !found
 	}
-	if b.xml && !*incremental {
-		fmt.Fprintln(cmd.stdout, "</blame>")
+	if wrapped {
+		if _, err := io.WriteString(b.cmd.stdout, "</blame>\n"); err != nil {
+			return err
+		}
 	}
 	if missing {
 		return svn.NewError(svn.ErrIllegalTarget, "Could not perform blame on all targets because some targets don't exist")
@@ -449,6 +463,9 @@ func blameRange(value string) (svn.Revision, svn.Revision, error) {
 
 // target reports false, after a warning, for a target that does not exist.
 func (b blameOutput) target(ctx context.Context, target string, opts client.BlameOptions) (bool, error) {
+	if _, err := (targetRules{parsePeg: true, noWorking: true}).trimPeg(target); err != nil {
+		return false, err
+	}
 	var result strings.Builder
 	receive := b.print
 	if b.xml {
@@ -457,7 +474,7 @@ func (b blameOutput) target(ctx context.Context, target string, opts client.Blam
 			return false, err
 		}
 		result.WriteString("<target\n   path=\"")
-		_, _ = xmlAttribute.WriteString(&result, raw)
+		_, _ = xmlAttribute.WriteString(&result, xmlTargetPath(raw))
 		result.WriteString("\">\n")
 		receive = func(line client.BlameLine) error {
 			b.writeXML(&result, line)
@@ -466,6 +483,8 @@ func (b blameOutput) target(ctx context.Context, target string, opts client.Blam
 	}
 	err := b.cmd.client.Blame(ctx, target, opts, receive)
 	switch {
+	case isURL(target) && errors.Is(err, svn.ErrClientBadRevision):
+		return false, svn.NewError(svn.ErrClientBadRevision, invalidURLRevision)
 	case errors.Is(err, svn.ErrClientIsBinaryFile):
 		fmt.Fprintf(b.cmd.stderr, "Skipping binary file (use --force to treat as text): '%s'\n", target)
 		return true, nil
@@ -538,7 +557,9 @@ func (b blameOutput) print(line client.BlameLine) error {
 			fmt.Fprintf(out, "%-14s ", line.MergedPath)
 		}
 	}
-	_, err := fmt.Fprintln(out, strings.TrimRight(line.Line, "\r\n"))
+	// svn's text formatter stops at the first NUL even with --force.
+	text, _, _ := strings.Cut(line.Line, "\x00")
+	_, err := fmt.Fprintln(out, strings.TrimRight(text, "\r\n"))
 	return err
 }
 
