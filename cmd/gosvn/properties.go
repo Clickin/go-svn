@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
 
 type revisionXML struct {
@@ -46,13 +48,24 @@ func invalidPropertyName(name string) error {
 }
 
 func xmlProperty(key string, value []byte) propertyXML {
-	s := string(value)
-	item := propertyXML{Name: key, Value: &s}
-	if !utf8.Valid(value) || strings.IndexFunc(s, func(r rune) bool { return r < 32 && r != '\r' && r != '\n' && r != '\t' || r == 0xfffe || r == 0xffff }) >= 0 {
-		item.Encoding = "base64"
-		s = base64.StdEncoding.EncodeToString(value)
+	if utf8.Valid(value) && bytes.IndexFunc(value, func(r rune) bool {
+		return r < 32 && r != '\r' && r != '\n' && r != '\t' || r == 0xfffe || r == 0xffff
+	}) < 0 {
+		s := string(value)
+		return propertyXML{Name: key, Value: &s}
 	}
-	return item
+	// libsvn_subr/base64.c terminates every 76-column line, including a short last line.
+	const encodedLineBytes = 76
+	const rawLineBytes = encodedLineBytes / 4 * 3
+	var encoded strings.Builder
+	encoded.Grow(base64.StdEncoding.EncodedLen(len(value)) + (len(value)+rawLineBytes-1)/rawLineBytes)
+	var line [encodedLineBytes]byte
+	for chunk := range slices.Chunk(value, rawLineBytes) {
+		encoded.Write(base64.StdEncoding.AppendEncode(line[:0], chunk))
+		encoded.WriteByte('\n')
+	}
+	s := encoded.String()
+	return propertyXML{Name: key, Encoding: "base64", Value: &s}
 }
 
 func (cmd *command) matchesChangelist(ctx context.Context, p string, filters []string) (bool, error) {
@@ -76,7 +89,6 @@ type propReader struct {
 	rev                                             svn.Revision
 	depth                                           svn.Depth
 	filters                                         stringListFlag
-	result                                          propertiesXML
 }
 
 func (cmd *command) parseReadProps(args []string, get bool) (*propReader, []string, error) {
@@ -131,7 +143,6 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 	if err != nil {
 		return err
 	}
-	read := o.readTarget
 	if o.revprop {
 		// Revprop reads take a literal repository locator, not a pegged node.
 		targets[0] += "@"
@@ -139,32 +150,45 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 		if err != nil {
 			return err
 		}
+	} else if o.xml {
+		// svn starts the node document before reading targets, even if a later read fails.
+		if _, err = io.WriteString(cmd.stdout, xml.Header+"<properties>\n"); err != nil {
+			return err
+		}
+	}
+	return o.readTargets(ctx, targets)
+}
+
+func (o *propReader) readTargets(ctx context.Context, targets []string) error {
+	read := o.readTarget
+	if o.revprop {
 		read = o.readRevision
 	}
 	unversioned := false
 	var missing error
 	for _, target := range targets {
-		if err = ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err = read(ctx, target)
-		if err == nil {
+		err := read(ctx, target)
+		switch {
+		case err == nil:
 			continue
-		}
-		if err == svn.ErrBase { //nolint:errorlint // only the result of notFound, which printed a warning
+		case err == svn.ErrBase: //nolint:errorlint // only the result of notFound, which printed a warning
 			missing = err
 			continue
-		}
-		if get || !errors.Is(err, svn.ErrUnversionedResource) {
+		case o.get || !errors.Is(err, svn.ErrUnversionedResource):
 			return err
 		}
-		if !cmd.global.quiet && !o.quiet {
-			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
+		if !o.cmd.global.quiet && !o.quiet {
+			fmt.Fprintf(o.cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
 		}
 		unversioned = true
 	}
-	if err = o.writeXML(); err != nil {
-		return err
+	if o.xml && !o.revprop {
+		if _, err := io.WriteString(o.cmd.stdout, "</properties>\n"); err != nil {
+			return err
+		}
 	}
 	if unversioned {
 		// Wrap bare ErrIllegalTarget so reportRunError prints both the summary and E200009 cause line like svn proplist.
@@ -173,15 +197,16 @@ func (cmd *command) readProps(ctx context.Context, args []string, get bool) erro
 	return missing
 }
 
-func (o *propReader) writeXML() error {
-	if !o.xml {
-		return nil
+func (o *propReader) writeXML(value any) error {
+	write := writeXMLElements
+	if o.revprop {
+		write = writeXML
 	}
 	if o.get || o.verbose {
-		return writeXML(o.cmd.stdout, o.result)
+		return write(o.cmd.stdout, value)
 	}
 	var output bytes.Buffer
-	if err := writeXML(&output, o.result); err != nil {
+	if err := write(&output, value); err != nil {
 		return err
 	}
 	if _, err := xmlSelfCloseProp.WriteString(o.cmd.stdout, output.String()); err != nil {
@@ -310,8 +335,7 @@ func (o *propReader) print(target string, p svn.Props, inheritedBy string) error
 		return nil
 	}
 	if o.xml {
-		o.collect(target, p, inheritedBy)
-		return nil
+		return o.printXML(target, p, inheritedBy)
 	}
 	o.printHeading(target, inheritedBy)
 	for _, key := range sortedPropertyNames(p) {
@@ -335,11 +359,7 @@ func (o *propReader) notFound(target string) error {
 	return svn.ErrBase
 }
 
-func (o *propReader) collect(target string, p svn.Props, inheritedBy string) {
-	// svn propget shows absolute paths here, unlike proplist.
-	if abs, err := filepath.Abs(target); err == nil && o.get && !isURL(target) {
-		target = abs
-	}
+func (o *propReader) printXML(target string, p svn.Props, inheritedBy string) error {
 	names := sortedPropertyNames(p)
 	entries := make([]propertyXML, 0, len(names))
 	for _, key := range names {
@@ -350,14 +370,21 @@ func (o *propReader) collect(target string, p svn.Props, inheritedBy string) {
 		entries = append(entries, item)
 	}
 	if o.revprop {
-		o.result.Revision = &revisionXML{o.rev.Number, entries}
-		return
+		return o.writeXML(propertiesXML{Revision: &revisionXML{o.rev.Number, entries}})
+	}
+	if isURL(target) {
+		target = svnpath.URICanonicalize(target)
+	} else if o.get {
+		// svn propget shows absolute paths here, unlike proplist.
+		if abs, err := filepath.Abs(target); err == nil {
+			target = abs
+		}
 	}
 	item := propertiesXMLTarget{Path: target, Properties: entries}
 	if inheritedBy != "" {
 		item.Inherited, item.Properties = entries, nil
 	}
-	o.result.Targets = append(o.result.Targets, item)
+	return o.writeXML(item)
 }
 
 func (o *propReader) printHeading(target, inheritedBy string) {

@@ -974,6 +974,7 @@ type propertiesXML struct {
 }
 
 type propertiesXMLTarget struct {
+	XMLName    xml.Name      `xml:"target"`
 	Inherited  []propertyXML `xml:"inherited_property"`
 	Path       string        `xml:"path,attr"`
 	Properties []propertyXML `xml:"property"`
