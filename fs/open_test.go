@@ -18,6 +18,30 @@ func (c *typedNilFSCtx) Done() <-chan struct{}       { return c.parent.Done() }
 func (c *typedNilFSCtx) Err() error                  { return c.parent.Err() }
 func (c *typedNilFSCtx) Value(key any) any           { return c.parent.Value(key) }
 
+type (
+	typedNilFuncFSCtx  func()
+	typedNilSliceFSCtx []byte
+	typedNilMapFSCtx   map[string]any
+	typedNilChanFSCtx  chan struct{}
+)
+
+func (typedNilFuncFSCtx) Deadline() (time.Time, bool)  { return time.Time{}, false }
+func (typedNilFuncFSCtx) Done() <-chan struct{}        { return nil }
+func (typedNilFuncFSCtx) Err() error                   { return nil }
+func (typedNilFuncFSCtx) Value(any) any                { return nil }
+func (typedNilSliceFSCtx) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (typedNilSliceFSCtx) Done() <-chan struct{}       { return nil }
+func (typedNilSliceFSCtx) Err() error                  { return nil }
+func (typedNilSliceFSCtx) Value(any) any               { return nil }
+func (typedNilMapFSCtx) Deadline() (time.Time, bool)   { return time.Time{}, false }
+func (typedNilMapFSCtx) Done() <-chan struct{}         { return nil }
+func (typedNilMapFSCtx) Err() error                    { return nil }
+func (typedNilMapFSCtx) Value(any) any                 { return nil }
+func (typedNilChanFSCtx) Deadline() (time.Time, bool)  { return time.Time{}, false }
+func (typedNilChanFSCtx) Done() <-chan struct{}        { return nil }
+func (typedNilChanFSCtx) Err() error                   { return nil }
+func (typedNilChanFSCtx) Value(any) any                { return nil }
+
 func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 	registry.mu.Lock()
 	origOpeners := registry.openers
@@ -46,9 +70,11 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 
 	// NUL byte in path fails closed before invoking openers.
 	calls := 0
+	var gotBackground bool
 	errFirst := errors.New("backend-1 miss")
 	RegisterOpener(func(ctx context.Context, _ string) (FS, error) {
 		calls++
+		gotBackground = ctx == context.Background()
 		if ctx == nil {
 			t.Error("opener received nil ctx")
 		}
@@ -58,16 +84,39 @@ func TestOpenContextNilNULAndCoalescedSnapshot(t *testing.T) {
 		t.Fatalf("Open(NUL path) = (%v, calls=%d), want (ErrFSPathSyntax, 0)", err, calls)
 	}
 
-	// Nil and typed-nil contexts are normalized without panicking, and zero-alloc
-	// inline opener snapshot avoids heap allocations on successful open.
+	// Nil and typed-nil contexts (pointer, func, slice, map, chan) must normalize
+	// directly to context.Background(), while non-nil values pass through intact.
 	var nilCtx context.Context
 	var typedNil *typedNilFSCtx
 	var typedNilIface context.Context = typedNil
-	if _, err := Open(nilCtx, "/repo"); !errors.Is(err, errFirst) {
-		t.Fatalf("Open(nil ctx) = %v, want %v", err, errFirst)
+	for _, tc := range []context.Context{
+		nilCtx,
+		typedNilIface,
+		typedNilFuncFSCtx(nil),
+		typedNilSliceFSCtx(nil),
+		typedNilMapFSCtx(nil),
+		typedNilChanFSCtx(nil),
+	} {
+		if norm := nonNilFSContext(tc); norm != context.Background() {
+			t.Fatalf("nonNilFSContext(%T nil) = %#v, want context.Background()", tc, norm)
+		}
+		gotBackground = false
+		if _, err := Open(tc, "/repo"); !errors.Is(err, errFirst) {
+			t.Fatalf("Open(%T nil) = %v, want %v", tc, err, errFirst)
+		}
+		if !gotBackground {
+			t.Fatalf("Open(%T nil) did not forward context.Background() to opener", tc)
+		}
 	}
-	if _, err := Open(typedNilIface, "/repo"); !errors.Is(err, errFirst) {
-		t.Fatalf("Open(typed-nil ctx) = %v, want %v", err, errFirst)
+	for _, nonNil := range []context.Context{
+		typedNilFuncFSCtx(func() {}),
+		typedNilSliceFSCtx{1},
+		typedNilMapFSCtx{"k": 1},
+		make(typedNilChanFSCtx),
+	} {
+		if norm := nonNilFSContext(nonNil); norm == context.Background() {
+			t.Fatalf("nonNilFSContext(%T non-nil) unexpectedly replaced valid ctx with context.Background()", nonNil)
+		}
 	}
 
 	// Mid-loop cancellation between registered openers returns exact context.Canceled.
