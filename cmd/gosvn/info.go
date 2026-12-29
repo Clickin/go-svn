@@ -345,6 +345,8 @@ func validateInfoItem(item string) error {
 	return svn.NewError(svn.ErrCLArgParsingError, message.String())
 }
 
+const invalidURLRevision = "PREV, BASE, or COMMITTED revision keywords are invalid for URL"
+
 func (cmd *command) cat(ctx context.Context, args []string) error {
 	flags := newFlagSet("cat", cmd.stderr)
 	ignoreKeywords := flags.Bool("ignore-keywords", false, "do not expand keywords")
@@ -491,7 +493,7 @@ func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Re
 	if opts.human {
 		authorWidth, maxAuthorWidth, sizeWidth = 14, 22, 4
 	}
-	if _, err := (targetRules{parsePeg: true}).trimPeg(target); err != nil {
+	if _, err := (targetRules{parsePeg: true, noWorking: true}).trimPeg(target); err != nil {
 		return false, err
 	}
 	var list listXMLList
@@ -523,6 +525,9 @@ func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Re
 		if writeErr := list.finish(cmd.stdout, err == nil); writeErr != nil {
 			return false, writeErr
 		}
+	}
+	if isURL(target) && errors.Is(err, svn.ErrClientBadRevision) {
+		return false, svn.NewError(svn.ErrClientBadRevision, invalidURLRevision)
 	}
 	return missing, err
 }

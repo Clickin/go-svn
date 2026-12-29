@@ -448,6 +448,7 @@ type targetRules struct {
 	homogeneous bool // all URLs or all paths
 	noPeg       bool // no peg revisions
 	parsePeg    bool // a peg revision must be valid
+	noWorking   bool // reject the library-only WORKING peg
 }
 
 // Normalize all operands before acting on the first one (svn/util.c).
@@ -462,7 +463,12 @@ func validateTargets(command string, targets, flags []string) error {
 	if err = checkLocalMessage(command, targets, flags); err != nil {
 		return err
 	}
+	// Cat and list parse pegs in output order unless ^/ needs the other roots first.
+	needRoot := (command == "cat" || command == "list") && slices.ContainsFunc(targets, func(t string) bool { return strings.HasPrefix(t, "^/") })
 	for i, t := range targets {
+		if needRoot {
+			rules.parsePeg = !strings.HasPrefix(t, "^/")
+		}
 		if rules.local && isURL(t) {
 			err := svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", strings.TrimSuffix(t, "/")))
 			if command == "commit" {
@@ -528,9 +534,11 @@ func commandTargets(command string, targets, flags []string) (targetRules, []str
 		return targetRules{local: true, noPeg: true}, targets, nil
 	case "add", "commit", "cleanup", "resolve", "resolved", "revert", "status", "update", "upgrade":
 		return targetRules{local: true, noPeg: true}, targets, nil
-	case "info", "list": // Validate each peg only after the output options and preceding targets.
+	case "info": // Validate each peg only after the output options and preceding targets.
 		return targetRules{}, targets, nil
-	case "cat", "blame", "log":
+	case "cat", "list":
+		return targetRules{noWorking: true}, targets, nil
+	case "blame", "log":
 		return targetRules{parsePeg: true}, targets, nil
 	case "diff":
 		return targetRules{homogeneous: len(targets) > 2}, targets, nil
@@ -620,7 +628,7 @@ func (r targetRules) trimPeg(t string) (string, error) {
 		return t[:at], nil
 	}
 	if r.parsePeg && !empty {
-		if _, peg, err := client.SplitPegTarget(t); err != nil || peg.Kind == svn.RevisionUnspecified {
+		if _, peg, err := client.SplitPegTarget(t); err != nil || peg.Kind == svn.RevisionUnspecified || r.noWorking && peg.Kind == svn.RevisionWorking {
 			return t, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error parsing peg revision '%s'", t[at+1:]))
 		}
 	}
