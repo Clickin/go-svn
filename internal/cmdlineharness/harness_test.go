@@ -141,10 +141,21 @@ func TestSuiteClassificationBuildArgsAndParsing(t *testing.T) {
 		t.Fatalf("ParseSuites = %v", got)
 	}
 
-	if len(DefaultHTTPDSuites()) != 32 || len(DefaultSVNServeSuites()) != 28 {
-		t.Fatalf("unexpected default suite counts: httpd=%d svnserve=%d (want 32 and 28)", len(DefaultHTTPDSuites()), len(DefaultSVNServeSuites()))
+	if len(DefaultHTTPDSuites()) != 62 || len(DefaultSVNServeSuites()) != 58 {
+		t.Fatalf("unexpected suite counts: httpd=%d svnserve=%d (want 62, 58)",
+			len(DefaultHTTPDSuites()), len(DefaultSVNServeSuites()))
 	}
-	for _, wantSvnserve := range []string{"lock_tests.py", "merge_tests.py", "relocate_tests.py"} {
+	for _, wantSvnserve := range []string{
+		"lock_tests.py",
+		"merge_tests.py",
+		"relocate_tests.py",
+		"store_pristine_tests.py",
+		"merge_tree_conflict_tests.py",
+		"patch_tests.py",
+		"entries_tests.py",
+		"svnauthz_tests.py",
+		"wc_tests.py",
+	} {
 		if !slices.Contains(DefaultSVNServeSuites(), wantSvnserve) {
 			t.Errorf("DefaultSVNServeSuites missing %q", wantSvnserve)
 		}
@@ -482,5 +493,103 @@ func TestNormalizeRunConfigResolvesRelativePathsBeforeChdir(t *testing.T) {
 	}
 	if bareCfg.PythonBin != "python3" {
 		t.Fatalf("bare PythonBin = %q, want %q", bareCfg.PythonBin, "python3")
+	}
+}
+
+func TestUpstreamApache1150SuitePartitionIsCompleteAndDisjoint(t *testing.T) {
+	t.Parallel()
+
+	// Complete sorted list of all 62 *_tests.py files in Apache Subversion 1.15.0
+	// subversion/tests/cmdline/.
+	wantUpstream62 := []string{
+		"authz_tests.py",
+		"autoprop_tests.py",
+		"basic_tests.py",
+		"blame_tests.py",
+		"cat_tests.py",
+		"changelist_tests.py",
+		"checkout_tests.py",
+		"commit_tests.py",
+		"copy_tests.py",
+		"dav_tests.py",
+		"depth_tests.py",
+		"diff_tests.py",
+		"entries_tests.py",
+		"export_tests.py",
+		"externals_tests.py",
+		"getopt_tests.py",
+		"history_tests.py",
+		"import_tests.py",
+		"info_tests.py",
+		"input_validation_tests.py",
+		"iprop_authz_tests.py",
+		"iprop_tests.py",
+		"lock_tests.py",
+		"log_tests.py",
+		"merge_authz_tests.py",
+		"merge_automatic_tests.py",
+		"merge_reintegrate_tests.py",
+		"merge_tests.py",
+		"merge_tree_conflict_tests.py",
+		"mergeinfo_tests.py",
+		"mod_authz_svn_tests.py",
+		"mod_dav_svn_tests.py",
+		"move_tests.py",
+		"patch_tests.py",
+		"pegrev_parse_tests.py",
+		"prop_tests.py",
+		"redirect_tests.py",
+		"relocate_tests.py",
+		"resolve_tests.py",
+		"revert_tests.py",
+		"schedule_tests.py",
+		"shelf2_tests.py",
+		"shelf_tests.py",
+		"special_tests.py",
+		"stat_tests.py",
+		"store_pristine_tests.py",
+		"svnadmin_tests.py",
+		"svnauthz_tests.py",
+		"svndumpfilter_tests.py",
+		"svnfsfs_tests.py",
+		"svnlook_tests.py",
+		"svnmucc_tests.py",
+		"svnrdump_tests.py",
+		"svnsync_authz_tests.py",
+		"svnsync_tests.py",
+		"svnversion_tests.py",
+		"switch_tests.py",
+		"trans_tests.py",
+		"tree_conflict_tests.py",
+		"update_tests.py",
+		"upgrade_tests.py",
+		"wc_tests.py",
+	}
+
+	httpd := DefaultHTTPDSuites()
+	svnserve := DefaultSVNServeSuites()
+
+	// Verify defensive copies prevent caller mutation of internal tables.
+	httpd[0] = "mutated_tests.py"
+	svnserve[0] = "mutated_tests.py"
+	httpd = DefaultHTTPDSuites()
+	svnserve = DefaultSVNServeSuites()
+
+	seen := make(map[string]struct{}, len(wantUpstream62))
+	for _, s := range httpd {
+		if _, dup := seen[s]; dup {
+			t.Fatalf("duplicate suite %q in DefaultHTTPDSuites", s)
+		}
+		seen[s] = struct{}{}
+		if IsDAVOnlySuite(s) == slices.Contains(svnserve, s) {
+			t.Errorf("suite %q DAV-only=%v inconsistent with DefaultSVNServeSuites membership", s, IsDAVOnlySuite(s))
+		}
+	}
+
+	gotSorted := slices.Clone(httpd)
+	slices.Sort(gotSorted)
+	if !slices.Equal(gotSorted, wantUpstream62) {
+		t.Fatalf("62-suite inventory mismatch:\ngot (%d):  %v\nwant (%d): %v",
+			len(gotSorted), gotSorted, len(wantUpstream62), wantUpstream62)
 	}
 }
