@@ -15,16 +15,22 @@ import (
 const (
 	defaultStartupTimeout = 10 * time.Second
 	processWaitDelay      = time.Second
+	processStopGrace      = 750 * time.Millisecond
+	processKillWait       = 5 * time.Second
+	processPollInterval   = 10 * time.Millisecond
+	tcpPollInterval       = 25 * time.Millisecond
 )
 
 type process struct {
-	cancel context.CancelFunc
-	cmd    *exec.Cmd
-	done   chan struct{}
-	output *lockedBuffer
-	once   sync.Once
-	mu     sync.Mutex
-	err    error
+	cancel  context.CancelFunc
+	cmd     *exec.Cmd
+	tree    *processTree
+	done    chan struct{}
+	output  *lockedBuffer
+	once    sync.Once
+	stopErr error
+	mu      sync.Mutex
+	err     error
 }
 
 func startProcess(t testing.TB, executable string, args ...string) *process {
@@ -35,13 +41,27 @@ func startProcess(t testing.TB, executable string, args ...string) *process {
 	command.Stdout = output
 	command.Stderr = output
 	command.WaitDelay = processWaitDelay
+	tree, err := prepareProcessTree(command)
+	if err != nil {
+		cancel()
+		t.Fatalf("prepare process tree for %s: %v", executable, err)
+	}
 	if err := command.Start(); err != nil {
+		tree.release()
 		cancel()
 		t.Fatalf("start %s: %v", executable, err)
+	}
+	if err := tree.attachStartedProcess(); err != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		tree.release()
+		cancel()
+		t.Fatalf("attach process tree for %s: %v", executable, err)
 	}
 	serverProcess := &process{
 		cancel: cancel,
 		cmd:    command,
+		tree:   tree,
 		done:   make(chan struct{}),
 		output: output,
 	}
@@ -51,22 +71,22 @@ func startProcess(t testing.TB, executable string, args ...string) *process {
 		serverProcess.mu.Unlock()
 		close(serverProcess.done)
 	}()
-	t.Cleanup(serverProcess.stop)
+	t.Cleanup(func() {
+		if err := serverProcess.stop(); err != nil {
+			t.Errorf("stop %s: %v", executable, err)
+		}
+	})
 	return serverProcess
 }
 
-func (p *process) stop() {
+func (p *process) stop() error {
+	if p == nil {
+		return nil
+	}
 	p.once.Do(func() {
-		p.cancel()
-		select {
-		case <-p.done:
-		case <-time.After(5 * time.Second):
-			if p.cmd.Process != nil {
-				_ = p.cmd.Process.Kill()
-			}
-			<-p.done
-		}
+		p.stopErr = p.tree.terminate(p.done, p.cancel)
 	})
+	return p.stopErr
 }
 
 func (p *process) waitForTCP(address string, timeout time.Duration) error {
@@ -75,7 +95,7 @@ func (p *process) waitForTCP(address string, timeout time.Duration) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	ticker := time.NewTicker(25 * time.Millisecond)
+	ticker := time.NewTicker(tcpPollInterval)
 	defer ticker.Stop()
 
 	for {
