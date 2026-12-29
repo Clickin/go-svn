@@ -21,6 +21,7 @@ import (
 	"github.com/otuschhoff/go-svn/auth"
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/config"
+	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
@@ -282,9 +283,7 @@ func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --x-viewspec value", value))
 		}
 	case "--revision":
-		if r, err := svn.ParseRevisionRange(value); err != nil || r.Start.Kind == svn.RevisionWorking || r.End.Kind == svn.RevisionWorking {
-			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in revision argument '%s'", value))
-		}
+		return checkRevisionArgument(value)
 	case "--change":
 		_, err := parseChangeRanges([]string{value})
 		return err
@@ -302,7 +301,8 @@ func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 		_, err := parseStorePristine(value)
 		return err
 	case "--limit":
-		return checkNumber(value, "Non-numeric limit argument given")
+		_, err := parseLogLimit(value)
+		return err
 	case "--strip":
 		return checkNumber(value, fmt.Sprintf("Invalid strip count '%s'", value))
 	case "--editor-cmd":
@@ -319,9 +319,7 @@ func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 	case "--targets":
 		return p.readTargets(stdin, value)
 	case "--with-revprop":
-		if command != "log" {
-			return checkNewRevprop(value)
-		}
+		return checkRevpropArgument(command, value)
 	}
 	return nil
 }
@@ -358,11 +356,26 @@ func (p *optionParser) readTargets(stdin io.Reader, name string) error {
 	return nil
 }
 
-func checkNewRevprop(value string) error {
+func checkRevisionArgument(value string) error {
+	r, err := svn.ParseRevisionRange(value)
+	if err != nil || r.Start.Kind == svn.RevisionWorking || r.End.Kind == svn.RevisionWorking {
+		return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in revision argument '%s'", value))
+	}
+	return nil
+}
+
+func checkRevpropArgument(command, value string) error {
 	if value == "" {
 		return svn.NewError(svn.ErrCLArgParsingError, "Revision property pair is empty")
 	}
-	if name, _, _ := strings.Cut(value, "="); strings.HasPrefix(name, "svn:") {
+	name, _, _ := strings.Cut(value, "=")
+	if command == "log" {
+		if !props.ValidPropertyName(name) {
+			return invalidPropertyName(name)
+		}
+		return nil
+	}
+	if strings.HasPrefix(name, "svn:") {
 		return svn.NewError(svn.ErrClientPropertyName, "Standard properties can't be set explicitly as revision properties")
 	}
 	return nil
@@ -396,6 +409,9 @@ func normalizeDepth(command string, flags []string) []string {
 
 // checkExclusive rejects options that would silently replace each other.
 func checkExclusive(command string, flags []string) error {
+	if command == "log" {
+		return checkLogOptions(flags)
+	}
 	revisions, depth, setDepth := 0, false, false
 	for _, f := range flags {
 		name, value, _ := strings.Cut(f, "=")
@@ -410,7 +426,7 @@ func checkExclusive(command string, flags []string) error {
 			setDepth = true
 		}
 	}
-	if revisions > 1 && command != "log" && command != "merge" {
+	if revisions > 1 && command != "merge" {
 		return svn.NewError(svn.ErrCLArgParsingError, "Multiple revision arguments encountered; can't specify -c twice, or both -c and -r")
 	}
 	if depth && setDepth {
