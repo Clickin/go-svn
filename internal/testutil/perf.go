@@ -313,9 +313,12 @@ func (p *ParityPerfTracker) FormatMarkdown() string {
 	}
 	elapsed := time.Since(p.startedAt).Round(time.Millisecond)
 	var b strings.Builder
-	fmt.Fprintf(&b, "#### Conformance Runtime & Latency — `%s` (wall `%s`)\n\n", p.suite, elapsed)
+	suiteLabel := sanitizeMarkdownHeadingCode(p.suite)
+	oracleLabel := sanitizeMarkdownCodeCell(p.oracleName)
+	targetLabel := sanitizeMarkdownCodeCell(p.targetName)
+	fmt.Fprintf(&b, "#### Conformance Runtime & Latency — `%s` (wall `%s`)\n\n", suiteLabel, elapsed)
 	fmt.Fprintf(&b, "| Category | Samples | `%s` p50 / p95 | `%s` p50 / p95 | `%s` Total | `%s` Total | `%s` ops/s | Speedup |\n",
-		p.oracleName, p.targetName, p.oracleName, p.targetName, p.targetName)
+		oracleLabel, targetLabel, oracleLabel, targetLabel, targetLabel)
 	b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	var totalOracle, totalTarget, pairedOracle, pairedTarget time.Duration
 	var totalSamples, oracleSamples, targetSamples int
@@ -437,12 +440,30 @@ func formatBoldCell(val string) string {
 	return "**" + val + "**"
 }
 
-func sanitizeMarkdownCodeCell(s string) string {
-	return strings.NewReplacer(
-		`\`, `\\`,
+//nolint:gochecknoglobals // immutable replacers reused across Markdown perf summary formatting
+var (
+	// Heading code spans are outside Markdown tables: pipes and backslashes are
+	// already literal, so only backticks and line breaks need sanitization.
+	markdownHeadingCodeReplacer = strings.NewReplacer(
+		"`", "'",
+		"\r", " ",
+		"\n", " ",
+	)
+	// Per GFM §4.10, table cell splitting unescapes `\|` to `|` before code-span
+	// parsing while leaving all other backslashes literal, so table-cell code
+	// spans escape `|` without doubling `\`.
+	markdownCodeCellReplacer = strings.NewReplacer(
 		"`", "'",
 		"|", `\|`,
 		"\r", " ",
 		"\n", " ",
-	).Replace(s)
+	)
+)
+
+func sanitizeMarkdownHeadingCode(s string) string {
+	return markdownHeadingCodeReplacer.Replace(s)
+}
+
+func sanitizeMarkdownCodeCell(s string) string {
+	return markdownCodeCellReplacer.Replace(s)
 }

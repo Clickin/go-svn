@@ -52,6 +52,15 @@ func TestProcessTreeHelper(t *testing.T) {
 			t.Fatal(err)
 		}
 		verifyForcedKillEscalation(t, exe, pidFile, true)
+	case "reaper-graceful":
+		if err := enableChildSubreaper(); err != nil {
+			t.Fatalf("enableChildSubreaper: %v", err)
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		verifyGracefulTimeoutReapsProcessGroup(t, exe, pidFile, true)
 	case "master":
 		var sigTerm chan os.Signal
 		if ignoreTerm {
@@ -159,15 +168,18 @@ func verifyForcedKillEscalation(t *testing.T, exe, pidFile string, reapDescendan
 	pgid := proc.cmd.Process.Pid
 	workerPIDs := waitForWorkerPIDs(t, pidFile, 3)
 
-	// When running inside a subreaper helper (Linux), reap reparented worker
-	// children as soon as the master exits so non-reaping container PID 1s
-	// cannot leave zombie workers holding the process group open.
-	var reapDone chan struct{}
+	// When running inside a subreaper helper (Linux), intentionally delay
+	// reaping reparented workers after the master exits so proc.stop() must
+	// actually wait for process-group disappearance; asserting ESRCH before
+	// joining reapDone ensures premature return fails the test.
+	const reaperDelay = 150 * time.Millisecond
 	if reapDescendants {
-		reapDone = make(chan struct{})
+		reapDone := make(chan struct{})
+		defer func() { <-reapDone }()
 		go func() {
 			defer close(reapDone)
 			<-proc.done
+			time.Sleep(reaperDelay)
 			for _, pid := range workerPIDs {
 				reapAdoptedProcess(pid)
 			}
@@ -176,9 +188,6 @@ func verifyForcedKillEscalation(t *testing.T, exe, pidFile string, reapDescendan
 
 	if err := proc.stop(); err != nil {
 		t.Fatalf("forced proc.stop: %v", err)
-	}
-	if reapDone != nil {
-		<-reapDone
 	}
 	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("SIGTERM-ignoring process group %d survived SIGKILL escalation: err=%v", pgid, err)
@@ -252,4 +261,67 @@ func TestProcessStopNilSafeConcurrentIdempotentAndTimeout(t *testing.T) {
 			t.Fatalf("concurrent proc.stop = %v, want nil", stopErr)
 		}
 	}
+}
+
+func verifyGracefulTimeoutReapsProcessGroup(t *testing.T, exe, pidFile string, reapDescendants bool) {
+	t.Helper()
+	t.Setenv("GO_SVN_PROC_TREE_ROLE", "master")
+	t.Setenv("GO_SVN_PROC_IGNORE_TERM", "1")
+	t.Setenv("GO_SVN_PROC_PID_FILE", pidFile)
+
+	proc := startProcess(t, exe, "-test.run=^TestProcessTreeHelper$")
+	pgid := proc.cmd.Process.Pid
+	workerPIDs := waitForWorkerPIDs(t, pidFile, 3)
+
+	// Delay descendant reaping on Linux so StopGraceful must wait for actual
+	// process-group disappearance before returning; checking ESRCH immediately
+	// after StopGraceful returns (before joining reapDone) catches any
+	// premature return.
+	const reaperDelay = 150 * time.Millisecond
+	if reapDescendants {
+		reapDone := make(chan struct{})
+		defer func() { <-reapDone }()
+		go func() {
+			defer close(reapDone)
+			<-proc.done
+			time.Sleep(reaperDelay)
+			for _, pid := range workerPIDs {
+				reapAdoptedProcess(pid)
+			}
+		}()
+	}
+
+	g := &GosvnHTTPD{process: proc}
+	if stopErr := g.StopGraceful(100 * time.Millisecond); stopErr == nil || !strings.Contains(stopErr.Error(), "did not drain") {
+		t.Fatalf("StopGraceful(timeout) = %v, want drain timeout error", stopErr)
+	}
+	if err := syscall.Kill(-pgid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("process group %d still alive after StopGraceful timeout: err=%v", pgid, err)
+	}
+	for _, pid := range workerPIDs {
+		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("worker PID %d survived StopGraceful timeout: err=%v", pid, err)
+		}
+	}
+}
+
+func TestStopGracefulFinalizesProcessGroupOnTimeout(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(t.TempDir(), "workers-graceful.pids")
+	if supportsChildSubreaper() {
+		cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestProcessTreeHelper$") //nolint:gosec // reruns test binary as subreaper harness
+		cmd.Env = append(os.Environ(),
+			"GO_SVN_PROC_TREE_ROLE=reaper-graceful",
+			"GO_SVN_PROC_IGNORE_TERM=1",
+			"GO_SVN_PROC_PID_FILE="+pidFile,
+		)
+		if out, runErr := cmd.CombinedOutput(); runErr != nil {
+			t.Fatalf("subreaper StopGraceful timeout test failed: %v\n%s", runErr, out)
+		}
+		return
+	}
+	verifyGracefulTimeoutReapsProcessGroup(t, exe, pidFile, false)
 }
