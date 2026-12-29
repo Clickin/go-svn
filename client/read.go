@@ -307,11 +307,14 @@ func (client *Client) catBase(ctx context.Context, name string, destination io.W
 	if err != nil {
 		return err
 	}
-	if info.Presence == wc.PresenceNotPresent {
+	if info.Presence == wc.PresenceNotPresent || info.Presence == wc.PresenceExcluded || info.Presence == wc.PresenceServerExcluded {
 		return svn.ErrWCPathNotFound
 	}
 	if info.Kind == svn.NodeDir {
 		return svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("'%s' refers to a directory", info.Path))
+	}
+	if info.Checksum == nil {
+		return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("'%s' has no pristine version until it is committed", info.Path))
 	}
 	base, err := db.OpenTextBase(ctx, name)
 	if err != nil {
@@ -323,7 +326,11 @@ func (client *Client) catBase(ctx context.Context, name string, destination io.W
 		eol = string(info.BaseProperties[props.EOLStyle])
 	}
 	var keywords props.KeywordValues
-	if !options.IgnoreKeywords {
+	if !options.IgnoreKeywords && len(info.BaseProperties[props.Keywords]) > 0 {
+		// A copied file expands keywords at its destination, not its copy source.
+		if _, err = locateAddition(ctx, db, info); err != nil {
+			return err
+		}
 		keywords = props.ParseKeywords(string(info.BaseProperties[props.Keywords]), props.KeywordContext{Author: info.ChangedAuthor, Basename: filepath.Base(name), Date: info.ChangedDate, Path: info.RepositoryPath, Revision: info.ChangedRevision, RootURL: info.RepositoryRoot, URL: info.URL})
 	}
 	return props.Translate(base, destination, eol, keywords, true, true)
@@ -345,14 +352,17 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 	if err != nil {
 		return err
 	}
+	if options.PegRevision.Kind != svn.RevisionUnspecified {
+		peg = options.PegRevision
+	}
 	if options.Revision.Kind == svn.RevisionUnspecified {
 		options.Revision = peg
 	}
 	rev := options.Revision.Kind
-	localPeg := !svnpath.IsURL(name) && isWorkingRevision(peg.Kind)
-	if localPeg && (rev == svn.RevisionUnspecified || rev == svn.RevisionBase) {
+	localPeg := !svnpath.IsURL(name) && (isWorkingRevision(peg.Kind) || peg.Kind == svn.RevisionCommitted)
+	if localPeg && (rev == svn.RevisionUnspecified || rev == svn.RevisionBase || rev == svn.RevisionCommitted) {
 		baseErr := client.catBase(ctx, name, destination, options)
-		if errors.Is(baseErr, svn.ErrWCPathNotFound) || errors.Is(baseErr, svn.ErrWCNotWorkingCopy) {
+		if errors.Is(baseErr, svn.ErrWCPathNotFound) {
 			abs, _ := filepath.Abs(name)
 			return svn.NewError(svn.ErrUnversionedResource, fmt.Sprintf("'%s' is not under version control", abs))
 		}
@@ -363,10 +373,10 @@ func (client *Client) Cat(ctx context.Context, targetValue string, destination i
 		return err
 	}
 	defer target.close()
-	if target.workingInfo != nil && target.workingInfo.Kind == svn.NodeDir {
-		return svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("'%s' refers to a directory", target.workingInfo.Path))
-	}
 	if target.workingInfo != nil && rev == svn.RevisionWorking {
+		if target.workingInfo.Kind == svn.NodeDir {
+			return svn.NewError(svn.ErrClientIsDirectory, fmt.Sprintf("'%s' refers to a directory", target.workingInfo.Path))
+		}
 		return catWorking(target.workingInfo, destination)
 	}
 	return target.cat(ctx, targetValue, destination, options)

@@ -355,30 +355,42 @@ func (cmd *command) cat(ctx context.Context, args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("parse cat flags: %w", err)
 	}
-	if flags.NArg() == 0 {
-		return svn.ErrCLInsufficientArgs
-	}
 	parsedRevision, err := parseRevision(*revision)
 	if err != nil {
 		return err
 	}
-	var failure error
+	if flags.NArg() == 0 {
+		return svn.ErrCLInsufficientArgs
+	}
+	opts := client.CatOptions{InfoOptions: client.InfoOptions{Revision: parsedRevision}, IgnoreKeywords: *ignoreKeywords}
+	var reasons []string
 	for _, target := range flags.Args() {
-		catErr := cmd.client.Cat(ctx, target, cmd.stdout, client.CatOptions{
-			InfoOptions:    client.InfoOptions{Revision: parsedRevision},
-			IgnoreKeywords: *ignoreKeywords,
-		})
-		reason, handled := catWarningReason(catErr)
+		if _, err = (targetRules{parsePeg: true, noWorking: true}).trimPeg(target); err != nil {
+			return err
+		}
+		catErr := cmd.client.Cat(ctx, target, cmd.stdout, opts)
 		if catErr == nil {
 			continue
 		}
+		if isURL(target) && errors.Is(catErr, svn.ErrClientBadRevision) {
+			return svn.NewError(svn.ErrClientBadRevision, invalidURLRevision)
+		}
+		reason, handled := catWarningReason(catErr)
 		if !handled {
-			return fmt.Errorf("cat %s: %w", target, catErr)
+			return catErr
 		}
-		if !cmd.global.quiet {
-			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(catErr), errorText(catErr))
+		fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(catErr), errorText(catErr))
+		if !slices.Contains(reasons, reason) {
+			reasons = append(reasons, reason)
 		}
-		failure = svn.Wrap(svn.ErrIllegalTarget, "Could not cat all targets because some targets "+reason, svn.ErrIllegalTarget)
+	}
+	if len(reasons) == 0 {
+		return nil
+	}
+	// svn wraps each distinct reason once, so the first encountered prints last.
+	var failure error = svn.ErrIllegalTarget
+	for _, reason := range reasons {
+		failure = svn.Wrap(svn.ErrIllegalTarget, "Could not cat all targets because some targets "+reason, failure)
 	}
 	return failure
 }
