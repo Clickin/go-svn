@@ -96,10 +96,19 @@ func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []stri
 	}
 	for i, t := range targets {
 		if suffix, ok := strings.CutPrefix(t, "^/"); ok {
-			targets[i] = svnpath.URICanonicalize(strings.TrimSuffix(root, "/") + "/" + strings.TrimLeft(suffix, "/"))
+			targets[i] = resolveRelativeURL(root, suffix)
 		}
 	}
 	return nil
+}
+
+// Canonicalize the URL, not the peg: decoding @%31 would silently select r1.
+func resolveRelativeURL(root, suffix string) string {
+	var peg string
+	if at := strings.LastIndexByte(suffix, '@'); at > strings.LastIndexByte(suffix, '/') {
+		suffix, peg = suffix[:at], suffix[at:]
+	}
+	return svnpath.URICanonicalize(strings.TrimSuffix(root, "/")+"/"+strings.TrimLeft(suffix, "/")) + peg
 }
 
 // commonRoot returns the repository root that all targets share, or that of
@@ -500,6 +509,10 @@ func locateAddition(ctx context.Context, db *wc.Database, w *wc.Info) (string, e
 	return "", nil
 }
 
+func (target *resolvedTarget) notFound() error {
+	return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("URL '%s' non-existent in revision %d", target.url, target.revision))
+}
+
 // Info describes a target in the repository.
 func (client *Client) Info(ctx context.Context, targetValue string, options InfoOptions) (*Info, error) {
 	target, err := client.resolveTarget(ctx, targetValue, options)
@@ -512,7 +525,7 @@ func (client *Client) Info(ctx context.Context, targetValue string, options Info
 		return nil, err
 	}
 	if entry == nil {
-		return nil, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("URL '%s' non-existent in revision %d", target.url, target.revision))
+		return nil, target.notFound()
 	}
 	uuid, err := target.session.UUID(ctx)
 	if err != nil {

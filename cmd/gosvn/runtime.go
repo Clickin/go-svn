@@ -448,6 +448,7 @@ type targetRules struct {
 	homogeneous bool // all URLs or all paths
 	noPeg       bool // no peg revisions
 	parsePeg    bool // a peg revision must be valid
+	noWorking   bool // reject the library-only WORKING peg
 }
 
 // Normalize all operands before acting on the first one (svn/util.c).
@@ -462,26 +463,36 @@ func validateTargets(command string, targets, flags []string) error {
 	if err = checkLocalMessage(command, targets, flags); err != nil {
 		return err
 	}
+	// Cat and list parse pegs in output order unless ^/ needs the other roots first.
+	needRoot := (command == "cat" || command == "list") && slices.ContainsFunc(targets, func(t string) bool { return strings.HasPrefix(t, "^/") })
 	for i, t := range targets {
-		if rules.local && isURL(t) {
-			err := svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", strings.TrimSuffix(t, "/")))
-			if command == "commit" {
-				return svn.Wrap(err.Code, "Commit targets must be local paths", err)
-			}
-			return err
+		if needRoot {
+			rules.parsePeg = !strings.HasPrefix(t, "^/")
 		}
-		if err = checkControlCharacters(command, t); err != nil {
+		if targets[i], err = rules.normalizeTarget(command, t); err != nil {
 			return err
-		}
-		if targets[i], err = rules.trimPeg(t); err != nil {
-			return err
-		}
-		// Root discovery still needs the escape on literal URLs.
-		if rules.noPeg && isURL(t) {
-			targets[i] = svnpath.CanonicalizePegTarget(t)
 		}
 	}
 	return nil
+}
+
+func (r targetRules) normalizeTarget(command, t string) (string, error) {
+	if r.local && isURL(t) {
+		err := svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", strings.TrimSuffix(t, "/")))
+		if command == "commit" {
+			return t, svn.Wrap(err.Code, "Commit targets must be local paths", err)
+		}
+		return t, err
+	}
+	if err := checkControlCharacters(command, t); err != nil {
+		return t, err
+	}
+	target, err := r.trimPeg(t)
+	// Root discovery still needs the escape on literal URLs.
+	if r.noPeg && isURL(t) {
+		target = svnpath.CanonicalizePegTarget(t)
+	}
+	return target, err
 }
 
 // targetOperands returns the part of a parsed command line that names targets.
@@ -530,7 +541,9 @@ func commandTargets(command string, targets, flags []string) (targetRules, []str
 		return targetRules{local: true, noPeg: true}, targets, nil
 	case "info": // Validate each peg only after the output options and preceding targets.
 		return targetRules{}, targets, nil
-	case "cat", "blame", "list", "log":
+	case "cat", "list":
+		return targetRules{noWorking: true}, targets, nil
+	case "blame", "log":
 		return targetRules{parsePeg: true}, targets, nil
 	case "diff":
 		return targetRules{homogeneous: len(targets) > 2}, targets, nil
@@ -620,7 +633,7 @@ func (r targetRules) trimPeg(t string) (string, error) {
 		return t[:at], nil
 	}
 	if r.parsePeg && !empty {
-		if _, peg, err := client.SplitPegTarget(t); err != nil || peg.Kind == svn.RevisionUnspecified {
+		if _, peg, err := client.SplitPegTarget(t); err != nil || peg.Kind == svn.RevisionUnspecified || r.noWorking && peg.Kind == svn.RevisionWorking {
 			return t, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error parsing peg revision '%s'", t[at+1:]))
 		}
 	}

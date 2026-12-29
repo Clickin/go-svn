@@ -54,6 +54,11 @@ func TestCatPegRevision(t *testing.T) {
 			t.Errorf("%s: %q, want %q", target, out.String(), want)
 		}
 	}
+	var out bytes.Buffer
+	opts := client.CatOptions{InfoOptions: client.InfoOptions{PegRevision: svn.Revision{Kind: svn.RevisionNumber, Number: 1}}}
+	if err = c.Cat(ctx, file, &out, opts); err != nil || out.String() != "one\n" {
+		t.Fatalf("explicit peg 1: %q, %v", out.String(), err)
+	}
 }
 
 func TestCatSpilledAndDirectStreamAndNilCallbacks(t *testing.T) {

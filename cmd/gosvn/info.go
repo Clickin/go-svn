@@ -345,6 +345,8 @@ func validateInfoItem(item string) error {
 	return svn.NewError(svn.ErrCLArgParsingError, message.String())
 }
 
+const invalidURLRevision = "PREV, BASE, or COMMITTED revision keywords are invalid for URL"
+
 func (cmd *command) cat(ctx context.Context, args []string) error {
 	flags := newFlagSet("cat", cmd.stderr)
 	ignoreKeywords := flags.Bool("ignore-keywords", false, "do not expand keywords")
@@ -353,30 +355,42 @@ func (cmd *command) cat(ctx context.Context, args []string) error {
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("parse cat flags: %w", err)
 	}
-	if flags.NArg() == 0 {
-		return svn.ErrCLInsufficientArgs
-	}
 	parsedRevision, err := parseRevision(*revision)
 	if err != nil {
 		return err
 	}
-	var failure error
+	if flags.NArg() == 0 {
+		return svn.ErrCLInsufficientArgs
+	}
+	opts := client.CatOptions{InfoOptions: client.InfoOptions{Revision: parsedRevision}, IgnoreKeywords: *ignoreKeywords}
+	var reasons []string
 	for _, target := range flags.Args() {
-		catErr := cmd.client.Cat(ctx, target, cmd.stdout, client.CatOptions{
-			InfoOptions:    client.InfoOptions{Revision: parsedRevision},
-			IgnoreKeywords: *ignoreKeywords,
-		})
-		reason, handled := catWarningReason(catErr)
+		if _, err = (targetRules{parsePeg: true, noWorking: true}).trimPeg(target); err != nil {
+			return err
+		}
+		catErr := cmd.client.Cat(ctx, target, cmd.stdout, opts)
 		if catErr == nil {
 			continue
 		}
+		if isURL(target) && errors.Is(catErr, svn.ErrClientBadRevision) {
+			return svn.NewError(svn.ErrClientBadRevision, invalidURLRevision)
+		}
+		reason, handled := catWarningReason(catErr)
 		if !handled {
-			return fmt.Errorf("cat %s: %w", target, catErr)
+			return catErr
 		}
-		if !cmd.global.quiet {
-			fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(catErr), errorText(catErr))
+		fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(catErr), errorText(catErr))
+		if !slices.Contains(reasons, reason) {
+			reasons = append(reasons, reason)
 		}
-		failure = svn.Wrap(svn.ErrIllegalTarget, "Could not cat all targets because some targets "+reason, svn.ErrIllegalTarget)
+	}
+	if len(reasons) == 0 {
+		return nil
+	}
+	// svn wraps each distinct reason once, so the first encountered prints last.
+	var failure error = svn.ErrIllegalTarget
+	for _, reason := range reasons {
+		failure = svn.Wrap(svn.ErrIllegalTarget, "Could not cat all targets because some targets "+reason, failure)
 	}
 	return failure
 }
@@ -418,24 +432,24 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 	if err = validateListFlags(opts); err != nil {
 		return err
 	}
-	result := listXML{}
+	wrapped := opts.xmlOutput && !opts.incremental
+	if wrapped {
+		if _, err = io.WriteString(cmd.stdout, xml.Header+"<lists>\n"); err != nil {
+			return err
+		}
+	}
 	missing := false
 	for _, target := range opts.targets {
-		list, notFound, targetErr := cmd.runListTarget(ctx, target, parsedRevision, opts)
+		notFound, targetErr := cmd.runListTarget(ctx, target, parsedRevision, opts)
 		if targetErr != nil {
 			return targetErr
 		}
 		missing = missing || notFound
-		result.Lists = append(result.Lists, list)
 	}
-	switch {
-	case opts.incremental:
-		err = writeXMLElements(cmd.stdout, result.Lists)
-	case opts.xmlOutput:
-		err = writeXML(cmd.stdout, result)
-	}
-	if err != nil {
-		return err
+	if wrapped {
+		if _, err = io.WriteString(cmd.stdout, "</lists>\n"); err != nil {
+			return err
+		}
 	}
 	if missing {
 		return svn.NewError(svn.ErrIllegalTarget, "Could not list all targets because some targets don't exist")
@@ -486,19 +500,20 @@ func validateListFlags(opts listFlags) error {
 	return nil
 }
 
-func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Revision, opts listFlags) (listXMLList, bool, error) {
+func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Revision, opts listFlags) (bool, error) {
 	authorWidth, maxAuthorWidth, sizeWidth := 8, 16, 10
 	if opts.human {
 		authorWidth, maxAuthorWidth, sizeWidth = 14, 22, 4
 	}
-	raw, _, err := client.SplitPegTarget(target)
-	if err != nil {
-		return listXMLList{}, false, err
+	if _, err := (targetRules{parsePeg: true, noWorking: true}).trimPeg(target); err != nil {
+		return false, err
 	}
-	if isURL(raw) {
-		raw = svnpath.URICanonicalize(raw)
+	var list listXMLList
+	if opts.xmlOutput {
+		if err := list.start(cmd.stdout, target); err != nil {
+			return false, err
+		}
 	}
-	list := listXMLList{Path: raw}
 	var parent, external string
 	listOpts := client.ListOptions{
 		IncludeExternals: opts.include,
@@ -507,19 +522,26 @@ func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Re
 		InfoOptions:      client.InfoOptions{Revision: rev},
 		Depth:            opts.depth,
 	}
-	err = cmd.client.List(ctx, target, listOpts, func(entry client.ListEntry) error {
+	err := cmd.client.List(ctx, target, listOpts, func(entry client.ListEntry) error {
 		cmd.handleListExternalHeader(entry, opts.xmlOutput, &parent, &external, &list)
 		cmd.emitListEntry(entry, opts, &list, &authorWidth, maxAuthorWidth, sizeWidth)
 		return nil
 	})
-	if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrFSNotFound) {
+	missing := errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrFSNotFound)
+	if missing {
 		fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
-		return list, true, nil
+		err = nil
 	}
-	if err != nil {
-		return list, false, fmt.Errorf("list %s: %w", target, err)
+	if opts.xmlOutput {
+		// Fatal errors leave the current list open; recoverable warnings do not.
+		if writeErr := list.finish(cmd.stdout, err == nil); writeErr != nil {
+			return false, writeErr
+		}
 	}
-	return list, false, nil
+	if isURL(target) && errors.Is(err, svn.ErrClientBadRevision) {
+		return false, svn.NewError(svn.ErrClientBadRevision, invalidURLRevision)
+	}
+	return missing, err
 }
 
 func (cmd *command) handleListExternalHeader(entry client.ListEntry, xmlOutput bool, parent, external *string, list *listXMLList) {
@@ -930,6 +952,7 @@ type listXML struct {
 }
 
 type listXMLExternal struct {
+	XMLName xml.Name       `xml:"external"`
 	Parent  string         `xml:"parent_url,attr"`
 	Target  string         `xml:"target,attr"`
 	Entries []listXMLEntry `xml:"entry"`
@@ -942,12 +965,52 @@ type listXMLList struct {
 	Externals []listXMLExternal `xml:"external"`
 }
 
+func (l *listXMLList) start(out io.Writer, target string) error {
+	raw, _, err := client.SplitPegTarget(target)
+	if err != nil {
+		return err
+	}
+	if isURL(raw) {
+		l.Path = svnpath.URICanonicalize(raw)
+	} else {
+		l.Path = svnpath.DirentLocalStyle(raw)
+	}
+	// Match xml.Marshal for forbidden characters and malformed UTF-8 in local paths.
+	path := strings.Map(func(r rune) rune {
+		if invalidXMLRune(r) {
+			return '\uFFFD'
+		}
+		return r
+	}, l.Path)
+	_, err = fmt.Fprintf(out, "<list\n   path=\"%s\">\n", xmlAttribute.Replace(path))
+	return err
+}
+
+func (l *listXMLList) finish(out io.Writer, complete bool) error {
+	if len(l.Entries) != 0 {
+		if err := writeXMLElements(out, l.Entries); err != nil {
+			return err
+		}
+	}
+	if len(l.Externals) != 0 {
+		if err := writeXMLElements(out, l.Externals); err != nil {
+			return err
+		}
+	}
+	if !complete {
+		return nil
+	}
+	_, err := io.WriteString(out, "</list>\n")
+	return err
+}
+
 type listXMLEntry struct {
-	Kind   string         `xml:"kind,attr"`
-	Name   string         `xml:"name"`
-	Size   *int64         `xml:"size,omitempty"`
-	Commit commitXML      `xml:"commit"`
-	Lock   *statusLockXML `xml:"lock,omitempty"`
+	XMLName xml.Name       `xml:"entry"`
+	Kind    string         `xml:"kind,attr"`
+	Name    string         `xml:"name"`
+	Size    *int64         `xml:"size,omitempty"`
+	Commit  commitXML      `xml:"commit"`
+	Lock    *statusLockXML `xml:"lock,omitempty"`
 }
 
 func makeListXMLEntry(entry client.ListEntry) listXMLEntry {
