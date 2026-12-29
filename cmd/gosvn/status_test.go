@@ -69,6 +69,8 @@ func TestStatusTargetErrors(t *testing.T) {
 		code            int
 		out, diagnostic string
 	}{
+		{[]string{"st", "--xml", "wc", "wc@bad"}, 1, start, "E200009: 'wc@bad': a peg revision is not allowed here"},
+		{[]string{"st", "--xml", "wc@"}, 0, start + wcStart + "</target>\n</status>\n", ""},
 		{[]string{"st", "--xml", "-r1", "wc"}, 1, "", "E205000: --revision (-r) option valid only with --show-updates (-u) option"},
 		{[]string{"st", "--xml", "--incremental", missing, "./wc/"}, 0, missingTarget + wcStart + "</target>\n", "W155010"},
 		{[]string{"st", "--xml", "-u", "a&b", "wc", missing}, 0, start + outside + wcStart + wcEnd + missingTarget + "</status>\n", "W155007: '" + missing + "' is not a working copy"},

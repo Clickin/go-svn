@@ -365,6 +365,9 @@ func (s *statusRun) run(ctx context.Context, targets []string, rev svn.Revision,
 			return err
 		}
 	}
+	if err := trimUnpeggedTargets(targets); err != nil {
+		return err
+	}
 	count, summarize := s.cmd.conflictSummary()
 	s.count = count
 	for _, target := range targets {
