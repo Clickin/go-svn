@@ -335,7 +335,7 @@ func TestLiteralURLPegForwarding(t *testing.T) {
 			t.Fatal(err)
 		}
 		runCLI(t, "add", "w/"+name+"@")
-		runCLI(t, "ps", "p", name, "w/"+name)
+		runCLI(t, "ps", "p", name, "w/"+name+"@")
 	}
 	runCLI(t, "ci", "-mseed", "w")
 	if got := runCLI(t, "pg", "p", url+"x%401@"); got != "x@1\n" {
