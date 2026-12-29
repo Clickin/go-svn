@@ -96,10 +96,19 @@ func (client *Client) ResolveRelativeTargets(ctx context.Context, targets []stri
 	}
 	for i, t := range targets {
 		if suffix, ok := strings.CutPrefix(t, "^/"); ok {
-			targets[i] = svnpath.URICanonicalize(strings.TrimSuffix(root, "/") + "/" + strings.TrimLeft(suffix, "/"))
+			targets[i] = resolveRelativeURL(root, suffix)
 		}
 	}
 	return nil
+}
+
+// Canonicalize the URL, not the peg: decoding @%31 would silently select r1.
+func resolveRelativeURL(root, suffix string) string {
+	var peg string
+	if at := strings.LastIndexByte(suffix, '@'); at > strings.LastIndexByte(suffix, '/') {
+		suffix, peg = suffix[:at], suffix[at:]
+	}
+	return svnpath.URICanonicalize(strings.TrimSuffix(root, "/")+"/"+strings.TrimLeft(suffix, "/")) + peg
 }
 
 // commonRoot returns the repository root that all targets share, or that of

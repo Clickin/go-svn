@@ -74,6 +74,7 @@ func TestXMLOutputWithErrors(t *testing.T) {
 		{[]string{"ls", "wc", "wc@bad"}, "x y/\n"},
 		{[]string{"ls", "wc", "wc@WORKING"}, "x y/\n"},
 		{[]string{"ls", "wc", "^/x y@bad"}, "x y/\n"},
+		{[]string{"ls", "wc", "^/x y@%31"}, "x y/\n"},
 		{[]string{"ls", "--xml", "wc", "^/x y", "wc@bad"}, ""},
 		{[]string{"ls", "--xml", "wc@bad"}, header + "<lists>\n"},
 		{[]string{"ls", "--xml", "./wc/./x y/", "wc@bad"}, header + "<lists>\n<list\n   path=\"" + filepath.Join("wc", "x y") + "\">\n</list>\n"},
