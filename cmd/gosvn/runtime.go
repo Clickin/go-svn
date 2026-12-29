@@ -283,9 +283,7 @@ func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --x-viewspec value", value))
 		}
 	case "--revision":
-		if r, err := svn.ParseRevisionRange(value); err != nil || r.Start.Kind == svn.RevisionWorking || r.End.Kind == svn.RevisionWorking {
-			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in revision argument '%s'", value))
-		}
+		return checkRevisionArgument(value)
 	case "--change":
 		_, err := parseChangeRanges([]string{value})
 		return err
@@ -321,12 +319,7 @@ func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 	case "--targets":
 		return p.readTargets(stdin, value)
 	case "--with-revprop":
-		if command != "log" || value == "" {
-			return checkNewRevprop(value)
-		}
-		if key, _, _ := strings.Cut(value, "="); !props.ValidPropertyName(key) {
-			return invalidPropertyName(key)
-		}
+		return checkRevpropArgument(command, value)
 	}
 	return nil
 }
@@ -363,11 +356,26 @@ func (p *optionParser) readTargets(stdin io.Reader, name string) error {
 	return nil
 }
 
-func checkNewRevprop(value string) error {
+func checkRevisionArgument(value string) error {
+	r, err := svn.ParseRevisionRange(value)
+	if err != nil || r.Start.Kind == svn.RevisionWorking || r.End.Kind == svn.RevisionWorking {
+		return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Syntax error in revision argument '%s'", value))
+	}
+	return nil
+}
+
+func checkRevpropArgument(command, value string) error {
 	if value == "" {
 		return svn.NewError(svn.ErrCLArgParsingError, "Revision property pair is empty")
 	}
-	if name, _, _ := strings.Cut(value, "="); strings.HasPrefix(name, "svn:") {
+	name, _, _ := strings.Cut(value, "=")
+	if command == "log" {
+		if !props.ValidPropertyName(name) {
+			return invalidPropertyName(name)
+		}
+		return nil
+	}
+	if strings.HasPrefix(name, "svn:") {
 		return svn.NewError(svn.ErrClientPropertyName, "Standard properties can't be set explicitly as revision properties")
 	}
 	return nil
