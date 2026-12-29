@@ -6,19 +6,27 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
+	"strconv"
 
 	"golang.org/x/sys/windows"
 )
 
 func lockFile(file *os.File) error {
-	if err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, new(windows.Overlapped)); err != nil {
+	handle := windows.Handle(file.Fd())
+	defer runtime.KeepAlive(file)
+	var overlapped windows.Overlapped
+	if err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &overlapped); err != nil {
 		return fmt.Errorf("lock %s: %w", file.Name(), err)
 	}
 	return nil
 }
 
 func tryLockFile(file *os.File) error {
-	if err := windows.LockFileEx(windows.Handle(file.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped)); err != nil {
+	handle := windows.Handle(file.Fd())
+	defer runtime.KeepAlive(file)
+	var overlapped windows.Overlapped
+	if err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlapped); err != nil {
 		return fmt.Errorf("try locking %s: %w", file.Name(), err)
 	}
 	return nil
@@ -27,8 +35,45 @@ func tryLockFile(file *os.File) error {
 func lockBusy(err error) bool { return errors.Is(err, windows.ERROR_LOCK_VIOLATION) }
 
 func unlockFile(file *os.File) error {
-	if err := windows.UnlockFileEx(windows.Handle(file.Fd()), 0, 1, 0, new(windows.Overlapped)); err != nil {
+	handle := windows.Handle(file.Fd())
+	defer runtime.KeepAlive(file)
+	var overlapped windows.Overlapped
+	if err := windows.UnlockFileEx(handle, 0, 1, 0, &overlapped); err != nil {
 		return fmt.Errorf("unlock %s: %w", file.Name(), err)
 	}
 	return nil
+}
+
+func physicalLockIdentity(name string) (string, error) {
+	pathp, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return "", fmt.Errorf("utf16 lock path: %w", err)
+	}
+	// DesiredAccess = 0 with FILE_FLAG_BACKUP_SEMANTICS queries file-index
+	// metadata for both directories (<repo>\db) and lock files without
+	// interfering with exclusive byte-range locks.
+	h, err := windows.CreateFile(
+		pathp,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return "", err //nolint:wrapcheck // caller lockTargetKey checks errors.Is(err, os.ErrNotExist)
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		return "", fmt.Errorf("query lock file info: %w", err)
+	}
+	var buf [64]byte
+	out := append(buf[:0], "win:"...)
+	out = strconv.AppendUint(out, uint64(info.VolumeSerialNumber), 10)
+	out = append(out, ':')
+	idx := (uint64(info.FileIndexHigh) << 32) | uint64(info.FileIndexLow)
+	out = strconv.AppendUint(out, idx, 10)
+	return string(out), nil
 }
