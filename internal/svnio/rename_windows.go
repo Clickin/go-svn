@@ -66,14 +66,26 @@ func ReadFile(path string) ([]byte, error) {
 // ReadFileLimit reads path up to maxBytes (unlimited when maxBytes <= 0),
 // retrying transient sharing/access errors on Windows.
 func ReadFileLimit(path string, maxBytes int64) ([]byte, error) {
+	data, _, err := readFileLimitWin32(path, maxBytes, false)
+	return data, err
+}
+
+// ReadFileLimitWithInfo reads path up to maxBytes together with os.FileInfo
+// captured from the same open file descriptor, retrying transient sharing/access
+// errors on Windows.
+func ReadFileLimitWithInfo(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	return readFileLimitWin32(path, maxBytes, true)
+}
+
+func readFileLimitWin32(path string, maxBytes int64, wantInfo bool) ([]byte, os.FileInfo, error) {
 	delay := time.Millisecond
 	for retries := 0; ; retries++ {
-		data, err := readFileBounded(path, maxBytes)
+		data, info, err := readFileBounded(path, maxBytes, wantInfo)
 		if err == nil {
-			return data, nil
+			return data, info, nil
 		}
 		if retries == maxWin32Retries || !isTransient(err) {
-			return nil, fmt.Errorf("read %s: %w", path, err)
+			return nil, nil, fmt.Errorf("read %s: %w", path, err)
 		}
 		time.Sleep(delay)
 		delay = min(2*delay, maxWin32RetryDelay)
