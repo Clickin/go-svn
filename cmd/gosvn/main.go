@@ -322,7 +322,7 @@ type statusTarget struct {
 }
 
 type externalStatus struct {
-	path    string
+	abs     string
 	against svn.Revnum
 	entries []*wc.Status // in reverse order
 }
@@ -398,10 +398,8 @@ func (s *statusRun) target(ctx context.Context, target string, rev svn.Revision)
 	}
 	t := &statusTarget{path: target, abs: abs}
 	options := s.options
-	options.ExternalStatus = func(p string, r svn.Revnum) {
-		if !s.xml {
-			t.splitExternal(s.cmd.displayPath(p), r)
-		}
+	if !s.xml {
+		options.ExternalStatus = t.splitExternal
 	}
 	against, err := s.cmd.client.Status(ctx, target, rev, options, func(status *wc.Status) error {
 		return s.collect(t, status)
@@ -451,8 +449,10 @@ func (s *statusRun) warnTarget(t *statusTarget, err error) {
 }
 
 // splitExternal moves the latest statuses, those of a finished external, to their own group.
-func (t *statusTarget) splitExternal(path string, against svn.Revnum) {
-	group := externalStatus{path: path, against: against}
+func (t *statusTarget) splitExternal(abs string, against svn.Revnum) {
+	group := externalStatus{abs: abs, against: against}
+	// Entries preserve .. in the target, unlike the external heading.
+	path := t.relatedPath(abs)
 	for len(t.statuses) > 0 {
 		s := t.statuses[len(t.statuses)-1]
 		if s.NodeStatus == wc.StatusExternal || s.Path != path && !strings.HasPrefix(s.Path, path+string(filepath.Separator)) {
@@ -482,7 +482,7 @@ func (s *statusRun) collect(t *statusTarget, status *wc.Status) error {
 		return fmt.Errorf("make status path relative: %w", err)
 	}
 	item.Path = svnpath.DirentLocalStyle(svnpath.DirentJoin(t.path, rel))
-	item.MovedFrom, item.MovedTo = t.partner(item.MovedFrom), t.partner(item.MovedTo)
+	item.MovedFrom, item.MovedTo = t.relatedPath(item.MovedFrom), t.relatedPath(item.MovedTo)
 	if item.Changelist != "" {
 		s.groups[item.Changelist] = append(s.groups[item.Changelist], &item)
 	} else {
@@ -491,8 +491,8 @@ func (s *statusRun) collect(t *statusTarget, status *wc.Status) error {
 	return nil
 }
 
-// partner returns the display path of the other end of a move.
-func (t *statusTarget) partner(path string) string {
+// relatedPath formats move partners and external roots relative to the target.
+func (t *statusTarget) relatedPath(path string) string {
 	if path == "" {
 		return ""
 	}
@@ -542,7 +542,7 @@ func (s *statusRun) printTarget(t *statusTarget, against svn.Revnum) error {
 	}
 	for _, ext := range t.externals {
 		if !silent {
-			fmt.Fprintf(s.cmd.stdout, "\nPerforming status on external item at '%s':\n", ext.path)
+			fmt.Fprintf(s.cmd.stdout, "\nPerforming status on external item at '%s':\n", s.cmd.displayPath(ext.abs))
 		}
 		for _, status := range slices.Backward(ext.entries) {
 			s.print(status)
