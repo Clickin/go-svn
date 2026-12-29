@@ -27,11 +27,17 @@ type infoFlags struct {
 	depth            svn.Depth
 	includeExternals bool
 	changelists      stringListFlag
-	item             string
+	item             *string
 	raw              bool
 	xmlOutput        bool
 	revision         string
 	targets          []string
+}
+
+type infoOutput struct {
+	multiple       bool
+	pendingNewline bool
+	entries        []infoXMLEntry
 }
 
 func (cmd *command) info(ctx context.Context, args []string) error {
@@ -39,30 +45,29 @@ func (cmd *command) info(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	if opts.viewspec != "" {
-		return cmd.viewspec(ctx, opts.targets, opts.viewspec)
-	}
-	multiple := len(opts.targets) > 1 || opts.depth > svn.DepthEmpty
-	if err = validateInfoFlags(opts, multiple); err != nil {
-		return err
-	}
 	parsedRevision, err := parseRevision(opts.revision)
 	if err != nil {
 		return err
 	}
+	if opts.viewspec != "" {
+		return cmd.viewspec(ctx, opts.targets, opts.viewspec)
+	}
+	out := infoOutput{multiple: len(opts.targets) > 1 || opts.depth > svn.DepthEmpty}
+	if err = validateInfoFlags(opts, out.multiple); err != nil {
+		return err
+	}
 	missing := false
-	entries := make([]infoXMLEntry, 0, len(opts.targets))
 	for _, target := range opts.targets {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		notFound, targetErr := cmd.runInfoTarget(ctx, target, parsedRevision, opts, multiple, &entries)
+		notFound, targetErr := cmd.runInfoTarget(ctx, target, parsedRevision, opts, &out)
 		if targetErr != nil {
 			return targetErr
 		}
 		missing = missing || notFound
 	}
-	if err = cmd.flushInfoXML(opts, entries); err != nil {
+	if err = cmd.flushInfo(opts, &out); err != nil {
 		return err
 	}
 	if missing {
@@ -80,7 +85,10 @@ func (cmd *command) parseInfoFlags(args []string) (infoFlags, error) {
 	depth := depthFlag(flags, svn.DepthEmpty)
 	flags.BoolVar(&opts.includeExternals, "include-externals", false, "visit external working copies")
 	flags.Var(&opts.changelists, "changelist", "restrict to changelist")
-	flags.StringVar(&opts.item, "show-item", "", "information field")
+	flags.Func("show-item", "information field", func(item string) error {
+		opts.item = &item // An explicit empty value is not the same as an omitted flag.
+		return nil
+	})
 	flags.BoolVar(&opts.raw, "no-newline", false, "omit newline")
 	flags.BoolVar(&opts.xmlOutput, "xml", false, "output in XML")
 	flags.StringVar(&opts.revision, "revision", "", "operative revision")
@@ -97,35 +105,43 @@ func (cmd *command) parseInfoFlags(args []string) (infoFlags, error) {
 }
 
 func validateInfoFlags(opts infoFlags, multiple bool) error {
-	if opts.xmlOutput && opts.item != "" {
+	if opts.xmlOutput && opts.item != nil {
 		return svn.NewError(svn.ErrCLArgParsingError, "--show-item is not valid in --xml mode")
+	}
+	if opts.xmlOutput && opts.raw {
+		return svn.NewError(svn.ErrCLArgParsingError, "--no-newline is not valid in --xml mode")
+	}
+	if opts.xmlOutput && opts.human {
+		return svn.NewError(svn.ErrCLArgParsingError, "--human-readable is not valid in --xml mode")
 	}
 	if opts.incremental && !opts.xmlOutput {
 		return svn.NewError(svn.ErrCLArgParsingError, "--incremental is only valid in --xml mode")
 	}
-	if opts.raw && opts.item == "" {
+	if opts.raw && opts.item == nil {
 		// Intentional unmatched quote: matches Apache svn 1.15.0 (subversion/svn/info-cmd.c).
 		return svn.NewError(svn.ErrCLArgParsingError, "--no-newline' is only valid with --show-item")
 	}
 	if opts.raw && multiple {
 		return svn.NewError(svn.ErrCLArgParsingError, "--no-newline is only available for single-target, non-recursive info operations")
 	}
+	if opts.item != nil {
+		return validateInfoItem(*opts.item)
+	}
 	return nil
 }
 
-func (cmd *command) runInfoTarget(ctx context.Context, target string, rev svn.Revision, opts infoFlags, multiple bool, entries *[]infoXMLEntry) (bool, error) {
+func (cmd *command) runInfoTarget(ctx context.Context, target string, rev svn.Revision, opts infoFlags, out *infoOutput) (bool, error) {
+	if _, err := (targetRules{parsePeg: true}).trimPeg(target); err != nil {
+		return false, err
+	}
 	err := cmd.client.WalkInfo(ctx, target, rev, opts.depth, opts.includeExternals, func(info *client.Info) error {
-		if opts.item != "" && isURL(target) {
+		if opts.item != nil && isURL(target) {
 			info.Path = info.URL
 		}
-		return cmd.emitInfoEntry(info, opts, multiple, entries)
+		return cmd.emitInfoEntry(info, opts, out)
 	})
 	if errors.Is(err, svn.ErrWCPathNotFound) {
-		abs, absErr := filepath.Abs(target)
-		if absErr != nil {
-			return false, fmt.Errorf("abs %s: %w", target, absErr)
-		}
-		fmt.Fprintf(cmd.stderr, "%s: warning: W155010: The node '%s' was not found.\n\n", diagnosticName(), abs)
+		fmt.Fprintf(cmd.stderr, "%s: warning: W155010: %s\n\n", diagnosticName(), errorText(err))
 		return true, nil
 	}
 	if errors.Is(err, svn.ErrFSNotFound) && isURL(target) {
@@ -138,50 +154,56 @@ func (cmd *command) runInfoTarget(ctx context.Context, target string, rev svn.Re
 	return false, nil
 }
 
-func (cmd *command) emitInfoEntry(info *client.Info, opts infoFlags, multiple bool, entries *[]infoXMLEntry) error {
-	if len(opts.changelists) != 0 && (info.WorkingCopy == nil || !slices.Contains(opts.changelists, info.WorkingCopy.Changelist)) {
+func (cmd *command) emitInfoEntry(info *client.Info, opts infoFlags, out *infoOutput) error {
+	if len(opts.changelists) != 0 && info.WorkingCopy != nil && !slices.Contains(opts.changelists, info.WorkingCopy.Changelist) {
 		return nil
 	}
 	switch {
-	case opts.item != "":
-		return cmd.printInfoItem(info, opts, multiple)
+	case opts.item != nil:
+		return cmd.printInfoItem(info, *opts.item, opts.human, out)
 	case opts.xmlOutput:
-		*entries = append(*entries, makeInfoXMLEntry(cmd.cwd, info))
+		out.entries = append(out.entries, makeInfoXMLEntry(cmd.cwd, info))
 	default:
 		printInfo(cmd.stdout, cmd.cwd, info, opts.human)
 	}
 	return nil
 }
 
-func (cmd *command) printInfoItem(info *client.Info, opts infoFlags, multiple bool) error {
-	if opts.item == "repos-size" && (info.Kind != svn.NodeFile || info.Size < 0 && multiple) {
+func (cmd *command) printInfoItem(info *client.Info, item string, human bool, out *infoOutput) error {
+	// svn separates items as they arrive, leaving no final newline on a fatal error.
+	if out.pendingNewline {
+		fmt.Fprintln(cmd.stdout)
+		out.pendingNewline = false
+	}
+	if item == "repos-size" && (info.Kind != svn.NodeFile || info.Size < 0 && out.multiple) {
 		return nil
 	}
-	value, err := infoItem(info, opts.item, opts.human)
+	value, err := infoItem(info, item, human)
 	if err != nil {
 		return err
 	}
-	if multiple {
+	if out.multiple {
 		name := info.Path
 		if !isURL(name) {
 			name = cmd.displayPath(name)
 		}
-		fmt.Fprintf(cmd.stdout, "%-10s %s\n", value, name)
-		return nil
+		fmt.Fprintf(cmd.stdout, "%-10s %s", value, name)
+	} else {
+		fmt.Fprint(cmd.stdout, value)
 	}
-	fmt.Fprint(cmd.stdout, value)
-	if !opts.raw {
-		fmt.Fprintln(cmd.stdout)
-	}
+	out.pendingNewline = true
 	return nil
 }
 
-func (cmd *command) flushInfoXML(opts infoFlags, entries []infoXMLEntry) error {
+func (cmd *command) flushInfo(opts infoFlags, out *infoOutput) error {
 	if opts.incremental {
-		return writeXMLElements(cmd.stdout, entries)
+		return writeXMLElements(cmd.stdout, out.entries)
 	}
 	if opts.xmlOutput {
-		return writeXML(cmd.stdout, infoXML{Entries: entries})
+		return writeXML(cmd.stdout, infoXML{Entries: out.entries})
+	}
+	if out.pendingNewline && !opts.raw {
+		fmt.Fprintln(cmd.stdout)
 	}
 	return nil
 }
@@ -224,10 +246,8 @@ func infoItem(i *client.Info, item string, human bool) (string, error) {
 		return formatXMLTime(i.ChangedDate), nil
 	case "last-changed-author":
 		return i.ChangedAuthor, nil
-	case "schedule", "depth", "changelist", "wc-root", "wc-format", "wc-compatible-version", "store-pristine":
-		return infoWCItem(i, item), nil
 	default:
-		return "", unknownInfoItemError(item)
+		return infoWCItem(i, item), nil
 	}
 }
 
@@ -251,6 +271,9 @@ func formatRevnumOrEmpty(rev svn.Revnum) string {
 func infoWCItem(i *client.Info, item string) string {
 	w := i.WorkingCopy
 	if w == nil {
+		if item == "wc-format" {
+			return "-1"
+		}
 		return ""
 	}
 	switch item {
@@ -262,6 +285,9 @@ func infoWCItem(i *client.Info, item string) string {
 	case "schedule":
 		return string(w.Schedule)
 	case "depth":
+		if i.Kind != svn.NodeDir {
+			return ""
+		}
 		return w.Depth.String()
 	case "changelist":
 		return w.Changelist
@@ -272,19 +298,49 @@ func infoWCItem(i *client.Info, item string) string {
 			return "1.15"
 		}
 		return "1.8"
-	default:
+	case "wc-format":
 		return strconv.Itoa(i.WorkingCopyFormat)
 	}
+	return ""
 }
 
-func unknownInfoItemError(item string) error {
+func validateInfoItem(item string) error {
+	items := []string{
+		"kind", "url", "relative-url", "repos-root-url", "repos-size", "repos-uuid", "revision",
+		"last-changed-revision", "last-changed-date", "last-changed-author", "wc-root", "schedule",
+		"depth", "changelist", "wc-format", "wc-compatible-version", "store-pristine",
+	}
+	if slices.Contains(items, item) {
+		return nil
+	}
+
+	// svn_cl__similarity_check ranks ties by the number of unmatched bytes.
+	type match struct {
+		name        string
+		score, diff int
+	}
+	var matches []match
+	for _, name := range items {
+		if score, diff := similarity(item, name); score >= minSimilarity {
+			matches = append(matches, match{name, score, diff})
+		}
+	}
+	slices.SortStableFunc(matches, func(a, b match) int {
+		if a.score != b.score {
+			return b.score - a.score
+		}
+		return a.diff - b.diff
+	})
 	var message strings.Builder
 	fmt.Fprintf(&message, "'%s' is not a valid value for --show-item", item)
-	for _, candidate := range []string{"wc-root", "wc-format", "repos-size", "repos-uuid", "repos-root-url", "last-changed-author", "last-changed-date", "last-changed-revision"} {
-		if strings.HasSuffix(candidate, "-"+item) {
-			fmt.Fprintf(&message, "; did you mean '%s'?", candidate)
-			break
-		}
+	switch len(matches) {
+	case 0:
+	case 1:
+		fmt.Fprintf(&message, "; did you mean '%s'?", matches[0].name)
+	case 2:
+		fmt.Fprintf(&message, "; did you mean '%s' or '%s'?", matches[0].name, matches[1].name)
+	default:
+		fmt.Fprintf(&message, "; did you mean '%s', '%s' or '%s'?", matches[0].name, matches[1].name, matches[2].name)
 	}
 	return svn.NewError(svn.ErrCLArgParsingError, message.String())
 }

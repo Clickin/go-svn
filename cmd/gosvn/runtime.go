@@ -273,6 +273,10 @@ func (p *optionParser) applyFlags(command string, stdin io.Reader) error {
 func (p *optionParser) apply(command, flag string, stdin io.Reader) error {
 	name, value, _ := strings.Cut(flag, "=")
 	switch name {
+	case "--changelist":
+		if command == "info" && value == "" {
+			return svn.NewError(svn.ErrCLArgParsingError, "Changelist names must not be empty")
+		}
 	case "--x-viewspec":
 		if value != "classic" && value != "svn11" {
 			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a valid --x-viewspec value", value))
@@ -524,7 +528,9 @@ func commandTargets(command string, targets, flags []string) (targetRules, []str
 		return targetRules{local: true, noPeg: true}, targets, nil
 	case "add", "commit", "cleanup", "resolve", "resolved", "revert", "status", "update", "upgrade":
 		return targetRules{local: true, noPeg: true}, targets, nil
-	case "cat", "blame", "list", "info", "log":
+	case "info": // Validate each peg only after the output options and preceding targets.
+		return targetRules{}, targets, nil
+	case "cat", "blame", "list", "log":
 		return targetRules{parsePeg: true}, targets, nil
 	case "diff":
 		return targetRules{homogeneous: len(targets) > 2}, targets, nil
