@@ -17,6 +17,7 @@ import (
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
@@ -756,6 +757,7 @@ func (d *diffRun) target(ctx context.Context, target string) error {
 		if err != nil {
 			return err
 		}
+		root = ra.SanitizeURL(root)
 	}
 	options := d.options
 	if root != "" && !isURL(right.Target) {
@@ -786,7 +788,7 @@ func (d *diffRun) sources(target string) (client.DiffTarget, client.DiffTarget, 
 		return d.singleSource(target)
 	}
 	if isURL(target) {
-		return client.DiffTarget{}, client.DiffTarget{}, svn.NewError(svn.ErrCLArgParsingError, "Path '"+target+"' not relative to base URLs")
+		return client.DiffTarget{}, client.DiffTarget{}, svn.NewError(svn.ErrCLArgParsingError, "Path '"+ra.SanitizeURL(target)+"' not relative to base URLs")
 	}
 	if filepath.IsAbs(target) {
 		return client.DiffTarget{}, client.DiffTarget{}, svn.ErrCLArgParsingError

@@ -31,6 +31,7 @@ func TestDiffSummarizeDiagnostics(t *testing.T) {
 		{"--summarize --xml --force --git", open, hint + "'--git' not valid with '--summarize' option"},
 		{"--summarize --xml --no-diff-deleted --no-diff-added", open, hint + "'--no-diff-added' not valid with '--summarize' option"},
 		{"--summarize --xml --new a", open, hint + "'--new' option only valid with '--old' option"},
+		{"--old . svn://alice:secret@host/repo", "", hint + "Path 'svn://alice:xxxxx@host/repo' not relative to base URLs"},
 		{"--summarize --old . file:///repo", "", hint + "Path 'file:///repo' not relative to base URLs"},
 		{"--summarize --old . --new a@bad", "", hint + "Syntax error parsing peg revision 'bad'"},
 		{"--summarize --xml -r1:2 a@bad", open, hint + "Syntax error parsing peg revision 'bad'"},
@@ -71,6 +72,7 @@ func TestDiffSummarizePaths(t *testing.T) {
 	runCLI(t, "ci", "-mseed")
 	writeFiles("new\n")
 	u := repo.URL() + "/a%20&%20b"
+	withPassword := strings.Replace(u, "file://", "file://alice:secret@", 1)
 	for _, tc := range []struct {
 		args []string
 		path string
@@ -80,6 +82,7 @@ func TestDiffSummarizePaths(t *testing.T) {
 		{[]string{"-r{2100-01-01T00:00:00Z}", name}, name},
 		{[]string{"f@1"}, "f@1"},
 		{[]string{"-rBASE", "f@1"}, "f@1"},
+		{[]string{withPassword + "@1", name}, strings.Replace(withPassword, ":secret@", ":xxxxx@", 1)},
 		{[]string{u + "@1", name}, u},
 		{[]string{"--old", repo.URL() + "@1", "--new", ".", name}, u},
 	} {
