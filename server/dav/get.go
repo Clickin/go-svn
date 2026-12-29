@@ -542,11 +542,31 @@ func skipEntityTagElement(candidate string) (string, bool) {
 	return trimHTTPOWS(after[1:]), true
 }
 
+func (q *request) writeNonDeliverableGetOrHead() bool {
+	switch q.kind {
+	case "rev", "bln":
+		if q.r.Method == http.MethodHead {
+			q.w.Header().Set(headerCacheControl, cacheControlImmutable)
+			q.w.WriteHeader(http.StatusOK)
+			return true
+		}
+		q.w.WriteHeader(http.StatusConflict)
+		return true
+	case "me", "vcc":
+		if q.r.Method == http.MethodHead {
+			q.w.WriteHeader(http.StatusOK)
+			return true
+		}
+		q.w.WriteHeader(http.StatusConflict)
+		return true
+	default:
+		return false
+	}
+}
+
 // repos.c: set_headers, deliver and deliver_directory.
 func (q *request) get() error {
-	switch q.kind {
-	case "me", "vcc", "rev", "bln":
-		q.w.WriteHeader(http.StatusConflict)
+	if q.writeNonDeliverableGetOrHead() {
 		return nil
 	}
 	query := q.r.URL.Query()
