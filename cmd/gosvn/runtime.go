@@ -469,25 +469,30 @@ func validateTargets(command string, targets, flags []string) error {
 		if needRoot {
 			rules.parsePeg = !strings.HasPrefix(t, "^/")
 		}
-		if rules.local && isURL(t) {
-			err := svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", strings.TrimSuffix(t, "/")))
-			if command == "commit" {
-				return svn.Wrap(err.Code, "Commit targets must be local paths", err)
-			}
+		if targets[i], err = rules.normalizeTarget(command, t); err != nil {
 			return err
-		}
-		if err = checkControlCharacters(command, t); err != nil {
-			return err
-		}
-		if targets[i], err = rules.trimPeg(t); err != nil {
-			return err
-		}
-		// Root discovery still needs the escape on literal URLs.
-		if rules.noPeg && isURL(t) {
-			targets[i] = svnpath.CanonicalizePegTarget(t)
 		}
 	}
 	return nil
+}
+
+func (r targetRules) normalizeTarget(command, t string) (string, error) {
+	if r.local && isURL(t) {
+		err := svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' is not a local path", strings.TrimSuffix(t, "/")))
+		if command == "commit" {
+			return t, svn.Wrap(err.Code, "Commit targets must be local paths", err)
+		}
+		return t, err
+	}
+	if err := checkControlCharacters(command, t); err != nil {
+		return t, err
+	}
+	target, err := r.trimPeg(t)
+	// Root discovery still needs the escape on literal URLs.
+	if r.noPeg && isURL(t) {
+		target = svnpath.CanonicalizePegTarget(t)
+	}
+	return target, err
 }
 
 // targetOperands returns the part of a parsed command line that names targets.
