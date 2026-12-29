@@ -60,15 +60,21 @@ func checkConfigOption(arg string, stderr io.Writer) (string, error) {
 
 // svn_string__similarity: twice the byte LCS length divided by total length,
 // rounded to millionths. Only suggest matches scoring at least two thirds.
+const minSimilarity = 666667
+
+func similarity(value, choice string) (int, int) {
+	if choice == "" || len(value) > 2*len(choice) || len(choice) > 2*len(value) {
+		return 0, 0
+	}
+	total := len(value) + len(choice)
+	common := commonBytes(value, choice)
+	return (2_000_000*common + total/2) / total, max(len(value), len(choice)) - common
+}
+
 func mostSimilar(value string, choices []string) string {
 	best, score := "", 0
 	for _, choice := range choices {
-		if len(value) > 2*len(choice) {
-			continue
-		}
-		total := len(value) + len(choice)
-		s := (2_000_000*commonBytes(value, choice) + total/2) / total
-		if s >= 666667 && s > score {
+		if s, _ := similarity(value, choice); s >= minSimilarity && s > score {
 			best, score = choice, s
 		}
 	}
