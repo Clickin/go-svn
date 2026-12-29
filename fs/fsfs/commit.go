@@ -71,8 +71,15 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 		return svn.InvalidRevnum, svn.ErrIncorrectParams
 	}
 	ctx = nonNilContext(ctx)
+	committed := svn.InvalidRevnum
 	defer func() {
-		if closeErr := transaction.filesystem.closeRepCacheHandle(); resultErr == nil {
+		var closeErr error
+		if committed.IsValid() {
+			closeErr = transaction.filesystem.releaseIdleRepCache()
+		} else {
+			closeErr = transaction.filesystem.closeRepCacheHandle()
+		}
+		if resultErr == nil {
 			resultErr = closeErr
 		} else if closeErr != nil {
 			resultErr = errors.Join(resultErr, closeErr)
@@ -86,7 +93,6 @@ func (transaction *Transaction) Commit(ctx context.Context, lockTokens map[strin
 			return svn.InvalidRevnum, err
 		}
 	}
-	committed := svn.InvalidRevnum
 	err := transaction.withLock(ctx, func() error {
 		if err := transaction.checkFresh(); err != nil {
 			return err
@@ -214,7 +220,7 @@ func (builder *commitBuilder) publish(ctx context.Context, currentPath string, s
 	if err := transaction.writeRevision(ctx, builder.revision, revisionData); err != nil {
 		return err
 	}
-	return replaceFileAtomicWith(currentPath, []byte(current), txnFileMode, true, transaction.io)
+	return replaceFileAtomicWith(currentPath, []byte(current), txnFileMode, transaction.io)
 }
 
 func (transaction *Transaction) writeRevision(ctx context.Context, next svn.Revnum, revisionData []byte) error {

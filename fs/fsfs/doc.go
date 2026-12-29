@@ -26,7 +26,17 @@
 //     share one [Cache] via [OpenWithCache].
 //   - On POSIX platforms, each [FS] caches open immutable revision/pack file
 //     descriptors with reference-counted eviction; [FS.Close] releases idle
-//     descriptors and `rep-cache.db` immediately.
+//     descriptors and `rep-cache.db` immediately. Setting
+//     [OpenOptions.KeepRepCacheOpen] retains the `rep-cache.db` SQLite
+//     connection and its prepared `SELECT`/`INSERT` statements across commits
+//     and resumed `OpenTxn` steps until [FS.Close].
+//   - Uncommitted transaction scratch files (`db/transactions/<id>.txn/*`) use
+//     atomic temp-file replacement without `fsync` (preserving existing target
+//     permissions and retrying past stale `.t<seq>` staging files), whereas
+//     `db/txn-current` and commit publication (`db/revs/<rev>`,
+//     `db/revprops/<rev>`, and `db/current`) strictly `fsync` both file data
+//     and parent directories (with `allocateSequencedTxn` also self-healing
+//     past any orphaned `<base>-<seq>.txn` directories).
 //   - Writes serialize across goroutines and native Subversion processes using
 //     both in-process keyed gates and OS advisory locks (`db/write-lock`,
 //     `db/txn-current-lock`, and per-transaction `protorev-lock`).
