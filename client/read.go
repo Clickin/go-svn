@@ -542,10 +542,16 @@ func (l *lister) run(ctx context.Context) error {
 // addRoot records the target as a possible source of externals if it is a directory.
 func (l *lister) addRoot(ctx context.Context) error {
 	kind, err := l.target.session.CheckPath(ctx, l.target.path, l.target.revision)
-	if err == nil && kind == svn.NodeDir {
+	if err != nil {
+		return err
+	}
+	if kind == svn.NodeNone {
+		return l.target.notFound()
+	}
+	if kind == svn.NodeDir {
 		l.dirs = append(l.dirs, "")
 	}
-	return err
+	return nil
 }
 
 // searchKeys prepares patterns before sending them to RA (svn/svn.c:2713-2725).

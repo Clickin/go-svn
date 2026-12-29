@@ -500,6 +500,10 @@ func locateAddition(ctx context.Context, db *wc.Database, w *wc.Info) (string, e
 	return "", nil
 }
 
+func (target *resolvedTarget) notFound() error {
+	return svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("URL '%s' non-existent in revision %d", target.url, target.revision))
+}
+
 // Info describes a target in the repository.
 func (client *Client) Info(ctx context.Context, targetValue string, options InfoOptions) (*Info, error) {
 	target, err := client.resolveTarget(ctx, targetValue, options)
@@ -512,7 +516,7 @@ func (client *Client) Info(ctx context.Context, targetValue string, options Info
 		return nil, err
 	}
 	if entry == nil {
-		return nil, svn.NewError(svn.ErrFSNotFound, fmt.Sprintf("URL '%s' non-existent in revision %d", target.url, target.revision))
+		return nil, target.notFound()
 	}
 	uuid, err := target.session.UUID(ctx)
 	if err != nil {

@@ -528,9 +528,9 @@ func commandTargets(command string, targets, flags []string) (targetRules, []str
 		return targetRules{local: true, noPeg: true}, targets, nil
 	case "add", "commit", "cleanup", "resolve", "resolved", "revert", "status", "update", "upgrade":
 		return targetRules{local: true, noPeg: true}, targets, nil
-	case "info": // Validate each peg only after the output options and preceding targets.
+	case "info", "list": // Validate each peg only after the output options and preceding targets.
 		return targetRules{}, targets, nil
-	case "cat", "blame", "list", "log":
+	case "cat", "blame", "log":
 		return targetRules{parsePeg: true}, targets, nil
 	case "diff":
 		return targetRules{homogeneous: len(targets) > 2}, targets, nil

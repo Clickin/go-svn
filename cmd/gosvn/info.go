@@ -418,24 +418,24 @@ func (cmd *command) list(ctx context.Context, args []string) error {
 	if err = validateListFlags(opts); err != nil {
 		return err
 	}
-	result := listXML{}
+	wrapped := opts.xmlOutput && !opts.incremental
+	if wrapped {
+		if _, err = io.WriteString(cmd.stdout, xml.Header+"<lists>\n"); err != nil {
+			return err
+		}
+	}
 	missing := false
 	for _, target := range opts.targets {
-		list, notFound, targetErr := cmd.runListTarget(ctx, target, parsedRevision, opts)
+		notFound, targetErr := cmd.runListTarget(ctx, target, parsedRevision, opts)
 		if targetErr != nil {
 			return targetErr
 		}
 		missing = missing || notFound
-		result.Lists = append(result.Lists, list)
 	}
-	switch {
-	case opts.incremental:
-		err = writeXMLElements(cmd.stdout, result.Lists)
-	case opts.xmlOutput:
-		err = writeXML(cmd.stdout, result)
-	}
-	if err != nil {
-		return err
+	if wrapped {
+		if _, err = io.WriteString(cmd.stdout, "</lists>\n"); err != nil {
+			return err
+		}
 	}
 	if missing {
 		return svn.NewError(svn.ErrIllegalTarget, "Could not list all targets because some targets don't exist")
@@ -486,19 +486,20 @@ func validateListFlags(opts listFlags) error {
 	return nil
 }
 
-func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Revision, opts listFlags) (listXMLList, bool, error) {
+func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Revision, opts listFlags) (bool, error) {
 	authorWidth, maxAuthorWidth, sizeWidth := 8, 16, 10
 	if opts.human {
 		authorWidth, maxAuthorWidth, sizeWidth = 14, 22, 4
 	}
-	raw, _, err := client.SplitPegTarget(target)
-	if err != nil {
-		return listXMLList{}, false, err
+	if _, err := (targetRules{parsePeg: true}).trimPeg(target); err != nil {
+		return false, err
 	}
-	if isURL(raw) {
-		raw = svnpath.URICanonicalize(raw)
+	var list listXMLList
+	if opts.xmlOutput {
+		if err := list.start(cmd.stdout, target); err != nil {
+			return false, err
+		}
 	}
-	list := listXMLList{Path: raw}
 	var parent, external string
 	listOpts := client.ListOptions{
 		IncludeExternals: opts.include,
@@ -507,19 +508,23 @@ func (cmd *command) runListTarget(ctx context.Context, target string, rev svn.Re
 		InfoOptions:      client.InfoOptions{Revision: rev},
 		Depth:            opts.depth,
 	}
-	err = cmd.client.List(ctx, target, listOpts, func(entry client.ListEntry) error {
+	err := cmd.client.List(ctx, target, listOpts, func(entry client.ListEntry) error {
 		cmd.handleListExternalHeader(entry, opts.xmlOutput, &parent, &external, &list)
 		cmd.emitListEntry(entry, opts, &list, &authorWidth, maxAuthorWidth, sizeWidth)
 		return nil
 	})
-	if errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrFSNotFound) {
+	missing := errors.Is(err, svn.ErrWCPathNotFound) || errors.Is(err, svn.ErrFSNotFound)
+	if missing {
 		fmt.Fprintf(cmd.stderr, "%s: warning: W%06d: %s\n", diagnosticName(), errorCode(err), errorText(err))
-		return list, true, nil
+		err = nil
 	}
-	if err != nil {
-		return list, false, fmt.Errorf("list %s: %w", target, err)
+	if opts.xmlOutput {
+		// Fatal errors leave the current list open; recoverable warnings do not.
+		if writeErr := list.finish(cmd.stdout, err == nil); writeErr != nil {
+			return false, writeErr
+		}
 	}
-	return list, false, nil
+	return missing, err
 }
 
 func (cmd *command) handleListExternalHeader(entry client.ListEntry, xmlOutput bool, parent, external *string, list *listXMLList) {
@@ -930,6 +935,7 @@ type listXML struct {
 }
 
 type listXMLExternal struct {
+	XMLName xml.Name       `xml:"external"`
 	Parent  string         `xml:"parent_url,attr"`
 	Target  string         `xml:"target,attr"`
 	Entries []listXMLEntry `xml:"entry"`
@@ -942,12 +948,45 @@ type listXMLList struct {
 	Externals []listXMLExternal `xml:"external"`
 }
 
+func (l *listXMLList) start(out io.Writer, target string) error {
+	raw, _, err := client.SplitPegTarget(target)
+	if err != nil {
+		return err
+	}
+	if isURL(raw) {
+		l.Path = svnpath.URICanonicalize(raw)
+	} else {
+		l.Path = svnpath.DirentLocalStyle(raw)
+	}
+	_, err = fmt.Fprintf(out, "<list\n   path=\"%s\">\n", xmlAttribute.Replace(l.Path))
+	return err
+}
+
+func (l *listXMLList) finish(out io.Writer, complete bool) error {
+	if len(l.Entries) != 0 {
+		if err := writeXMLElements(out, l.Entries); err != nil {
+			return err
+		}
+	}
+	if len(l.Externals) != 0 {
+		if err := writeXMLElements(out, l.Externals); err != nil {
+			return err
+		}
+	}
+	if !complete {
+		return nil
+	}
+	_, err := io.WriteString(out, "</list>\n")
+	return err
+}
+
 type listXMLEntry struct {
-	Kind   string         `xml:"kind,attr"`
-	Name   string         `xml:"name"`
-	Size   *int64         `xml:"size,omitempty"`
-	Commit commitXML      `xml:"commit"`
-	Lock   *statusLockXML `xml:"lock,omitempty"`
+	XMLName xml.Name       `xml:"entry"`
+	Kind    string         `xml:"kind,attr"`
+	Name    string         `xml:"name"`
+	Size    *int64         `xml:"size,omitempty"`
+	Commit  commitXML      `xml:"commit"`
+	Lock    *statusLockXML `xml:"lock,omitempty"`
 }
 
 func makeListXMLEntry(entry client.ListEntry) listXMLEntry {
