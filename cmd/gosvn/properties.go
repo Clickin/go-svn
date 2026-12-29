@@ -522,6 +522,12 @@ func (cmd *command) changeRevprop(ctx context.Context, targets []string, r, name
 	if err != nil {
 		return err
 	}
+	// Validate only: the peg-aware client still needs any trailing escape.
+	for _, target := range targets {
+		if _, err = (targetRules{noPeg: true}).trimPeg(target); err != nil {
+			return err
+		}
+	}
 	rev, err = cmd.revpropRevision(ctx, targets, rev)
 	if err != nil {
 		return err
@@ -611,6 +617,8 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 		return err
 	}
 	if e.revprop {
+		// Like propget, propedit takes a literal repository locator.
+		targets[0] += "@"
 		e.rev, err = cmd.revpropRevision(ctx, targets, e.rev)
 		if err != nil {
 			return err
