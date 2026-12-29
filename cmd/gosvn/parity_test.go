@@ -49,6 +49,8 @@ func TestParityValidation(t *testing.T) {
 		{[]string{"ps", "--revprop", "-r1", "bad name", "value"}, "E195011"},
 		{[]string{"ps", "--revprop", "-r1", "svn:author", "a\nb"}, "E195010"},
 		{[]string{"pd", "--revprop", "-r1", "x", "a", "b"}, "E205000"},
+		{[]string{"ps", "--revprop", "-rHEAD", "x", "value", "a@1"}, "E200009"},
+		{[]string{"pd", "--revprop", "-r1", "x", "a@HEAD"}, "E200009"},
 		{[]string{"merge", "--reintegrate", "-c2", "a"}, "E205000"},
 		{[]string{"diff", "--new", "a"}, "E205000"},
 	} {
@@ -108,6 +110,9 @@ func TestRevpropLiteralTarget(t *testing.T) {
 	}
 	if got := runCLI(t, "pl", "--revprop", "-v", "-rHEAD", repo.URL()); !strings.Contains(got, "removed") {
 		t.Fatal(got)
+	}
+	if runtime.GOOS != "windows" {
+		runCLI(t, "pe", "--editor-cmd", "true", "--revprop", "-rHEAD", "svn:log", repo.URL())
 	}
 }
 
