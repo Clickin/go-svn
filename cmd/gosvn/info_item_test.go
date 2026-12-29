@@ -46,8 +46,12 @@ func TestInfoItems(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = repo.Close() })
 	t.Chdir(t.TempDir())
-	runCLI(t, "co", repo.URL(), "w")
-	t.Chdir("w")
+	// Unlike regular info, svn 1.15.0 viewspec takes a literal working-copy path.
+	runCLI(t, "co", repo.URL(), "w@bad")
+	if got := runCLI(t, "info", "--x-viewspec=classic", "w@bad"); !strings.Contains(got, "Url: "+repo.URL()+"\n") {
+		t.Fatal(got)
+	}
+	t.Chdir("w@bad")
 	if err = os.WriteFile("f", []byte("abc"), 0o600); err != nil {
 		t.Fatal(err)
 	}
