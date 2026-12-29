@@ -102,3 +102,81 @@ func TestDiffSummarizePaths(t *testing.T) {
 		t.Errorf("partial XML: exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
 	}
 }
+
+func TestDiffSummarizeURLRelativeWC(t *testing.T) {
+	f := newMergeFixture(t, map[string]string{"deleted": "base\n", "modified": "base\n"})
+	f.write("wc/trunk/modified", "changed\n")
+	f.write("wc/trunk/new & name", "added\n")
+	runCLI(t, "add", "wc/trunk/new & name")
+	runCLI(t, "rm", "wc/trunk/deleted")
+
+	root := f.u + "/trunk"
+	f.check("D       "+root+"/deleted\nM       "+root+"/modified\nA       "+root+"/new%20&%20name\n", "diff", "--summarize", root+"@3", "wc/trunk")
+	out := runCLI(t, "diff", "--summarize", "--xml", root+"@3", "wc/trunk")
+	var summary diffSummaryXML
+	if err := xml.Unmarshal([]byte(out), &summary); err != nil || len(summary.Paths) != 3 {
+		t.Fatalf("XML summary: %v: %s", err, out)
+	}
+	for i, want := range []struct{ name, item string }{
+		{"deleted", "deleted"}, {"modified", "modified"}, {"new%20&%20name", "added"},
+	} {
+		p := summary.Paths[i]
+		if p.Path != root+"/"+want.name || p.Kind != "file" || p.Props != "none" || p.Item != want.item {
+			t.Errorf("path %d: %+v", i, p)
+		}
+	}
+}
+
+func seedDiffSummaryRepo(t *testing.T, name string) (*repos.Repository, string) {
+	t.Helper()
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	id, err := repo.UUID(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := t.TempDir()
+	for _, file := range []string{name, "modified"} {
+		if err := os.WriteFile(filepath.Join(seed, file), []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCLI(t, "import", "-mseed", seed, repo.URL()+"/trunk")
+	return repo, id
+}
+
+// svn 1.15.0 rejects a foreign WC before reporting any paths, even for XML.
+func TestDiffSummarizeForeignWC(t *testing.T) {
+	t.Chdir(t.TempDir())
+	foreign, oldID := seedDiffSummaryRepo(t, "deleted")
+	working, localID := seedDiffSummaryRepo(t, "added")
+	old, local := foreign.URL(), working.URL()
+	if err := os.CopyFS(working.Path()+"-copy", os.DirFS(working.Path())); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", local, "wc")
+	alias := local + "-copy"
+	mismatch := "E170009: Repository UUID '" + oldID + "' doesn't match expected UUID '" + localID + "'"
+	for _, tc := range []struct{ url, dest, diagnostic string }{
+		{old + "/trunk@1", "wc/trunk", mismatch},
+		{old, "wc@BASE", mismatch},
+		{old, "wc@1", "E170000: '" + old + "' isn't in the same repository as '" + local + "'"},
+		{alias + "/trunk", "wc/trunk", "E170000: '" + local + "' isn't in the same repository as '" + alias + "'"},
+	} {
+		for _, open := range []string{"", xml.Header + "<diff>\n<paths>\n"} {
+			args := []string{"diff", "--summarize"}
+			if open != "" {
+				args = append(args, "--xml")
+			}
+			args = append(args, tc.url, tc.dest)
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), args, nil, &stdout, &stderr)
+			if code != 1 || stdout.String() != open || stderr.String() != "gosvn: "+tc.diagnostic+"\n" {
+				t.Errorf("%q: exit %d, stdout %q, stderr %q; want %q", args, code, stdout.String(), stderr.String(), tc.diagnostic)
+			}
+		}
+	}
+}

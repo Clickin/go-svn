@@ -757,13 +757,15 @@ func (d *diffRun) target(ctx context.Context, target string) error {
 			return err
 		}
 	}
+	options := d.options
 	if root != "" && !isURL(right.Target) {
+		options.RequireSameRepository = true
 		local, _, err = client.SplitPegTarget(right.Target)
 		if err != nil {
 			return err
 		}
 	}
-	return d.cmd.client.DiffSummarize(ctx, left, right, d.options, func(summary client.DiffSummary) error {
+	return d.cmd.client.DiffSummarize(ctx, left, right, options, func(summary client.DiffSummary) error {
 		name := summary.Path
 		if local != "" {
 			rel, err := filepath.Rel(local, name)

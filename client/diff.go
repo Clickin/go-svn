@@ -17,6 +17,7 @@ import (
 	internaldiff "github.com/otuschhoff/go-svn/internal/diff"
 	"github.com/otuschhoff/go-svn/mergeinfo"
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
@@ -41,6 +42,8 @@ type DiffTarget struct {
 
 // DiffOptions configures text, property, and summary diff output.
 type DiffOptions struct {
+	// RequireSameRepository rejects different repository roots instead of walking both trees.
+	RequireSameRepository bool
 	// ExternalDiff is an explicitly trusted executable and arguments, run without a shell.
 	ExternalDiff          []string
 	ExternalStderr        io.Writer
@@ -152,15 +155,43 @@ func (client *Client) runDiff(ctx context.Context, left, right DiffTarget, out i
 	// svn/diff-cmd.c:219-222: patch-compatible implies copies as adds.
 	o.ShowCopiesAsAdds = o.ShowCopiesAsAdds || o.PatchCompatible
 	aw, bw := isWorkingDiff(a, left), isWorkingDiff(b, right)
-	if a.repositoryRoot == b.repositoryRoot && !aw && !bw && left.Revision.Kind != right.Revision.Kind {
+	sameRoot := a.repositoryRoot == b.repositoryRoot
+	if (sameRoot || o.RequireSameRepository) && !aw && !bw && left.Revision.Kind != right.Revision.Kind {
 		aw = left.Revision.Kind == svn.RevisionBase && a.workingInfo != nil
 		bw = right.Revision.Kind == svn.RevisionBase && b.workingInfo != nil
 		o.baseOnly = aw || bw
 	}
-	if a.repositoryRoot == b.repositoryRoot && (!aw || !bw) {
+	switch {
+	case !sameRoot && o.RequireSameRepository:
+		return crossRepositoryDiffError(ctx, a, b, aw, bw)
+	case sameRoot && (!aw || !bw):
 		return runSameRepoDiff(ctx, a, b, left, right, aw, bw, out, o, summary)
+	case summary != nil && a.workingInfo == nil && b.workingInfo != nil:
+		o.display, _, _ = SplitPegTarget(right.Target)
 	}
 	return walkWorkingDiff(ctx, a, b, aw, bw, out, o, summary)
+}
+
+func crossRepositoryDiffError(ctx context.Context, a, b *resolvedTarget, aw, bw bool) error {
+	if aw {
+		a, b, bw = b, a, true
+	}
+	target, root := a.url, b.repositoryRoot
+	if bw {
+		// svn checks the WC's UUID before reparenting to its anchor.
+		id, err := a.session.UUID(ctx)
+		if err != nil {
+			return err
+		}
+		if id != b.workingInfo.RepositoryUUID {
+			return svn.NewError(svn.ErrRAUUIDMismatch, fmt.Sprintf("Repository UUID '%s' doesn't match expected UUID '%s'", id, b.workingInfo.RepositoryUUID))
+		}
+		target, root = b.url, a.repositoryRoot
+		if b.workingInfo.RelativePath != "" {
+			target = svnpath.URIDirname(target)
+		}
+	}
+	return svn.NewError(svn.ErrRAIllegalURL, fmt.Sprintf("'%s' isn't in the same repository as '%s'", ra.SanitizeURL(target), ra.SanitizeURL(root)))
 }
 
 func runSameRepoDiff(ctx context.Context, a, b *resolvedTarget, left, right DiffTarget, aw, bw bool, out io.Writer, o DiffOptions, summary func(DiffSummary) error) error {
@@ -209,6 +240,10 @@ func walkWorkingDiff(ctx context.Context, a, b *resolvedTarget, aw, bw bool, out
 			}
 			old.displayPath, next.displayPath = display, display
 			old.labelSuffix, next.labelSuffix = labels.leftSuffix, labels.rightSuffix
+		} else if o.display != "" {
+			// Use the WC operand even for deletions, which have no new node.
+			display := filepath.Join(o.display, filepath.FromSlash(name))
+			old.displayPath, next.displayPath = display, display
 		}
 		var err error
 		if old, err = resolveWorkingCopySource(ctx, l, a, b, old, next, o, summary != nil); err != nil {
