@@ -128,19 +128,27 @@ func checkLogOptions(flags []string) error {
 	return nil
 }
 
-func parseLogLimit(value string) (int, error) {
+func parseOptionInt(value string) (int, error) {
 	n, err := strconv.ParseInt(strings.TrimLeft(value, " \t\r\n\v\f"), 10, 32)
 	if err != nil {
 		message := fmt.Sprintf("Could not convert '%s' into a number", value)
 		if errors.Is(err, strconv.ErrRange) {
 			message = fmt.Sprintf("Number '%s' is out of range '[-2147483648, 2147483647]'", value)
 		}
-		return 0, svn.Wrap(svn.ErrCLArgParsingError, "Non-numeric limit argument given", svn.NewError(svn.ErrIncorrectParams, message))
+		return 0, svn.NewError(svn.ErrIncorrectParams, message)
+	}
+	return int(n), nil
+}
+
+func parseLogLimit(value string) (int, error) {
+	n, err := parseOptionInt(value)
+	if err != nil {
+		return 0, svn.Wrap(svn.ErrCLArgParsingError, "Non-numeric limit argument given", err)
 	}
 	if n <= 0 {
 		return 0, svn.NewError(svn.ErrIncorrectParams, "Argument to --limit must be positive")
 	}
-	return int(n), nil
+	return n, nil
 }
 
 func (cmd *command) parseLog(args []string) (*logRun, []string, error) {
@@ -544,36 +552,93 @@ func (b blameOutput) print(line client.BlameLine) error {
 
 func diffExtensions(value string) (client.DiffOptions, error) {
 	var o client.DiffOptions
-	args := strings.Fields(value)
-	for len(args) > 0 {
-		arg := args[0]
-		args = args[1:]
-		switch arg {
-		case "-w", "--ignore-all-space":
+	var pending string
+	done := false
+	for arg := range strings.FieldsSeq(value) {
+		if pending != "" {
+			pending = ""
+			if err := setDiffContext(&o, arg); err != nil {
+				return o, err
+			}
+			continue
+		}
+		if done || !strings.HasPrefix(arg, "-") {
+			return o, svn.NewError(svn.ErrInvalidDiffOption, fmt.Sprintf("Invalid argument '%s' in diff options", arg))
+		}
+		if arg == "--" {
+			done = true
+			continue
+		}
+		var err error
+		pending, err = parseDiffSwitch(&o, arg)
+		if err != nil {
+			return o, err
+		}
+	}
+	if pending != "" {
+		return o, diffOptionError("missing argument: " + pending)
+	}
+	return o, nil
+}
+
+// Return the option name if its argument must be read from the next word.
+func parseDiffSwitch(o *client.DiffOptions, arg string) (string, error) {
+	if strings.HasPrefix(arg, "--") {
+		name, value, assigned := strings.Cut(arg, "=")
+		switch name {
+		case "--context":
+			if !assigned {
+				return name, nil
+			}
+			return "", setDiffContext(o, value)
+		case "--ignore-all-space":
 			o.IgnoreAllSpace = true
-		case "-b", "--ignore-space-change":
+		case "--ignore-space-change":
 			o.IgnoreSpaceChange = true
 		case "--ignore-eol-style":
 			o.IgnoreEOL = true
-		case "-u":
+		case "--unified":
 		default:
-			if !strings.HasPrefix(arg, "-U") {
-				return o, svn.ErrInvalidDiffOption
+			return "", diffOptionError("invalid option: " + arg)
+		}
+		if assigned {
+			return "", diffOptionError("erroneous argument: " + arg)
+		}
+		return "", nil
+	}
+	if arg == "-" {
+		return "", diffOptionError("invalid option: ")
+	}
+	for i, opt := range arg[1:] {
+		switch opt {
+		case 'w':
+			o.IgnoreAllSpace = true
+		case 'b':
+			o.IgnoreSpaceChange = true
+		case 'u':
+		case 'U':
+			if i+2 == len(arg) {
+				return "U", nil
 			}
-			n := arg[2:]
-			if n == "" && len(args) > 0 {
-				n = args[0]
-				args = args[1:]
-			}
-			lines, err := strconv.ParseInt(n, 10, 32)
-			if err != nil || lines < 0 {
-				return o, svn.ErrInvalidDiffOption
-			}
-			o.ContextLines = int(lines)
-			o.ContextSet = true
+			return "", setDiffContext(o, arg[i+2:])
+		default:
+			return "", diffOptionError("invalid option character: " + string(opt))
 		}
 	}
-	return o, nil
+	return "", nil
+}
+
+func setDiffContext(o *client.DiffOptions, value string) error {
+	n, err := parseOptionInt(value)
+	if err != nil {
+		return err
+	}
+	o.ContextLines, o.ContextSet = max(0, n), n >= 0
+	return nil
+}
+
+func diffOptionError(message string) error {
+	return svn.Wrap(svn.ErrInvalidDiffOption, "Error in options to internal diff", svn.NewError(svn.ErrInvalidDiffOption, message+"\n"))
 }
 
 type diffTool struct {
