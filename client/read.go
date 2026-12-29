@@ -755,10 +755,44 @@ func (client *Client) Log(ctx context.Context, targetValue string, options LogOp
 	if len(options.Ranges) == 0 {
 		return run.logRange(ctx, run.defaultRange())
 	}
+	if err := run.checkRangeBounds(ctx); err != nil {
+		return err
+	}
 	for _, revisionRange := range options.Ranges {
 		if err := run.logRange(ctx, revisionRange); err != nil || run.limitReached() {
 			return err
 		}
+	}
+	return nil
+}
+
+// svn checks the youngest requested revision before emitting any earlier range,
+// even if the limit would otherwise skip the invalid range.
+func (run *logRun) checkRangeBounds(ctx context.Context) error {
+	if len(run.options.Ranges) < 2 {
+		return nil
+	}
+	youngest := svn.InvalidRevnum
+	for _, r := range run.options.Ranges {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if r.Start.Kind == svn.RevisionNumber {
+			youngest = max(youngest, r.Start.Number)
+		}
+		if r.End.Kind == svn.RevisionNumber {
+			youngest = max(youngest, r.End.Number)
+		}
+	}
+	if youngest <= run.target.revision {
+		return nil
+	}
+	head, err := run.target.session.LatestRevision(ctx)
+	if err != nil {
+		return err
+	}
+	if youngest > head {
+		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such revision %d", youngest))
 	}
 	return nil
 }

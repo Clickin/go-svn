@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -37,10 +38,11 @@ type logXMLFrame struct {
 
 // logRun holds the log options and the output state that entries share.
 type logRun struct {
-	cmd     *command
-	options client.LogOptions
-	search  svnutf.LogSearch
-	diff    client.DiffOptions
+	cmd      *command
+	options  client.LogOptions
+	search   svnutf.LogSearch
+	diff     client.DiffOptions
+	revprops stringListFlag
 
 	xml, incremental, quiet, showDiff, allProps, noProps bool
 
@@ -56,20 +58,24 @@ func (cmd *command) log(ctx context.Context, args []string) error {
 	if l.xml && !l.incremental {
 		fmt.Fprint(cmd.stdout, xml.Header, "<log>\n")
 	}
-	for _, target := range targets {
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		err = cmd.client.Log(ctx, target, l.options, func(entry *svn.LogEntry) error {
-			return l.entry(ctx, target, entry)
-		})
-		if err != nil {
-			return errors.Join(err, l.writeXMLEntries())
-		}
-		l.parents = l.parents[:0]
-		for len(l.xmlFrames) > 1 {
-			l.popXMLFrame()
-		}
+	if err = l.setRevprops(); err != nil {
+		return err
+	}
+	if err = l.checkTarget(targets); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	target := targets[0]
+	err = cmd.client.Log(ctx, target, l.options, func(entry *svn.LogEntry) error {
+		return l.entry(ctx, target, entry)
+	})
+	if err != nil {
+		return errors.Join(err, l.writeXMLEntries())
+	}
+	for len(l.xmlFrames) > 1 {
+		l.popXMLFrame()
 	}
 	if err = l.writeXMLEntries(); err != nil || l.incremental {
 		return err
@@ -89,6 +95,54 @@ func (l *logRun) writeXMLEntries() error {
 	return writeXMLElements(l.cmd.stdout, l.xmlFrames[0].entries)
 }
 
+// svn checks conflicts before output modes and peg revisions. Only mode errors get a help hint.
+func checkLogOptions(flags []string) error {
+	set := make(map[string]bool)
+	for _, f := range flags {
+		name, _, _ := strings.Cut(strings.TrimPrefix(f, "--"), "=")
+		set[name] = true
+	}
+	switch {
+	case set["with-no-revprops"] && set["with-all-revprops"]:
+		return svn.NewError(svn.ErrCLArgParsingError, "--with-all-revprops and --with-no-revprops are mutually exclusive")
+	case set["with-no-revprops"] && set["with-revprop"]:
+		return svn.NewError(svn.ErrCLArgParsingError, "--with-revprop and --with-no-revprops are mutually exclusive")
+	case set["internal-diff"] && set["diff-cmd"]:
+		return svn.NewError(svn.ErrCLArgParsingError, "--diff-cmd and --internal-diff are mutually exclusive")
+	case set["xml"] && set["diff"]:
+		return helpHint("log", svn.NewError(svn.ErrCLArgParsingError, "'diff' option is not supported in XML mode"))
+	}
+	for _, name := range []string{"with-all-revprops", "with-no-revprops", "with-revprop"} {
+		if !set["xml"] && set[name] {
+			return helpHint("log", svn.NewError(svn.ErrCLArgParsingError, "'"+name+"' option only valid in XML mode"))
+		}
+	}
+	for _, name := range []string{"diff-cmd", "internal-diff", "extensions", "depth"} {
+		if !set["diff"] && set[name] {
+			return helpHint("log", svn.NewError(svn.ErrCLArgParsingError, "'"+name+"' option requires 'diff' option"))
+		}
+	}
+	if set["revision"] && set["change"] {
+		return svn.NewError(svn.ErrClientBadRevision, "-c and -r are mutually exclusive")
+	}
+	return nil
+}
+
+func parseLogLimit(value string) (int, error) {
+	n, err := strconv.ParseInt(strings.TrimLeft(value, " \t\r\n\v\f"), 10, 32)
+	if err != nil {
+		message := fmt.Sprintf("Could not convert '%s' into a number", value)
+		if errors.Is(err, strconv.ErrRange) {
+			message = fmt.Sprintf("Number '%s' is out of range '[-2147483648, 2147483647]'", value)
+		}
+		return 0, svn.Wrap(svn.ErrCLArgParsingError, "Non-numeric limit argument given", svn.NewError(svn.ErrIncorrectParams, message))
+	}
+	if n <= 0 {
+		return 0, svn.NewError(svn.ErrIncorrectParams, "Argument to --limit must be positive")
+	}
+	return int(n), nil
+}
+
 func (cmd *command) parseLog(args []string) (*logRun, []string, error) {
 	l := &logRun{cmd: cmd, xmlFrames: []logXMLFrame{{}}}
 	flags := newFlagSet("log", cmd.stderr)
@@ -99,9 +153,9 @@ func (cmd *command) parseLog(args []string) (*logRun, []string, error) {
 	flags.BoolVar(&l.incremental, "incremental", false, "omit framing")
 	flags.BoolVar(&l.allProps, "with-all-revprops", false, "include all revision properties")
 	flags.BoolVar(&l.noProps, "with-no-revprops", false, "omit revision properties")
-	var changes, revprops, revisions stringListFlag
+	var changes, revisions stringListFlag
 	flags.Var(&changes, "change", "changes")
-	flags.Var(&revprops, "with-revprop", "revision property")
+	flags.Var(&l.revprops, "with-revprop", "revision property")
 	flags.Func("search", "match log fields against a glob", func(s string) error { return l.search.Add(s, false) })
 	flags.Func("search-and", "combine with the previous search pattern", func(s string) error { return l.search.Add(s, true) })
 	flags.BoolVar(&l.xml, "xml", false, "output in XML")
@@ -110,49 +164,50 @@ func (cmd *command) parseLog(args []string) (*logRun, []string, error) {
 	flags.BoolVar(&l.quiet, "quiet", false, "omit log messages")
 	flags.BoolVar(&l.quiet, "q", false, "omit log messages")
 	flags.BoolVar(&l.options.StopOnCopy, "stop-on-copy", false, "stop on copy")
-	flags.IntVar(&l.options.Limit, "limit", 0, "maximum entries")
-	flags.IntVar(&l.options.Limit, "l", 0, "maximum entries")
+	flags.Func("limit", "maximum entries", func(s string) error {
+		var err error
+		l.options.Limit, err = parseLogLimit(s)
+		return err
+	})
 	flags.Var(&revisions, "revision", "revision ranges")
 	flags.Var(&revisions, "r", "revision ranges")
 	if err := flags.Parse(args); err != nil {
 		return nil, nil, fmt.Errorf("parse log flags: %w", err)
 	}
-	limitSet := false
-	flags.Visit(func(fl *flag.Flag) {
-		limitSet = limitSet || fl.Name == "limit" || fl.Name == "l"
-	})
-	if limitSet && l.options.Limit <= 0 {
-		return nil, nil, svn.NewError(svn.ErrIncorrectParams, "Argument to --limit must be positive")
-	}
 	var err error
 	if l.options.Ranges, err = logRanges(revisions, changes); err != nil {
 		return nil, nil, err
 	}
-	if err = l.setRevprops(revprops); err != nil {
+	if l.diff, err = tool.options(cmd); err != nil {
 		return nil, nil, err
 	}
-	if err = l.setDiff(*depth, tool); err != nil {
-		return nil, nil, err
+	l.diff.Depth, l.diff.NoDiffDeleted = *depth, true
+	targets := defaultTargets(flags.Args())
+	if isURL(targets[0]) {
+		l.options.Paths = targets[1:]
+		for i, p := range l.options.Paths {
+			if filepath.IsAbs(p) || isURL(p) {
+				return nil, nil, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Only relative paths can be specified after a URL for 'svn log', but '%s' is not a relative path", p))
+			}
+			l.options.Paths[i] = svnpath.RelpathCanonicalize(filepath.ToSlash(p))
+		}
 	}
-	if l.allProps && !l.xml {
-		return nil, nil, svn.NewError(svn.ErrCLArgParsingError, "'with-all-revprops' option only valid in XML mode")
-	}
-	if (l.allProps || l.noProps) && (!l.xml || len(revprops) > 0 || l.allProps && l.noProps) {
-		return nil, nil, svn.ErrCLArgParsingError
-	}
-	targets, err := l.setPaths(defaultTargets(flags.Args()))
-	return l, targets, err
+	return l, targets, nil
 }
 
 func logRanges(revisions, changes stringListFlag) ([]svn.RevisionRange, error) {
-	ranges, err := parseRevisionRanges(strings.Join(revisions, ","))
-	if err != nil || len(changes) == 0 {
-		return ranges, err
+	if len(changes) == 0 {
+		ranges := make([]svn.RevisionRange, len(revisions))
+		for i, value := range revisions {
+			r, err := svn.ParseRevisionRange(value)
+			if err != nil {
+				return nil, err
+			}
+			ranges[i] = r
+		}
+		return ranges, nil
 	}
-	if len(revisions) > 0 {
-		return nil, svn.NewError(svn.ErrClientBadRevision, "-c and -r are mutually exclusive")
-	}
-	ranges, err = parseChangeRanges(changes)
+	ranges, err := parseChangeRanges(changes)
 	if err != nil {
 		return nil, err
 	}
@@ -166,58 +221,51 @@ func logRanges(revisions, changes stringListFlag) ([]svn.RevisionRange, error) {
 	return ranges, nil
 }
 
-func (l *logRun) setRevprops(names stringListFlag) error {
-	for _, name := range names {
-		if strings.Contains(name, "=") {
-			return svn.NewError(svn.ErrCLArgParsingError, "cannot assign with 'with-revprop' option (drop the '=')")
-		}
-		if !l.xml {
-			return svn.ErrCLArgParsingError
-		}
-	}
-	l.options.RevisionProperties = names
-	if l.noProps {
+// Explicit XML property selection overrides -q, including for --search.
+func (l *logRun) setRevprops() error {
+	switch {
+	case l.allProps:
+		l.quiet = false
+	case l.noProps:
 		l.options.RevisionProperties = []string{}
+		l.quiet = true
+	case len(l.revprops) != 0:
+		values := make(map[string]string, len(l.revprops))
+		for _, pair := range l.revprops {
+			name, value, _ := strings.Cut(pair, "=")
+			values[name] = value
+		}
+		for _, value := range values {
+			if value != "" {
+				return svn.NewError(svn.ErrCLArgParsingError, "cannot assign with 'with-revprop' option (drop the '=')")
+			}
+		}
+		l.options.RevisionProperties = slices.Sorted(maps.Keys(values))
+		_, message := values[props.Log]
+		l.quiet = !message
 	}
 	return nil
 }
 
-func (l *logRun) setDiff(depth svn.Depth, tool *diffTool) error {
-	if !l.showDiff && depth != svn.DepthUnknown {
-		return svn.NewError(svn.ErrCLArgParsingError, "'depth' option requires 'diff' option")
+// Reject working-copy keywords in every URL range before a limit can hide one.
+func (l *logRun) checkTarget(targets []string) error {
+	if !isURL(targets[0]) {
+		if len(targets) > 1 {
+			return svn.NewError(svn.ErrUnsupportedFeature, "When specifying working copy paths, only one target may be given")
+		}
+		return nil
 	}
-	if !l.showDiff && tool.external != "" {
-		return svn.NewError(svn.ErrCLArgParsingError, "'diff-cmd' option requires 'diff' option")
-	}
-	if !l.showDiff && (tool.internal || tool.extensions != "") {
-		return svn.ErrCLArgParsingError
-	}
-	var err error
-	if l.diff, err = tool.options(l.cmd); err != nil {
+	_, peg, err := client.SplitPegTarget(targets[0])
+	if err != nil {
 		return err
 	}
-	l.diff.Depth, l.diff.NoDiffDeleted = depth, true
-	if l.showDiff && l.xml {
-		return svn.NewError(svn.ErrCLArgParsingError, "'diff' option is not supported in XML mode")
+	local := func(r svn.Revision) bool {
+		return r.Kind == svn.RevisionBase || r.Kind == svn.RevisionPrevious || r.Kind == svn.RevisionCommitted
+	}
+	if local(peg) || slices.ContainsFunc(l.options.Ranges, func(r svn.RevisionRange) bool { return local(r.Start) || local(r.End) }) {
+		return svn.NewError(svn.ErrClientBadRevision, "PREV, BASE, or COMMITTED revision keywords are invalid for URL")
 	}
 	return nil
-}
-
-// setPaths takes the relative paths that follow a URL and returns the remaining targets.
-func (l *logRun) setPaths(targets []string) ([]string, error) {
-	if len(targets) == 1 {
-		return targets, nil
-	}
-	if !isURL(targets[0]) {
-		return nil, svn.NewError(svn.ErrCLArgParsingError, "When specifying working copy paths, only one target may be given")
-	}
-	l.options.Paths = targets[1:]
-	for _, p := range l.options.Paths {
-		if filepath.IsAbs(p) || isURL(p) {
-			return nil, svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("Only relative paths can be specified after a URL for 'svn log', but '%s' is not a relative path", p))
-		}
-	}
-	return targets[:1], nil
 }
 
 func (l *logRun) entry(ctx context.Context, target string, entry *svn.LogEntry) error {
