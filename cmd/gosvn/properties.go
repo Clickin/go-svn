@@ -464,7 +464,7 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 		return svn.NewError(svn.ErrCLInsufficientArgs, fmt.Sprintf("Explicit target required ('%s' interpreted as prop value)", value))
 	}
 	targets = defaultTargets(targets)
-	if err := trimNodePropertyTargets(targets); err != nil {
+	if err := trimUnpeggedTargets(targets); err != nil {
 		return err
 	}
 	if err := checkLocalTargets(targets); err != nil {
@@ -477,18 +477,6 @@ func (cmd *command) propset(ctx context.Context, args []string, remove bool) err
 		if err := cmd.setProperties(ctx, target, *depth, filters, name, value, *force); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// Validate the entire list before changing any node or starting an editor.
-func trimNodePropertyTargets(targets []string) error {
-	for i, target := range targets {
-		path, err := (targetRules{noPeg: true}).trimPeg(target)
-		if err != nil {
-			return err
-		}
-		targets[i] = path
 	}
 	return nil
 }
@@ -665,7 +653,7 @@ func (cmd *command) propedit(ctx context.Context, args []string) error {
 		}
 	} else if *r != "" {
 		return svn.ErrCLArgParsingError
-	} else if err = trimNodePropertyTargets(targets); err != nil {
+	} else if err = trimUnpeggedTargets(targets); err != nil {
 		return err
 	}
 	// svn's propedit has no notifications, only the lines printed here.

@@ -553,7 +553,9 @@ func commandTargets(command string, targets, flags []string) (targetRules, []str
 			targets = targets[1:]
 		}
 		return targetRules{local: true, noPeg: true}, targets, nil
-	case "add", "commit", "cleanup", "resolve", "resolved", "revert", "status", "update", "upgrade":
+	case "status": // Check pegs after opening the XML document, before visiting any target.
+		return targetRules{local: true}, targets, nil
+	case "add", "commit", "cleanup", "resolve", "resolved", "revert", "update", "upgrade":
 		return targetRules{local: true, noPeg: true}, targets, nil
 	case "info": // Validate each peg only after the output options and preceding targets.
 		return targetRules{}, targets, nil
@@ -627,6 +629,18 @@ func checkControlCharacters(command, target string) error {
 		if c < 32 || c == 127 {
 			return svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("Invalid control character '0x%02x' in path '%s'", c, strings.ReplaceAll(path, string(c), fmt.Sprintf("\\%03o", c))))
 		}
+	}
+	return nil
+}
+
+// Validate the entire list before processing any target.
+func trimUnpeggedTargets(targets []string) error {
+	for i, target := range targets {
+		path, err := (targetRules{noPeg: true}).trimPeg(target)
+		if err != nil {
+			return err
+		}
+		targets[i] = path
 	}
 	return nil
 }

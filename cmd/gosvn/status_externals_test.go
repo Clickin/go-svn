@@ -18,11 +18,13 @@ func TestStatusOfExternals(t *testing.T) {
 	t.Chdir(t.TempDir())
 	runCLI(t, "co", repo.URL(), "wc")
 	t.Chdir("wc")
-	if err := os.WriteFile("a", []byte("a\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runCLI(t, "add", "a")
 	runCLI(t, "mkdir", "d", "e")
+	for _, path := range []string{"a", filepath.Join("d", "a")} {
+		if err := os.WriteFile(path, []byte("a\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runCLI(t, "add", path)
+	}
 	runCLI(t, "ps", "svn:externals", "^/a file\n^/d dir", "e")
 	runCLI(t, "ci", "-mx")
 	runCLI(t, "up")
@@ -44,4 +46,11 @@ func TestStatusOfExternals(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("M   X   "+file+"\n", "st", "-q")
+	child := filepath.Join(dir, "a")
+	if err := os.WriteFile(child, []byte("changed\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prefix := filepath.FromSlash("d/../")
+	check("X       "+prefix+dir+"\nM   X   "+prefix+file+"\n"+begin+"M       "+prefix+child+"\n", "st", "d/../e")
+	check("M   X   "+prefix+file+"\nM       "+prefix+child+"\n", "st", "-q", "d/../e")
 }
