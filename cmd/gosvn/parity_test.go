@@ -116,6 +116,50 @@ func TestRevpropLiteralTarget(t *testing.T) {
 	}
 }
 
+func TestNodePropertyPegs(t *testing.T) {
+	t.Parallel()
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	url := repo.URL() + "/a"
+	runCLI(t, "mkdir", "-mseed", url, url+"@1@", url+"@@")
+	wc := filepath.Join(t.TempDir(), "wc")
+	runCLI(t, "co", repo.URL(), wc)
+	a := filepath.Join(wc, "a")
+	for _, args := range [][]string{
+		{"ps", "test", "value", a, a + "@1"},
+		{"pd", "test", a + "@HEAD"},
+		{"pe", "test", url + "%401"},
+	} {
+		var stderr bytes.Buffer
+		if run(t.Context(), args, nil, &bytes.Buffer{}, &stderr) == 0 || !strings.Contains(stderr.String(), "E200009") {
+			t.Errorf("%v: %s", args, stderr.String())
+		}
+	}
+	if got := runCLI(t, "pl", a); got != "" {
+		t.Fatalf("invalid later target caused a partial write: %s", got)
+	}
+	for _, target := range []string{a + "@", a + "@1@", a + "@@"} {
+		runCLI(t, "ps", "test", "value@1", target)
+		if got := runCLI(t, "pg", "test", target); got != "value@1\n" {
+			t.Fatal(got)
+		}
+		runCLI(t, "pd", "test", target)
+		if got := runCLI(t, "pl", target); got != "" {
+			t.Fatal(got)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		for _, target := range []string{a + "@1", url + "@1"} {
+			if got := runCLI(t, "pe", "--editor-cmd", "true", "test", target+"@"); got != "No changes to property 'test' on '"+target+"'\n" {
+				t.Fatal(got)
+			}
+		}
+	}
+}
+
 func TestParityPropertyDepth(t *testing.T) {
 	t.Parallel()
 	repo, err := repos.Create(context.Background(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
