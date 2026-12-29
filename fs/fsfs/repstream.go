@@ -128,7 +128,7 @@ func (r *baseStream) checkContent() error {
 	if rep.ExpandedSize >= 0 && r.count != rep.ExpandedSize {
 		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, rep.ExpandedSize))
 	}
-	if rep.MD5 != "" {
+	if hasKnownDigest(rep.MD5) {
 		var mdSum [md5.Size]byte
 		var mdHex [md5.Size * 2]byte
 		hex.Encode(mdHex[:], r.md.Sum(mdSum[:0]))
@@ -136,7 +136,7 @@ func (r *baseStream) checkContent() error {
 			return svn.NewError(svn.ErrChecksumMismatch, "representation MD5 mismatch")
 		}
 	}
-	if rep.SHA1 != "" {
+	if hasKnownDigest(rep.SHA1) {
 		var shaSum [sha1.Size]byte
 		var shaHex [sha1.Size * 2]byte
 		hex.Encode(shaHex[:], r.sha.Sum(shaSum[:0]))
@@ -236,13 +236,18 @@ func (r *baseStream) next(w *delta.Window) error {
 	// multi-op windows reuse r.target across windows of the same stream.
 	if len(w.Ops) == 1 && w.Ops[0].Kind == delta.OpNew {
 		op := w.Ops[0]
-		r.pending = w.NewData[op.Offset : op.Offset+op.Length]
-		return nil
+		if op.Offset >= 0 && op.Length > 0 && op.Length == w.TargetLength && op.Length <= len(w.NewData) && op.Offset <= len(w.NewData)-op.Length {
+			r.pending = w.NewData[op.Offset : op.Offset+op.Length]
+			return nil
+		}
 	}
 	if len(w.Ops) == 1 && w.Ops[0].Kind == delta.OpSource {
 		op := w.Ops[0]
-		r.pending = r.view[op.Offset : op.Offset+op.Length]
-		return nil
+		limit := min(w.SourceLength, len(r.view))
+		if op.Offset >= 0 && op.Length > 0 && op.Length == w.TargetLength && op.Length <= limit && op.Offset <= limit-op.Length {
+			r.pending = r.view[op.Offset : op.Offset+op.Length]
+			return nil
+		}
 	}
 	var err error
 	r.target, err = delta.ApplyWindowInto(r.target[:0], r.view[:w.SourceLength], *w)
