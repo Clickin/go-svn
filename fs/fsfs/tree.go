@@ -14,6 +14,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/otuschhoff/go-svn/delta"
 	fsapi "github.com/otuschhoff/go-svn/fs"
@@ -664,6 +665,13 @@ func (root *Root) GetFileDelta(ctx context.Context, source fsapi.Root, sourcePat
 	if isNilInterface(source) {
 		source = nil
 	}
+	if source != nil {
+		var cleanErr error
+		sourcePath, cleanErr = cleanPath(sourcePath)
+		if cleanErr != nil {
+			return nil, cleanErr
+		}
+	}
 	rep, err := root.fileRep(ctx, targetPath)
 	if err != nil {
 		return nil, err
@@ -982,17 +990,61 @@ func cloneNode(n NodeRevision) NodeRevision {
 }
 
 // cleanPath normalizes an FSFS repository path. Like Apache's
-// libsvn_fs/fs-loader.c:path_valid, repository paths are POSIX-style UTF-8
-// paths separated only by '/'; backslashes are valid literal filename
-// characters (e.g. Apache basic_tests.py 38: "c:\hi"); NUL bytes are rejected.
-// Parent components are normalized by path.Clean.
+// libsvn_fs/fs-loader.c, repository paths are POSIX-style '/' paths where
+// backslashes are valid literal filename characters (e.g. Apache
+// basic_tests.py 38: "c:\hi"); NUL bytes and root-escaping ".." are rejected,
+// while historical pre-1.2 control bytes (such as '\t', SVN Issue #1954) remain
+// readable and deletable.
 func cleanPath(value string) (string, error) {
-	if strings.ContainsRune(value, '\x00') {
+	if strings.IndexByte(value, 0) >= 0 || escapesFSRoot(value) {
 		return "", svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("invalid filesystem path %q", value))
 	}
-	cleaned := path.Clean("/" + strings.TrimPrefix(value, "/"))
-	if cleaned == "/.." || strings.HasPrefix(cleaned, "/../") {
+	return path.Clean("/" + strings.TrimPrefix(value, "/")), nil
+}
+
+func escapesFSRoot(value string) bool {
+	depth := 0
+	for seg := range strings.SplitSeq(value, "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			depth--
+			if depth < 0 {
+				return true
+			}
+		default:
+			depth++
+		}
+	}
+	return false
+}
+
+// cleanValidNewPath enforces Apache Subversion 1.15.0
+// libsvn_fs/fs-loader.c:path_valid on newly created entries and locks,
+// rejecting invalid UTF-8, ASCII control characters (0x00..0x1f, 0x7f), and
+// "." / ".." segments before path.Clean can collapse them.
+func cleanValidNewPath(value string) (string, error) {
+	if !utf8.ValidString(value) || hasASCIIControl(value) || hasDotSegment(value) {
 		return "", svn.NewError(svn.ErrFSPathSyntax, fmt.Sprintf("invalid filesystem path %q", value))
 	}
-	return cleaned, nil
+	return cleanPath(value)
+}
+
+func hasDotSegment(value string) bool {
+	for seg := range strings.SplitSeq(value, "/") {
+		if seg == "." || seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func hasASCIIControl(value string) bool {
+	for i := range len(value) {
+		if b := value[i]; b < ' ' || b == 0x7f {
+			return true
+		}
+	}
+	return false
 }
