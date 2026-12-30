@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -24,9 +25,10 @@ import (
 
 // TxnRoot provides a mutable view of the tree in an open FSFS transaction.
 type TxnRoot struct {
-	transaction *Transaction
-	node        *txnNode
-	deletions   map[string]fsapi.PathChange
+	transaction      *Transaction
+	node             *txnNode
+	deletions        map[string]fsapi.PathChange
+	descendantCounts map[string]int
 }
 
 type txnNode struct {
@@ -347,6 +349,27 @@ func (root *TxnRoot) addParent(ctx context.Context, cleaned, parentPath, name st
 	return parent, ancestors, nil
 }
 
+// nextTempNodeID and nextTempCopyID reject >= math.MaxInt64-1 so the persisted
+// post-increment sequence stays strictly below math.MaxInt64 (matching OpenTxn
+// and restoreNodeMetadata).
+func (t *Transaction) nextTempNodeID() (string, error) {
+	if t.nextNode < 0 || t.nextNode >= math.MaxInt64-1 {
+		return "", svn.NewError(svn.ErrFSCorrupt, "transaction node sequence overflow")
+	}
+	id := "_" + strconv.FormatInt(t.nextNode, txnSequenceBase)
+	t.nextNode++
+	return id, nil
+}
+
+func (t *Transaction) nextTempCopyID() (string, error) {
+	if t.nextCopy < 0 || t.nextCopy >= math.MaxInt64-1 {
+		return "", svn.NewError(svn.ErrFSCorrupt, "transaction copy sequence overflow")
+	}
+	id := "_" + strconv.FormatInt(t.nextCopy, txnSequenceBase)
+	t.nextCopy++
+	return id, nil
+}
+
 func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.NodeKind) error {
 	if !root.valid() {
 		return svn.ErrIncorrectParams
@@ -361,8 +384,10 @@ func (root *TxnRoot) makeNode(ctx context.Context, nodePath string, kind svn.Nod
 		if err != nil {
 			return err
 		}
-		temporaryID := "_" + strconv.FormatInt(root.transaction.nextNode, 36)
-		root.transaction.nextNode++
+		temporaryID, err := root.transaction.nextTempNodeID()
+		if err != nil {
+			return err
+		}
 		child := &txnNode{kind: kind, createdPath: cleaned, basePath: cleaned, newNode: true, propsReady: true, properties: make(svn.Props), copyFromRev: svn.InvalidRevnum, temporaryID: temporaryID}
 		if kind == svn.NodeDir {
 			child.childrenReady = true
@@ -864,8 +889,11 @@ func (t *Transaction) assignCopyIDs(ctx context.Context, nodes []*txnNode) error
 	case !child.copyFromRev.IsValid() && (!branch || base.ID.Copy == "0" || base.ID.Copy == parentCopy):
 		child.mutableCopy = parent.copyID()
 	case child.copyFromRev.IsValid() || child.createdPath != base.CreatedPath:
-		child.mutableCopy = "_" + strconv.FormatInt(t.nextCopy, 36)
-		t.nextCopy++
+		copyID, allocErr := t.nextTempCopyID()
+		if allocErr != nil {
+			return allocErr
+		}
+		child.mutableCopy = copyID
 	default:
 		child.mutableCopy = base.ID.Copy
 	}
@@ -916,47 +944,114 @@ func (node *txnNode) loadProperties(ctx context.Context) error {
 	return nil
 }
 
-func (root *TxnRoot) recordChange(change fsapi.PathChange) {
+// recordChange folds change into the transaction's changed-paths map and prunes
+// invalidated descendant changes, porting Apache Subversion 1.15.0
+// subversion/libsvn_fs_fs/transaction.c:fold_change and process_changes.
+func (root *TxnRoot) recordChange(change fsapi.PathChange) error {
 	nodePath := change.Path
 	changes := root.transaction.changes
-	root.pruneDeletedDescendants(change)
 	if previous, found := changes[nodePath]; found {
-		switch change.Kind {
-		case fsapi.ChangeModify:
-			previous.TextModified = previous.TextModified || change.TextModified
-			previous.PropsModified = previous.PropsModified || change.PropsModified
-			previous.MergeinfoModified = previous.MergeinfoModified || change.MergeinfoModified
-			change = previous
-		case fsapi.ChangeDelete:
-			if previous.Kind == fsapi.ChangeAdd {
-				delete(changes, nodePath)
-				return
+		if err := foldExistingChange(root, nodePath, previous, change); err != nil {
+			return err
+		}
+	} else if change.Kind == fsapi.ChangeReset {
+		delete(root.deletions, nodePath)
+		delete(root.transaction.legacyIDs, nodePath)
+	} else {
+		root.putChange(nodePath, change)
+	}
+	root.pruneDeletedDescendants(change)
+	return nil
+}
+
+func (root *TxnRoot) putChange(nodePath string, change fsapi.PathChange) {
+	if _, exists := root.transaction.changes[nodePath]; !exists {
+		if root.descendantCounts == nil {
+			root.descendantCounts = make(map[string]int)
+		}
+		for p := nodePath; p != "/" && p != "." && p != ""; {
+			p = path.Dir(p)
+			root.descendantCounts[p]++
+		}
+	}
+	root.transaction.changes[nodePath] = change
+}
+
+func (root *TxnRoot) removeChange(nodePath string) {
+	if _, exists := root.transaction.changes[nodePath]; !exists {
+		return
+	}
+	delete(root.transaction.changes, nodePath)
+	for p := nodePath; p != "/" && p != "." && p != ""; {
+		p = path.Dir(p)
+		if n := root.descendantCounts[p] - 1; n <= 0 {
+			delete(root.descendantCounts, p)
+		} else {
+			root.descendantCounts[p] = n
+		}
+	}
+}
+
+func foldExistingChange(root *TxnRoot, nodePath string, previous, change fsapi.PathChange) error {
+	if previous.Kind == fsapi.ChangeDelete &&
+		change.Kind != fsapi.ChangeAdd && change.Kind != fsapi.ChangeReplace && change.Kind != fsapi.ChangeReset {
+		return svn.NewError(svn.ErrFSCorrupt, "invalid change ordering: non-add change on deleted path")
+	}
+	if change.Kind == fsapi.ChangeAdd && previous.Kind != fsapi.ChangeDelete && previous.Kind != fsapi.ChangeReset {
+		return svn.NewError(svn.ErrFSCorrupt, "invalid change ordering: add change on preexisting path")
+	}
+	switch change.Kind {
+	case fsapi.ChangeReset:
+		root.removeChange(nodePath)
+		delete(root.deletions, nodePath)
+		delete(root.transaction.legacyIDs, nodePath)
+	case fsapi.ChangeModify:
+		previous.TextModified = previous.TextModified || change.TextModified
+		previous.PropsModified = previous.PropsModified || change.PropsModified
+		previous.MergeinfoModified = previous.MergeinfoModified || change.MergeinfoModified
+		root.putChange(nodePath, previous)
+	case fsapi.ChangeDelete:
+		if previous.Kind == fsapi.ChangeAdd {
+			root.removeChange(nodePath)
+			return nil
+		}
+		if previous.Kind == fsapi.ChangeReplace {
+			if orig, hasOrig := root.deletions[nodePath]; hasOrig {
+				change = orig
 			}
-			if previous.Kind == fsapi.ChangeReplace {
-				change = root.deletions[nodePath]
-				delete(root.deletions, nodePath)
-			}
-		case fsapi.ChangeAdd:
+			delete(root.deletions, nodePath)
+		}
+		root.putChange(nodePath, change)
+	case fsapi.ChangeAdd, fsapi.ChangeReplace:
+		if previous.Kind == fsapi.ChangeDelete {
 			if root.deletions == nil {
 				root.deletions = make(map[string]fsapi.PathChange)
 			}
 			root.deletions[nodePath] = previous
 			change.Kind = fsapi.ChangeReplace
-		case fsapi.ChangeReplace, fsapi.ChangeReset:
-			// These records supersede the prior change without folding.
 		}
+		root.putChange(nodePath, change)
 	}
-	changes[nodePath] = change
+	return nil
 }
 
 func (root *TxnRoot) pruneDeletedDescendants(change fsapi.PathChange) {
-	if change.Kind != fsapi.ChangeDelete || change.NodeKind == svn.NodeFile {
+	if change.Kind != fsapi.ChangeDelete && change.Kind != fsapi.ChangeReplace {
+		return
+	}
+	// Skip scanning changes in O(1) when no recorded path has change.Path as a
+	// proper ancestor (preserving O(N) performance across large file-deletion
+	// batches while still pruning directory-to-file replacements).
+	if root.descendantCounts[change.Path] == 0 {
 		return
 	}
 	prefix := change.Path + "/"
+	if change.Path == "/" {
+		prefix = "/"
+	}
 	for p := range root.transaction.changes {
-		if strings.HasPrefix(p, prefix) {
-			delete(root.transaction.changes, p)
+		if p != change.Path && strings.HasPrefix(p, prefix) {
+			root.removeChange(p)
 			delete(root.deletions, p)
 		}
 	}
