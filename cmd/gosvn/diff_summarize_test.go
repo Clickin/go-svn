@@ -81,6 +81,8 @@ func TestDiffSummarizePaths(t *testing.T) {
 		{[]string{"-x", "invalid", name}, name},
 		{[]string{"-r{2100-01-01T00:00:00Z}", name}, name},
 		{[]string{"f@1"}, "f@1"},
+		{[]string{"--old", "f@1@BASE", "--new", "f@1@"}, "f@1"},
+		{[]string{"--old", ".@BASE", "--new", ".", "f@1"}, "f@1"},
 		{[]string{"-rBASE", "f@1"}, "f@1"},
 		{[]string{withPassword + "@1", name}, strings.Replace(withPassword, ":secret@", ":xxxxx@", 1)},
 		{[]string{u + "@1", name}, u},
@@ -95,6 +97,9 @@ func TestDiffSummarizePaths(t *testing.T) {
 		if xml.Unmarshal([]byte(out), &summary) != nil || len(summary.Paths) != 1 || summary.Paths[0].Path != tc.path || summary.Paths[0].Item != "modified" || summary.Paths[0].Props != "none" || summary.Paths[0].Kind != "file" {
 			t.Errorf("%q: got %q", tc.args, out)
 		}
+	}
+	if got := runCLI(t, "diff", "--summarize", "--old", "f@1@", "--new", "f@1@"); got != "" {
+		t.Errorf("identical working targets: %q", got)
 	}
 	if got := runCLI(t, "diff", "--summarize", "-r{2100-01-01T00:00:00Z}:0", u); got != "D       "+u+"\n" {
 		t.Errorf("dated range: %q", got)
