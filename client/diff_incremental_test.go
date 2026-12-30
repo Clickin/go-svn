@@ -163,3 +163,38 @@ func TestIncrementalDiff(t *testing.T) {
 		t.Errorf("leaked temps %v: %v", paths, err)
 	}
 }
+
+func TestDiffSummarizeCrossRepositoryRelativeWC(t *testing.T) {
+	t.Chdir(t.TempDir())
+	ctx := t.Context()
+	c := client.New(nil)
+	seed := func(name string) string {
+		t.Helper()
+		repo, err := repos.Create(ctx, filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = repo.Close() })
+		actions := []client.Action{
+			{Kind: client.ActionPut, Path: name, Content: []byte("file\n")},
+			{Kind: client.ActionPut, Path: "modified", Content: []byte(name)},
+		}
+		if _, err := c.Mucc(ctx, repo.URL(), actions, client.MuccOptions{RevisionProperties: svn.Props{"svn:log": []byte("seed")}}); err != nil {
+			t.Fatal(err)
+		}
+		return repo.URL()
+	}
+	left := client.DiffTarget{Target: seed("deleted")}
+	right := client.DiffTarget{Target: "wc"}
+	if _, err := c.Checkout(ctx, seed("added"), right.Target, 1, wc.UpdateOptions{Depth: svn.DepthInfinity}); err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	err := c.DiffSummarize(ctx, left, right, client.DiffOptions{Depth: svn.DepthInfinity}, func(s client.DiffSummary) error {
+		fmt.Fprintf(&got, "%c %s\n", s.NodeStatus, filepath.ToSlash(s.Path))
+		return nil
+	})
+	if err != nil || got.String() != "A wc/added\nD wc/deleted\nM wc/modified\n" {
+		t.Fatalf("summary = %q, err = %v", got.String(), err)
+	}
+}

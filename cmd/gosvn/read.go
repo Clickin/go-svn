@@ -17,6 +17,7 @@ import (
 	"github.com/otuschhoff/go-svn/client"
 	"github.com/otuschhoff/go-svn/internal/svnutf"
 	"github.com/otuschhoff/go-svn/props"
+	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 )
@@ -690,7 +691,6 @@ type diffRun struct {
 	explicitNew    bool
 	left, right    svn.Revision
 	summarize, xml bool
-	result         diffSummaryXML
 }
 
 func (cmd *command) diff(ctx context.Context, args []string) error {
@@ -720,26 +720,28 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 		return fmt.Errorf("parse diff flags: %w", err)
 	}
 	d.options.Depth, d.options.Changelists = *depth, changelists
-	if err := d.checkSummarize(args); err != nil {
+	if err := d.prepareOutput(flags, tool); err != nil {
 		return err
 	}
-	if err := d.setTool(tool); err != nil {
-		return err
-	}
-	targets := defaultTargets(flags.Args())
+	return d.run(ctx, defaultTargets(flags.Args()), *revision, changes)
+}
+
+func (d *diffRun) run(ctx context.Context, targets []string, revision string, changes stringListFlag) error {
 	pair := []string{d.old, d.newer}
-	if err := cmd.client.ResolveRelativeTargets(ctx, pair); err != nil {
+	if err := d.cmd.client.ResolveRelativeTargets(ctx, pair); err != nil {
 		return err
 	}
 	d.old, d.newer = pair[0], pair[1]
-	if len(targets) == 2 && d.old == "" && d.newer == "" && *revision == "" && len(changes) == 0 && (isURL(targets[0]) || isURL(targets[1])) {
+	if len(targets) == 2 && d.old == "" && d.newer == "" && revision == "" && len(changes) == 0 && (isURL(targets[0]) || isURL(targets[1])) {
 		d.old, d.newer = targets[0], targets[1]
 		targets = []string{"."}
 	}
-	if len(targets) == 2 && isURL(targets[0]) != isURL(targets[1]) {
-		return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
+	if d.old == "" && !sameKind(targets) {
+		cause := svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
+		message := fmt.Sprintf("'%s diff [-r N[:M]] [TARGET[@REV]...]' does not support mixed target types. Try using the --old and --new options or one of the shorthand invocations listed in '%[1]s help diff'.", programName())
+		return svn.Wrap(svn.ErrCLArgParsingError, message, svn.Wrap(svn.ErrCLArgParsingError, "", cause))
 	}
-	if err := d.setRevisions(*revision, changes); err != nil {
+	if err := d.setRevisions(revision, changes); err != nil {
 		return err
 	}
 	for _, target := range targets {
@@ -748,22 +750,30 @@ func (cmd *command) diff(ctx context.Context, args []string) error {
 		}
 	}
 	if d.xml {
-		return writeXML(cmd.stdout, d.result)
+		_, err := io.WriteString(d.cmd.stdout, "</paths>\n</diff>\n")
+		return err
 	}
 	return nil
 }
 
-func (d *diffRun) checkSummarize(args []string) error {
-	if d.xml && !d.summarize {
-		return svn.NewError(svn.ErrCLArgParsingError, "'--xml' option only valid with '--summarize' option")
-	}
+func (d *diffRun) prepareOutput(flags *flag.FlagSet, tool *diffTool) error {
 	if !d.summarize {
-		return nil
+		if d.xml {
+			return svn.NewError(svn.ErrCLArgParsingError, "'--xml' option only valid with '--summarize' option")
+		}
+		return d.setTool(tool)
 	}
-	for _, arg := range args {
-		switch arg {
-		case "--git", "--patch-compatible", "--show-copies-as-adds", "--internal-diff", "--no-diff-added", "--no-diff-deleted", "--force":
-			return svn.NewError(svn.ErrCLArgParsingError, fmt.Sprintf("'%s' not valid with '--summarize' option", arg))
+	// svn opens the XML document before checking summary options and targets.
+	if d.xml {
+		if _, err := io.WriteString(d.cmd.stdout, xml.Header+"<diff>\n<paths>\n"); err != nil {
+			return err
+		}
+	}
+	set := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	for _, name := range []string{"git", "patch-compatible", "show-copies-as-adds", "internal-diff", "diff-cmd", "no-diff-added", "no-diff-deleted", "force"} {
+		if set[name] {
+			return svn.NewError(svn.ErrCLArgParsingError, "'--"+name+"' not valid with '--summarize' option")
 		}
 	}
 	return nil
@@ -773,9 +783,6 @@ func (d *diffRun) setTool(tool *diffTool) error {
 	x, err := tool.options(d.cmd)
 	if err != nil {
 		return err
-	}
-	if d.summarize && len(x.ExternalDiff) > 0 {
-		return svn.ErrCLArgParsingError
 	}
 	opts := &d.options
 	opts.ExternalDiff, opts.ExternalStderr = x.ExternalDiff, x.ExternalStderr
@@ -792,12 +799,8 @@ func (d *diffRun) setTool(tool *diffTool) error {
 
 // setRevisions also completes the sources, which decide how a revision range is read.
 func (d *diffRun) setRevisions(revision string, changes stringListFlag) error {
-	parse := parseDiffRevisions
-	if d.old != "" {
-		parse = parseRevisionRange
-	}
 	var err error
-	if d.left, d.right, err = parse(revision); err != nil {
+	if d.left, d.right, err = parseRevisionRange(revision); err != nil {
 		return err
 	}
 	if len(changes) > 0 {
@@ -811,7 +814,12 @@ func (d *diffRun) setRevisions(revision string, changes stringListFlag) error {
 		d.left, d.right = ranges[0].Start, ranges[0].End
 	}
 	if d.newer != "" && d.old == "" {
-		return svn.ErrCLArgParsingError
+		return svn.NewError(svn.ErrCLArgParsingError, "'--new' option only valid with '--old' option")
+	}
+	for _, source := range []string{d.old, d.newer} {
+		if _, err := (targetRules{parsePeg: true, noWorking: true}).trimPeg(source); err != nil {
+			return err
+		}
 	}
 	d.explicitNew = d.newer != ""
 	if !d.explicitNew {
@@ -828,47 +836,99 @@ func (d *diffRun) target(ctx context.Context, target string) error {
 	if !d.summarize {
 		return d.cmd.client.Diff(ctx, left, right, d.cmd.stdout, d.options)
 	}
-	root := ""
-	if isURL(left.Target) && isURL(right.Target) {
+	// Summary paths are anchored at the old target, even for URL-to-WC diffs.
+	var root, local string
+	leftURL, rightURL := isURL(left.Target), isURL(right.Target)
+	if leftURL {
 		root, _, err = client.SplitPegTarget(left.Target)
 		if err != nil {
 			return err
 		}
+		root = ra.SanitizeURL(svnpath.URICanonicalize(root))
 	}
-	return d.cmd.client.DiffSummarize(ctx, left, right, d.options, func(summary client.DiffSummary) error {
+	options := d.options
+	options.RequireSameRepository = leftURL != rightURL
+	if leftURL && !rightURL {
+		local, _, err = client.SplitPegTarget(right.Target)
+		if err != nil {
+			return err
+		}
+	}
+	return d.cmd.client.DiffSummarize(ctx, left, right, options, func(summary client.DiffSummary) error {
 		name := summary.Path
+		if local != "" {
+			rel, err := filepath.Rel(local, name)
+			if err != nil {
+				return fmt.Errorf("diff path: %w", err)
+			}
+			name = filepath.ToSlash(rel)
+		}
 		if root != "" {
 			name = svnpath.URIJoin(root, name)
 		}
-		d.printSummary(name, summary)
-		return nil
+		return d.printSummary(name, summary)
 	})
 }
 
 func (d *diffRun) sources(target string) (client.DiffTarget, client.DiffTarget, error) {
-	left := client.DiffTarget{Target: target, Revision: d.left}
-	right := client.DiffTarget{Target: target, Revision: d.right}
-	if isURL(target) && right.Revision.Kind == svn.RevisionWorking {
-		right.Revision.Kind = svn.RevisionHead
-	}
 	if d.old == "" {
-		return left, right, nil
+		return d.singleSource(target)
 	}
-	if isURL(target) || filepath.IsAbs(target) {
-		return left, right, svn.ErrCLArgParsingError
+	if isURL(target) {
+		return client.DiffTarget{}, client.DiffTarget{}, svn.NewError(svn.ErrCLArgParsingError, "Path '"+ra.SanitizeURL(target)+"' not relative to base URLs")
 	}
-	left, err := client.DiffSource(d.old, target, left.Revision, d.explicitNew)
+	if filepath.IsAbs(target) {
+		return client.DiffTarget{}, client.DiffTarget{}, svn.ErrCLArgParsingError
+	}
+	left, err := client.DiffSource(d.old, target, d.left, d.explicitNew)
 	if err != nil {
-		return left, right, err
+		return left, client.DiffTarget{}, err
 	}
-	right, err = client.DiffSource(d.newer, target, right.Revision, true)
+	right, err := client.DiffSource(d.newer, target, d.right, true)
 	return left, right, err
 }
 
-func (d *diffRun) printSummary(name string, summary client.DiffSummary) {
+func (d *diffRun) singleSource(target string) (client.DiffTarget, client.DiffTarget, error) {
+	left := client.DiffTarget{Target: target, Revision: d.left}
+	right := client.DiffTarget{Target: target, Revision: d.right}
+	remote := isURL(target)
+	if !remote && left.Revision.Kind == svn.RevisionUnspecified {
+		left.Revision.Kind = svn.RevisionBase
+	}
+	if !remote && right.Revision.Kind == svn.RevisionUnspecified {
+		right.Revision.Kind = svn.RevisionWorking
+	}
+	if left.Revision.Kind == svn.RevisionBase && right.Revision.Kind == svn.RevisionWorking {
+		// A local BASE-to-WORKING diff treats even a valid @REV as part of the filename.
+		if strings.Contains(target, "@") {
+			left.Target, right.Target = target+"@", target+"@"
+		}
+		return left, right, nil
+	}
+	if _, err := (targetRules{parsePeg: true, noWorking: true}).trimPeg(target); err != nil || !remote {
+		return left, right, err
+	}
+	if d.left.Kind == svn.RevisionUnspecified {
+		return left, right, svn.NewError(svn.ErrClientBadRevision, "Not all required revisions are specified")
+	}
+	_, peg, err := client.SplitPegTarget(target)
+	if err != nil {
+		return left, right, err
+	}
+	for _, r := range []svn.Revision{d.left, d.right, peg} {
+		if r.Kind == svn.RevisionBase || r.Kind == svn.RevisionPrevious || r.Kind == svn.RevisionCommitted {
+			return left, right, svn.NewError(svn.ErrClientBadRevision, invalidURLRevision)
+		}
+	}
+	if right.Revision.Kind == svn.RevisionUnspecified {
+		right.Revision.Kind = svn.RevisionHead
+	}
+	return left, right, nil
+}
+
+func (d *diffRun) printSummary(name string, summary client.DiffSummary) error {
 	if d.xml {
-		d.result.Paths = append(d.result.Paths, diffSummaryXMLPath{Kind: summary.Kind.String(), Item: diffItem(summary.NodeStatus, summary.TextModified), Props: propsItem(summary.PropertiesChanged), Path: name})
-		return
+		return writeXMLElements(d.cmd.stdout, diffSummaryXMLPath{Kind: summary.Kind.String(), Item: diffItem(summary.NodeStatus, summary.TextModified), Props: propsItem(summary.PropertiesChanged), Path: name})
 	}
 	prop := ' '
 	if summary.PropertiesChanged {
@@ -878,7 +938,8 @@ func (d *diffRun) printSummary(name string, summary client.DiffSummary) {
 	if item == 'M' && !summary.TextModified {
 		item = ' '
 	}
-	fmt.Fprintf(d.cmd.stdout, "%c%c      %s\n", item, prop, name)
+	_, err := fmt.Fprintf(d.cmd.stdout, "%c%c      %s\n", item, prop, name)
+	return err
 }
 
 func parseRevisionRanges(value string) ([]svn.RevisionRange, error) {
@@ -891,7 +952,7 @@ func parseRevisionRanges(value string) ([]svn.RevisionRange, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !strings.Contains(item, ":") {
+		if end.Kind == svn.RevisionUnspecified {
 			end = start
 		}
 		ranges = append(ranges, svn.RevisionRange{Start: start, End: end})
@@ -903,30 +964,12 @@ func parseRevisionRange(value string) (svn.Revision, svn.Revision, error) {
 	if value == "" {
 		return svn.Revision{}, svn.Revision{}, nil
 	}
-	parts := strings.SplitN(value, ":", 2)
-	start, err := svn.ParseRevision(parts[0])
-	if err != nil {
-		return svn.Revision{}, svn.Revision{}, err
-	}
-	if len(parts) == 1 {
+	// A single revision leaves the other endpoint open, even when its date contains colons.
+	if start, err := svn.ParseRevision(value); err == nil {
 		return start, svn.Revision{}, nil
 	}
-	end, err := svn.ParseRevision(parts[1])
-	return start, end, err
-}
-
-func parseDiffRevisions(value string) (svn.Revision, svn.Revision, error) {
-	if value == "" {
-		return svn.Revision{Kind: svn.RevisionBase}, svn.Revision{Kind: svn.RevisionWorking}, nil
-	}
-	start, end, err := parseRevisionRange(value)
-	if err != nil {
-		return svn.Revision{}, svn.Revision{}, err
-	}
-	if !strings.Contains(value, ":") {
-		end = svn.Revision{Kind: svn.RevisionWorking}
-	}
-	return start, end, nil
+	r, err := svn.ParseRevisionRange(value)
+	return r.Start, r.End, err
 }
 
 type logProperties struct {
@@ -1064,16 +1107,12 @@ type blameXMLEntry struct {
 	Commit     commitXML `xml:"commit"`
 }
 
-type diffSummaryXML struct {
-	XMLName xml.Name             `xml:"diff"`
-	Paths   []diffSummaryXMLPath `xml:"paths>path"`
-}
-
 type diffSummaryXMLPath struct {
-	Kind  string `xml:"kind,attr"`
-	Item  string `xml:"item,attr"`
-	Props string `xml:"props,attr"`
-	Path  string `xml:",chardata"`
+	XMLName xml.Name `xml:"path"`
+	Kind    string   `xml:"kind,attr"`
+	Item    string   `xml:"item,attr"`
+	Props   string   `xml:"props,attr"`
+	Path    string   `xml:",chardata"`
 }
 
 func diffItem(status byte, textModified bool) string {
