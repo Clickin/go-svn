@@ -752,7 +752,8 @@ func (d *diffRun) target(ctx context.Context, target string) error {
 	}
 	// Summary paths are anchored at the old target, even for URL-to-WC diffs.
 	var root, local string
-	if isURL(left.Target) {
+	leftURL, rightURL := isURL(left.Target), isURL(right.Target)
+	if leftURL {
 		root, _, err = client.SplitPegTarget(left.Target)
 		if err != nil {
 			return err
@@ -760,8 +761,8 @@ func (d *diffRun) target(ctx context.Context, target string) error {
 		root = ra.SanitizeURL(root)
 	}
 	options := d.options
-	if root != "" && !isURL(right.Target) {
-		options.RequireSameRepository = true
+	options.RequireSameRepository = leftURL != rightURL
+	if leftURL && !rightURL {
 		local, _, err = client.SplitPegTarget(right.Target)
 		if err != nil {
 			return err

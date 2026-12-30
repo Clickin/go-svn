@@ -163,18 +163,24 @@ func TestDiffSummarizeForeignWC(t *testing.T) {
 	runCLI(t, "co", local, "wc")
 	alias := local + "-copy"
 	mismatch := "E170009: Repository UUID '" + oldID + "' doesn't match expected UUID '" + localID + "'"
-	for _, tc := range []struct{ url, dest, diagnostic string }{
-		{old + "/trunk@1", "wc/trunk", mismatch},
-		{old, "wc@BASE", mismatch},
-		{old, "wc@1", "E170000: '" + old + "' isn't in the same repository as '" + local + "'"},
-		{alias + "/trunk", "wc/trunk", "E170000: '" + local + "' isn't in the same repository as '" + alias + "'"},
+	differentRoot := "E170000: '" + local + "' isn't in the same repository as '" + alias + "'"
+	for _, tc := range []struct {
+		args       []string
+		diagnostic string
+	}{
+		{[]string{old + "/trunk@1", "wc/trunk"}, mismatch},
+		{[]string{old, "wc@BASE"}, mismatch},
+		{[]string{old, "wc@1"}, "E170000: '" + old + "' isn't in the same repository as '" + local + "'"},
+		{[]string{alias + "/trunk", "wc/trunk"}, differentRoot},
+		{[]string{"--old", "wc/trunk", "--new", old + "/trunk"}, mismatch},
+		{[]string{"--old", "wc/trunk", "--new", alias + "/trunk"}, differentRoot},
 	} {
 		for _, open := range []string{"", xml.Header + "<diff>\n<paths>\n"} {
 			args := []string{"diff", "--summarize"}
 			if open != "" {
 				args = append(args, "--xml")
 			}
-			args = append(args, tc.url, tc.dest)
+			args = append(args, tc.args...)
 			var stdout, stderr bytes.Buffer
 			code := run(t.Context(), args, nil, &stdout, &stderr)
 			if code != 1 || stdout.String() != open || stderr.String() != "gosvn: "+tc.diagnostic+"\n" {
