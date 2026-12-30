@@ -11,6 +11,7 @@ import (
 	"hash"
 	"hash/fnv"
 	"io"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ const (
 	maxCachedFulltextBytes         = 128 << 10
 	maxFulltextBudgetDivisor       = 8
 	maxInitialHistoryCap     int64 = 256
+	stackSortedDirKeySlots         = 16
 )
 
 // CheckPath returns the node kind, or svn.NodeNone if the path is absent.
@@ -54,28 +56,41 @@ func (root *Root) NodeProps(ctx context.Context, nodePath string) (svn.Props, er
 	if err != nil {
 		return nil, err
 	}
-	if node.Properties == nil {
+	props, err := root.rawNodeProps(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	if props == nil {
 		return make(svn.Props), nil
+	}
+	return props.Clone(), nil
+}
+
+// rawNodeProps returns the cached read-only property map for node (or nil when
+// node has no property representation). Callers must treat the returned map as
+// immutable or clone it before returning externally.
+func (root *Root) rawNodeProps(ctx context.Context, node NodeRevision) (svn.Props, error) {
+	if node.Properties == nil {
+		return nil, nil
 	}
 	cache := &root.filesystem.props
 	key := repKey{root.filesystem.cachePrefix, *node.Properties}
-	props, err := cache.getOrLoad(ctx, key, func(loadCtx context.Context) (svn.Props, int, error) {
-		var data bytes.Buffer
-		if writeErr := root.filesystem.writeRepresentation(loadCtx, node.Properties, &data); writeErr != nil {
+	return cache.getOrLoad(ctx, key, func(loadCtx context.Context) (svn.Props, int, error) {
+		data := acquireTxnScratchBuf()
+		defer releaseTxnScratchBuf(data)
+		if writeErr := root.filesystem.writeRepresentation(loadCtx, node.Properties, data); writeErr != nil {
 			return nil, 0, writeErr
 		}
 		cost := key.cost() + data.Len()
-		parsed, readErr := hashfile.Read(&data)
+		reader := acquireRepBufReader(data)
+		defer releaseRepBufReader(reader)
+		parsed, readErr := hashfile.Read(reader)
 		if readErr != nil {
 			return nil, 0, readErr
 		}
 		cost += propEntryCacheCost * len(parsed)
 		return parsed, cost, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return props.Clone(), nil
 }
 
 // DirEntries lists immediate children in name order.
@@ -594,45 +609,155 @@ func (root *Root) MergeinfoFiltered(ctx context.Context, nodePath string, descen
 	if err != nil {
 		return nil, err
 	}
+	node, err := root.nodeAt(ctx, cleaned)
+	if err != nil {
+		return nil, err
+	}
 	result := make(map[string]mergeinfo.Mergeinfo)
-	if err := root.collectMergeinfo(ctx, cleaned, descendants, readable, result); err != nil {
+	// Sharded repositories are always created at format >= 3 (in-place upgrades
+	// from format 1/2 preserve LayoutLinear), where FSFS requires accurate
+	// minfo-cnt and minfo-here headers on every noderev (enforced by Apache
+	// verify.c E160004 and relied on unconditionally by libsvn_fs_fs/tree.c:3835-3960;
+	// because low_level.c omits minfo-cnt when count == 0, zero-mergeinfo trees
+	// have no minfo-cnt header on root and cannot fall back to O(N) full scans
+	// without scanning every node on every merge/log -g query). Linear repositories
+	// fall back to full scanning so pre-upgrade format 1/2 revisions work too.
+	trustCounts := root.filesystem.format.Number >= minMergeinfoFormat && root.filesystem.format.Layout == LayoutSharded
+	if err := root.collectMergeinfoDAG(ctx, cleaned, node, descendants, trustCounts, readable, result, 0); err != nil {
 		return nil, err
 	}
 	return result, nil
 }
 
-func (root *Root) collectMergeinfo(ctx context.Context, nodePath string, descendants bool, readable func(context.Context, string) (bool, error), result map[string]mergeinfo.Mergeinfo) error {
+func sortedDirectoryNames(entries map[string]directoryEntry, scratch *[stackSortedDirKeySlots]string) []string {
+	var names []string
+	if len(entries) <= len(scratch) {
+		names = scratch[:0]
+	} else {
+		names = make([]string, 0, len(entries))
+	}
+	for name := range maps.Keys(entries) {
+		names = append(names, name)
+	}
+	if len(names) > 1 {
+		slices.Sort(names)
+	}
+	return names
+}
+
+func validNodeMergeinfoCounts(node NodeRevision) bool {
+	if node.MergeinfoCount < 0 {
+		return false
+	}
+	if node.Kind != svn.NodeDir {
+		if node.MergeinfoHere {
+			return node.MergeinfoCount == 1
+		}
+		return node.MergeinfoCount == 0
+	}
+	return !node.MergeinfoHere || node.MergeinfoCount >= 1
+}
+
+func (root *Root) collectMergeinfoDAG(
+	ctx context.Context,
+	nodePath string,
+	node NodeRevision,
+	descendants, trustCounts bool,
+	readable func(context.Context, string) (bool, error),
+	result map[string]mergeinfo.Mergeinfo,
+	depth int,
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	node, err := root.nodeAt(ctx, nodePath)
-	if err != nil {
-		return err
+	if depth > maxTxnTreeDepth {
+		return svn.NewError(svn.ErrFSCorrupt, "mergeinfo traversal exceeds maximum directory depth")
 	}
-	if node.HasMergeinfoCount && node.MergeinfoCount == 0 {
-		return nil
+	if trustCounts {
+		if !validNodeMergeinfoCounts(node) {
+			return svn.NewError(svn.ErrFSCorrupt, "inconsistent mergeinfo count in node-revision")
+		}
+		if node.MergeinfoCount <= 0 {
+			return nil
+		}
 	}
-	if node.Properties != nil {
-		if propErr := root.collectNodeMergeinfo(ctx, nodePath, readable, result); propErr != nil {
+	if node.Properties != nil && (!trustCounts || node.MergeinfoHere) {
+		if propErr := root.collectNodeMergeinfo(ctx, nodePath, node, readable, result); propErr != nil {
 			return propErr
 		}
 	}
 	if !descendants || node.Kind != svn.NodeDir {
 		return nil
 	}
-	entries, err := root.DirEntries(ctx, nodePath)
+	remaining := node.MergeinfoCount
+	if trustCounts {
+		if node.MergeinfoHere {
+			remaining--
+		}
+		if remaining <= 0 {
+			return nil
+		}
+	}
+	return root.collectChildrenMergeinfo(ctx, nodePath, node, trustCounts, remaining, readable, result, depth)
+}
+
+func (root *Root) collectChildrenMergeinfo(
+	ctx context.Context,
+	nodePath string,
+	node NodeRevision,
+	trustCounts bool,
+	remaining int64,
+	readable func(context.Context, string) (bool, error),
+	result map[string]mergeinfo.Mergeinfo,
+	depth int,
+) error {
+	entries, err := root.directoryEntries(ctx, node)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if err := root.collectMergeinfo(ctx, path.Join(nodePath, entry.Name), true, readable, result); err != nil {
+	var scratch [stackSortedDirKeySlots]string
+	for _, name := range sortedDirectoryNames(entries, &scratch) {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
+		child, readErr := root.filesystem.readNode(ctx, entries[name].id)
+		if readErr != nil {
+			return readErr
+		}
+		skip, countErr := checkChildMergeinfoStep(child, trustCounts, remaining)
+		if countErr != nil {
+			return countErr
+		}
+		if skip {
+			continue
+		}
+		if stepErr := root.collectMergeinfoDAG(ctx, path.Join(nodePath, name), child, true, trustCounts, readable, result, depth+1); stepErr != nil {
+			return stepErr
+		}
+		if trustCounts {
+			remaining -= child.MergeinfoCount
+			if remaining == 0 {
+				break
+			}
+		}
+	}
+	if trustCounts && remaining != 0 {
+		return svn.NewError(svn.ErrFSCorrupt, "inconsistent mergeinfo count in node-revision")
 	}
 	return nil
 }
 
-func (root *Root) collectNodeMergeinfo(ctx context.Context, nodePath string, readable func(context.Context, string) (bool, error), result map[string]mergeinfo.Mergeinfo) error {
+func checkChildMergeinfoStep(child NodeRevision, trustCounts bool, remaining int64) (bool, error) {
+	if !trustCounts {
+		return false, nil
+	}
+	if !validNodeMergeinfoCounts(child) || child.MergeinfoCount > remaining {
+		return false, svn.NewError(svn.ErrFSCorrupt, "inconsistent mergeinfo count in node-revision")
+	}
+	return child.MergeinfoCount == 0, nil
+}
+
+func (root *Root) collectNodeMergeinfo(ctx context.Context, nodePath string, node NodeRevision, readable func(context.Context, string) (bool, error), result map[string]mergeinfo.Mergeinfo) error {
 	relPath := strings.TrimPrefix(nodePath, "/")
 	if readable != nil {
 		ok, err := readable(ctx, relPath)
@@ -640,8 +765,8 @@ func (root *Root) collectNodeMergeinfo(ctx context.Context, nodePath string, rea
 			return err
 		}
 	}
-	props, err := root.NodeProps(ctx, nodePath)
-	if err != nil {
+	props, err := root.rawNodeProps(ctx, node)
+	if err != nil || len(props) == 0 {
 		return err
 	}
 	raw, found := props[svnprops.Mergeinfo]
@@ -864,8 +989,9 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 		}
 	}
 	return cache.getOrLoad(ctx, key, func(loadCtx context.Context) (map[string]directoryEntry, int, error) {
-		var data bytes.Buffer
-		if err := root.filesystem.writeRepresentation(loadCtx, node.Text, &data); err != nil {
+		data := acquireTxnScratchBuf()
+		defer releaseTxnScratchBuf(data)
+		if err := root.filesystem.writeRepresentation(loadCtx, node.Text, data); err != nil {
 			return nil, 0, err
 		}
 		entries, err := parseDirectoryEntries(data.Bytes())
@@ -885,7 +1011,11 @@ func (root *Root) directoryEntries(ctx context.Context, node NodeRevision) (map[
 }
 
 func parseDirectoryEntries(data []byte) (map[string]directoryEntry, error) {
-	values, err := hashfile.Read(bytes.NewReader(data))
+	var src bytes.Reader
+	src.Reset(data)
+	reader := acquireRepBufReader(&src)
+	defer releaseRepBufReader(reader)
+	values, err := hashfile.Read(reader)
 	if err != nil {
 		return nil, err
 	}
@@ -895,6 +1025,9 @@ func parseDirectoryEntries(data []byte) (map[string]directoryEntry, error) {
 func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, error) {
 	entries := make(map[string]directoryEntry, len(values))
 	for name, value := range values {
+		if name == "" || name == "." || name == ".." || strings.IndexByte(name, '/') >= 0 || strings.IndexByte(name, 0) >= 0 {
+			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry name %q", name))
+		}
 		kindBytes, idBytes, ok := bytes.Cut(value, []byte{' '})
 		if !ok {
 			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry %q", value))
@@ -908,7 +1041,15 @@ func directoryValues(values svn.Props, txn string) (map[string]directoryEntry, e
 		default:
 			return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("invalid directory entry kind %q", kindBytes))
 		}
-		id, err := parseNodeID(string(idBytes), txn)
+		var (
+			id  ID
+			err error
+		)
+		if txn == "" {
+			id, err = parseIDBytes(idBytes)
+		} else {
+			id, err = parseNodeID(string(idBytes), txn)
+		}
 		if err != nil {
 			return nil, err
 		}
