@@ -758,7 +758,7 @@ func (d *diffRun) target(ctx context.Context, target string) error {
 		if err != nil {
 			return err
 		}
-		root = ra.SanitizeURL(root)
+		root = ra.SanitizeURL(svnpath.URICanonicalize(root))
 	}
 	options := d.options
 	options.RequireSameRepository = leftURL != rightURL

@@ -58,7 +58,7 @@ func TestDiffSummarizePaths(t *testing.T) {
 	t.Cleanup(func() { _ = repo.Close() })
 	t.Chdir(t.TempDir())
 	runCLI(t, "co", repo.URL(), ".")
-	const name = "a & b"
+	const name = "a & b#c"
 	writeFiles := func(content string) {
 		t.Helper()
 		for _, file := range []string{name, "--git", "f@1"} {
@@ -71,7 +71,7 @@ func TestDiffSummarizePaths(t *testing.T) {
 	runCLI(t, "add", "--", name, "--git", "f@1@")
 	runCLI(t, "ci", "-mseed")
 	writeFiles("new\n")
-	u := repo.URL() + "/a%20&%20b"
+	u := repo.URL() + "/a%20&%20b%23c"
 	withPassword := strings.Replace(u, "file://", "file://alice:secret@", 1)
 	for _, tc := range []struct {
 		args []string
@@ -84,6 +84,7 @@ func TestDiffSummarizePaths(t *testing.T) {
 		{[]string{"-rBASE", "f@1"}, "f@1"},
 		{[]string{withPassword + "@1", name}, strings.Replace(withPassword, ":secret@", ":xxxxx@", 1)},
 		{[]string{u + "@1", name}, u},
+		{[]string{repo.URL() + "/" + name + "@1", name}, u},
 		{[]string{"--old", repo.URL() + "@1", "--new", ".", name}, u},
 	} {
 		if got := runCLI(t, append([]string{"di", "--summarize"}, tc.args...)...); got != "M       "+tc.path+"\n" {
@@ -100,7 +101,7 @@ func TestDiffSummarizePaths(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	code := run(t.Context(), []string{"diff", "--summarize", "--xml", name, "missing"}, nil, &stdout, &stderr)
-	want := xml.Header + "<diff>\n<paths>\n<path\n   kind=\"file\"\n   item=\"modified\"\n   props=\"none\">a &amp; b</path>\n"
+	want := xml.Header + "<diff>\n<paths>\n<path\n   kind=\"file\"\n   item=\"modified\"\n   props=\"none\">a &amp; b#c</path>\n"
 	if code != 1 || stdout.String() != want || !strings.Contains(stderr.String(), "E155010:") {
 		t.Errorf("partial XML: exit %d, stdout %q, stderr %q", code, stdout.String(), stderr.String())
 	}
