@@ -474,7 +474,11 @@ func validateTargets(command string, targets, flags []string) error {
 		return err
 	}
 	if rules.homogeneous && !sameKind(targets) {
-		return svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
+		err = svn.NewError(svn.ErrIllegalTarget, "Cannot mix repository and working copy targets")
+		if command == "lock" || command == "unlock" {
+			return svn.Wrap(svn.ErrCLArgParsingError, "", err)
+		}
+		return err
 	}
 	if err = checkLocalMessage(command, targets, flags); err != nil {
 		return err

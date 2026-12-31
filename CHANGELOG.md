@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `gosvn lock` and `unlock` now process repeated targets once, report mixed paths and URLs like Apache SVN, and check working copy nodes and required unlock tokens before changing any locks. Embedders can use `client.Client.CheckLockTargets` for the same checks.
+
 ## [0.3.0] - 2026-12-31
 
 ### Added

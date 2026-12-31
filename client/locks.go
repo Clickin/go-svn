@@ -87,20 +87,96 @@ func (client *Client) resolveLockTarget(ctx context.Context, targetValue string)
 
 func (target *resolvedTarget) useBase(ctx context.Context) error {
 	info := *target.workingInfo
-	base, err := target.workingCopy.BaseInfo(ctx, info.Path)
-	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && base.Presence != wc.PresenceNormal {
-		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", info.Path))
-	}
+	base, err := lockBase(ctx, target.workingCopy, info.Path)
 	if err != nil {
 		return err
-	}
-	if base.Kind != svn.NodeFile {
-		return svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("The node '%s' is not a file", info.Path))
 	}
 	info.RepositoryPath, info.Lock = base.RepositoryPath, base.Lock
 	target.workingInfo, target.revision = &info, base.Revision
 	target.url = joinRepositoryURL(base.RepositoryRoot, base.RepositoryPath)
 	return target.session.Reparent(ctx, target.url)
+}
+
+func lockBase(ctx context.Context, db *wc.Database, name string) (*wc.Info, error) {
+	base, err := db.BaseInfo(ctx, name)
+	if errors.Is(err, svn.ErrWCPathNotFound) || err == nil && base.Presence != wc.PresenceNormal {
+		return nil, svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("The node '%s' was not found.", name))
+	}
+	if err != nil {
+		return nil, err
+	}
+	if base.Kind != svn.NodeFile {
+		return nil, svn.NewError(svn.ErrWCNotFile, fmt.Sprintf("The node '%s' is not a file", name))
+	}
+	return base, nil
+}
+
+// CheckLockTargets validates a batch of paths or URLs before the first Lock or
+// Unlock. Only non-forced unlocks require tokens. Server errors can still occur
+// per file when the caller applies the changes.
+func (client *Client) CheckLockTargets(ctx context.Context, targets []string, requireToken bool) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	remote := targetIsURL(targets[0])
+	urls := make([]string, len(targets))
+	for i, name := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if targetIsURL(name) != remote {
+			return svn.ErrIllegalTarget
+		}
+		if remote {
+			urls[i] = name
+			continue
+		}
+		u, err := client.localLockURL(ctx, name, requireToken)
+		if err != nil {
+			return err
+		}
+		urls[i] = u
+	}
+	common, paths, err := svnpath.URICondense(urls, false)
+	if err != nil {
+		return err
+	}
+	if common == "" {
+		return svn.ErrIllegalTarget
+	}
+	session, _, err := ra.Open(ctx, common, client.Callbacks)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = session.Close() }()
+	if !remote || !requireToken {
+		return nil
+	}
+	for i, rel := range paths {
+		target := resolvedTarget{session: session, path: rel, url: urls[i]}
+		if _, err = unlockToken(ctx, &target, urls[i], false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (client *Client) localLockURL(ctx context.Context, name string, requireToken bool) (string, error) {
+	db, err := wc.Open(ctx, name, wc.Options{Callbacks: client.Callbacks})
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = db.Close() }()
+	base, err := lockBase(ctx, db, name)
+	if err != nil {
+		return "", err
+	}
+	if requireToken {
+		if _, err = unlockToken(ctx, &resolvedTarget{workingInfo: base}, name, false); err != nil {
+			return "", err
+		}
+	}
+	return joinRepositoryURL(base.RepositoryRoot, base.RepositoryPath), nil
 }
 
 func (target *resolvedTarget) reopenWritable(ctx context.Context, callbacks *ra.Callbacks) error {

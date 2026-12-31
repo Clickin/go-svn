@@ -66,3 +66,53 @@ func TestLockErrors(t *testing.T) {
 		t.Errorf("a command for the copy changed the lock of the source:\n%s", got)
 	}
 }
+
+func TestMultipleLockTargets(t *testing.T) {
+	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	u := repo.URL()
+	t.Chdir(t.TempDir())
+	runCLI(t, "co", u, ".")
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(name, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runCLI(t, "add", "a", "b")
+	runCLI(t, "ci", "-mx", ".")
+	for _, pair := range [][]string{{"a", "./a"}, {u + "/a", "^/a"}} {
+		for _, verb := range []string{"lock", "unlock"} {
+			if got := runCLI(t, verb, pair[0], pair[1]); strings.Count(got, "\n") != 1 {
+				t.Errorf("%s %v: %q", verb, pair, got)
+			}
+		}
+	}
+
+	fail := func(want string, args ...string) {
+		t.Helper()
+		var out, diag bytes.Buffer
+		code := run(t.Context(), append([]string{"--non-interactive"}, args...), strings.NewReader(""), &out, &diag)
+		if code != 1 || out.Len() != 0 || !strings.Contains(diag.String(), want) {
+			t.Errorf("%v: exit %d stdout %q stderr %q, want %q", args, code, out.String(), diag.String(), want)
+		}
+	}
+	for _, verb := range []string{"lock", "unlock"} {
+		fail("E205000: Try '"+programName()+" help "+verb+"' for more information\ngosvn: E205000: Error parsing arguments\ngosvn: E200009: Cannot mix repository and working copy targets", verb, "a", u+"/b")
+		fail("E155010:", verb, "a", "missing")
+		fail("E155008:", verb, "a", ".")
+		if verb == "lock" {
+			runCLI(t, "lock", "a")
+		}
+	}
+	fail("E195013:", "unlock", "a", "b")
+	fail("E195013:", "unlock", u+"/a", u+"/b")
+	runCLI(t, "unlock", "a")
+
+	runCLI(t, "lock", u+"/a", u+"/b")
+	runCLI(t, "unlock", "--force", "a", "b")
+	runCLI(t, "lock", "a", "b", "./a")
+	runCLI(t, "unlock", "a", "b")
+}
