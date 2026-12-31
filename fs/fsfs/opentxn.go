@@ -1,6 +1,7 @@
 package fsfs
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -10,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -36,6 +38,9 @@ const (
 	protoP2LChecksumOffset       = 24
 	protoP2LItemOffset           = 40
 	protoL2PItemOffset           = 8
+	// minProtorevRepFraming is the smallest valid FSFS representation container
+	// overhead in protorev ("PLAIN\n" or "DELTA\n" header + "ENDREP\n" trailer).
+	minProtorevRepFraming = int64(len("PLAIN\n") + len(repTrailer))
 )
 
 // validTxnName matches ^[0-9]+-[0-9a-z]+$ without regex overhead.
@@ -92,8 +97,10 @@ func readTxnFile(op, filePath string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// OpenTxn resumes a transaction from its FSFS files, not from a process cache.
-// libsvn_fs_fs/transaction.c:4065-4104,1295-1315; tree.c:538-557.
+// OpenTxn resumes a transaction from its FSFS files, not from a process cache,
+// validating mutable node-revision representation invariants, logical/physical
+// protorev container bounds, and Apache dag.c:make_entry empty directories
+// (libsvn_fs_fs/transaction.c:4065-4104,1295-1315; tree.c:538-557).
 func (f *FS) OpenTxn(ctx context.Context, name string) (fs.Txn, error) {
 	if f == nil {
 		return nil, svn.ErrIncorrectParams
@@ -199,8 +206,35 @@ func (t *Transaction) load(ctx context.Context) error {
 		return err
 	}
 	seen := make(map[ID]bool)
-	t.root.node, err = t.restoreNode(ctx, base, "/", "/", root, seen, 0)
+	var protoFile *os.File
+	if t.protoSize > 0 {
+		protoFile, err = t.openProtorevReadOnly()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = protoFile.Close() }()
+	}
+	state := &txnRestoreState{seen: seen, protoFile: protoFile}
+	t.root.node, err = t.restoreNode(ctx, base, "/", "/", root, state, 0)
 	return err
+}
+
+func (t *Transaction) openProtorevReadOnly() (*os.File, error) {
+	dbRoot, err := os.OpenRoot(filepath.Join(t.filesystem.path, "db"))
+	if err != nil {
+		return nil, fmt.Errorf("open repository db root: %w", err)
+	}
+	f, openErr := dbRoot.Open(t.protoRelative())
+	_ = dbRoot.Close()
+	if openErr != nil {
+		return nil, fmt.Errorf("open transaction protorevision: %w", openErr)
+	}
+	return f, nil
+}
+
+type txnRestoreState struct {
+	seen      map[ID]bool
+	protoFile *os.File
 }
 
 func parseNodeID(value, txn string) (ID, error) {
@@ -230,14 +264,14 @@ func (t *Transaction) readMutable(id ID) (NodeRevision, error) {
 // root and path so edits below a copy read the right predecessor.
 // Tracking seen mutable node IDs and depth prevents stack overflow on corrupt
 // cyclic .children graphs (mutable FSFS node-revs are strictly tree-shaped).
-func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest string, r NodeRevision, seen map[ID]bool, depth int) (*txnNode, error) {
+func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest string, r NodeRevision, state *txnRestoreState, depth int) (*txnNode, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if depth > maxTxnTreeDepth || seen[r.ID] || r.CreatedPath != dest {
+	if depth > maxTxnTreeDepth || state.seen[r.ID] || r.CreatedPath != dest {
 		return nil, svn.ErrFSCorrupt
 	}
-	seen[r.ID] = true
+	state.seen[r.ID] = true
 	if r.CopyFromRev.IsValid() {
 		if r.Predecessor == nil {
 			return nil, svn.ErrFSCorrupt
@@ -264,16 +298,45 @@ func (t *Transaction) restoreNode(ctx context.Context, base *Root, source, dest 
 	if err = t.restoreNodeMetadata(n, &r); err != nil {
 		return nil, err
 	}
-	switch {
-	case n.kind == svn.NodeFile:
-		err = t.restoreFileText(n, r.Text)
-	case r.Text != nil && !r.Text.Revision.IsValid():
-		err = t.restoreChildren(ctx, n, seen, depth+1)
+	if n.kind == svn.NodeFile {
+		err = t.restoreFileText(n, r.Text, state.protoFile)
+	} else {
+		err = t.restoreDirText(ctx, n, r.Text, state, depth+1)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return n, nil
+}
+
+func sameCommittedRep(a, b *Representation) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Revision == b.Revision && a.Item == b.Item && a.Length == b.Length &&
+		a.ExpandedSize == b.ExpandedSize && strings.EqualFold(a.MD5, b.MD5) && strings.EqualFold(a.SHA1, b.SHA1)
+}
+
+func (t *Transaction) restoreDirText(ctx context.Context, n *txnNode, rep *Representation, state *txnRestoreState, depth int) error {
+	switch {
+	case rep == nil:
+		// Apache Subversion 1.15.0 libsvn_fs_fs/dag.c:make_entry leaves
+		// data_rep == NULL on newly created empty directories until the first
+		// set_entry call; an unmodified empty predecessor also has Text == nil.
+		if !n.newNode && n.baseNode.Text != nil {
+			return svn.ErrFSCorrupt
+		}
+		n.children = make(map[string]*txnNode)
+		n.childrenReady = true
+		return nil
+	case !rep.Revision.IsValid():
+		return t.restoreChildren(ctx, n, state, depth)
+	default:
+		if n.newNode || !sameCommittedRep(rep, n.baseNode.Text) {
+			return svn.ErrFSCorrupt
+		}
+		return nil
+	}
 }
 
 func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
@@ -317,12 +380,19 @@ func (t *Transaction) restoreNodeMetadata(n *txnNode, r *NodeRevision) error {
 			return err
 		}
 		n.propsReady, n.propsModified = true, true
+		return nil
+	}
+	if !sameCommittedRep(r.Properties, n.baseNode.Properties) {
+		return svn.ErrFSCorrupt
 	}
 	return nil
 }
 
-func (t *Transaction) restoreFileText(n *txnNode, rep *Representation) error {
+func (t *Transaction) restoreFileText(n *txnNode, rep *Representation, protoFile *os.File) error {
 	if rep == nil {
+		if !n.newNode && n.baseNode.Text != nil {
+			return svn.ErrFSCorrupt
+		}
 		return nil
 	}
 	if previous := n.baseNode.Text; previous == nil || *rep != *previous || t.changes[n.createdPath].TextModified {
@@ -335,27 +405,77 @@ func (t *Transaction) restoreFileText(n *txnNode, rep *Representation) error {
 		return svn.ErrFSCorrupt
 	}
 	n.offset = rep.Item
-	if t.filesystem.format.Addressing == AddressingLogical {
+	repEnd := t.protoSize
+	logical := t.filesystem.format.Addressing == AddressingLogical
+	if logical {
 		if rep.Item < protoFirstDynamicItem || rep.Item-protoFirstDynamicItem >= int64(len(t.entries)) {
 			return svn.ErrFSCorrupt
 		}
-		n.offset = t.entries[rep.Item-protoFirstDynamicItem].offset
+		entry := t.entries[rep.Item-protoFirstDynamicItem]
+		n.offset = entry.offset
+		repEnd = entry.offset + entry.size
 	}
-	// Guard negative offset/length before subtracting from protoSize so physical
-	// addressing with corrupt negative rep.Item cannot wrap int64 subtraction.
-	if n.offset < 0 || rep.Length < 0 || n.offset >= t.protoSize || rep.Length > t.protoSize-n.offset {
-		return svn.ErrFSCorrupt
+	if err := validateProtorevRep(protoFile, n.offset, repEnd, t.protoSize, rep, logical); err != nil {
+		return err
 	}
 	if rep.SHA1 != "" && t.filesystem.config.EnableRepSharing {
 		if t.textReps == nil {
 			t.textReps = make(map[string]repCandidate)
 		}
-		t.textReps[rep.SHA1] = repCandidate{rep: rep, offset: n.offset, end: t.protoSize}
+		t.textReps[rep.SHA1] = repCandidate{rep: rep, offset: n.offset, end: repEnd}
 	}
 	return nil
 }
 
-func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode, seen map[ID]bool, depth int) error {
+// validateProtorevRep verifies the actual on-disk representation header
+// (including multi-field based DELTA or whitespace-padded PLAIN headers),
+// payload Length, and trailing ENDREP\n within [offset, repEnd). Because
+// headerAt + LimitedReader{N: rep.Length} + ENDREP\n reads exactly
+// headerLen + rep.Length + len(repTrailer) <= repEnd-offset bytes from the
+// immutable indexed prefix of protorev, subsequent fileContents reads are
+// strictly bounded within [offset, repEnd) and cannot cross entry boundaries.
+func validateProtorevRep(protoFile *os.File, offset, repEnd, protoSize int64, rep *Representation, logical bool) error {
+	if protoFile == nil || offset < 0 || rep.Length < 0 || repEnd > protoSize ||
+		offset >= repEnd || repEnd-offset < minProtorevRepFraming || rep.Length > repEnd-offset-minProtorevRepFraming {
+		return svn.ErrFSCorrupt
+	}
+	headerWindow := min(repEnd-offset, maxRepHeaderLineBytes)
+	section := io.NewSectionReader(protoFile, offset, headerWindow)
+	buffered := acquireRepBufReader(section)
+	defer func() { releaseRepBufReader(buffered) }()
+	line, err := buffered.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		releaseRepBufReader(buffered)
+		buffered = nil
+		if _, seekErr := section.Seek(0, io.SeekStart); seekErr == nil {
+			wide := bufio.NewReaderSize(section, maxRepHeaderLineBytes)
+			line, err = wide.ReadSlice('\n')
+		}
+	}
+	if err != nil {
+		return svn.ErrFSCorrupt
+	}
+	if _, err = parseRepresentationHeader(bytes.TrimSuffix(line, []byte("\n"))); err != nil {
+		return err
+	}
+	headerLen := int64(len(line))
+	trailerLen := int64(len(repTrailer))
+	rem := repEnd - offset - headerLen
+	if rem < trailerLen || rep.Length > rem-trailerLen {
+		return svn.ErrFSCorrupt
+	}
+	if logical && rep.Length != rem-trailerLen {
+		return svn.ErrFSCorrupt
+	}
+	var trailer [len(repTrailer)]byte
+	trailerOff := offset + headerLen + rep.Length
+	if _, err = protoFile.ReadAt(trailer[:], trailerOff); err != nil || string(trailer[:]) != repTrailer {
+		return svn.ErrFSCorrupt
+	}
+	return nil
+}
+
+func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode, state *txnRestoreState, depth int) error {
 	entries, err := t.readChildren(n)
 	if err != nil {
 		return err
@@ -363,10 +483,13 @@ func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode, seen map[
 	n.children = make(map[string]*txnNode, len(entries))
 	n.childrenReady, n.childrenWritten = true, true
 	for name, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if name == "" || name == "." || name == ".." || strings.IndexByte(name, '/') >= 0 || strings.IndexByte(name, 0) >= 0 {
 			return svn.ErrFSCorrupt
 		}
-		child, err := t.restoreChild(ctx, n, name, entry, seen, depth)
+		child, err := t.restoreChild(ctx, n, name, entry, state, depth)
 		if err != nil {
 			return err
 		}
@@ -378,7 +501,7 @@ func (t *Transaction) restoreChildren(ctx context.Context, n *txnNode, seen map[
 	return nil
 }
 
-func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name string, entry directoryEntry, seen map[ID]bool, depth int) (*txnNode, error) {
+func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name string, entry directoryEntry, state *txnRestoreState, depth int) (*txnNode, error) {
 	if entry.id.Revision.IsValid() {
 		return parent.immutableChild(name, entry), nil
 	}
@@ -386,7 +509,7 @@ func (t *Transaction) restoreChild(ctx context.Context, parent *txnNode, name st
 	if err != nil {
 		return nil, err
 	}
-	return t.restoreNode(ctx, parent.base, path.Join(parent.basePath, name), path.Join(parent.createdPath, name), rev, seen, depth)
+	return t.restoreNode(ctx, parent.base, path.Join(parent.basePath, name), path.Join(parent.createdPath, name), rev, state, depth)
 }
 
 func (t *Transaction) readChildren(n *txnNode) (_ map[string]directoryEntry, err error) {
