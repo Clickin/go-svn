@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/otuschhoff/go-svn/internal/svnio"
 	"github.com/otuschhoff/go-svn/svn"
@@ -531,9 +532,112 @@ const (
 	physicalTrailerTailBytes int64 = 4096
 )
 
-func readBoundedFile(name string, limit int64) ([]byte, error) {
-	data, err := svnio.ReadFileLimit(name, limit)
+const (
+	// Match internal/svnio/rename_windows.go transient sharing retry window (~12s).
+	winMetadataOpenRetries = 100
+	winMetadataMaxDelay    = 125 * time.Millisecond
+)
+
+var errNotRegularMetadataFile = errors.New("metadata file is not a regular file")
+
+func statRegularMetadataHandle(f *os.File) (os.FileInfo, error) {
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return nil, statErr //nolint:wrapcheck // callers classify ErrPermission directly
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, errNotRegularMetadataFile
+	}
+	return info, nil
+}
+
+func openMetadataPath(p string) (*os.File, error) {
+	return os.OpenFile(p, openRevFileFlags, 0) //nolint:gosec,wrapcheck // repository metadata path cleaned by openMetadataDescriptor
+}
+
+func openMetadataOnce(cleanName string) (*os.File, error) {
+	if !strings.Contains(cleanName, "..") {
+		return openMetadataPath(cleanName)
+	}
+	// Resolve symlinks before confining with os.OpenRoot so valid absolute or
+	// "../" symlinks inside ".."-named directories (e.g. "repo..backup") never
+	// fail with "path escapes from parent".
+	resolved, evalErr := filepath.EvalSymlinks(cleanName)
+	if evalErr != nil {
+		return nil, evalErr //nolint:wrapcheck // caller classifies ErrNotExist and non-regular entries
+	}
+	if !strings.Contains(resolved, "..") {
+		return openMetadataPath(resolved)
+	}
+	dirRoot, rootErr := os.OpenRoot(filepath.Dir(resolved))
+	if rootErr != nil {
+		return nil, rootErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
+	}
+	f, openErr := dirRoot.OpenFile(filepath.Base(resolved), openRevFileFlags, 0)
+	_ = dirRoot.Close()
+	return f, openErr //nolint:wrapcheck // caller classifies ErrNotExist and retries on Windows
+}
+
+// openMetadataDescriptor opens name with openRevFileFlags (including O_NONBLOCK
+// on Unix so writerless FIFOs cannot block open), preserving symlinks and
+// repository directory names containing ".." (e.g. "repo..backup") while
+// verifying f.Stat().Mode().IsRegular() on that exact open descriptor.
+func openMetadataDescriptor(name string) (*os.File, os.FileInfo, error) {
+	cleanName := filepath.Clean(name)
+	delay := time.Millisecond
+	for retries := 0; ; retries++ {
+		f, openErr := openMetadataOnce(cleanName)
+		if openErr == nil {
+			info, statErr := statRegularMetadataHandle(f)
+			if statErr != nil {
+				return nil, nil, statErr
+			}
+			return f, info, nil
+		}
+		retry, finalErr := checkPlatformMetadataOpenError(cleanName, openErr, retries)
+		if !retry {
+			return nil, nil, finalErr
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, winMetadataMaxDelay)
+	}
+}
+
+func readRegularFileBounded(name string, limit int64) ([]byte, error) {
+	f, info, err := openMetadataDescriptor(name)
 	if err != nil {
+		return nil, err
+	}
+	if limit > 0 && info.Size() > limit {
+		_ = f.Close()
+		return nil, svnio.ErrFileTooLarge
+	}
+	var reader io.Reader = f
+	if limit > 0 && limit < math.MaxInt64 {
+		reader = io.LimitReader(f, limit+1)
+	}
+	data, readErr := io.ReadAll(reader)
+	closeErr := f.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr //nolint:wrapcheck // callers wrap with operation and path context
+	}
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, svnio.ErrFileTooLarge
+	}
+	return data, nil
+}
+
+func readBoundedFile(name string, limit int64) ([]byte, error) {
+	data, err := readRegularFileBounded(name, limit)
+	if err != nil {
+		if errors.Is(err, errNotRegularMetadataFile) {
+			return nil, corruptIndex("metadata file is not a regular file")
+		}
 		if errors.Is(err, svnio.ErrFileTooLarge) {
 			return nil, corruptIndex("metadata file exceeds maximum size")
 		}
@@ -830,7 +934,8 @@ func parseLogicalFooter(data []byte) (logicalFooter, error) {
 }
 
 func checkMD5(ctx context.Context, reader io.Reader, want, name string) error {
-	digest := md5.New()
+	digest := acquireRepHash(&repMD5Pool, md5.New)
+	defer releasePooledMD5(digest)
 	bufPtr, ok := fnvChecksumBufferPool.Get().(*[fnvChecksumChunkSize]byte)
 	if !ok || bufPtr == nil {
 		bufPtr = new([fnvChecksumChunkSize]byte)
@@ -843,7 +948,7 @@ func checkMD5(ctx context.Context, reader io.Reader, want, name string) error {
 		}
 		n, readErr := reader.Read(buf)
 		if n > 0 {
-			digest.Write(buf[:n])
+			_, _ = digest.Write(buf[:n])
 		}
 		if errors.Is(readErr, io.EOF) {
 			break
@@ -859,7 +964,7 @@ func checkMD5(ctx context.Context, reader io.Reader, want, name string) error {
 func verifyMD5Digest(sum []byte, want, name string) error {
 	var got [md5.Size * 2]byte
 	hex.Encode(got[:], sum)
-	if !strings.EqualFold(string(got[:]), want) {
+	if !equalLowerHexFold(got[:], want) {
 		return svn.NewError(svn.ErrFSCorrupt, name+" checksum mismatch")
 	}
 	return nil
