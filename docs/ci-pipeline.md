@@ -93,6 +93,18 @@ Notable special cases documented inline in workflows:
 - **Windows Defender exclusion & `RUNNER_TEMP` SSD redirection:** The Windows `pure-go` leg excludes runner/temp directories from Defender and redirects `TEMP`/`TMP` to `RUNNER_TEMP` to avoid slow network-attached `C:\` temp I/O.
 - **Process-group daemon teardown (`internal/testutil/servers` & `internal/cmdlineharness`):** Apache `httpd -DFOREGROUND` (`mpm_event` / `mpm_worker`) forks child `apache2` worker processes that outlive a bare root-PID `SIGKILL`. Test server harnesses isolate spawned daemons in dedicated process groups (`Setpgid: true` on Unix; Job Objects with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject` on Windows), send graceful `SIGTERM` to `-pgid`, verify `ESRCH` across the entire process group, and escalate to `SIGKILL` on `-pgid` if any worker outlives the grace window so CI runners never accumulate orphaned `apache2` workers.
 
+## Code Scanning & Scorecard Posture
+
+See [`SECURITY.md`](../SECURITY.md) for full operational security details. Key static-analysis and supply-chain conventions reflected in GitHub Code Scanning:
+
+- **CodeQL (`security-extended` via Default Setup)**: Runs automatically on every PR, push to `main`, and scheduled scan that modifies Go, GitHub Actions, or Python files.
+  - **Filesystem path confinement (`go/path-injection`)**: Externally-addressed FSFS transaction resumption (`OpenTxn` in `fs/fsfs/opentxn.go`) and repository/transaction advisory locks (`withRepoLock` in `fs/fsfs/lockfile.go`) confine relative paths under `<repo>/db` via `os.OpenRoot`, blocking symlink escapes inside `db/` while preserving symlinked `<repo>` and `<repo>/db` roots (`readRepoMetaStamps` in `fs/fsfs/open.go` likewise stats repository metadata under `os.OpenRoot(<repo>)`).
+  - **Protocol-mandated digests (`go/weak-sensitive-data-hashing`)**: Alerts on `MD5`, `SHA-1`, `CRAM-MD5` (`rasvn`, `server/svnproto`, `server/userdb`), `radav` RFC 7616 HTTP Digest `MD5`, and legacy Apache `htpasswd` `$apr1$`/`{SHA}` verifiers are dismissed as required for wire/on-disk Apache Subversion compatibility; [`SECURITY.md`](../SECURITY.md) documents `bcrypt` (`htpasswd -B`) and TLS/`svn+ssh://` deployment guidance.
+- **OpenSSF Scorecard (`scorecard.yml`)**: Four informational/governance checks remain open by design or project stage:
+  - `Branch-Protection` (`#45`) & `Code-Review` (`#47`): `Protect main` enforces PR-only merges (0 bypass actors), required CI checks, and resolved review threads; human approver requirements are omitted because GitHub disallows self-approval in a solo-maintainer repository (automated Copilot reviews run as `COMMENTED` with required thread resolution).
+  - `SAST` (`#46`): CodeQL Default Setup skips non-code (documentation-only) PRs, so Scorecard's rolling 30-commit window sees `< 30/30` commits with SAST check runs.
+  - `CII-Best-Practices` (`#48`): Deferred while `go-svn` remains pre-1.0.
+
 ## Go Toolchain Policy
 
 CI uses the newest patch release of one minor Go release below the latest stable
