@@ -146,6 +146,22 @@ func TestPatchRejectMissingDirectory(t *testing.T) {
 	if _, err = c.Commit(ctx, root, wc.CommitOptions{Depth: svn.DepthInfinity}); err != nil {
 		t.Fatal(err)
 	}
+	saved := filepath.Join(d, "saved")
+	if err = os.Rename(dir, saved); err != nil {
+		t.Fatal(err)
+	}
+	var reason string
+	err = c.Patch(ctx, patch, root, client.PatchOptions{Notify: func(n notify.Notify) {
+		if n.Action == notify.ActionSkip {
+			reason = n.SkipReason
+		}
+	}})
+	if err != nil || reason != "obstructed" {
+		t.Fatalf("missing versioned directory: skip reason %q, error %v", reason, err)
+	}
+	if err = os.Rename(saved, dir); err != nil {
+		t.Fatal(err)
+	}
 	if err = c.Delete(ctx, dir, wc.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}

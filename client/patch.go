@@ -403,6 +403,9 @@ func skipReasonForTarget(t *patchTarget) (string, bool) {
 		return "", true
 	}
 	if !t.exists && !t.adding && (t.info == nil || t.info.Schedule != wc.ScheduleDelete) && (len(hunks) == 0 || hunks[0].next != 0) {
+		if t.info != nil {
+			return "obstructed", true
+		}
 		return "missing", true
 	}
 	return "", false
