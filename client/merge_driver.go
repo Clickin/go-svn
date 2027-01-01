@@ -280,6 +280,9 @@ func (m *mergeDriver) collect(ctx context.Context, c *Client, target *wc.Info) (
 			m.paths[name] = p
 		}
 	}
+	if m.paths["."] == nil {
+		return nil, missingMergeTarget(target.Path)
+	}
 	// An empty directory has no child report to drive incoming additions.
 	if len(names) == 1 && m.single && !m.options.RecordOnly && m.start < m.end {
 		root := m.paths["."]
@@ -661,6 +664,9 @@ func (m *mergeDriver) validateDriveTarget(ctx context.Context, b *resolvedTarget
 	target, err := m.db.Info(ctx, m.root)
 	if err != nil {
 		return nil, err
+	}
+	if target.Schedule == wc.ScheduleDelete {
+		return nil, missingMergeTarget(target.Path)
 	}
 	stat, err := os.Lstat(m.root)
 	if err != nil {
