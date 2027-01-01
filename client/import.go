@@ -16,6 +16,7 @@ import (
 	"github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/ra"
 	"github.com/otuschhoff/go-svn/svn"
+	"github.com/otuschhoff/go-svn/svn/notify"
 	svnpath "github.com/otuschhoff/go-svn/svn/path"
 	"github.com/otuschhoff/go-svn/wc"
 )
@@ -227,8 +228,12 @@ func (i *importer) skipped(entry os.DirEntry, relative string) bool {
 
 func (i *importer) addFile(filename, destination, basename string) error {
 	actions, err := importFileActions(filename, destination, basename, i.options, i.autoProps)
-	if err != nil || len(actions) == 0 {
+	if err != nil {
 		return err
+	}
+	if len(actions) == 0 {
+		i.client.notify(notify.Notify{Action: notify.ActionSkip, Path: filename})
+		return nil
 	}
 	mimeType := ""
 	for _, action := range actions {
