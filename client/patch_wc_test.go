@@ -46,6 +46,14 @@ func TestPatchWorkingCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, name := range []string{".", filepath.ToSlash(root)} {
+		write("--- " + name + "\n+++ " + name + "\n@@ -1 +1 @@\n-before\n+after\n")
+		var reason string
+		apply(client.PatchOptions{Notify: func(n notify.Notify) { reason = n.SkipReason }})
+		if reason != "missing" {
+			t.Fatalf("patch root %q: skip reason %q", name, reason)
+		}
+	}
 	write("--- file\n+++ file\n@@ -1 +1 @@\n-before\n+after\n")
 	apply(client.PatchOptions{Strip: 1})
 	check(filepath.Join(root, "dir_conflicts.svnpatch.rej"), "--- file\n+++ file\n@@ -1,1 +1,1 @@\n-before\n+after\n")

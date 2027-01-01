@@ -302,6 +302,9 @@ func (r *patchRun) prepareTarget(ctx context.Context, p filePatch) (*patchTarget
 		}
 		return nil, true, r.skip(path, "missing")
 	}
+	if path == r.root && r.Strip == 0 && len(p.hunks[""]) > 0 {
+		return nil, true, r.skip(path, "missing")
+	}
 	info, err := r.db.Info(ctx, path)
 	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
 		return nil, true, err
