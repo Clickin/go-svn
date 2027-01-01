@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"math"
 	"slices"
 	"sync"
 
@@ -47,6 +48,8 @@ type baseStream struct {
 	rep                   *Representation
 	md, sha               hash.Hash
 	count                 int64
+	limit                 int64
+	initErr               error
 }
 
 const inlineRepChainSlots = 8
@@ -101,6 +104,9 @@ func (fs *FS) openBase(ctx context.Context, rep *Representation) (*baseStream, e
 	if rep == nil {
 		return nil, nil
 	}
+	if _, err := validateStreamRepExpandedSize(rep); err != nil {
+		return nil, err
+	}
 	h, err := fs.readRepresentation(ctx, rep)
 	if err != nil {
 		return nil, err
@@ -132,7 +138,7 @@ func (fs *FS) openStreamTracked(ctx context.Context, h representationHeader, tra
 			top.close()
 			return nil, corruptIndex("excessive delta depth")
 		}
-		r := &baseStream{ctx: ctx, header: h}
+		r := &baseStream{ctx: ctx, header: h, limit: -1}
 		if last == nil {
 			top = r
 		} else {
@@ -186,10 +192,22 @@ func (r *baseStream) releaseHashes() {
 	}
 }
 
+// validateStreamRepExpandedSize resolves the exact fulltext byte count expected
+// from rep when streaming while preserving negative ExpandedSize (-1) on
+// internal delta-base headers and rejecting inconsistent zero-expanded digest
+// pairs with ErrFSCorrupt before any payload bytes are read.
+func validateStreamRepExpandedSize(rep *Representation) (int64, error) {
+	if rep == nil || rep.ExpandedSize < 0 {
+		return -1, nil
+	}
+	return resolveRepExpandedSize(rep)
+}
+
 func (r *baseStream) verify(rep *Representation) {
 	r.releaseHashes()
 	r.rep = rep
-	if rep == nil {
+	r.limit, r.initErr = validateStreamRepExpandedSize(rep)
+	if rep == nil || r.initErr != nil {
 		return
 	}
 	// Directories, format-8 node properties, and pre-format-4 files omit SHA-1;
@@ -202,16 +220,25 @@ func (r *baseStream) verify(rep *Representation) {
 	}
 }
 
-func (r *baseStream) record(p []byte) {
-	if r.rep != nil {
-		r.count += int64(len(p))
-		if r.md != nil {
-			r.md.Write(p)
-		}
-		if r.sha != nil {
-			r.sha.Write(p)
-		}
+func (r *baseStream) record(p []byte) error {
+	if r.rep == nil {
+		return nil
 	}
+	n := int64(len(p))
+	if r.count > math.MaxInt64-n {
+		return svn.NewError(svn.ErrFSCorrupt, "representation expanded size overflow")
+	}
+	if r.limit >= 0 && n > r.limit-r.count {
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded beyond %d bytes", r.limit))
+	}
+	r.count += n
+	if r.md != nil {
+		_, _ = r.md.Write(p)
+	}
+	if r.sha != nil {
+		_, _ = r.sha.Write(p)
+	}
+	return nil
 }
 
 func (r *baseStream) finish() error {
@@ -237,8 +264,8 @@ func (r *baseStream) checkContent() error {
 	if rep == nil {
 		return nil
 	}
-	if rep.ExpandedSize >= 0 && r.count != rep.ExpandedSize {
-		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, rep.ExpandedSize))
+	if r.limit >= 0 && r.count != r.limit {
+		return svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded to %d bytes, want %d", r.count, r.limit))
 	}
 	if r.md != nil {
 		var mdSum [md5.Size]byte
@@ -280,6 +307,10 @@ func (r *baseStream) NextWindow() (*delta.Window, error) {
 	if r.done {
 		return nil, io.EOF
 	}
+	if r.initErr != nil {
+		r.done = true
+		return nil, r.initErr
+	}
 	if err := r.ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -290,11 +321,46 @@ func (r *baseStream) NextWindow() (*delta.Window, error) {
 	if err != nil {
 		return nil, err
 	}
+	if w.TargetLength < 0 || w.TargetLength > delta.MaxWindowSize {
+		return nil, svn.NewError(svn.ErrSvndiffCorruptWindow, "window sizes exceed limits")
+	}
+	// Reject windows whose TargetLength already exceeds remaining r.limit before
+	// r.next(w) -> r.readSource(w) expands or skips bytes from the delta base.
+	if r.rep != nil && r.limit >= 0 && int64(w.TargetLength) > r.limit-r.count {
+		r.done = true
+		return nil, svn.NewError(svn.ErrFSCorrupt, fmt.Sprintf("representation expanded beyond %d bytes", r.limit))
+	}
 	if err = r.next(w); err != nil {
 		return nil, err
 	}
-	r.record(r.pending)
+	if err = r.record(r.pending); err != nil {
+		r.pending = nil
+		r.done = true
+		return nil, err
+	}
 	return w, nil
+}
+
+func (r *baseStream) readPlain(p []byte) (int, error) {
+	if r.initErr != nil {
+		r.done = true
+		return 0, r.initErr
+	}
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := r.header.data.Read(p)
+	if recErr := r.record(p[:n]); recErr != nil {
+		r.done = true
+		return 0, recErr
+	}
+	if !errors.Is(err, io.EOF) {
+		return n, err
+	}
+	if n > 0 {
+		return n, nil
+	}
+	return 0, r.finish()
 }
 
 func (r *baseStream) Read(p []byte) (int, error) {
@@ -302,18 +368,7 @@ func (r *baseStream) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	if r.header.plain {
-		if err := r.ctx.Err(); err != nil {
-			return 0, err
-		}
-		n, err := r.header.data.Read(p)
-		r.record(p[:n])
-		if !errors.Is(err, io.EOF) {
-			return n, err
-		}
-		if n > 0 {
-			return n, nil
-		}
-		return n, r.finish()
+		return r.readPlain(p)
 	}
 	for len(r.pending) == 0 {
 		if _, err := r.NextWindow(); err != nil {
