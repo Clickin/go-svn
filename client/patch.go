@@ -396,7 +396,7 @@ func skipReasonForTarget(t *patchTarget) (string, bool) {
 	if t.info != nil && t.info.Conflict != nil {
 		return "", true
 	}
-	if t.dir && (t.adding || t.patch.del || t.patch.move || t.patch.copy || len(t.patch.binary) > 0) {
+	if t.dir && (len(hunks) > 0 && t.adding || t.patch.del || t.patch.move || t.patch.copy || len(t.patch.binary) > 0) {
 		return "", true
 	}
 	if !t.exists && t.info != nil && t.info.Schedule == wc.ScheduleDelete && !t.patch.del && (!t.adding && len(hunks) == 0 && len(t.patch.binary) == 0 || t.adding && t.patch.git && !t.patch.add) {

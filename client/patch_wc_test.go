@@ -49,6 +49,11 @@ func TestPatchWorkingCopy(t *testing.T) {
 	write("--- file\n+++ file\n@@ -1 +1 @@\n-before\n+after\n")
 	apply(client.PatchOptions{Strip: 1})
 	check(filepath.Join(root, "dir_conflicts.svnpatch.rej"), "--- file\n+++ file\n@@ -1,1 +1,1 @@\n-before\n+after\n")
+	write("--- dir\n+++ dir\nProperty changes on: dir\nAdded: p\n## -0,0 +1 ##\n+value\n")
+	apply(client.PatchOptions{Strip: 1})
+	if got, propErr := c.PropList(ctx, root, client.PropertyOptions{}); propErr != nil || string(got["p"]) != "value\n" {
+		t.Fatalf("directory property: %q, %v", got["p"], propErr)
+	}
 	write("--- /dev/null\n+++ file\n@@ -0,0 +1 @@\n+before\n")
 	if err = c.Patch(ctx, patch, root, client.PatchOptions{Strip: 2}); !errors.Is(err, svn.ErrClientPatchBadStripCount) {
 		t.Fatalf("strip: %v", err)
