@@ -46,6 +46,9 @@ func TestPatchWorkingCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	write("--- file\n+++ file\n@@ -1 +1 @@\n-before\n+after\n")
+	apply(client.PatchOptions{Strip: 1})
+	check(filepath.Join(root, "dir_conflicts.svnpatch.rej"), "--- file\n+++ file\n@@ -1,1 +1,1 @@\n-before\n+after\n")
 	write("--- /dev/null\n+++ file\n@@ -0,0 +1 @@\n+before\n")
 	if err = c.Patch(ctx, patch, root, client.PatchOptions{Strip: 2}); !errors.Is(err, svn.ErrClientPatchBadStripCount) {
 		t.Fatalf("strip: %v", err)
