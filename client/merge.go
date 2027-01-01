@@ -265,11 +265,11 @@ func (client *Client) trimZeroStart(ctx context.Context, right DiffTarget, targe
 
 // merge.c:merge_locked2 compares unrelated sources without tracking.
 func (m *mergeDriver) checkMergeAncestry(ctx context.Context, a, b *resolvedTarget) (bool, error) {
-	source, err := branchHistory(ctx, b, 0)
+	target, err := branchHistory(ctx, a, 0)
 	if err != nil {
 		return false, err
 	}
-	target, err := branchHistory(ctx, a, 0)
+	source, err := branchHistory(ctx, b, 0)
 	if err != nil {
 		return false, err
 	}
