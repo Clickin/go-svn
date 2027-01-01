@@ -8,7 +8,7 @@ import (
 )
 
 func TestClassifyMergeSources(t *testing.T) {
-	t.Chdir(t.TempDir())
+	newMergeFixture(t, map[string]string{"a": "text"})
 	ranges := []svn.RevisionRange{{}}
 	for _, tt := range []struct {
 		args   string
@@ -26,9 +26,10 @@ func TestClassifyMergeSources(t *testing.T) {
 		{"file:///r/a b .", nil, false, "Invalid merge source 'b'"},
 		{"file:///r/a b@1 .", nil, false, "must both be either paths or URLs"},
 		{"file:///r/a file:///r/b", ranges, false, "a revision range with two URLs"},
-		{"file:///r/a none", nil, false, "was not found"},
+		{"file:///r/a none", nil, false, "is not a working copy"},
+		{"file:///r/a wc/none", nil, false, "was not found"},
 	} {
-		two, err := classifyMergeSources(strings.Fields(tt.args), tt.ranges)
+		two, err := classifyMergeSources(t.Context(), strings.Fields(tt.args), tt.ranges)
 		if two != tt.two || (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("%s: two=%v err=%v, want two=%v %q", tt.args, two, err, tt.two, tt.want)
 		}
