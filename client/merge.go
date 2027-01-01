@@ -123,6 +123,10 @@ func (client *Client) reintegrateLocked(ctx context.Context, db *wc.Database, ta
 	return m.drive(ctx, client, a, b, false)
 }
 
+func missingMergeTarget(path string) error {
+	return svn.NewError(svn.ErrIllegalTarget, fmt.Sprintf("Merge target '%s' does not exist in the working copy", path))
+}
+
 func checkReintegrateTarget(ctx context.Context, db *wc.Database, target string, plan automaticMerge, options MergeOptions) error {
 	if err := requireSingleRevision(ctx, db, target); err != nil {
 		return err
@@ -131,6 +135,9 @@ func checkReintegrateTarget(ctx context.Context, db *wc.Database, target string,
 	err := db.Status(ctx, target, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(s *wc.Status) error {
 		if s.FileExternal || s.NodeStatus == wc.StatusExternal || s.NodeStatus == wc.StatusUnversioned || s.NodeStatus == wc.StatusIgnored {
 			return nil
+		}
+		if s.NodeStatus == wc.StatusDeleted && s.Path == absolutePath(target) {
+			return missingMergeTarget(s.Path)
 		}
 		switched = switched || s.Switched
 		modified = modified || s.Conflicted || s.NodeStatus != wc.StatusNormal || s.PropertyStatus == wc.StatusModified

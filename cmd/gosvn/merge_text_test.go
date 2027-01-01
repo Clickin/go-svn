@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"os"
+	"strings"
 	"path/filepath"
 	"testing"
 
@@ -93,4 +95,25 @@ func TestMergeTextAndProperties(t *testing.T) {
 	// A new line end style can come with the change that makes a file text.
 	runCLI(t, "merge", "-c7", f.u+"/trunk", "wc/branch")
 	f.check("LF\n", "pg", "svn:eol-style", "wc/branch/bin")
+}
+
+func TestMergeDeletedTarget(t *testing.T) {
+	f := newMergeFixture(t, map[string]string{"a": "original\n"})
+	f.write("wc/trunk/a", "changed\n")
+	f.commit("wc")
+	const target = "wc/branch/a"
+	runCLI(t, "rm", "--keep-local", target)
+	file, err := filepath.Abs(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, option := range []string{"-c4", "--reintegrate"} {
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), []string{"merge", option, f.u + "/trunk/a", target}, strings.NewReader(""), &stdout, &stderr)
+		want := "gosvn: E200009: Merge target '" + file + "' does not exist in the working copy\n"
+		if code != 1 || stderr.String() != want {
+			t.Errorf("%s: exit %d, stderr %q, want %q", option, code, stderr.String(), want)
+		}
+		f.text(target, "original\n")
+	}
 }
