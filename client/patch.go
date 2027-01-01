@@ -131,11 +131,12 @@ func (r *patchRun) skip(path, reason string) error {
 }
 
 const (
-	patchNullPath     = "/dev/null"
-	patchLinkPrefix   = "link "
-	patchRejectSuffix = ".svnpatch.rej"
-	patchFileMode     = os.FileMode(0o644)
-	patchExecBits     = os.FileMode(0o111)
+	patchNullPath       = "/dev/null"
+	patchLinkPrefix     = "link "
+	patchRejectSuffix   = ".svnpatch.rej"
+	maxPatchRejectFiles = 99_999 // libsvn_subr/io.c: svn_io_open_uniquely_named
+	patchFileMode       = os.FileMode(0o644)
+	patchExecBits       = os.FileMode(0o111)
 )
 
 func (p filePatch) target() string {
@@ -774,7 +775,7 @@ func (r *patchRun) notifyPatchedTarget(t *patchTarget) {
 // Never overwrite a versioned file, a symlink or an earlier reject.
 func writePatchReject(ctx context.Context, path, body string) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, patchFileMode) //nolint:gosec // working-copy patch reject file respects umask
-	for n := 2; errors.Is(err, os.ErrExist); n++ {
+	for n := 2; n <= maxPatchRejectFiles && errors.Is(err, os.ErrExist); n++ {
 		if err = ctx.Err(); err != nil {
 			return err
 		}
