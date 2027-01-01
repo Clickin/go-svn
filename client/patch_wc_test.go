@@ -56,7 +56,18 @@ func TestPatchWorkingCopy(t *testing.T) {
 	}
 	write("--- file\n+++ file\n@@ -1 +1 @@\n-before\n+after\n")
 	apply(client.PatchOptions{Strip: 1})
-	check(filepath.Join(root, "dir_conflicts.svnpatch.rej"), "--- file\n+++ file\n@@ -1,1 +1,1 @@\n-before\n+after\n")
+	reject := filepath.Join(root, "dir_conflicts.svnpatch.rej")
+	check(reject, "--- file\n+++ file\n@@ -1,1 +1,1 @@\n-before\n+after\n")
+	if err = os.Remove(reject); err != nil {
+		t.Fatal(err)
+	}
+	write("--- mixed\n+++ mixed\n@@ -1 +1 @@\n-before\n+after\n" +
+		"Property changes on: mixed\nAdded: mixed\n## -0,0 +1 ##\n+kept\n")
+	apply(client.PatchOptions{Strip: 1})
+	check(reject, "--- mixed\n+++ mixed\n@@ -1,1 +1,1 @@\n-before\n+after\n")
+	if got, propErr := c.PropList(ctx, root, client.PropertyOptions{}); propErr != nil || string(got["mixed"]) != "kept\n" {
+		t.Fatalf("property after text rejection: %q, %v", got["mixed"], propErr)
+	}
 	write("--- dir\n+++ dir\nProperty changes on: dir\nAdded: p\n## -0,0 +1 ##\n+value\n")
 	apply(client.PatchOptions{Strip: 1})
 	if got, propErr := c.PropList(ctx, root, client.PropertyOptions{}); propErr != nil || string(got["p"]) != "value\n" {
