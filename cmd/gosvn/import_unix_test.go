@@ -20,7 +20,7 @@ func TestImportForceSkipsFIFO(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = repo.Close() })
 	t.Chdir(t.TempDir())
-	if err := syscall.Mkfifo("pipe", 0o600); err != nil {
+	if err = syscall.Mkfifo("pipe", 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, quiet := range []bool{false, true} {
