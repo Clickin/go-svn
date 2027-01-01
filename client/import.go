@@ -51,6 +51,7 @@ type importer struct {
 	autoProps           [][]byte // svn:auto-props values, outermost first
 	localIgnores        []string // svn:ignore of the destination
 	actions             []Action
+	skips               map[int][]string
 	seen                map[string]bool
 }
 
@@ -62,6 +63,9 @@ func (client *Client) Import(ctx context.Context, source, repositoryURL, destina
 	}
 	if err != nil {
 		return nil, fmt.Errorf("inspect import source: %w", err)
+	}
+	if !stat.IsDir() && !stat.Mode().IsRegular() && stat.Mode()&os.ModeSymlink == 0 {
+		return nil, svn.NewError(svn.ErrNodeUnknownKind, fmt.Sprintf("'%s' does not exist", absolutePath(source)))
 	}
 	destination = strings.TrimPrefix(path.Clean("/"+destination), "/")
 	i := &importer{client: client, source: source, destination: destination, options: options, dir: stat.IsDir(), seen: map[string]bool{}}
@@ -232,7 +236,7 @@ func (i *importer) addFile(filename, destination, basename string) error {
 		return err
 	}
 	if len(actions) == 0 {
-		i.client.notify(notify.Notify{Action: notify.ActionSkip, Path: filename})
+		i.reportSkip(filename)
 		return nil
 	}
 	mimeType := ""
@@ -244,6 +248,30 @@ func (i *importer) addFile(filename, destination, basename string) error {
 	actions[0].report = i.client.reportAdded(filename, svn.NodeFile, mimeType)
 	i.actions = append(i.actions, actions...)
 	return nil
+}
+
+// Added nodes are announced by the editor. Queue skips after the preceding addition.
+func (i *importer) reportSkip(filename string) {
+	for j := len(i.actions) - 1; j >= 0; j-- {
+		report := i.actions[j].report
+		if report == nil {
+			continue
+		}
+		if i.skips == nil {
+			i.skips = make(map[int][]string)
+		}
+		i.skips[j] = append(i.skips[j], filename)
+		if len(i.skips[j]) == 1 {
+			i.actions[j].report = func() {
+				report()
+				for _, name := range i.skips[j] {
+					i.client.notify(notify.Notify{Action: notify.ActionSkip, Path: name})
+				}
+			}
+		}
+		return
+	}
+	i.client.notify(notify.Notify{Action: notify.ActionSkip, Path: filename})
 }
 
 // addSourceFile adds a source that is a file. An ignored source leaves nothing to import.
