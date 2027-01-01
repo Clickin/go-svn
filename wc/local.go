@@ -1468,6 +1468,12 @@ func absoluteMergeinfoPaths(value []byte) []byte {
 
 func canonicalNodeProperty(info *Info, name string, value []byte, force bool) ([]byte, error) {
 	canonical, err := props.Canonicalize(name, value, info.Kind)
+	if name == props.EOLStyle && info.Kind == svn.NodeFile {
+		style := strings.TrimSpace(string(value))
+		if errors.Is(err, svn.ErrIOUnknownEol) || err == nil && style != string(canonical) {
+			return nil, svn.NewError(svn.ErrIOUnknownEol, fmt.Sprintf("Unrecognized line ending style '%s' for '%s'", style, info.Path))
+		}
+	}
 	if errors.Is(err, svn.ErrClientPropertyName) {
 		if force {
 			return value, nil
