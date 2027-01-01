@@ -53,6 +53,8 @@ func (q *request) update(b *bufio.Writer, x *report) error {
 	rev := x.rev(reportElemTargetRevision)
 	if !rev.IsValid() {
 		rev = q.youngest
+	} else if rev > q.youngest {
+		return svn.NewError(svn.ErrFSNoSuchRevision, fmt.Sprintf("No such target revision '%d' found in the repository.", rev))
 	}
 	meta, e := q.OpenUpdateMetaReader(ctx, rev)
 	if e != nil {

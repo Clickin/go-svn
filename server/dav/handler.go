@@ -619,7 +619,7 @@ func refineDAVErrorMessage(method string, q *request, e error, status int, code 
 		return status, "The requested report is unknown"
 	case code == svn.ErrFSNoSuchRevision:
 		// A report names a revision of its own, not that of the URL.
-		if se, ok := errors.AsType[*svn.Error](e); ok && se != nil && strings.HasPrefix(se.Message, noSuchRevision) {
+		if se, ok := errors.AsType[*svn.Error](e); ok && se != nil && (strings.HasPrefix(se.Message, noSuchRevision) || strings.HasPrefix(se.Message, "No such target revision ")) {
 			return status, se.Message
 		}
 		return status, fmt.Sprintf(noSuchRevision+"%d", q.rev)
