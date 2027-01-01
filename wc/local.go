@@ -84,7 +84,7 @@ func (database *Database) addInTx(ctx context.Context, targetPath string, option
 		return svn.NewError(svn.ErrWCFoundConflict, fmt.Sprintf("'%s' is an existing item in conflict; please mark the conflict as resolved before adding a new item here", absolutePath(targetPath)))
 	}
 	stat, err := os.Lstat(targetPath)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return svn.NewError(svn.ErrWCPathNotFound, fmt.Sprintf("'%s' not found", absolutePath(targetPath)))
 	}
 	if err != nil {

@@ -2190,6 +2190,10 @@ func TestErrorText(t *testing.T) {
 	u := repo.URL()
 	runCLI(t, "co", u, "wc")
 	none := filepath.Join(dir, "wc", "none")
+	file := filepath.Join(dir, "wc", "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		want string
 		args []string
@@ -2199,6 +2203,8 @@ func TestErrorText(t *testing.T) {
 		{"gosvn: E160013: File not found: revision 0, path '/none'\n", []string{"log", u + "/none"}},
 		{"gosvn: warning: W155010: '" + none + "' not found\n" +
 			"gosvn: E200009: Could not add all targets because some targets don't exist\ngosvn: E200009: Illegal target for the requested operation\n", []string{"add", "wc/none"}},
+		{"gosvn: warning: W155010: '" + filepath.Join(file, "child") + "' not found\n" +
+			"gosvn: E200009: Could not add all targets because some targets don't exist\ngosvn: E200009: Illegal target for the requested operation\n", []string{"add", "wc/file/child"}},
 	} {
 		var stdout, stderr bytes.Buffer
 		if code := run(t.Context(), tc.args, strings.NewReader(""), &stdout, &stderr); code != 1 || stderr.String() != tc.want {
