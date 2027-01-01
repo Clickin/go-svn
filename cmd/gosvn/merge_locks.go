@@ -57,16 +57,9 @@ func (cmd *command) lockTargets(ctx context.Context, targets []string, verb stri
 		}
 	}
 	if len(targets) > 1 {
-		seen := make(map[string]bool, len(targets))
-		targets = slices.DeleteFunc(targets, func(t string) bool {
-			if isURL(t) {
-				t = svnpath.URICanonicalize(t)
-			}
-			duplicate := seen[t]
-			seen[t] = true
-			return duplicate
-		})
-		if err := cmd.client.CheckLockTargets(ctx, targets, requireToken); err != nil {
+		var err error
+		targets, err = cmd.client.PrepareLockTargets(ctx, targets, requireToken)
+		if err != nil {
 			return err
 		}
 	}

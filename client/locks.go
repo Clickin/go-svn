@@ -111,45 +111,59 @@ func lockBase(ctx context.Context, db *wc.Database, name string) (*wc.Info, erro
 	return base, nil
 }
 
-// CheckLockTargets validates a batch of paths or URLs before the first Lock or
+// PrepareLockTargets returns the first operand for each repository URL before Lock or
 // Unlock. Only non-forced unlocks require tokens. Server errors can still occur
 // per file when the caller applies the changes.
-func (client *Client) CheckLockTargets(ctx context.Context, targets []string, requireToken bool) error {
+func (client *Client) PrepareLockTargets(ctx context.Context, targets []string, requireToken bool) ([]string, error) {
 	if len(targets) == 0 {
-		return nil
+		return nil, nil
 	}
 	remote := targetIsURL(targets[0])
-	urls := make([]string, len(targets))
-	for i, name := range targets {
+	urls := make([]string, 0, len(targets))
+	unique := make([]string, 0, len(targets))
+	seen := make(map[string]bool, len(targets))
+	for _, name := range targets {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if targetIsURL(name) != remote {
-			return svn.ErrIllegalTarget
+			return nil, svn.ErrIllegalTarget
 		}
-		if remote {
-			urls[i] = name
-			continue
+		u := name
+		if !remote {
+			var err error
+			u, err = client.localLockURL(ctx, name, requireToken)
+			if err != nil {
+				return nil, err
+			}
 		}
-		u, err := client.localLockURL(ctx, name, requireToken)
-		if err != nil {
-			return err
+		u = svnpath.URICanonicalize(u)
+		if !seen[u] {
+			seen[u] = true
+			urls = append(urls, u)
+			unique = append(unique, name)
 		}
-		urls[i] = u
 	}
+	if err := client.checkLockURLs(ctx, urls, remote && requireToken); err != nil {
+		return nil, err
+	}
+	return unique, nil
+}
+
+func (client *Client) checkLockURLs(ctx context.Context, urls []string, requireToken bool) error {
 	common, paths, err := svnpath.URICondense(urls, false)
 	if err != nil {
 		return err
 	}
 	if common == "" {
-		return svn.ErrIllegalTarget
+		return svn.NewError(svn.ErrUnsupportedFeature, "No common parent found, unable to operate on disjoint arguments")
 	}
 	session, _, err := ra.Open(ctx, common, client.Callbacks)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = session.Close() }()
-	if !remote || !requireToken {
+	if !requireToken {
 		return nil
 	}
 	for i, rel := range paths {

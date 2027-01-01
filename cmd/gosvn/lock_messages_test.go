@@ -107,6 +107,7 @@ func TestMultipleLockTargets(t *testing.T) {
 			runCLI(t, "lock", "a")
 		}
 	}
+	fail("E200007: No common parent found", "lock", u+"/a", "https://example.invalid/b")
 	fail("E195013:", "unlock", "a", "b")
 	fail("E195013:", "unlock", u+"/a", u+"/b")
 	runCLI(t, "unlock", "a")
@@ -115,4 +116,10 @@ func TestMultipleLockTargets(t *testing.T) {
 	runCLI(t, "unlock", "--force", "a", "b")
 	runCLI(t, "lock", "a", "b", "./a")
 	runCLI(t, "unlock", "a", "b")
+	other := filepath.Join(t.TempDir(), "other")
+	runCLI(t, "co", u, other)
+	if got := runCLI(t, "lock", "--force", "a", filepath.Join(other, "a")); strings.Count(got, "\n") != 1 {
+		t.Fatalf("duplicate repository file: %q", got)
+	}
+	runCLI(t, "unlock", "a")
 }
