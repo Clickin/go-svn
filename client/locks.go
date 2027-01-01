@@ -137,7 +137,7 @@ func (client *Client) PrepareLockTargets(ctx context.Context, targets []string, 
 				return nil, err
 			}
 		}
-		u = svnpath.URICanonicalize(u)
+		u = lockURLKey(u)
 		if !seen[u] {
 			seen[u] = true
 			urls = append(urls, u)
@@ -150,15 +150,48 @@ func (client *Client) PrepareLockTargets(ctx context.Context, targets []string, 
 	return unique, nil
 }
 
+func lockURLKey(raw string) string {
+	if svnpath.IsURL(raw) {
+		return svnpath.URICanonicalize(raw)
+	}
+	scheme, path, _ := strings.Cut(raw, ":")
+	if strings.EqualFold(scheme, "file") && strings.HasPrefix(path, "/") {
+		return svnpath.URICanonicalize("file://" + path)
+	}
+	// Only the registered driver knows how to interpret opaque URLs.
+	return raw
+}
+
 func (client *Client) checkLockURLs(ctx context.Context, urls []string, requireToken bool) error {
+	const disjoint = "No common parent found, unable to operate on disjoint arguments"
+	if !svnpath.IsURL(urls[0]) {
+		scheme, _, _ := strings.Cut(urls[0], ":")
+		for _, u := range urls {
+			other, _, _ := strings.Cut(u, ":")
+			if !strings.EqualFold(scheme, other) || svnpath.IsURL(u) {
+				return svn.NewError(svn.ErrUnsupportedFeature, disjoint)
+			}
+			if err := client.checkLockSession(ctx, u, []string{u}, []string{""}, requireToken); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	common, paths, err := svnpath.URICondense(urls, false)
 	if err != nil {
 		return err
 	}
 	if common == "" {
-		return svn.NewError(svn.ErrUnsupportedFeature, "No common parent found, unable to operate on disjoint arguments")
+		return svn.NewError(svn.ErrUnsupportedFeature, disjoint)
 	}
+	return client.checkLockSession(ctx, common, urls, paths, requireToken)
+}
+
+func (client *Client) checkLockSession(ctx context.Context, common string, urls, paths []string, requireToken bool) error {
 	session, _, err := ra.Open(ctx, common, client.Callbacks)
+	if errors.Is(err, svn.ErrRADAVForbidden) && common != urls[0] {
+		session, err = client.openBelow(ctx, common, urls[0])
+	}
 	if err != nil {
 		return err
 	}
