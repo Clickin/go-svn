@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -36,10 +37,14 @@ func TestUpdateAndSwitchRevisions(t *testing.T) {
 
 func TestSwitchUnrelated(t *testing.T) {
 	f := newMergeFixture(t, map[string]string{"f": "one", "g": "two"})
+	file, err := filepath.Abs("wc/trunk/f")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var stdout, stderr bytes.Buffer
 	code := run(t.Context(), []string{"switch", f.u + "/trunk/g", "wc/trunk/f"}, strings.NewReader(""), &stdout, &stderr)
 	want := "gosvn: E195012: Path 'wc/trunk/f' does not share common version control ancestry with the requested switch location.  Use --ignore-ancestry to disable this check.\n" +
-		"gosvn: E195012: '" + f.u + "/trunk/g' shares no common ancestry with 'wc/trunk/f'\n"
+		"gosvn: E195012: '" + f.u + "/trunk/g' shares no common ancestry with '" + file + "'\n"
 	if code != 1 || stderr.String() != want {
 		t.Errorf("exit %d, stderr %q, want %q", code, stderr.String(), want)
 	}
