@@ -252,6 +252,7 @@ func (i *importer) addFile(filename, destination, basename string) error {
 
 // Added nodes are announced by the editor. Queue skips after the preceding addition.
 func (i *importer) reportSkip(filename string) {
+	filename = absolutePath(filename)
 	for j := len(i.actions) - 1; j >= 0; j-- {
 		report := i.actions[j].report
 		if report == nil {

@@ -44,4 +44,27 @@ func TestImportForceSkipsFIFO(t *testing.T) {
 	if got := runCLI(t, "import", "--force", "-mx", ".", repo.URL()); !strings.HasPrefix(got, "Adding         a\nSkipped 'pipe'\n") {
 		t.Fatalf("import order: %q", got)
 	}
+
+	for _, dir := range []string{"src", "run"} {
+		if err = os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, pipe := range []string{"first", "last"} {
+		if err = syscall.Mkfifo(filepath.Join("src", pipe), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = os.Rename("a", "src/item"); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir("run")
+	src, err := filepath.Abs("../src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Skipped '" + src + "/first'\nAdding         " + src + "/item\nSkipped '" + src + "/last'\n"
+	if got := runCLI(t, "import", "--force", "-mx", "../src", repo.URL()); !strings.HasPrefix(got, want) {
+		t.Fatalf("external source: got %q, want prefix %q", got, want)
+	}
 }
