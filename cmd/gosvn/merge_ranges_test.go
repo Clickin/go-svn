@@ -105,7 +105,7 @@ func TestMergeRangesOfSubtrees(t *testing.T) {
 
 	runCLI(t, "up", "-r5", "wc", "--set-depth", "infinity")
 	runCLI(t, "up", "-r6", "wc/branch/d/e")
-	fails("mixed-revision working copy", "merge", "--depth", "files", u+"/trunk", "wc/branch")
+	fails("mixed-revision working copy [5:6]", "merge", "--depth", "files", u+"/trunk", "wc/branch")
 	runCLI(t, "up", "-r5", "wc/branch/d/e")
 	fails("E195020: Cannot reverse-merge a range from a path's own future history", "merge", "-c-6", u+"/trunk", "wc/trunk")
 	fails("Cannot merge automatically while ignoring mergeinfo", "merge", "--ignore-ancestry", u+"/trunk", "wc/branch")
