@@ -52,6 +52,7 @@ func TestMergeRangesOfSubtrees(t *testing.T) {
 	write("wc/trunk/a", "4\n")
 	write("wc/trunk/d/b", "4\n")
 	commit() // r4
+	fails("E160013: File not found: revision 2, path '/none'", "merge", u+"/none@2", u+"/none@3", "wc/branch")
 	runCLI(t, "rm", "wc/trunk/d/c")
 	write("wc/trunk/d/e/f", "5\n")
 	write("wc/trunk/d/n", "n\n")
