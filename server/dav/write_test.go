@@ -82,6 +82,26 @@ func TestDAVWrites(t *testing.T) {
 	}})
 }
 
+func TestMissingTransactionParent(t *testing.T) {
+	h := Handler{ParentPath: fixture(t)}
+	post := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))
+	post.Header.Set("Content-Type", "application/vnd.svn-skel")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, post)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("POST: %d %s", w.Code, w.Body)
+	}
+	txn := w.Header().Get("SVN-Txn-Name")
+	for _, method := range []string{"MKCOL", "PUT"} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(method, "/basic/!svn/txr/"+txn+"/missing/item", nil))
+		want := "File not found: transaction '" + txn + "', path '/missing/item'"
+		if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), escape(want)) {
+			t.Errorf("%s: %d %s", method, w.Code, w.Body)
+		}
+	}
+}
+
 func TestCopyBehindProxy(t *testing.T) {
 	h := Handler{ParentPath: fixture(t)}
 	post := httptest.NewRequest("POST", "/basic/!svn/me", strings.NewReader("( create-txn )"))

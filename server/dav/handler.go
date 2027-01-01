@@ -580,9 +580,10 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, q *request,
 			slog.Int("code", int(code)),
 		)
 	}
-	// repos.c:4243-4250: COPY errors identify the missing destination, not the source URI.
-	copyTargetMissing := code == svn.ErrFSNotFound && r.Method == "COPY" && q.tree != nil && q.txn != nil
-	if copyTargetMissing {
+	// repos.c:4243-4250: Report missing transaction paths relative to the repository.
+	writesTarget := r.Method == "COPY" || r.Method == "MKCOL" || r.Method == http.MethodPut
+	txnTargetMissing := writesTarget && code == svn.ErrFSNotFound && q.tree != nil && q.txn != nil
+	if txnTargetMissing {
 		message = fmt.Sprintf("File not found: transaction '%s', path '/%s'", q.txn.Name(), q.name)
 	}
 	// mod_dav delegates these errors to httpd. Omit its server signature.
@@ -593,7 +594,7 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, q *request,
 	if r.Method == "LOCK" && (code == svn.ErrFSPathAlreadyLocked || code == svn.ErrFSNotFile || code == svn.ErrFSOutOfDate) {
 		message = e.Error()
 	}
-	if shouldSendHTMLStatus(r.Method, status, code, copyTargetMissing) {
+	if shouldSendHTMLStatus(r.Method, status, code, txnTargetMissing) {
 		h.sendHTML(w, r, status, "")
 		return
 	}
@@ -601,14 +602,14 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, q *request,
 	sendError(w, status, code, message)
 }
 
-func shouldSendHTMLStatus(method string, status int, code svn.Code, copyTargetMissing bool) bool {
+func shouldSendHTMLStatus(method string, status int, code svn.Code, txnTargetMissing bool) bool {
 	if status == http.StatusForbidden || code == svn.ErrFSNoSuchTransaction {
 		return true
 	}
 	if code == svn.ErrFSPathAlreadyLocked && method != "LOCK" {
 		return true
 	}
-	return code == svn.ErrFSNotFound && method != "REPORT" && !copyTargetMissing
+	return code == svn.ErrFSNotFound && method != "REPORT" && !txnTargetMissing
 }
 
 const noSuchRevision = "No such revision "
