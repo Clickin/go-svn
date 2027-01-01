@@ -49,12 +49,12 @@ type Transaction struct {
 	persistedNextCopy int64
 	changeSize        int64
 
-	batchReps   bool // OpenTxn may serve just one DAV request, unlike BeginTxn.
-	deltaBases  map[*os.File]struct{}
-	changesFile *os.File // Cached unbuffered txn handles on POSIX (closed on Commit/Abort).
-	l2pFile     *os.File
-	p2lFile     *os.File
-	itemIdxFile *os.File
+	batchReps     bool // OpenTxn may serve just one DAV request, unlike BeginTxn.
+	deltaHandlers map[*txnWindowHandler]struct{}
+	changesFile   *os.File // Cached unbuffered txn handles on POSIX (closed on Commit/Abort).
+	l2pFile       *os.File
+	p2lFile       *os.File
+	itemIdxFile   *os.File
 
 	legacyIDs     map[string]string
 	legacyChanges os.FileInfo // Pre-1.5 transaction names can be reused.
@@ -62,6 +62,7 @@ type Transaction struct {
 	syncCurrentDir func(string) error // test override for the sync after renaming current
 	io             commitIO           // optional test fault-injection hook for Sync/Rename
 	maxTxnProps    int64              // optional test override for maxLooseRevpropBytes on .txn/props
+	maxNodeProps   int64              // optional test override for maxNodePropsBytes on node.<id>.props
 }
 
 type commitIO interface {
@@ -337,6 +338,13 @@ func (transaction *Transaction) propsByteLimit() int64 {
 	return maxLooseRevpropBytes
 }
 
+func (transaction *Transaction) nodePropsByteLimit() int64 {
+	if transaction.maxNodeProps > 0 {
+		return transaction.maxNodeProps
+	}
+	return maxNodePropsBytes
+}
+
 func (transaction *Transaction) readPropertiesUnlocked(ctx context.Context) (svn.Props, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -429,10 +437,24 @@ func maxPostCommitPropsBytes(properties svn.Props) int64 {
 }
 
 func serializedPropsBytes(properties svn.Props) int64 {
+	return serializedPropsBytesAfterEdit(properties, "", nil)
+}
+
+func serializedPropsBytesAfterEdit(properties svn.Props, name string, value []byte) int64 {
 	total := int64(len("END\n"))
 	for k, v := range properties {
+		if name != "" && k == name {
+			continue
+		}
 		// "K <digits>\n<k>\nV <digits>\n<v>\n"
 		entry := hashPairFixedOverhead + decimalDigits(len(k)) + int64(len(k)) + decimalDigits(len(v)) + int64(len(v))
+		if total > math.MaxInt64-entry {
+			return math.MaxInt64
+		}
+		total += entry
+	}
+	if name != "" && value != nil {
+		entry := hashPairFixedOverhead + decimalDigits(len(name)) + int64(len(name)) + decimalDigits(len(value)) + int64(len(value))
 		if total > math.MaxInt64-entry {
 			return math.MaxInt64
 		}
@@ -657,11 +679,13 @@ func (transaction *Transaction) removeData() error {
 
 func (transaction *Transaction) removeDataInRoot(dbRoot *os.Root) error {
 	transaction.closeTxnFiles()
-	// A failed edit may abandon a window handler without calling Close.
-	for base := range transaction.deltaBases {
-		_ = base.Close()
+	// A failed or aborted edit may abandon a window handler without calling Close;
+	// removeDataInRoot runs under transaction.mu, matching txnWindowHandler.Window/Close.
+	for h := range transaction.deltaHandlers {
+		delete(transaction.deltaHandlers, h)
+		_ = h.removeFiles(nil)
 	}
-	transaction.deltaBases = nil
+	transaction.deltaHandlers = nil
 	if transaction.filesystem.format.Number < legacyTxnFormatCutoff {
 		// Invalidate under lock; Windows needs rev-lock closed before removing the directory.
 		if err := dbRoot.Remove(transaction.txnFileRelative("changes")); err != nil {
