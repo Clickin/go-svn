@@ -75,6 +75,12 @@ func TestCommand(t *testing.T) {
 	if !strings.Contains(call("help"), "copy-revprops") {
 		t.Fatal(out.String())
 	}
+	for _, args := range [][]string{{"sync", dst}, {"sync", dst, src}, {"copy-revprops", dst}, {"copy-revprops", dst, src}} {
+		err := run(ctx, append(args, "--config-dir", cfg), &out)
+		if err == nil || err.Error() != "E000022: Destination repository has not been initialized" {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
 	if got := call("init", dst, src, "--source-username", "reader", "--sync-username", "writer", "--non-interactive", "--no-auth-cache"); got != "Copied properties for revision 0.\n" {
 		t.Fatal(got)
 	}

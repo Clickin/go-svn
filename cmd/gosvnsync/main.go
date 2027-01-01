@@ -199,7 +199,11 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	if !o.quiet {
 		o.mirror.Notify = func(s string) { fmt.Fprint(out, s) }
 	}
-	return o.execute(ctx, cmd, out)
+	err = o.execute(ctx, cmd, out)
+	if cmd.name != "info" && errors.Is(err, svnsync.ErrNotInitialized) {
+		return cliError("E000022: Destination repository has not been initialized")
+	}
+	return err
 }
 
 type command struct {
