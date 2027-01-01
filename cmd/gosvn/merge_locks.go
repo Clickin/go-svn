@@ -276,7 +276,7 @@ func (cmd *command) merge(ctx context.Context, args []string) error {
 		fmt.Fprintf(cmd.stderr, "%s: warning: %c%06d: %s\n", diagnosticName(), letter, errorCode(warnErr), errorText(warnErr))
 	}
 
-	two, err := classifyMergeSources(mf.args, mf.ranges)
+	two, err := classifyMergeSources(ctx, mf.args, mf.ranges)
 	if err != nil {
 		return err
 	}
@@ -470,7 +470,7 @@ func (cmd *command) configureInteractiveMerge(options *client.MergeOptions, rawA
 
 // classifyMergeSources reports whether the first two arguments are both sources. Only a range, or
 // a URL followed by a working copy path, makes the second one the target.
-func classifyMergeSources(args []string, ranges []svn.RevisionRange) (bool, error) {
+func classifyMergeSources(ctx context.Context, args []string, ranges []svn.RevisionRange) (bool, error) {
 	if len(args) == 3 && len(ranges) > 0 {
 		return false, svn.NewError(svn.ErrCLArgParsingError, "Too many arguments given")
 	}
@@ -489,7 +489,7 @@ func classifyMergeSources(args []string, ranges []svn.RevisionRange) (bool, erro
 		return false, svn.NewError(svn.ErrCLArgParsingError, "Cannot specify a revision range with two URLs")
 	}
 	if !two || len(args) == 3 {
-		if err := checkExplicitMergeTarget(args); err != nil {
+		if err := checkExplicitMergeTarget(ctx, args); err != nil {
 			return false, err
 		}
 	}
@@ -514,13 +514,16 @@ func validateLocalMergeSources(sources []string) error {
 	return nil
 }
 
-func checkExplicitMergeTarget(args []string) error {
+func checkExplicitMergeTarget(ctx context.Context, args []string) error {
 	last := len(args) - 1
 	if args[last] == "" {
 		args[last] = "."
 	}
 	p := args[last]
 	if _, err := os.Lstat(p); errors.Is(err, os.ErrNotExist) {
+		if _, rootErr := wc.FindRoot(ctx, p); rootErr != nil {
+			return rootErr
+		}
 		if abs, absErr := filepath.Abs(p); absErr == nil {
 			p = abs
 		}
