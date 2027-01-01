@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -16,7 +17,6 @@ import (
 	"sync/atomic"
 
 	fsapi "github.com/otuschhoff/go-svn/fs"
-	"github.com/otuschhoff/go-svn/internal/svnio"
 	svnprops "github.com/otuschhoff/go-svn/props"
 	"github.com/otuschhoff/go-svn/svn"
 	"github.com/otuschhoff/go-svn/svn/hashfile"
@@ -112,7 +112,7 @@ func (root *TxnRoot) persist(ctx context.Context, ancestors []*txnNode, node *tx
 		nextBytes = append(nextBytes, ' ')
 		nextBytes = strconv.AppendInt(nextBytes, t.nextCopy, txnSequenceBase)
 		nextBytes = append(nextBytes, '\n', 0)
-		if err := os.WriteFile(t.path(txnNextIDsFile), nextBytes, txnFileMode); err != nil {
+		if err := t.overwriteTxnFileInDB(t.txnFileRelative(txnNextIDsFile), nextBytes); err != nil {
 			return fmt.Errorf("write next transaction IDs: %w", err)
 		}
 		t.persistedNextNode = t.nextNode
@@ -157,7 +157,7 @@ func (t *Transaction) updateChild(parent, child *txnNode, deleting bool) error {
 		return t.putNode(parent, false)
 	}
 	key := path.Base(child.createdPath)
-	file := t.nodePath(parent) + ".children"
+	relChildren := t.nodeRelative(parent) + ".children"
 	buf := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(buf)
 	if deleting {
@@ -166,7 +166,7 @@ func (t *Transaction) updateChild(parent, child *txnNode, deleting bool) error {
 		buf.WriteByte('\n')
 		buf.WriteString(key)
 		buf.WriteByte('\n')
-		return appendFile(file, buf.Bytes())
+		return t.appendInDB(relChildren, buf.Bytes())
 	}
 	kindStr := child.kind.String()
 	nodeID, copyID := child.baseNode.ID.Node, child.copyID()
@@ -189,14 +189,14 @@ func (t *Transaction) updateChild(parent, child *txnNode, deleting bool) error {
 	buf.WriteString(".t")
 	buf.WriteString(t.name)
 	buf.WriteByte('\n')
-	return appendFile(file, buf.Bytes())
+	return t.appendInDB(relChildren, buf.Bytes())
 }
 
 func (t *Transaction) putNode(node *txnNode, props bool) error {
 	if !node.newNode && (node.baseNode.Count < 0 || node.baseNode.Count == math.MaxInt64) {
 		return svn.NewError(svn.ErrFSCorrupt, "invalid predecessor count")
 	}
-	file := t.nodePath(node)
+	relNode := t.nodeRelative(node)
 	if node.kind == svn.NodeDir && node.childrenReady && !node.childrenWritten {
 		values := make(svn.Props, len(node.children))
 		slab := make([]byte, 0, len(node.children)*dirEntrySlabBytesPerChild)
@@ -207,13 +207,13 @@ func (t *Transaction) putNode(node *txnNode, props bool) error {
 			slab = t.appendCurrentNodeID(slab, child)
 			values[name] = slab[start:len(slab):len(slab)]
 		}
-		if err := writeTxnHash(file+".children", values); err != nil {
+		if err := t.writeTxnHashInDB(relNode+".children", values); err != nil {
 			return err
 		}
 		node.childrenWritten = true
 	}
 	if node.propsModified && props {
-		if err := writeTxnHash(file+".props", node.properties); err != nil {
+		if err := t.writeTxnHashInDB(relNode+".props", node.properties); err != nil {
 			return err
 		}
 	}
@@ -228,7 +228,7 @@ func (t *Transaction) putNode(node *txnNode, props bool) error {
 	buf := acquireTxnScratchBuf()
 	defer releaseTxnScratchBuf(buf)
 	t.writeNodeRecordInto(buf, node, text, properties)
-	if err := os.WriteFile(file, buf.Bytes(), txnFileMode); err != nil {
+	if err := t.overwriteTxnFileInDB(relNode, buf.Bytes()); err != nil {
 		return fmt.Errorf("write txn node record: %w", err)
 	}
 	return nil
@@ -431,11 +431,12 @@ func (t *Transaction) appendIndexes(e p2lEntry) error {
 // files are closed per write so abandoned test transactions never block
 // TempDir cleanup.
 func (t *Transaction) appendTxnFile(slot **os.File, name string, data []byte) error {
+	rel := t.txnFileRelative(name)
 	if runtime.GOOS == "windows" {
-		return appendFile(t.path(name), data)
+		return t.appendInDB(rel, data)
 	}
 	if *slot == nil {
-		f, err := os.OpenFile(t.path(name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, txnFileMode)
+		f, err := t.openTxnWriteHandleInDB(rel, true)
 		if err != nil {
 			return fmt.Errorf("open txn %s: %w", name, err)
 		}
@@ -450,14 +451,15 @@ func (t *Transaction) appendTxnFile(slot **os.File, name string, data []byte) er
 func (t *Transaction) writeItemIdx(next int64) error {
 	var buf [24]byte
 	data := strconv.AppendInt(buf[:0], next, 10)
+	rel := t.txnFileRelative(txnItemIdxFile)
 	if runtime.GOOS == "windows" {
-		if err := os.WriteFile(t.path(txnItemIdxFile), data, txnFileMode); err != nil {
+		if err := t.overwriteTxnFileInDB(rel, data); err != nil {
 			return fmt.Errorf("write txn itemidx: %w", err)
 		}
 		return nil
 	}
 	if t.itemIdxFile == nil {
-		f, err := os.OpenFile(t.path(txnItemIdxFile), os.O_CREATE|os.O_WRONLY, txnFileMode)
+		f, err := t.openTxnWriteHandleInDB(rel, false)
 		if err != nil {
 			return fmt.Errorf("open txn itemidx: %w", err)
 		}
@@ -472,27 +474,166 @@ func (t *Transaction) writeItemIdx(next int64) error {
 	return nil
 }
 
-const maxTxnTempRetries = 16
+// openTxnWriteHandleInDB opens an existing regular transaction file without
+// O_TRUNC (verifying os.SameFile against Lstat so an in-root symlink planted
+// after Lstat can never truncate db/current) or creates a missing file with O_EXCL.
+func (t *Transaction) openTxnWriteHandleInDB(rel string, appendMode bool) (*os.File, error) {
+	dbRoot, err := t.filesystem.openDBRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	baseFlag := os.O_WRONLY | openRevFileFlags
+	if appendMode {
+		baseFlag |= os.O_APPEND
+	}
+	for range 2 {
+		lstatInfo, stErr := dbRoot.Lstat(rel)
+		if stErr == nil {
+			return openExistingTxnHandleInRoot(dbRoot, rel, lstatInfo, baseFlag)
+		}
+		if !errors.Is(stErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("stat %s: %w", rel, stErr)
+		}
+		f, openErr := dbRoot.OpenFile(rel, baseFlag|os.O_CREATE|os.O_EXCL, txnFileMode)
+		if errors.Is(openErr, os.ErrExist) {
+			continue
+		}
+		if openErr != nil {
+			return nil, openErr //nolint:wrapcheck // callers wrap with transaction file role
+		}
+		if _, statErr := statRegularMetadataHandle(f); statErr != nil {
+			if errors.Is(statErr, errNotRegularMetadataFile) {
+				return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
+			}
+			return nil, statErr
+		}
+		return f, nil
+	}
+	return nil, svn.NewError(svn.ErrFSCorrupt, "concurrent replacement of "+rel)
+}
 
-func openTxnHashTemp(name string, createMode os.FileMode) (*os.File, string, error) {
+func openExistingTxnHandleInRoot(dbRoot *os.Root, rel string, lstatInfo os.FileInfo, baseFlag int) (*os.File, error) {
+	if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+		return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
+	}
+	f, err := dbRoot.OpenFile(rel, baseFlag, txnFileMode)
+	if err != nil {
+		return nil, err //nolint:wrapcheck // callers wrap with transaction file role
+	}
+	info, statErr := statRegularMetadataHandle(f)
+	if statErr != nil {
+		if errors.Is(statErr, errNotRegularMetadataFile) {
+			return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
+		}
+		return nil, statErr
+	}
+	if !os.SameFile(lstatInfo, info) {
+		_ = f.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, "transaction file "+rel+" is not a regular file")
+	}
+	return f, nil
+}
+
+func (t *Transaction) overwriteTxnFileInDB(rel string, data []byte) error {
+	f, err := t.openTxnWriteHandleInDB(rel, false)
+	if err != nil {
+		return err
+	}
+	if truncErr := f.Truncate(0); truncErr != nil {
+		_ = f.Close()
+		return fmt.Errorf("truncate %s: %w", rel, truncErr)
+	}
+	_, writeErr := f.Write(data)
+	return errors.Join(writeErr, f.Close())
+}
+
+func (t *Transaction) appendInDB(rel string, data []byte) error {
+	f, err := t.openTxnWriteHandleInDB(rel, true)
+	if err != nil {
+		return fmt.Errorf("open transaction file for append: %w", err)
+	}
+	_, writeErr := f.Write(data)
+	if err = errors.Join(writeErr, f.Close()); err != nil {
+		return fmt.Errorf("append transaction data: %w", err)
+	}
+	return nil
+}
+
+func openTxnHashTempInRoot(dbRoot *os.Root, relTarget string, createMode os.FileMode) (*os.File, string, error) {
 	var suffix [16]byte
 	for range maxTxnTempRetries {
-		tmpName := name + ".t" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
-		f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode) //nolint:gosec // repository-internal txn staging file
+		tmpRel := relTarget + ".t" + string(strconv.AppendUint(suffix[:0], txnHashTmpSeq.Add(1), txnSequenceBase))
+		f, err := dbRoot.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode)
 		if err == nil {
-			return f, tmpName, nil
+			return f, tmpRel, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return nil, tmpName, fmt.Errorf("open txn temp %s: %w", tmpName, err)
+			return nil, tmpRel, fmt.Errorf("open txn temp %s: %w", tmpRel, err)
 		}
 	}
-	tmpName := name + ".t" + randomUUID()
-	f, err := os.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode) //nolint:gosec // repository-internal txn staging file
+	tmpRel := relTarget + ".t" + randomUUID()
+	f, err := dbRoot.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, createMode)
 	if err != nil {
-		return nil, tmpName, fmt.Errorf("open txn temp %s: %w", tmpName, err)
+		return nil, tmpRel, fmt.Errorf("open txn temp %s: %w", tmpRel, err)
 	}
-	return f, tmpName, nil
+	return f, tmpRel, nil
 }
+
+func stageTxnHashTemp(f *os.File, tmpRel string, payload []byte, dstInfo os.FileInfo) (os.FileInfo, error) {
+	tmpInfo, err := f.Stat()
+	if err == nil {
+		_, err = f.Write(payload)
+	}
+	if err == nil && dstInfo != nil {
+		err = f.Chmod(dstInfo.Mode().Perm())
+	}
+	if err != nil {
+		_ = f.Close()
+		return tmpInfo, fmt.Errorf("write txn temp %s: %w", tmpRel, err)
+	}
+	return tmpInfo, nil
+}
+
+func writeTxnHashInRoot(root *os.Root, rel string, values svn.Props) error {
+	buf := acquireTxnScratchBuf()
+	defer releaseTxnScratchBuf(buf)
+	if err := hashfile.Write(buf, values); err != nil {
+		return err
+	}
+	info, statErr := root.Lstat(rel)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("stat txn hash %s: %w", rel, statErr)
+	}
+	createMode := os.FileMode(txnFileMode)
+	if info != nil {
+		if !info.Mode().IsRegular() {
+			return svn.NewError(svn.ErrFSCorrupt, "transaction hashfile "+rel+" is not a regular file")
+		}
+		createMode = txnTempFileMode
+	}
+	f, tmpRel, err := openTxnHashTempInRoot(root, rel, createMode)
+	if err != nil {
+		return err
+	}
+	tmpInfo, err := stageTxnHashTemp(f, tmpRel, buf.Bytes(), info)
+	if err != nil {
+		cleanupStagedTempInRoot(root, tmpRel, tmpInfo)
+		return err
+	}
+	return publishPinnedInRoot(root, "", tmpRel, rel, f, tmpInfo, info, nil, "staged transaction hashfile changed during publication")
+}
+
+func (t *Transaction) writeTxnHashInDB(rel string, values svn.Props) error {
+	dbRoot, err := t.filesystem.openDBRoot()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dbRoot.Close() }()
+	return writeTxnHashInRoot(dbRoot, rel, values)
+}
+
+const maxTxnTempRetries = 16
 
 // writeTxnHash atomically replaces an uncommitted transaction hashfile without
 // fsync (transaction.c:1214). When replacing an existing file it stages with
@@ -501,44 +642,11 @@ func openTxnHashTemp(name string, createMode os.FileMode) (*os.File, string, err
 // creation it retains standard umask permissions. Collisions with stale .t<seq>
 // files left behind by a crashed process retry automatically.
 func writeTxnHash(name string, values svn.Props) error {
-	buf := acquireTxnScratchBuf()
-	defer releaseTxnScratchBuf(buf)
-	if err := hashfile.Write(buf, values); err != nil {
-		return err
-	}
-	info, statErr := os.Stat(name)
-	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("stat txn hash %s: %w", name, statErr)
-	}
-	createMode := os.FileMode(txnFileMode)
-	if info != nil {
-		createMode = txnTempFileMode
-	}
-	f, tmpName, err := openTxnHashTemp(name, createMode)
+	dir := filepath.Dir(name)
+	dirRoot, err := os.OpenRoot(dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("open txn hash directory %s: %w", dir, err)
 	}
-	_, writeErr := f.Write(buf.Bytes())
-	var chmodErr error
-	if writeErr == nil && info != nil {
-		chmodErr = f.Chmod(info.Mode().Perm())
-	}
-	closeErr := f.Close()
-	if writeErr != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("write txn temp %s: %w", tmpName, writeErr)
-	}
-	if chmodErr != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("chmod txn temp %s: %w", tmpName, chmodErr)
-	}
-	if closeErr != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("close txn temp %s: %w", tmpName, closeErr)
-	}
-	if err := svnio.Rename(tmpName, name); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("replace txn hash %s: %w", name, err)
-	}
-	return nil
+	defer func() { _ = dirRoot.Close() }()
+	return writeTxnHashInRoot(dirRoot, filepath.Base(name), values)
 }
