@@ -62,6 +62,17 @@ func TestMergeRangesOfSubtrees(t *testing.T) {
 	commit() // r6
 	runCLI(t, "merge", "-c4", u+"/trunk/d", "wc/branch/d")
 	commit() // r7
+	if err := os.Rename("wc/branch/d", "saved"); err != nil {
+		t.Fatal(err)
+	}
+	missing, err := filepath.Abs("wc/branch/d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fails("try restoring these items first:\n"+missing+"\n\n", "merge", u+"/trunk", "wc/branch")
+	if err := os.Rename("saved", "wc/branch/d"); err != nil {
+		t.Fatal(err)
+	}
 
 	// One drive handles the subtree that has r4 already, and reports deletions with their directory.
 	check("--- Merging r4 through r7 into 'wc/branch':\n"+
