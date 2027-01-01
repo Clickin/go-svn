@@ -466,18 +466,24 @@ func commonRevision(a, b mergeinfo.Mergeinfo) svn.Revnum {
 }
 
 func requireSingleRevision(ctx context.Context, database *wc.Database, targetPath string) error {
-	revision := svn.InvalidRevnum
-	return database.Status(ctx, targetPath, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *wc.Status) error {
+	low, high := svn.InvalidRevnum, svn.InvalidRevnum
+	err := database.Status(ctx, targetPath, wc.StatusOptions{Depth: svn.DepthInfinity, Verbose: true}, func(status *wc.Status) error {
 		if status.FileExternal || status.NodeStatus == wc.StatusExternal || status.NodeStatus == wc.StatusUnversioned || status.NodeStatus == wc.StatusIgnored || status.NodeStatus == wc.StatusAdded || status.Copied || !status.Revision.IsValid() {
 			return nil
 		}
-		if !revision.IsValid() {
-			revision = status.Revision
-		} else if revision != status.Revision {
-			return svn.NewError(svn.ErrClientMergeUpdateRequired, "Cannot merge into mixed-revision working copy; try updating first")
+		if !low.IsValid() || status.Revision < low {
+			low = status.Revision
 		}
+		high = max(high, status.Revision)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if low != high {
+		return svn.NewError(svn.ErrClientMergeUpdateRequired, fmt.Sprintf("Cannot merge into mixed-revision working copy [%d:%d]; try updating first", low, high))
+	}
+	return nil
 }
 
 // merge.c:filter_self_referential_mergeinfo. Do not import a target's
