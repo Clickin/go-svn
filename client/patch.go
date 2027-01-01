@@ -131,11 +131,12 @@ func (r *patchRun) skip(path, reason string) error {
 }
 
 const (
-	patchNullPath     = "/dev/null"
-	patchLinkPrefix   = "link "
-	patchRejectSuffix = ".svnpatch.rej"
-	patchFileMode     = os.FileMode(0o644)
-	patchExecBits     = os.FileMode(0o111)
+	patchNullPath       = "/dev/null"
+	patchLinkPrefix     = "link "
+	patchRejectSuffix   = ".svnpatch.rej"
+	maxPatchRejectFiles = 99_999 // libsvn_subr/io.c: svn_io_open_uniquely_named
+	patchFileMode       = os.FileMode(0o644)
+	patchExecBits       = os.FileMode(0o111)
 )
 
 func (p filePatch) target() string {
@@ -675,7 +676,7 @@ func (r *patchRun) writePatchedTarget(ctx context.Context, t *patchTarget) error
 	if err := r.writePatchedProperties(ctx, t); err != nil {
 		return err
 	}
-	return r.writeTargetReject(t)
+	return r.writeTargetReject(ctx, t)
 }
 
 func (r *patchRun) installPatchedContent(t *patchTarget) error {
@@ -727,7 +728,7 @@ func (r *patchRun) writePatchedProperties(ctx context.Context, t *patchTarget) e
 	return nil
 }
 
-func (r *patchRun) writeTargetReject(t *patchTarget) error {
+func (r *patchRun) writeTargetReject(ctx context.Context, t *patchTarget) error {
 	if t.reject.Len() == 0 {
 		return nil
 	}
@@ -756,7 +757,7 @@ func (r *patchRun) writeTargetReject(t *patchTarget) error {
 		left = patchNullPath
 	}
 	body := fmt.Sprintf("--- %s\n+++ %s\n%s", left, right, t.reject.String())
-	return writePatchReject(file, body)
+	return writePatchReject(ctx, file, body)
 }
 
 func (r *patchRun) notifyPatchedTarget(t *patchTarget) {
@@ -775,10 +776,14 @@ func (r *patchRun) notifyPatchedTarget(t *patchTarget) {
 }
 
 // Never overwrite a versioned file, a symlink or an earlier reject.
-func writePatchReject(path, body string) error {
+func writePatchReject(ctx context.Context, path, body string) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, patchFileMode) //nolint:gosec // working-copy patch reject file respects umask
-	if errors.Is(err, os.ErrExist) {
-		f, err = os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
+	for n := 2; n <= maxPatchRejectFiles && errors.Is(err, os.ErrExist); n++ {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		next := fmt.Sprintf("%s.%d%s", strings.TrimSuffix(path, patchRejectSuffix), n, patchRejectSuffix)
+		f, err = os.OpenFile(next, os.O_WRONLY|os.O_CREATE|os.O_EXCL, patchFileMode) //nolint:gosec // same exclusive creation as the first reject
 	}
 	if err != nil {
 		return fmt.Errorf("create patch reject %s: %w", path, err)
