@@ -9,6 +9,22 @@ import (
 	"github.com/otuschhoff/go-svn/repos"
 )
 
+func TestInvalidEOLStyle(t *testing.T) {
+	newMergeFixture(t, map[string]string{"f": "text\n"})
+	file, err := filepath.Abs("wc/trunk/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, style := range []string{"bad", "lf", " bad "} {
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), []string{"ps", "svn:eol-style", style, "wc/trunk/f"}, strings.NewReader(""), &stdout, &stderr)
+		want := "gosvn: E135001: Unrecognized line ending style '" + strings.TrimSpace(style) + "' for '" + file + "'\n"
+		if code != 1 || stderr.String() != want {
+			t.Errorf("%q: code %d, stderr %q, want %q", style, code, stderr.String(), want)
+		}
+	}
+}
+
 func TestPropertiesOfUnversionedPaths(t *testing.T) {
 	repo, err := repos.Create(t.Context(), filepath.Join(t.TempDir(), "repo"), repos.CreateOptions{})
 	if err != nil {
