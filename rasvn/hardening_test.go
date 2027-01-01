@@ -43,6 +43,9 @@ func TestEncoderAndProtocolErrorNilGuards(t *testing.T) {
 			}
 		})
 	}
+	if got := (&ProtocolError{}).Unwrap().Error(); got != "Malformed network data" {
+		t.Errorf("protocol error cause = %q", got)
+	}
 	var nilProtoErr *ProtocolError
 	if msg := nilProtoErr.Error(); msg == "" {
 		t.Fatal("(*ProtocolError)(nil).Error() returned empty string")
