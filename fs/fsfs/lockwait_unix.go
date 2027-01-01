@@ -6,10 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
+
+// validLockSegment uses regexp.MustCompile intentionally: CodeQL recognizes
+// Regexp.MatchString combined with a ".." rejection as a go/path-injection
+// taint barrier before raw unix.Openat calls.
+var validLockSegment = regexp.MustCompile(`^[^\x00-\x1f\x7f/\\]+$`)
 
 func waitLock(lock func() error) error {
 	for {
@@ -26,6 +37,130 @@ func physicalLockIdentity(name string) (string, error) {
 	}
 	var buf [48]byte
 	return string(fmt.Appendf(buf[:0], "ino:%d:%d", st.Dev, st.Ino)), nil
+}
+
+func lstatRegularLockIdentity(name string) (os.FileInfo, string, error) {
+	info, err := os.Lstat(name)
+	if err != nil {
+		return nil, "", err //nolint:wrapcheck // caller inspects os.ErrNotExist / wraps
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, "", svn.NewError(svn.ErrFSCorrupt, "repository lock file "+filepath.Base(name)+" is not a regular file")
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return nil, "", errors.New("missing unix stat_t on lock file")
+	}
+	var buf [48]byte
+	return info, string(fmt.Appendf(buf[:0], "ino:%d:%d", st.Dev, st.Ino)), nil
+}
+
+func isNoFollowRejectErr(err error) bool {
+	return errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, syscall.EMLINK)
+}
+
+func openatNoFollowModeEINTR(dirFD int, name string, mode int) (int, error) {
+	if name == "." || name == ".." || strings.Contains(name, "..") || !validLockSegment.MatchString(name) {
+		return -1, svn.NewError(svn.ErrFSCorrupt, "lock file is not a regular file")
+	}
+	flags := mode | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+	for {
+		fd, err := unix.Openat(dirFD, name, flags, 0)
+		if !errors.Is(err, unix.EINTR) {
+			if err != nil {
+				if isNoFollowRejectErr(err) {
+					return -1, svn.Wrap(svn.ErrFSCorrupt, "lock file is not a regular file", err)
+				}
+				return -1, fmt.Errorf("openat %s: %w", name, err)
+			}
+			return fd, nil
+		}
+	}
+}
+
+func openNoFollowSubdir(rootFD int, relDir, corruptMsg string) (int, func(), error) {
+	cleanDir := filepath.ToSlash(filepath.Clean(relDir))
+	if cleanDir == "." || cleanDir == "" {
+		return rootFD, func() {}, nil
+	}
+	curFD := rootFD
+	ownCur := false
+	for seg := range strings.SplitSeq(cleanDir, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if ownCur {
+				_ = unix.Close(curFD)
+			}
+			return -1, nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+		}
+		nextFD, err := openatNoFollowModeEINTR(curFD, seg, os.O_RDONLY|unix.O_DIRECTORY)
+		if ownCur {
+			_ = unix.Close(curFD)
+		}
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+				return -1, nil, err
+			}
+			return -1, nil, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
+		}
+		curFD = nextFD
+		ownCur = true
+	}
+	if !ownCur {
+		return rootFD, func() {}, nil
+	}
+	return curFD, func() { _ = unix.Close(curFD) }, nil
+}
+
+func openNoFollowInRoot(root *os.Root, relPath string, mode int) (*os.File, error) {
+	const corruptMsg = "lock file is not a regular file"
+	rootDirFile, err := root.OpenFile(".", os.O_RDONLY|unix.O_DIRECTORY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open lock root: %w", err)
+	}
+	defer func() { _ = rootDirFile.Close() }()
+	curFD, closeCur, err := openNoFollowSubdir(int(rootDirFile.Fd()), filepath.Dir(relPath), corruptMsg)
+	if err != nil {
+		runtime.KeepAlive(rootDirFile)
+		return nil, err
+	}
+	defer closeCur()
+	base := filepath.Base(relPath)
+	fd, err := openatNoFollowModeEINTR(curFD, base, mode)
+	runtime.KeepAlive(rootDirFile)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), base)
+	if _, statErr := statRegularMetadataHandle(f); statErr != nil {
+		if errors.Is(statErr, errNotRegularMetadataFile) {
+			return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+		}
+		return nil, statErr
+	}
+	return f, nil
+}
+
+func openReadOnlyPinNoFollow(root *os.Root, tmpRel string, tmpInfo os.FileInfo, corruptMsg string) (*os.File, error) {
+	if err := verifyStagedEntryInRoot(root, tmpRel, tmpInfo, corruptMsg); err != nil {
+		return nil, err
+	}
+	pin, err := openNoFollowInRoot(root, tmpRel, os.O_RDONLY)
+	if err != nil {
+		return nil, svn.Wrap(svn.ErrFSCorrupt, corruptMsg, err)
+	}
+	pinInfo, statErr := pin.Stat()
+	if statErr != nil {
+		_ = pin.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	if !os.SameFile(tmpInfo, pinInfo) {
+		_ = pin.Close()
+		return nil, svn.NewError(svn.ErrFSCorrupt, corruptMsg)
+	}
+	return pin, nil
 }
 
 func statDirHandleIdentity(_ string, dbRoot *os.Root) (os.FileInfo, string, error) {

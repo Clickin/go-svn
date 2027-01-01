@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/otuschhoff/go-svn/svn"
 )
 
 func lockFile(file *os.File) error {
@@ -72,6 +75,43 @@ func physicalLockIdentity(name string) (string, error) {
 	return formatWindowsFileIdentity(info), nil
 }
 
+func lstatRegularLockIdentity(name string) (os.FileInfo, string, error) {
+	pathp, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, "", fmt.Errorf("utf16 lock path: %w", err)
+	}
+	h, err := windows.CreateFile(
+		pathp,
+		0,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS,
+		0,
+	)
+	if err != nil {
+		return nil, "", err //nolint:wrapcheck // caller inspects os.ErrNotExist / wraps
+	}
+	f := os.NewFile(uintptr(h), name)
+	defer func() { _ = f.Close() }()
+	var bhfi windows.ByHandleFileInformation
+	qErr := windows.GetFileInformationByHandle(h, &bhfi)
+	fInfo, stErr := f.Stat()
+	fgType, ftErr := windows.GetFileType(h)
+	runtime.KeepAlive(f)
+	if qErr != nil {
+		return nil, "", fmt.Errorf("query lock file info: %w", qErr)
+	}
+	if stErr != nil {
+		return nil, "", fmt.Errorf("stat lock file: %w", stErr)
+	}
+	const nonRegularAttrs = windows.FILE_ATTRIBUTE_DIRECTORY | windows.FILE_ATTRIBUTE_REPARSE_POINT | windows.FILE_ATTRIBUTE_DEVICE
+	if ftErr != nil || fgType != windows.FILE_TYPE_DISK || bhfi.FileAttributes&nonRegularAttrs != 0 || fInfo.Mode()&os.ModeSymlink != 0 || !fInfo.Mode().IsRegular() {
+		return nil, "", svn.NewError(svn.ErrFSCorrupt, "repository lock file "+filepath.Base(name)+" is not a regular file")
+	}
+	return fInfo, formatWindowsFileIdentity(bhfi), nil
+}
+
 func statDirHandleIdentity(_ string, dbRoot *os.Root) (os.FileInfo, string, error) {
 	dirFile, err := dbRoot.Open(".")
 	if err != nil {
@@ -100,4 +140,8 @@ func formatWindowsFileIdentity(info windows.ByHandleFileInformation) string {
 	idx := (uint64(info.FileIndexHigh) << 32) | uint64(info.FileIndexLow)
 	out = strconv.AppendUint(out, idx, 10)
 	return string(out)
+}
+
+func openReadOnlyPinNoFollow(*os.Root, string, os.FileInfo, string) (*os.File, error) {
+	return nil, nil //nolint:nilnil // Windows closes all handles before rename
 }
