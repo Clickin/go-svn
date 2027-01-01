@@ -42,7 +42,7 @@ func TestSwitchUnrelated(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	code := run(t.Context(), []string{"switch", f.u + "/trunk/g", "wc/trunk/f"}, strings.NewReader(""), &stdout, &stderr)
+	code := run(t.Context(), []string{"switch", f.u + "/trunk/g@3", "./wc/trunk/f"}, strings.NewReader(""), &stdout, &stderr)
 	want := "gosvn: E195012: Path 'wc/trunk/f' does not share common version control ancestry with the requested switch location.  Use --ignore-ancestry to disable this check.\n" +
 		"gosvn: E195012: '" + f.u + "/trunk/g' shares no common ancestry with '" + file + "'\n"
 	if code != 1 || stderr.String() != want {

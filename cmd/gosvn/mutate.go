@@ -434,7 +434,7 @@ func (cmd *command) switchWorkingCopy(ctx context.Context, args []string) error 
 	options.Notify = conflicts.add
 	updated, err := cmd.client.SwitchAt(ctx, target, flags.Arg(0), rev, options)
 	if errors.Is(err, svn.ErrClientUnrelatedResources) {
-		return svn.Wrap(svn.ErrClientUnrelatedResources, fmt.Sprintf("Path '%s' does not share common version control ancestry with the requested switch location.  Use --ignore-ancestry to disable this check.", target), err)
+		return svn.Wrap(svn.ErrClientUnrelatedResources, fmt.Sprintf("Path '%s' does not share common version control ancestry with the requested switch location.  Use --ignore-ancestry to disable this check.", filepath.Clean(target)), err)
 	}
 	if updated.IsValid() && (err == nil || errors.Is(err, svn.ErrCLErrorProcessingExternals)) {
 		cmd.printUpdatedRevision(updated)
