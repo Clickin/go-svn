@@ -83,7 +83,7 @@ func TestMultipleLockTargets(t *testing.T) {
 	}
 	runCLI(t, "add", "a", "b")
 	runCLI(t, "ci", "-mx", ".")
-	for _, pair := range [][]string{{"a", "./a"}, {u + "/a", "^/a"}} {
+	for _, pair := range [][]string{{"a", "./a"}, {u + "/a", "^/a"}, {u + "/a", u + "/./a"}} {
 		for _, verb := range []string{"lock", "unlock"} {
 			if got := runCLI(t, verb, pair[0], pair[1]); strings.Count(got, "\n") != 1 {
 				t.Errorf("%s %v: %q", verb, pair, got)
