@@ -46,4 +46,17 @@ func TestRevertChangelistInChangedTree(t *testing.T) {
 	runCLI(t, "changelist", "copy", "w/c/s/f")
 	check("Reverted 'w/c/s/f'\n", "revert", "-R", "--changelist", "copy", "w")
 	check("A  +    w/c\n\n--- Changelist 'cl':\n   +    w/c/g\n        w/d/g\n\n--- Changelist 'copy':\n   +    w/c/s/f\n", "st", "w")
+	// A nested checkout blocks traversal even when a child matches the filter.
+	runCLI(t, "changelist", "nested", "w/d/s/f")
+	if err := os.Rename("w/d/s", "saved"); err != nil {
+		t.Fatal(err)
+	}
+	runCLI(t, "co", repo.URL()+"/d/s", "w/d/s")
+	if err := os.WriteFile("w/d/s/f", []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("", "revert", "-R", "--changelist", "nested", "w")
+	if got, err := os.ReadFile("w/d/s/f"); err != nil || string(got) != "keep" {
+		t.Fatalf("nested file = %q, err = %v", got, err)
+	}
 }

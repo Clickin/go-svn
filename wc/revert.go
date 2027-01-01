@@ -149,7 +149,7 @@ func (database *Database) evaluateRevertPath(ctx context.Context, relpath, curre
 		return false, false, false, false, err
 	}
 	if nested {
-		if options.Skip != nil {
+		if options.Skip != nil && len(options.Changelists) == 0 {
 			options.Skip(p)
 		}
 		return false, false, false, true, nil
