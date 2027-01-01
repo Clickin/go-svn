@@ -76,7 +76,11 @@ func TestPatchWorkingCopy(t *testing.T) {
 		t.Fatal(skipped)
 	}
 	check(file, "before\n")
-	check(file+".svnpatch.rej", "--- file\n+++ file\n@@ -1,1 +1,1 @@\n-wrong\n+after\n")
+	const reject = "--- file\n+++ file\n@@ -1,1 +1,1 @@\n-wrong\n+after\n"
+	check(file+".svnpatch.rej", reject)
+	apply(client.PatchOptions{})
+	check(file+".2.svnpatch.rej", reject)
+	check(file+".svnpatch.rej", reject)
 	for _, path := range []string{filepath.Join(d, "outside"), filepath.Join(root, ".svn", "bad")} {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatalf("unsafe patch target %s: %v", path, err)
