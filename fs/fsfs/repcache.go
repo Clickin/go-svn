@@ -253,6 +253,12 @@ func ensureRepCacheFileInVerifiedRoot(dir, path string, wantDirInfo os.FileInfo)
 	if err != nil {
 		return err
 	}
+	if perm != 0 {
+		// rep-cache.db is a mutable SQLite database opened O_RDWR immediately
+		// after creation; ensure owner-write even if db/current was marked 0444,
+		// without widening group/other bits or overriding an explicit 0000 mode.
+		perm |= 0o200
+	}
 	f, err := targetRoot.OpenFile(relName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if errors.Is(err, os.ErrExist) {
 		_, _, checkErr := lstatRegularInRoot(targetRoot, relName)
@@ -561,14 +567,16 @@ func (t *Transaction) sharedRep(ctx context.Context, fresh repCandidate, props m
 	if old.rep == nil {
 		return repCandidate{}, nil
 	}
+	// Check ExpandedSize before opening old's revision file or delta chain
+	// (matching libsvn_fs_fs/transaction.c:get_shared_rep).
+	if old.rep.ExpandedSize != fresh.rep.ExpandedSize {
+		return repCandidate{}, nil
+	}
 	previous, closeOld, err := t.repReader(ctx, old)
 	if err != nil {
 		return repCandidate{}, err
 	}
 	defer closeOld()
-	if old.rep.ExpandedSize != fresh.rep.ExpandedSize {
-		return repCandidate{}, nil
-	}
 	current, closeNew, err := t.repReader(ctx, fresh)
 	if err != nil {
 		return repCandidate{}, err
@@ -641,6 +649,71 @@ func (t *Transaction) lookupRepCache(ctx context.Context, hash string, propertie
 	}}, nil
 }
 
+func nonEOFReadCause(err error) error {
+	// Suppress only bare EOF sentinels returned directly by io.ReadFull so
+	// corruption errors wrapping io.EOF (e.g. short delta base) stay intact.
+	if err == nil || err == io.EOF || err == io.ErrUnexpectedEOF { //nolint:errorlint // bare sentinel match preserves wrapped domain errors
+		return nil
+	}
+	return err
+}
+
+func checkRepCompareCancel(ctx context.Context, e, f error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if errors.Is(e, context.Canceled) || errors.Is(e, context.DeadlineExceeded) {
+		return e
+	}
+	if errors.Is(f, context.Canceled) || errors.Is(f, context.DeadlineExceeded) {
+		return f
+	}
+	return nil
+}
+
+func drainPreviousForVerify(ctx context.Context, previous io.Reader, scratch []byte, remaining int64) (bool, error) {
+	// Drain remaining + 1 bytes so a verified baseStream reaches EOF and runs
+	// its trailer/digest validation even when an earlier chunk differed.
+	for rem := remaining + 1; rem > 0; {
+		if err := ctx.Err(); err != nil {
+			return true, err
+		}
+		step := int(min(int64(len(scratch)), rem))
+		n, rErr := previous.Read(scratch[:step])
+		if cancelErr := checkRepCompareCancel(ctx, rErr, nil); cancelErr != nil {
+			return true, cancelErr
+		}
+		if n > 0 {
+			rem -= int64(n)
+		}
+		if rErr != nil {
+			return false, nonEOFReadCause(rErr)
+		}
+		if n <= 0 {
+			return false, nil
+		}
+	}
+	return false, nil
+}
+
+func ambiguousRepCompareErr(ctx context.Context, previous io.Reader, scratch []byte, e, f error, remaining int64, hash string) error {
+	cause := nonEOFReadCause(e)
+	if cause == nil {
+		cause = nonEOFReadCause(f)
+	}
+	if cause == nil && e == nil && remaining >= 0 {
+		var canceled bool
+		canceled, cause = drainPreviousForVerify(ctx, previous, scratch, remaining)
+		if canceled {
+			return cause
+		}
+	}
+	if cause != nil {
+		return svn.Wrap(svn.ErrFSAmbiguousChecksumRep, "SHA1 "+hash+" matches but contents differ: "+cause.Error(), cause)
+	}
+	return svn.NewError(svn.ErrFSAmbiguousChecksumRep, "SHA1 "+hash+" matches but contents differ")
+}
+
 func compareRepContents(ctx context.Context, previous, current io.Reader, left int64, hash string) error {
 	if left < 0 {
 		return svn.NewError(svn.ErrFSCorrupt, "negative representation expanded size")
@@ -659,14 +732,18 @@ func compareRepContents(ctx context.Context, previous, current io.Reader, left i
 		}
 		_, e := io.ReadFull(previous, scratch.a[:size])
 		_, f := io.ReadFull(current, scratch.b[:size])
-		if err := ctx.Err(); err != nil {
+		if err := checkRepCompareCancel(ctx, e, f); err != nil {
 			return err
 		}
 		if left == 0 && e == io.EOF && f == io.EOF {
 			return nil
 		}
 		if left == 0 || e != nil || f != nil || !bytes.Equal(scratch.a[:size], scratch.b[:size]) {
-			return svn.NewError(svn.ErrFSAmbiguousChecksumRep, "SHA1 "+hash+" matches but contents differ")
+			remaining := int64(-1)
+			if left > 0 {
+				remaining = left - size
+			}
+			return ambiguousRepCompareErr(ctx, previous, scratch.a[:], e, f, remaining, hash)
 		}
 		left -= size
 	}
@@ -690,5 +767,6 @@ func (t *Transaction) repReader(ctx context.Context, c repCandidate) (io.Reader,
 	if err != nil {
 		return nil, nil, err
 	}
+	stream.verify(c.rep)
 	return stream, stream.close, nil
 }
