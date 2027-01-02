@@ -48,12 +48,12 @@ func TestCommand(t *testing.T) {
 	}
 	ctx := t.Context()
 	var out bytes.Buffer
-	repo := func() string {
+	repo := func(hook string) string {
 		d := filepath.Join(t.TempDir(), "repo")
 		if _, err := repos.Create(ctx, d, repos.CreateOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(d, "hooks/pre-revprop-change"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		if err := os.WriteFile(filepath.Join(d, "hooks/pre-revprop-change"), []byte("#!/bin/sh\n"+hook+"\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		url, err := svnpath.DirentToFileURL(d)
@@ -62,7 +62,11 @@ func TestCommand(t *testing.T) {
 		}
 		return url
 	}
-	src, dst := repo(), repo()
+	src, dst := repo("exit 0"), repo("exit 0")
+	blocked := repo(`if [ "$5" = D ]; then echo release-denied >&2; exit 1; fi`)
+	if err := run(ctx, []string{"sync", blocked, src, "--config-dir", t.TempDir()}, &out); err == nil || !strings.Contains(err.Error(), "E000022") || !strings.Contains(err.Error(), "release-denied") {
+		t.Fatalf("uninitialized mirror and failed lock release: %v", err)
+	}
 	cfg := t.TempDir()
 	call := func(args ...string) string {
 		t.Helper()
@@ -74,6 +78,12 @@ func TestCommand(t *testing.T) {
 	}
 	if !strings.Contains(call("help"), "copy-revprops") {
 		t.Fatal(out.String())
+	}
+	for _, args := range [][]string{{"sync", dst}, {"sync", dst, src}, {"copy-revprops", dst}, {"copy-revprops", dst, src}} {
+		err := run(ctx, append(args, "--config-dir", cfg), &out)
+		if err == nil || err.Error() != "E000022: Destination repository has not been initialized" {
+			t.Errorf("%v: %v", args, err)
+		}
 	}
 	if got := call("init", dst, src, "--source-username", "reader", "--sync-username", "writer", "--non-interactive", "--no-auth-cache"); got != "Copied properties for revision 0.\n" {
 		t.Fatal(got)

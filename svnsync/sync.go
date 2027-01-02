@@ -81,6 +81,9 @@ func revision(v []byte) (svn.Revnum, error) {
 	return svn.Revnum(n), nil
 }
 
+// ErrNotInitialized marks missing mirror metadata on revision zero.
+var ErrNotInitialized = errors.New("destination repository has not been initialized")
+
 // Info reads the revision-zero metadata without opening the source (info_cmd).
 func Info(ctx context.Context, dst ra.Session) (Metadata, error) {
 	if dst == nil {
@@ -92,7 +95,7 @@ func Info(ctx context.Context, dst ra.Session) (Metadata, error) {
 		return Metadata{}, err
 	}
 	if len(p[fromURL]) == 0 || len(p[fromUUID]) == 0 || len(p[last]) == 0 {
-		return Metadata{}, svn.NewError(svn.ErrBadURL, fmt.Sprintf("Repository '%s' is not initialized for synchronization", dst.URL()))
+		return Metadata{}, svn.Wrap(svn.ErrBadURL, fmt.Sprintf("Repository '%s' is not initialized for synchronization", dst.URL()), ErrNotInitialized)
 	}
 	rev, err := revision(p[last])
 	return Metadata{string(p[fromURL]), string(p[fromUUID]), rev}, err
