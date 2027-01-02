@@ -46,6 +46,33 @@ func TestPatchWorkingCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for _, name := range []string{".", filepath.ToSlash(root)} {
+		write("--- " + name + "\n+++ " + name + "\n@@ -1 +1 @@\n-before\n+after\n")
+		var reason string
+		apply(client.PatchOptions{Notify: func(n notify.Notify) { reason = n.SkipReason }})
+		if reason != "missing" {
+			t.Fatalf("patch root %q: skip reason %q", name, reason)
+		}
+	}
+	write("--- file\n+++ file\n@@ -1 +1 @@\n-before\n+after\n")
+	apply(client.PatchOptions{Strip: 1})
+	dirRejectPath := filepath.Join(root, "dir_conflicts.svnpatch.rej")
+	check(dirRejectPath, "--- file\n+++ file\n@@ -1,1 +1,1 @@\n-before\n+after\n")
+	if err = os.Remove(dirRejectPath); err != nil {
+		t.Fatal(err)
+	}
+	write("--- mixed\n+++ mixed\n@@ -1 +1 @@\n-before\n+after\n" +
+		"Property changes on: mixed\nAdded: mixed\n## -0,0 +1 ##\n+kept\n")
+	apply(client.PatchOptions{Strip: 1})
+	check(dirRejectPath, "--- mixed\n+++ mixed\n@@ -1,1 +1,1 @@\n-before\n+after\n")
+	if got, propErr := c.PropList(ctx, root, client.PropertyOptions{}); propErr != nil || string(got["mixed"]) != "kept\n" {
+		t.Fatalf("property after text rejection: %q, %v", got["mixed"], propErr)
+	}
+	write("--- dir\n+++ dir\nProperty changes on: dir\nAdded: p\n## -0,0 +1 ##\n+value\n")
+	apply(client.PatchOptions{Strip: 1})
+	if got, propErr := c.PropList(ctx, root, client.PropertyOptions{}); propErr != nil || string(got["p"]) != "value\n" {
+		t.Fatalf("directory property: %q, %v", got["p"], propErr)
+	}
 	write("--- /dev/null\n+++ file\n@@ -0,0 +1 @@\n+before\n")
 	if err = c.Patch(ctx, patch, root, client.PatchOptions{Strip: 2}); !errors.Is(err, svn.ErrClientPatchBadStripCount) {
 		t.Fatalf("strip: %v", err)

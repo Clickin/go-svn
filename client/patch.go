@@ -303,6 +303,9 @@ func (r *patchRun) prepareTarget(ctx context.Context, p filePatch) (*patchTarget
 		}
 		return nil, true, r.skip(path, "missing")
 	}
+	if path == r.root && r.Strip == 0 && len(p.hunks[""]) > 0 {
+		return nil, true, r.skip(path, "missing")
+	}
 	info, err := r.db.Info(ctx, path)
 	if err != nil && !errors.Is(err, svn.ErrWCPathNotFound) {
 		return nil, true, err
@@ -397,7 +400,7 @@ func skipReasonForTarget(t *patchTarget) (string, bool) {
 	if t.info != nil && t.info.Conflict != nil {
 		return "", true
 	}
-	if t.dir && (len(hunks) > 0 || t.patch.del || t.patch.move || t.patch.copy || len(t.patch.binary) > 0) {
+	if t.dir && (len(hunks) > 0 && t.adding || t.patch.del || t.patch.move || t.patch.copy || len(t.patch.binary) > 0) {
 		return "", true
 	}
 	if !t.exists && t.info != nil && t.info.Schedule == wc.ScheduleDelete && !t.patch.del && (!t.adding && len(hunks) == 0 && len(t.patch.binary) == 0 || t.adding && t.patch.git && !t.patch.add) {
@@ -550,6 +553,12 @@ func (r *patchRun) applyHunkGroup(t *patchTarget, prop string) {
 	hs := t.patch.hunks[prop]
 	src, present := t.source, t.exists
 	state := &t.text
+	if prop == "" && t.dir {
+		for _, h := range hs {
+			recordOneHunkMatch(t, prop, patchMatch{patchHunk: h, state: 'C'}, state)
+		}
+		return
+	}
 	if prop != "" {
 		if hs[0].raw == "" && t.patch.del && t.text == 'C' {
 			return
