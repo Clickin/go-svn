@@ -201,20 +201,24 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 	}
 	err = o.execute(ctx, cmd, out)
 	if cmd.name != "info" && errors.Is(err, svnsync.ErrNotInitialized) {
-		const uninitialized = cliError("E000022: Destination repository has not been initialized")
-		// A mirror can also fail to release its synchronization lock.
-		if joined, ok := errors.AsType[interface {
-			error
-			Unwrap() []error
-		}](err); ok {
-			causes := joined.Unwrap()
-			if len(causes) > 1 && errors.Is(causes[0], svnsync.ErrNotInitialized) {
-				return errors.Join(uninitialized, errors.Join(causes[1:]...))
-			}
-		}
-		return uninitialized
+		return uninitializedError(err)
 	}
 	return err
+}
+
+func uninitializedError(err error) error {
+	const uninitialized = cliError("E000022: Destination repository has not been initialized")
+	// A mirror can also fail to release its synchronization lock.
+	if joined, ok := errors.AsType[interface {
+		error
+		Unwrap() []error
+	}](err); ok {
+		causes := joined.Unwrap()
+		if len(causes) > 1 && errors.Is(causes[0], svnsync.ErrNotInitialized) {
+			return errors.Join(uninitialized, errors.Join(causes[1:]...))
+		}
+	}
+	return uninitialized
 }
 
 type command struct {
