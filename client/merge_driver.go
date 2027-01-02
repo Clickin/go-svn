@@ -324,7 +324,7 @@ func (m *mergeDriver) scanSubtreeStatus(ctx context.Context, target *wc.Info) ([
 		return nil, nil, nil, err
 	}
 	if len(missing) > 0 {
-		return nil, nil, nil, svn.NewError(svn.ErrClientNotReadyToMerge, "Merge tracking not allowed with missing subtrees; try restoring these items first:\n"+strings.Join(missing, "\n"))
+		return nil, nil, nil, svn.NewError(svn.ErrClientNotReadyToMerge, "Merge tracking not allowed with missing subtrees; try restoring these items first:\n"+strings.Join(missing, "\n")+"\n")
 	}
 	return nodes, switchedParents, excludedParents, nil
 }
