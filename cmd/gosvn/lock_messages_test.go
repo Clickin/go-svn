@@ -83,7 +83,13 @@ func TestMultipleLockTargets(t *testing.T) {
 	}
 	runCLI(t, "add", "a", "b")
 	runCLI(t, "ci", "-mx", ".")
-	for _, pair := range [][]string{{"a", "./a"}, {u + "/a", "^/a"}, {u + "/a", u + "/./a"}} {
+	for _, pair := range [][]string{
+		{"a", "./a"},
+		{u + "/a", "^/a"},
+		{u + "/a", u + "/./a"},
+		{u + "/a", u + "/%61"},
+		{u + "/%2e/a", u + "/a"},
+	} {
 		for _, verb := range []string{"lock", "unlock"} {
 			if got := runCLI(t, verb, pair[0], pair[1]); strings.Count(got, "\n") != 1 {
 				t.Errorf("%s %v: %q", verb, pair, got)
@@ -121,5 +127,7 @@ func TestMultipleLockTargets(t *testing.T) {
 	if got := runCLI(t, "lock", "--force", "a", filepath.Join(other, "a")); strings.Count(got, "\n") != 1 {
 		t.Fatalf("duplicate repository file: %q", got)
 	}
+	// SVN 1.15 checks every working copy's token before unlocking the first file.
+	fail("E195013:", "unlock", "a", filepath.Join(other, "a"))
 	runCLI(t, "unlock", "a")
 }
