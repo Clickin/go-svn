@@ -324,7 +324,7 @@ func (client *Client) switchSource(ctx context.Context, database *wc.Database, t
 		return "", svn.InvalidRevnum, err
 	}
 	if !common.IsValid() {
-		return "", svn.InvalidRevnum, svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("'%s' shares no common ancestry with '%s'", switchURL, targetPath))
+		return "", svn.InvalidRevnum, svn.NewError(svn.ErrClientUnrelatedResources, fmt.Sprintf("'%s' shares no common ancestry with '%s'", to.url, absolutePath(targetPath)))
 	}
 	return to.url, to.revision, nil
 }
