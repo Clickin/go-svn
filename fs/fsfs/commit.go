@@ -391,15 +391,15 @@ func (filesystem *FS) statPreviousRevPerm(ref string) (os.FileMode, error) {
 	if err != nil {
 		return 0, err
 	}
-	info, statErr := dbRoot.Stat(relRef)
-	_ = dbRoot.Close()
+	defer func() { _ = dbRoot.Close() }()
+	perm, statErr := lstatRegularPermNoFollowInRoot(dbRoot, relRef, "previous revision is not a regular file")
 	if statErr != nil {
+		if errors.Is(statErr, svn.ErrFSCorrupt) {
+			return 0, statErr
+		}
 		return 0, fmt.Errorf("stat previous revision: %w", statErr)
 	}
-	if !info.Mode().IsRegular() {
-		return 0, svn.NewError(svn.ErrFSCorrupt, "previous revision is not a regular file")
-	}
-	return info.Mode().Perm(), nil
+	return perm, nil
 }
 
 // transaction.c: write_final_rev. Append only metadata and publish the
