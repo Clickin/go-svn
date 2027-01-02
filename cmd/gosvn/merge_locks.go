@@ -37,7 +37,7 @@ func (cmd *command) lock(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	return cmd.lockTargets(ctx, flags.Args(), "obtained", func(target string) error {
+	return cmd.lockTargets(ctx, flags.Args(), "obtained", false, func(target string) error {
 		if _, lockErr := cmd.client.Lock(ctx, target, client.LockOptions{Comment: message, Force: *force}); lockErr != nil {
 			return fmt.Errorf("lock %s: %w", target, lockErr)
 		}
@@ -45,13 +45,20 @@ func (cmd *command) lock(ctx context.Context, args []string) error {
 	})
 }
 
-func (cmd *command) lockTargets(ctx context.Context, targets []string, verb string, operation func(string) error) error {
+func (cmd *command) lockTargets(ctx context.Context, targets []string, verb string, requireToken bool, operation func(string) error) error {
 	if len(targets) == 0 {
 		return svn.ErrCLArgParsingError
 	}
 	if !isURL(targets[0]) {
 		var err error
 		targets, err = cmd.prepareLocalLockTargets(ctx, targets)
+		if err != nil {
+			return err
+		}
+	}
+	if len(targets) > 1 {
+		var err error
+		targets, err = cmd.client.PrepareLockTargets(ctx, targets, requireToken)
 		if err != nil {
 			return err
 		}
@@ -134,7 +141,7 @@ func (cmd *command) unlock(ctx context.Context, args []string) error {
 	if flags.NArg() == 0 {
 		return svn.ErrCLInsufficientArgs
 	}
-	return cmd.lockTargets(ctx, flags.Args(), "released", func(target string) error {
+	return cmd.lockTargets(ctx, flags.Args(), "released", !*force, func(target string) error {
 		return cmd.client.Unlock(ctx, target, *force)
 	})
 }
