@@ -19,8 +19,8 @@ func TestMergeRangesOfSubtrees(t *testing.T) {
 	t.Chdir(t.TempDir())
 	u := repo.URL()
 	write := func(name, text string) {
-		if err := os.WriteFile(filepath.FromSlash(name), []byte(text), 0o600); err != nil {
-			t.Fatal(err)
+		if writeErr := os.WriteFile(filepath.FromSlash(name), []byte(text), 0o600); writeErr != nil {
+			t.Fatal(writeErr)
 		}
 	}
 	commit := func() {
